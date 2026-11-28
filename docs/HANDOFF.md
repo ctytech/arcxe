@@ -156,9 +156,14 @@ password**, so this session could only look. What it saw (three boots in the tra
     0000FFFF`, Replace `89C0B806 010700BA 06010100 0F309090`, with the two stock Fix PAT patches disabled. Only
     this one AMD machine has run it, for minutes. **The owner, looking at the screen: "Looks right"**, the
     pointer included (asked: the desktop, how it feels, the pointer).
-  - **What is left from this day:** the release on GitHub is still 0.16.0 (an installer that can leave the
-    bundle unreadable, no pointer, the uncached copy); 0.16.3's archive was packed with 0.16.0's Metal bundle
-    and exists only in the session's scratch folder and on the PC. The one stray interrupt of an engine the
+  - **Published the same morning, on the owner's word:** the commits pushed, and release `v0.16.3`
+    (pre-release) with `ArcXe-0.16.3-macos-x86_64.tar.gz`, sha256 `eae0c529...d2ca59`: the kexts that run on the
+    PC (same checksums), packed on the development Mac with 0.16.0's Metal bundle, kept in `out/release/`.
+    Release 0.16.0 is still there, with its faults (an installer that can leave the bundle unreadable, no
+    pointer, the uncached copy) and no note saying so. A Python cache file that had been in the first commit
+    (it holds the path of the checkout that made it) is out of the tree and ignored; it is still in the
+    history.
+  - **What is left from this day:** the one stray interrupt of an engine the
     card does not have (once a boot, about login) is not explained. Nothing was soaked: minutes each time.
     Sleep is not handled. The pipe still copies with the CPU and depends on write-combining; the copy engine
     would not.
