@@ -33,8 +33,17 @@ password**, so this session could only look. What it saw (three boots in the tra
   to do (it needs no root; run against this PC it listed the three above, the pipe's own reason, `Granted=No`
   and `BootSet=S`). Its two `log show` predicates asked for `sender == "kernel"` and so found no line of the
   kext's (their sender is the kext); they ask for the process now.
-- Nothing was changed on that PC. **Open, and the owner's:** the three boot arguments in its OpenCore
-  configuration, the `chmod`, a restart. **Not known until then:** whether ArcXeFB, CoreDisplay's vendor test,
+- **Why the arguments were missing although the owner had put them in from the start** (found later the same
+  morning): OpenCore starts from a FAT32 USB drive, and its `config.plist` did have
+  `amfi_get_out_of_my_way=0x1 amfi=0x80 arcxefb=1 gfxrst=4` in `NVRAM > Add`, but `NVRAM > Delete` did not list
+  `boot-args`. OpenCore's `Add` leaves a variable that is already stored alone, so the board's NVRAM kept the
+  five arguments of some earlier boot (`WriteFlash` is on). With the owner's yes, `boot-args` was added to
+  `NVRAM > Delete > 7C436110-...` in that file (the one entry; the file before is
+  `config.plist.pre-bootargs-delete-20261129` beside it; PlistBuddy rewrote the file with tabs, and normalised
+  the two differ in that one line). Everything else the driver asks of OpenCore was already right there
+  (`DisableIoMapper`, `SecureBootModel = Disabled`, `ResizeAppleGpuBars = 0`, `csr-active-config 03080000`).
+  The same drive is where the release archive was unpacked: FAT32 has no modes, hence the bundle's 700.
+- The owner ran the `chmod` (06:15; the bundle is 755 now). **Open:** a restart. **Not known until then:** whether ArcXeFB, CoreDisplay's vendor test,
   the private Metal selectors and IOPresentment's map behave on 26.7.3 as on 26.6.1, and whether the display
   pipe carries frames to a firmware-lit plane on a card's own output; it never has (on the first PC ArcXeFB ran
   and the pipe never carried one; in the VM the screen is the emulated adapter's).

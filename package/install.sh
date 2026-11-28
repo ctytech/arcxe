@@ -182,6 +182,8 @@ if [ $DESKTOP -eq 1 ]; then
         echo "install: BOOT ARGUMENTS still needed in OpenCore (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args):$NEED"
         echo "install: without arcxefb (and gfxrst) ArcXeFB does not start and Apple's framebuffer keeps the screen; without the AMFI"
         echo "install: argument the Metal driver is not loaded. Either way the desktop stays on the software compositor."
+        echo "install: if they are in config.plist already and \"nvram boot-args\" does not show them: list boot-args under NVRAM > Delete"
+        echo "install: (same GUID) as well; OpenCore does not replace a stored variable otherwise."
         echo "install: after the restart, tools/arcxe-report.sh says under \"desktop acceleration\" what is still in the way."
     else
         say "boot arguments: arcxefb, gfxrst and AMFI are as the accelerated desktop needs them"

@@ -66,7 +66,7 @@ desktop() {
     fi
     bootset=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet="' 2>/dev/null | sed -n 's/.*\(BootSet=[A-Za-z]*\).*/\1/p' | tail -1)
     echo "  WindowServer: ${bootset:-no BootSet line found} (BootSet=M: composites with Metal; BootSet=S: in software)"
-    if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args); restart after changing them"; fi
+    if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args, and boot-args listed under NVRAM > Delete of the same GUID, or OpenCore keeps the stored value); restart after changing them"; fi
 }
 report() {
     echo "== ArcXe report, $(date -u +%Y-%m-%dT%H:%M:%SZ)"

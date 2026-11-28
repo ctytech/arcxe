@@ -70,7 +70,10 @@ Use a machine or a virtual machine kept for this.
 - Boot arguments: `amfi_get_out_of_my_way=0x1` (above; AMFIPass does not replace it); `arcxefb=1` on a PC whose
   firmware lights the card, or `arcxefb=2` in a virtual machine whose console is an emulated adapter; and
   `gfxrst=4` if WhateverGreen is loaded. Without all of them the kext still brings the card up and the desktop
-  stays on the software compositor.
+  stays on the software compositor. **List `boot-args` under `NVRAM > Delete` (same GUID) too**: OpenCore's
+  `NVRAM > Add` does not replace a variable that is already stored, so without that the arguments of some
+  earlier boot stay in force however the configuration is edited. `nvram boot-args` in a terminal shows what
+  macOS really got.
 - For building: the Command Line Tools. The kexts build in a minute anywhere, on Apple silicon too. Mesa and the
   Metal bundle need a toolchain of several gigabytes ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), "Build and test").
 
