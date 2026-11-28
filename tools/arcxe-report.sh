@@ -5,11 +5,76 @@
 # Usage: tools/arcxe-report.sh [file]     writes the report to the file as well
 set -u
 OUT=${1:-}
+# What stands between this boot and a desktop composited on the card, one line per thing, each with what to do.
+# (README.md, "Install": the accelerated desktop needs desktop=1, ArcXeFB on the screen, the Metal bundle readable and
+# loadable by WindowServer, and the first WindowServer of the boot.)
+desktop() {
+    local args cfg loaded n=0 b=/Library/GPUBundles/ArcXeMTLDriver.bundle f amfi=0 a v sess why bootset lv weg gfx fbarg more
+    no() { n=$((n + 1)); echo "  NOT READY: $*"; }
+    argnum() { case "$1" in 0[xX]|0[xX]*[!0-9a-fA-F]*) echo 0 ;; 0[xX]*) echo $(( $1 )) ;; ""|*[!0-9]*) echo 0 ;; *) echo $(( 10#$1 )) ;; esac; }
+    echo "== desktop acceleration"
+    args=$(nvram boot-args 2>/dev/null | cut -f2-)
+    cfg=$(tr '\n' ' ' < /Library/ArcXe/config 2>/dev/null)
+    loaded=$(kmutil showloaded --list-only 2>/dev/null)
+    case " $args " in *" -arcxeoff "*) no "boot argument -arcxeoff keeps both kexts off the card: remove it" ;; esac
+    printf '%s\n' "$loaded" | grep -q "com\.arcxe\.driver\.ArcXe " || no "ArcXe.kext is not loaded: sudo package/install.sh --desktop, and allow it in System Settings if macOS asks"
+    case " $cfg " in *" desktop=1 "*) ;; *) no "/Library/ArcXe/config has no desktop=1 (it says: ${cfg:-nothing}): sudo package/install.sh --desktop writes it" ;; esac
+    [ -f /Library/ArcXe/desktop-guard ] && grep -q . /Library/ArcXe/desktop-guard 2>/dev/null \
+        && echo "  note: /Library/ArcXe/desktop-guard says: $(tr '\n' ' ' < /Library/ArcXe/desktop-guard) (after two sessions that ended at once the device is withheld until the file is removed)"
+    weg=0; printf '%s\n' "$loaded" | grep -q WhateverGreen && weg=1
+    gfx=0; case " $args " in *" gfxrst=4 "*) gfx=1 ;; esac
+    fbarg=0; case " $args " in *" arcxefb=1 "*|*" arcxefb=2 "*) fbarg=1 ;; esac
+    if ! printf '%s\n' "$loaded" | grep -q "com\.arcxe\.driver\.ArcXeFB "; then
+        if [ $fbarg -eq 1 ] && [ $weg -eq 1 ] && [ $gfx -eq 0 ]; then
+            no "ArcXeFB.kext is not running: WhateverGreen is loaded and boot argument gfxrst=4 is missing"
+        elif [ $fbarg -eq 1 ]; then
+            no "ArcXeFB.kext is not running although arcxefb is set: is it in /Library/Extensions and in the kernel collection? The kernel log below says why it declined"
+        else
+            more=""; [ $weg -eq 1 ] && [ $gfx -eq 0 ] && more=", and gfxrst=4, since WhateverGreen is loaded"
+            no "ArcXeFB.kext is not running: boot argument arcxefb=1 is missing (arcxefb=2 in a virtual machine whose console is an emulated adapter)$more. Apple's framebuffer has the screen, and with it WindowServer does not present through the driver"
+        fi
+    fi
+    if [ ! -e "$b" ] && [ ! -L "$b" ]; then
+        no "the Metal driver is not installed ($b): sudo package/install.sh --desktop"
+    else
+        for f in /Library/GPUBundles "$b" "$b/Contents" "$b/Contents/MacOS" "$b/Contents/MacOS/ArcXeMTLDriver" "$b/Contents/Resources" "$b/Contents/Resources/libarcxe_metal.dylib"; do
+            v=$(stat -f %Lp "$f" 2>/dev/null) || { [ "$(id -u)" -eq 0 ] && no "$f is missing: sudo package/install.sh --desktop"; break; }
+            if [ $(( 0$v & 04 )) -eq 0 ] || { [ -d "$f" ] && [ $(( 0$v & 01 )) -eq 0 ]; }; then
+                no "$f has mode $v: WindowServer (not root) cannot read it and logs \"Cannot find executable for CFBundle\". sudo chmod -R go+rX $b"
+                break
+            fi
+        done
+    fi
+    for a in $args; do
+        case "$a" in
+            amfi_get_out_of_my_way=*) [ "$(argnum "${a#*=}")" -ne 0 ] && amfi=1 ;;
+            amfi=*) [ $(( $(argnum "${a#*=}") & 0x80 )) -ne 0 ] && amfi=1 ;;
+        esac
+    done
+    lv=$(log show --last boot --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "Library Validation failed" AND eventMessage CONTAINS "ArcXeMTLDriver"' 2>/dev/null | grep -c "Library Validation failed")
+    if [ $amfi -eq 0 ]; then
+        no "no boot argument amfi_get_out_of_my_way=0x1 (or amfi=0x80): WindowServer is a platform binary and refuses the ad hoc signed Metal driver (\"Library Validation failed\" in the kernel log; $lv such line(s) this boot)"
+    elif [ "${lv:-0}" -gt 0 ]; then
+        no "the kernel refused the Metal driver $lv time(s) this boot (Library Validation failed) although an AMFI argument is set"
+    fi
+    sess=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXeBootSession" = ' | sed 's/^.*"ArcXeBootSession" = //')
+    if [ -n "$sess" ]; then
+        echo "  session: $(printf '%s' "$sess" | tr ',{}' '\n\n\n' | grep -E '^"(Bound|Pid|Granted|PipeReady|Ends|Over|GrantsRefused|FramebufferMapped)"=' | tr '\n' ' ')"
+        why=$(printf '%s' "$sess" | sed -n 's/.*"PipeWhyNot"="\([^"]*\)".*/\1/p')
+        [ -n "$why" ] && no "the display pipe was not made: $why"
+        case "$sess" in *'"Granted"=Yes'*) ;; *) case "$sess" in *'"Bound"=Yes'*) no "the session's WindowServer never took a Metal device from the driver (Granted=No): it did not load the bundle, or did not ask" ;; esac ;; esac
+    fi
+    bootset=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet="' 2>/dev/null | sed -n 's/.*\(BootSet=[A-Za-z]*\).*/\1/p' | tail -1)
+    echo "  WindowServer: ${bootset:-no BootSet line found} (BootSet=M: composites with Metal; BootSet=S: in software)"
+    if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args); restart after changing them"; fi
+}
 report() {
     echo "== ArcXe report, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), Darwin $(uname -r)"
     echo "boot-args: $(nvram boot-args 2>/dev/null | cut -f2-)"
     echo "level file (/Library/ArcXe/config): $(cat /Library/ArcXe/config 2>/dev/null | tr '\n' ' ' || true)"
+    echo
+    desktop
     echo
     echo "== kexts loaded"
     kmutil showloaded --list-only 2>/dev/null | grep -i "arcxe" || echo "(none: not installed, not allowed in System Settings, or -arcxeoff)"
@@ -43,6 +108,6 @@ report() {
     ioreg -r -c IOFramebuffer -l -w0 2>/dev/null | grep -E '\+-o |"(IOClass|ArcXeFB[A-Za-z]*)" = ' | sed 's/^[ |]*//' || true
     echo
     echo "== kernel log lines of this boot (may be incomplete)"
-    log show --last boot --style compact --predicate 'sender == "kernel" AND eventMessage CONTAINS "ArcXe"' 2>/dev/null | tail -80 || true
+    log show --last boot --style compact --predicate 'process == "kernel" AND eventMessage CONTAINS "ArcXe"' 2>/dev/null | tail -80 || true
 }
 if [ -n "$OUT" ]; then report | tee "$OUT"; echo "written to $OUT"; else report; fi

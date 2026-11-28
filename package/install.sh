@@ -166,12 +166,25 @@ if [ $DESKTOP -eq 1 ]; then
     if kmutil showloaded --list-only 2>/dev/null | grep -q "WhateverGreen"; then
         case " $ARGS " in *" gfxrst=4 "*) ;; *) NEED="$NEED gfxrst=4 (WhateverGreen is loaded);" ;; esac
     fi
+    # (AMFI: WindowServer is a platform binary and maps no ad hoc signed code while library validation is enforced.
+    # amfi_get_out_of_my_way=<not 0>, or amfi=<a value with bit 0x80>, is what switches that off)
+    argnum() { case "$1" in 0[xX]|0[xX]*[!0-9a-fA-F]*) echo 0 ;; 0[xX]*) echo $(( $1 )) ;; ""|*[!0-9]*) echo 0 ;; *) echo $(( 10#$1 )) ;; esac; }
+    AMFI=0
+    for a in $ARGS; do
+        case "$a" in
+            amfi_get_out_of_my_way=*) [ "$(argnum "${a#*=}")" -ne 0 ] && AMFI=1 ;;
+            amfi=*) [ $(( $(argnum "${a#*=}") & 0x80 )) -ne 0 ] && AMFI=1 ;;
+        esac
+    done
+    [ $AMFI -eq 1 ] || NEED="$NEED amfi_get_out_of_my_way=0x1 (WindowServer refuses the Metal driver otherwise; it switches code signature enforcement off for the whole system: README.md, \"What it does to your system's security\");"
     case " $ARGS " in *" -arcxeoff "*) NEED="$NEED and -arcxeoff must go;" ;; esac
     if [ -n "$NEED" ]; then
         echo "install: BOOT ARGUMENTS still needed in OpenCore (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args):$NEED"
-        echo "install: without them ArcXeFB does not start, Apple's framebuffer keeps the screen and the desktop stays on the software compositor."
+        echo "install: without arcxefb (and gfxrst) ArcXeFB does not start and Apple's framebuffer keeps the screen; without the AMFI"
+        echo "install: argument the Metal driver is not loaded. Either way the desktop stays on the software compositor."
+        echo "install: after the restart, tools/arcxe-report.sh says under \"desktop acceleration\" what is still in the way."
     else
-        say "boot arguments: arcxefb and gfxrst are as ArcXeFB needs them"
+        say "boot arguments: arcxefb, gfxrst and AMFI are as the accelerated desktop needs them"
     fi
 fi
 

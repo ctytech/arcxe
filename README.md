@@ -67,9 +67,10 @@ Use a machine or a virtual machine kept for this.
 - OpenCore: `csr-active-config` with kext signing and filesystem protection off (`03080000` works),
   `Misc > Security > SecureBootModel = Disabled`, `Kernel > Quirks > DisableIoMapper = true`, no `-wegnoegpu` and
   no `disable-gpu` property for the card.
-- Boot arguments: `amfi_get_out_of_my_way=0x1` (above); `arcxefb=1` on a PC whose firmware lights the card, or
-  `arcxefb=2` in a virtual machine whose console is an emulated adapter; and `gfxrst=4` if WhateverGreen is
-  loaded.
+- Boot arguments: `amfi_get_out_of_my_way=0x1` (above; AMFIPass does not replace it); `arcxefb=1` on a PC whose
+  firmware lights the card, or `arcxefb=2` in a virtual machine whose console is an emulated adapter; and
+  `gfxrst=4` if WhateverGreen is loaded. Without all of them the kext still brings the card up and the desktop
+  stays on the software compositor.
 - For building: the Command Line Tools. The kexts build in a minute anywhere, on Apple silicon too. Mesa and the
   Metal bundle need a toolchain of several gigabytes ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), "Build and test").
 
@@ -109,7 +110,9 @@ After the restart:
 tools/arcxe-report.sh
 ```
 
-prints what the driver found and did, and
+prints what the driver found and did, and first of all, under "desktop acceleration", anything that still keeps
+the desktop off the card (a missing boot argument, a framebuffer kext that did not start, a Metal driver that
+WindowServer could not read or was not allowed to load), each with what to do about it. It needs no root. And
 
 ```bash
 /usr/bin/log show --last 10m --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet"'
@@ -128,6 +131,8 @@ sudo package/uninstall.sh
 
 ## If something goes wrong
 
+- **The desktop is still drawn in software** (`BootSet=S`, and it feels like it): `tools/arcxe-report.sh`, the
+  section "desktop acceleration". The usual reasons are boot arguments that are not there yet.
 - **WindowServer ends** (the screen flashes back to the login window): the driver withdraws everything it gave it
   within a few hundredths of a second, and the WindowServer that follows is given nothing and composites in
   software until the next boot. The report in `/Library/Logs/DiagnosticReports` says why the first one ended.

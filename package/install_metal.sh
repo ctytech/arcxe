@@ -11,7 +11,7 @@
 #   --remove          take the bundle and the list away again
 #
 # What goes where:
-#   /Library/GPUBundles/ArcXeMTLDriver.bundle     owned by root, writable by nobody else
+#   /Library/GPUBundles/ArcXeMTLDriver.bundle     owned by root, readable by everyone, writable by nobody else
 #   /Library/ArcXe/metal-allow                    one process name per line, owned by root
 # Metal loads the bundle only while ArcXe's accelerator service is in the registry (README.md, "Metal"): installing
 # it changes nothing by itself.
@@ -65,7 +65,11 @@ fi
 NEW="$DIR/.ArcXeMTLDriver.bundle.new.$$"; OLD="$DIR/.ArcXeMTLDriver.bundle.old.$$"
 rm -rf "$NEW" "$OLD"
 cp -R "$SRC" "$NEW" || die "could not copy the bundle into $DIR (is System Integrity Protection's filesystem protection on?)"
-chown -R root:wheel "$NEW" && chmod -R go-w "$NEW" || { rm -rf "$NEW"; die "could not set the bundle's owner"; }
+# (go+rX: WindowServer is not root. A source that came through a file system without modes, exFAT or a share, arrives
+# as 700, and a bundle WindowServer cannot read is "Cannot find executable for CFBundle" in its log and nothing else)
+chown -R root:wheel "$NEW" && chmod -R u+rwX,go+rX,go-w "$NEW" || { rm -rf "$NEW"; die "could not set the bundle's owner and modes"; }
+[ -z "$(find "$NEW" ! -perm -005 -type d -print -quit; find "$NEW" ! -perm -004 -type f -print -quit)" ] \
+    || { rm -rf "$NEW"; die "the copy is not readable by everyone (WindowServer could not load it)"; }
 codesign --verify --strict "$NEW" 2>/dev/null || { rm -rf "$NEW"; die "the copy's signature does not verify"; }
 if [ -e "$DST" ]; then mv "$DST" "$OLD" || { rm -rf "$NEW"; die "could not move the installed bundle aside"; }; fi
 mv "$NEW" "$DST" || { [ -e "$OLD" ] && mv "$OLD" "$DST"; die "could not put the bundle in place"; }

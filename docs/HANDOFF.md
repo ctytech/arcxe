@@ -1,6 +1,48 @@
-# ArcXe development handoff — 2026-11-28: the test machine is now a VM, and WindowServer has composited on the card there
+# ArcXe development handoff — 2026-11-29: WindowServer composites on the card in the VM; a second physical PC is installed and waits for its boot arguments
 
-## 0. Latest (2026-11-28): the test machine is a virtual machine. Read this first
+## 0a. 2026-11-29: a second physical PC, installed by its owner, desktop still in software. Why
+
+The owner installed 0.16.0 with `install.sh --desktop` on a second physical PC (`<physical-pc>`; the address is
+in the untracked `docs/LOCAL.md`): an AMD Ryzen 5 4500 board, 8 GiB, OpenCore `DBG-109`, SMBIOS MacPro7,1, a new
+installation of **macOS 26.7.3 (25G342)**, newer than the 26.6.1 everything private was read on. The A750 is
+`GFX0` behind an AMD root port, BAR 0 `0xfb000000`, BAR 2 `0x240000000` + 256 MiB. Lilu, AMFIPass 1.4.1,
+WhateverGreen 1.7.2, RestrictEvents and VirtualSMC are loaded. SSH with a key works there; **`sudo` asks for a
+password**, so this session could only look. What it saw (three boots in the trace, all alike):
+
+- **The kext is well there.** ArcXe 0.16.0 loads against 26.7.3's kernel and Apple's AGDC class, and every boot
+  reaches `job-timer serving` about 10 s in. No card dropping off the bus (the first PC's trouble) in any of the
+  three.
+- **The firmware lights the card**: pipe A 2560 x 1440, a linear XRGB8888 plane of stride 10240 at video memory 0.
+- **The desktop is on the software compositor (`BootSet=S`) for three reasons, none of them a fault of the
+  running code:**
+  1. `ArcXeFB.kext` is installed and not running: the boot arguments have no `arcxefb=1` (and no `gfxrst=4`,
+     which WhateverGreen needs to leave it alone). Apple's `IONDRVFramebuffer` has the screen, the driver says
+     "boot display pipe not made: the card's framebuffer (IONDRVFramebuffer) is not ArcXeFB or the boot display",
+     and CoreDisplay's vendor test fails as in section 5.0.
+  2. **The Metal bundle was installed with mode 700** (`drwx------ root wheel`), so WindowServer, which is not
+     root, logs `Cannot find executable for CFBundle </Library/GPUBundles/ArcXeMTLDriver.bundle> (not loaded)`.
+     `install_metal.sh` copied the source's modes and only took write permission away; a source that has been
+     on exFAT or a share has no modes to copy. **Fixed in the installer** (it now sets `u+rwX,go+rX,go-w` and
+     refuses a copy that is not readable by everyone). On a machine installed before: `sudo chmod -R go+rX
+     /Library/GPUBundles/ArcXeMTLDriver.bundle`.
+  3. No `amfi_get_out_of_my_way=0x1`. A root process that could read the bundle (`efilogin-helper`) was refused
+     by the kernel: "Library Validation failed ... mapping process is a platform binary, but mapped file is
+     not". **AMFIPass with `-amfipassbeta` does not lift that for this bundle.** `install.sh --desktop` did not
+     look for the argument; it does now.
+- `tools/arcxe-report.sh` has a new first section, **"desktop acceleration"**, that names each of these with what
+  to do (it needs no root; run against this PC it listed the three above, the pipe's own reason, `Granted=No`
+  and `BootSet=S`). Its two `log show` predicates asked for `sender == "kernel"` and so found no line of the
+  kext's (their sender is the kext); they ask for the process now.
+- Nothing was changed on that PC. **Open, and the owner's:** the three boot arguments in its OpenCore
+  configuration, the `chmod`, a restart. **Not known until then:** whether ArcXeFB, CoreDisplay's vendor test,
+  the private Metal selectors and IOPresentment's map behave on 26.7.3 as on 26.6.1, and whether the display
+  pipe carries frames to a firmware-lit plane on a card's own output; it never has (on the first PC ArcXeFB ran
+  and the pipe never carried one; in the VM the screen is the emulated adapter's).
+- "Let the driver light a display": it cannot. There is no mode setting (section 6); on this PC the picture is
+  the firmware's and ArcXeFB adopts it. An untested thought for the AMFI argument: AMFIPass is said to let
+  OpenCore Legacy Patcher's re-signed system bundles load with AMFI on; how it recognises them was not found.
+
+## 0. 2026-11-28: the test machine is a virtual machine. Read this first
 
 The owner moved the system disk and the A750 from the physical PC into a Proxmox VM with the card passed through
 (VFIO), because of the boots that died (section 0b). **[TEST-VM.md](TEST-VM.md) is the environment: addresses, the
