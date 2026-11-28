@@ -10,14 +10,15 @@ it anywhere you care about, and "What it does to your system's security" before 
 
 ## What works
 
-Checked on one card, an Arc A750, under macOS 26.6.1 (build 25G76) with OpenCore 1.0.7:
+Checked on one model of card, an Arc A750, under macOS 26.6.1 (build 25G76) with OpenCore 1.0.7, and the desktop
+also under macOS 26.7.3 (25G342):
 
 | | |
 |---|---|
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Common1 and of no other |
-| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in one setup only, a virtual machine with the card passed through (below): logged in, used, and left running for about an hour |
+| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (first minutes only, so far) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
 state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
@@ -28,10 +29,9 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   offers that one mode: the firmware's (GOP) picture on a PC whose firmware drives the card, or, in a virtual
   machine, the emulated adapter's screen. No resolution change, no second display, no hot-plug, no sleep and
   wake, no hardware cursor. **In a virtual machine the card's own outputs stay dark.**
-- **The accelerated desktop has only been seen in a virtual machine.** On the one physical PC it was tried on,
-  the card itself dropped off the PCI bus early in many boots (with Apple's framebuffer too), and the work moved
-  to a VM before a desktop was composited there. The framebuffer for a firmware-lit card (`arcxefb=1`) did run on
-  that PC; the display pipe on it never carried a frame.
+- **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
+  dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
+  On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.
 - **Every frame is copied.** The compositor draws into a surface, the kernel copies it to the screen's memory.
   Fine for a desktop, not what the card can do.
 - **One GPU family.** Programs that ask for Metal features beyond Common1 (tessellation, ray tracing, Metal 3's

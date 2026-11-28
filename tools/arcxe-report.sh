@@ -62,6 +62,8 @@ desktop() {
         echo "  session: $(printf '%s' "$sess" | tr ',{}' '\n\n\n' | grep -E '^"(Bound|Pid|Granted|PipeReady|Ends|Over|GrantsRefused|FramebufferMapped)"=' | tr '\n' ' ')"
         why=$(printf '%s' "$sess" | sed -n 's/.*"PipeWhyNot"="\([^"]*\)".*/\1/p')
         [ -n "$why" ] && no "the display pipe was not made: $why"
+        v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels)"=' | tr '\n' ' ')
+        [ -n "$v" ] && echo "  display pipe, frames so far: $v"
         case "$sess" in *'"Granted"=Yes'*) ;; *) case "$sess" in *'"Bound"=Yes'*) no "the session's WindowServer never took a Metal device from the driver (Granted=No): it did not load the bundle, or did not ask" ;; esac ;; esac
     fi
     bootset=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet="' 2>/dev/null | sed -n 's/.*\(BootSet=[A-Za-z]*\).*/\1/p' | tail -1)
@@ -69,6 +71,8 @@ desktop() {
     if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args, and boot-args listed under NVRAM > Delete of the same GUID, or OpenCore keeps the stored value); restart after changing them"; fi
 }
 report() {
+    # (the pipe's counters in the registry are those of the end of the bring-up until this is read: ArcXe 0.16.0)
+    sysctl -n debug.arcxe_agdc >/dev/null 2>&1
     echo "== ArcXe report, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), Darwin $(uname -r)"
     echo "boot-args: $(nvram boot-args 2>/dev/null | cut -f2-)"

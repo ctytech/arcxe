@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-29: WindowServer composites on the card in the VM; a second physical PC is installed and waits for its boot arguments
+# ArcXe development handoff — 2026-11-29: WindowServer composites on the card, in the VM and now on a physical PC's own display
 
-## 0a. 2026-11-29: a second physical PC, installed by its owner, desktop still in software. Why
+## 0a. 2026-11-29: a second physical PC: why its desktop stayed in software, and the first accelerated desktop on a card's own display
 
 The owner installed 0.16.0 with `install.sh --desktop` on a second physical PC (`<physical-pc>`; the address is
 in the untracked `docs/LOCAL.md`): an AMD Ryzen 5 4500 board, 8 GiB, OpenCore `DBG-109`, SMBIOS MacPro7,1, a new
@@ -43,10 +43,30 @@ password**, so this session could only look. What it saw (three boots in the tra
   the two differ in that one line). Everything else the driver asks of OpenCore was already right there
   (`DisableIoMapper`, `SecureBootModel = Disabled`, `ResizeAppleGpuBars = 0`, `csr-active-config 03080000`).
   The same drive is where the release archive was unpacked: FAT32 has no modes, hence the bundle's 700.
-- The owner ran the `chmod` (06:15; the bundle is 755 now). **Open:** a restart. **Not known until then:** whether ArcXeFB, CoreDisplay's vendor test,
-  the private Metal selectors and IOPresentment's map behave on 26.7.3 as on 26.6.1, and whether the display
-  pipe carries frames to a firmware-lit plane on a card's own output; it never has (on the first PC ArcXeFB ran
-  and the pipe never carried one; in the VM the screen is the emulated adapter's).
+- The owner ran the `chmod` (06:15; the bundle is 755 now) and restarted at 06:19.
+- **After that restart the desktop is composited on the card, on a physical PC's own display, for the first
+  time** (06:20, macOS 26.7.3; read over SSH, the picture itself was not seen by this session):
+  - `nvram boot-args` has all nine arguments; ArcXeFB 0.3.0 starts 8.4 s into the boot ("2560x1440 published,
+    vblank timer at 60 Hz"), `ArcXeIntelFramebuffer` is the card's only framebuffer, console at BAR 2 + 0, 10240
+    bytes a row; the AGDC object is made early, the bring-up reaches `job-timer serving` at 11.6 s, "boot
+    display pipe ready" 2 ms later, and WindowServer (pid 202) takes the one-shot grant 7 ms after that;
+  - WindowServer: GPU wrangler record with framebuffer, accelerator and AGDC, "Metal compositor activated",
+    `BootSet=M`; `system_profiler` shows "Intel Arc A750 ... Displays: 2560 x 1440 ... Main Display";
+  - the pipe after five minutes with the owner logged in: 150 transactions begun, **141 completed,
+    519,782,400 pixels (141 x 2560 x 1440) copied to the firmware's plane**, 9 `FailedUnknownSet` (as in the VM),
+    3 "gave up waiting" for a surface still marked busy; one more frame arrived between two looks 30 s apart on
+    an idle screen. No crash report, no desktop-guard file, WindowServer the same process throughout.
+  - Two Metal methods were asked for and are not in the driver, each answered nil with no visible consequence
+    so far: `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]`, `-[AXMBuffer setResponsibleProcess:]`.
+  - **One thing to watch:** 24 s into the boot (about login) the kernel logged once "ERROR: interrupt of an
+    engine this card does not have: class 7 instance 63, vector 0xffff", an interrupt identity register that
+    read all ones. One bit of one bank, once; the PCI snapshot the driver took afterwards shows the card and
+    its bridges as before, and frames went on. Not explained.
+  - Reading the registry's `ArcXePipe` first showed zeros: it is the snapshot of the end of the bring-up until
+    `sysctl debug.arcxe_agdc` is read (0.16.0's refresh). `arcxe-report.sh` does that read first now, and prints
+    the pipe's frame counts under "desktop acceleration".
+- **Still unknown there:** how it holds up in use (the longest session anywhere is an hour, in the VM), and
+  sleep, which nothing handles.
 - "Let the driver light a display": it cannot. There is no mode setting (section 6); on this PC the picture is
   the firmware's and ArcXeFB adopts it. An untested thought for the AMFI argument: AMFIPass is said to let
   OpenCore Legacy Patcher's re-signed system bundles load with AMFI on; how it recognises them was not found.
