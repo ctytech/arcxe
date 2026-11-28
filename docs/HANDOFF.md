@@ -1,4 +1,4 @@
-# ArcXe development handoff — 2026-11-29: WindowServer composites on the card, in the VM and now on a physical PC's own display
+# ArcXe development handoff — 2026-11-29: an accelerated desktop with a pointer on a physical PC's own display, 5 ms a frame
 
 ## 0a. 2026-11-29: a second physical PC: why its desktop stayed in software, and the first accelerated desktop on a card's own display
 
@@ -146,6 +146,15 @@ password**, so this session could only look. What it saw (three boots in the tra
     ("ArcXe | ... entry 6 write-combining"): Algrey's with one byte changed, `0x0001010600070106`, which is what
     XNU does on Intel; 25 and 26 are disabled (the file before: `config.plist.pre-arcxe-pat-20261129`). Not
     booted yet. If it works, `ScreenMiBWriteMicroseconds` itself drops to well under a millisecond.
+  - **Booted with both (07:21): it works.** A MiB of the screen written in 216 us by `memcpy` and in 114 us by
+    64-bit stores (24,484 us before), read in 64.9 ms (2,068 ms before); **a frame copied in 4.7 ms** (7.7 ms on
+    average over the first 512, the longest 24.7 ms; 454 ms before), 512 frames in the first minute, the pointer
+    drawn 1,341 times for 1,481 moves and written with 24,073 frame rows. So the write-combining entry was the
+    whole of it: with it even `memcpy` is fast, and the 64-bit stores are for machines that keep a stock Fix PAT
+    patch (not measured there: expected about 50 ms a frame). The patch, for an OpenCore `Kernel > Patch` entry
+    (kernel, 24.0.0 to 25.99.99): Find `89C081E2 FFFF00FF 81CA0000 00000F30`, Mask `FFFFFFFF FFFFFFFF FFFF0000
+    0000FFFF`, Replace `89C0B806 010700BA 06010100 0F309090`, with the two stock Fix PAT patches disabled. Only
+    this one AMD machine has run it, for minutes.
   - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the

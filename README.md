@@ -18,7 +18,7 @@ also under macOS 26.7.3 (25G342):
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Common1 and of no other |
-| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (first minutes only, so far) |
+| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
 state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
@@ -65,11 +65,15 @@ Use a machine or a virtual machine kept for this.
   OpenCore's `Booter > Quirks > ResizeAppleGpuBars = 0`. Under a hypervisor: set the size on the host before the
   VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB.
 - macOS 26 (x86_64) booted by OpenCore; in the firmware, Above 4G Decoding on and CSM off.
-- On an AMD processor: both "Fix PAT" kernel patches of the usual AMD patch sets (Algrey's and Shaneee's) leave
-  macOS without write-combining for a card's memory, and the pipe then writes every frame to the screen
-  uncached, which is slow (about 50 ms a frame of 2560 x 1440 expected, 450 ms before 0.16.3).
-  [docs/HANDOFF.md](docs/HANDOFF.md), section 0a, has what the two patches write and a variant that keeps
-  write-combining; whether that variant works is not established yet.
+- **On an AMD processor: a different "Fix PAT" kernel patch.** Both of the usual AMD patch sets' (Algrey's and
+  Shaneee's) leave macOS without write-combining for a card's memory, and the pipe then writes every frame to
+  the screen uncached (0.45 s a frame of 2560 x 1440 was measured; since 0.16.3 an expected 50 ms). Disable both
+  and add one that is Algrey's with a single byte changed, so that the entry macOS uses for write-combining is
+  write-combining, as on Intel: `Kernel > Patch`, Identifier `kernel`, MinKernel `24.0.0`, MaxKernel `25.99.99`,
+  Find `89C081E2FFFF00FF81CA000000000F30`, Mask `FFFFFFFFFFFFFFFFFFFF00000000FFFF`,
+  Replace `89C0B806010700BA060101000F309090`. With it a frame took 5 ms on the one AMD machine it was tried on
+  (a Ryzen 5 4500). The patch sets' authors chose their values for other graphics cards; what this one does to
+  those is not known.
 - OpenCore: `csr-active-config` with kext signing and filesystem protection off (`03080000` works),
   `Misc > Security > SecureBootModel = Disabled`, `Kernel > Quirks > DisableIoMapper = true`, no `-wegnoegpu` and
   no `disable-gpu` property for the card.
