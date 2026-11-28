@@ -75,7 +75,7 @@ Use a machine or a virtual machine kept for this.
 
 ## Install
 
-From a release archive (kexts and Metal bundle built), or from a checkout in which `build/build_kexts.sh` and
+From a release archive ([Releases](https://github.com/ctytech/arcxe/releases): kexts and Metal bundle built), or from a checkout in which `build/build_kexts.sh` and
 `build/build_metal.sh` have run, on the machine with the card:
 
 ```bash

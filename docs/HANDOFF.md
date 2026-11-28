@@ -244,6 +244,13 @@ the last handoff and the migration the owner had unloaded and removed `ArcXe.kex
   and what it was is `docs/DEVELOPMENT.md`; the addresses, names and the old PC's password that these documents
   held are gone from them (the real ones are in `docs/LOCAL.md` and `tools/vm.local` on the development Mac,
   both untracked); `out/` (builds, records, captures, crash reports) is not in the repository.
+- **Published (2026-11-28, the owner's request and choices): https://github.com/ctytech/arcxe**, public, branch
+  `main`, first commit `99dea27` (authored with the owner's GitHub noreply address), and the pre-release
+  `v0.16.0` with `ArcXe-0.16.0-macos-x86_64.tar.gz` (sha256 `40dc0b43d746e3a8...`). A fresh clone runs the host
+  tests (101,655 checks, 0 failed) and builds both kexts; the downloaded archive is the built one byte for byte.
+  The development Mac's checkout is that repository's working tree (`origin`); `out/`, `docs/LOCAL.md` and
+  `tools/vm.local` are untracked. GitHub did not recognise the licence file as MIT (it has a second copyright
+  line); the text is MIT's.
 - **State of the VM when this was written (12:00)**: up since 11:49 in a `desktop=1` session, WindowServer 211 on
   the Metal compositor, the owner logged in. Loaded: ArcXe **0.16.0** (the VM's build `14de8a4119e3ab24...`,
   backup `/Library/ArcXe/backup/20261128-114026`) and ArcXeFB **0.3.0**; Metal bundle `out/metal-vm`
