@@ -106,8 +106,24 @@ password**, so this session could only look. What it saw (three boots in the tra
     mappings point at stays "uncached" as the firmware left it. Every such mapping in macOS is then uncached,
     IOFramebuffer's too. With the owner's yes the configuration on the USB drive now has that patch disabled and
     "Shaneee / Zormeister | _mtrr_update_action | Fix PAT | 15.0+" enabled instead (two booleans; the file before
-    is `config.plist.pre-shaneee-pat-20261129`). **Not yet restarted with it.** A pipe that does not depend on
-    the processor's memory types would copy with the card's copy engine (section 6), which is the real answer.
+    is `config.plist.pre-shaneee-pat-20261129`). A pipe that does not depend on the processor's memory types
+    would copy with the card's copy engine (section 6), which is the real answer.
+  - **Restarted with Shaneee's patch (07:01): no change, 453 ms a frame, to the tenth of a millisecond what it
+    was (and the largest, 456.9 ms, the same in two boots).** So the patch was not the reason, or not the only
+    one; the conclusion above was drawn too early and the README no longer states it as fact. What was then
+    measured: during frames `kernel_task` uses 80 to 95 % of a processor, so the copy is work, not a wait;
+    0.45 s for 14.7 MB is 246 ns for eight bytes, the cost of one uncached store to a PCIe device. So the
+    plane's mapping is still uncached. The likeliest reason: 0.16.1 asked for a second, write-combining mapping
+    of BAR 2's own `IODeviceMemory`, the object the core has mapped uncached since the bring-up, and a later
+    mapping of that object keeps its memory type (not read in XNU's source; inferred). The path that was fast in
+    the VM, `bootPipeMapForeign`, maps a memory descriptor of its own. **ArcXe 0.16.2 (built, packed, unpacked on
+    the PC as `~/ArcXe-0.16.2`, not installed) maps the plane that way** and measures, so that the next boot
+    says it outright: a MiB of the screen read and written back at pipe-ready (trace and `ArcXePipe`:
+    `ScreenMiBReadMicroseconds`, `ScreenMiBWriteMicroseconds`), and a MiB of each of the first sixteen frames'
+    surfaces read (`SourceMiBReadMicroseconds`). Whether Algrey's patch alone would also have been slow is
+    then not known; the configuration stays on Shaneee's.
+  - With the pointer a hardware cursor to IOGraphics, moving it no longer makes WindowServer present a frame
+    (80 moves, no transaction): before, each move did.
   - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the

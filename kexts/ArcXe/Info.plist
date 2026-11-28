@@ -5,8 +5,8 @@
   <key>CFBundleName</key><string>ArcXe</string>
   <key>CFBundleExecutable</key><string>ArcXe</string>
   <key>CFBundlePackageType</key><string>KEXT</string>
-  <key>CFBundleVersion</key><string>0.16.1</string>
-  <key>CFBundleShortVersionString</key><string>0.16.1</string>
+  <key>CFBundleVersion</key><string>0.16.2</string>
+  <key>CFBundleShortVersionString</key><string>0.16.2</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>IOKitPersonalities</key><dict>
     <key>ArcXe</key><dict>

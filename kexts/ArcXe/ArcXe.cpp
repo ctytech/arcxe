@@ -126,7 +126,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.16.1"
+#define ARCXE_VERSION "0.16.2"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -393,6 +393,14 @@ class ArcXe : public IOService {
     IOService *fCursorFb = nullptr;
     void cursorAttach(bool on);
     uint32_t fBringUpsRefused = 0;                  // bring-ups refused because the device was open (0.15.2)
+    bool fScreenForeign = false;                    // the screen is another display adapter's memory, not the card's
+    uint64_t fScreenReadUs = 0, fScreenWriteUs = 0; // the speed test of the screen's mapping: a MiB read, written back
+    uint64_t fSourceReadUs = 0, fSourceReads = 0;   // a MiB of a frame's surface read, summed over the first frames
+    uint8_t *fProbe = nullptr;                      // a MiB of plain memory for the two
+    void screenSpeedTest();
+public:
+    void sourceSpeedProbe(const arcxe_pipe_image *im);     // called with the pipe lock held (a frame's surface)
+private:
     IOMemoryMap *fScreenMap = nullptr;              // its mapping when it is not video memory (a console on another
                                                     // display adapter: ArcXeFB with arcxefb=2, a virtual machine)
     uint32_t fModeWidth = 0, fModeHeight = 0;       // the firmware's mode, as the last bring-up read it
@@ -1555,8 +1563,8 @@ void ArcXe::pipeReset(const char *why)
     bzero(&fPipeMarks, sizeof(fPipeMarks));
     // (the copies run under this lock: none is using the mapping now)
     if (hadScreen) {
-        if (fScreenMap) OSSafeReleaseNULL(fScreenMap);              // (a console outside the card)
-        else xe_os_vram_unmap(&fOS, fScreenImage.base, fScreenMapBytes);
+        OSSafeReleaseNULL(fScreenMap);
+        fScreenForeign = false;
         bzero(&fScreenImage, sizeof(fScreenImage));
         fScreenMapBytes = 0;
     }
@@ -1820,6 +1828,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         bool ready = false;
         if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
             fScreenMap = map;
+            fScreenForeign = true;
             fScreenMapBytes = (size_t)map->getLength();
             fScreenImage.base = (uint8_t *)map->getVirtualAddress();
             fScreenImage.bytes = (uint64_t)rowBytes * height;
@@ -1840,6 +1849,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         setProperty("ArcXePipeReady", kOSBooleanTrue);
         setProperty("ArcXePipeState", "ready");
         cursorAttach(true);
+        screenSpeedTest();
         IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)\n", width, height, rowBytes);
         arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)",
                           width, height, rowBytes);
@@ -1868,11 +1878,22 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         bootPipeFailed("the plane does not fit in BAR 2");
         return;
     }
-    uint8_t *base = (uint8_t *)arcxe_vram_map_screen(&fOS, consoleOffset, (size_t)mapped);
-    if (!base) { bootPipeFailed("the framebuffer could not be mapped"); return; }
+    // A mapping of its own, write-combining, from a memory descriptor of its own: as IOFramebuffer maps a screen,
+    // and as bootPipeMapForeign does. Not through xe_os_vram_map, the core's uncached window onto video memory
+    // (0.16.0: a frame of 2560 x 1440 took 0.45 s to write, seen being painted from the top down), and not as a
+    // second, write-combining mapping of BAR 2's own IODeviceMemory either (0.16.1: the same 0.45 s; that object
+    // is mapped uncached by the core first, and a later mapping of it evidently keeps its memory type).
+    IOMemoryDescriptor *screenMd = fOS.barStart[2] ? IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)(fOS.barStart[2] + consoleOffset), (IOByteCount)mapped, kIODirectionInOut) : nullptr;
+    IOMemoryMap *screenMap = screenMd ? screenMd->map(kIOMapWriteCombineCache) : nullptr;
+    OSSafeReleaseNULL(screenMd);
+    uint8_t *base = screenMap && screenMap->getLength() >= mapped ? (uint8_t *)screenMap->getVirtualAddress() : nullptr;
+    if (!base) { OSSafeReleaseNULL(screenMap); bootPipeFailed("the framebuffer could not be mapped"); return; }
     IOLockLock(fPipeLock);
     bool ready = false;
     if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
+        fScreenMap = screenMap;
+        fScreenForeign = false;
         fScreenMapBytes = (size_t)mapped;
         fScreenImage.base = base;
         fScreenImage.bytes = bytes;
@@ -1886,13 +1907,14 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
     }
     IOLockUnlock(fPipeLock);
     if (!ready) {
-        xe_os_vram_unmap(&fOS, base, (size_t)mapped);
+        screenMap->release();
         bootPipeFailed("the session's pipe went while the framebuffer was mapped");
         return;
     }
     setProperty("ArcXePipeReady", kOSBooleanTrue);
     setProperty("ArcXePipeState", "ready");
     cursorAttach(true);
+    screenSpeedTest();
     IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u)\n", width, height, rowBytes);
     arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u)", width, height, rowBytes);
 }
@@ -2042,6 +2064,9 @@ void ArcXe::pipeReport()
         setNumber(dict, "Dropped", sum.dropped, 32);
         setNumber(dict, "Refused", sum.refused, 32);
         setNumber(dict, "Pixels", sum.pixels, 64);
+        setNumber(dict, "ScreenMiBReadMicroseconds", fScreenReadUs, 64);      // (screenSpeedTest; 0: not run)
+        setNumber(dict, "ScreenMiBWriteMicroseconds", fScreenWriteUs, 64);
+        setNumber(dict, "SourceMiBReadMicroseconds", fSourceReads ? fSourceReadUs / fSourceReads : 0, 64);
         setNumber(dict, "CopyPasses", fPipeCopyPasses, 64);             // (passes of the worker that completed a frame)
         setNumber(dict, "CopyMicroseconds", fPipeCopyUs, 64);
         setNumber(dict, "CopyLastMicroseconds", fPipeCopyLastUs, 64);
@@ -2061,7 +2086,7 @@ void ArcXe::bootReport()
 {
     if (!fPipeLock || !fBootLock) return;
     IOLockLock(fPipeLock);
-    const bool bootPipe = fPipeBoot, ready = fPipeReady, mapped = fScreenImage.base != nullptr, foreign = fScreenMap != nullptr;
+    const bool bootPipe = fPipeBoot, ready = fPipeReady, mapped = fScreenImage.base != nullptr, foreign = fScreenForeign;
     char bootWhyNot[96];
     strlcpy(bootWhyNot, fBootWhyNot, sizeof(bootWhyNot));
     IOLockUnlock(fPipeLock);
@@ -2144,6 +2169,49 @@ int ArcXe::pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out, bool w
         out->held[0] = fCursorShare.lock;
     }
     return 0;
+}
+
+// ... and how fast is a frame's surface read through the kernel's mapping of it? A MiB of each of the first
+// sixteen frames, into plain memory.
+void ArcXe::sourceSpeedProbe(const arcxe_pipe_image *im)
+{
+    const size_t mib = 1u << 20;
+    if (fSourceReads >= 16 || !fProbe || !im->base || im->bytes < mib) return;
+    const uint64_t t0 = xe_os_time_us();
+    memcpy(fProbe, im->base, mib);
+    const uint64_t us = xe_os_time_us() - t0;
+    fSourceReadUs += us ? us : 1;
+    fSourceReads++;
+}
+
+// How fast is the screen's memory through the pipe's mapping? A MiB of it read into plain memory and written back
+// as it was (nothing on the screen changes), each timed. Write-combining memory takes a MiB in well under a
+// millisecond; uncached, in about thirty. Under the pipe's lock and the pointer's, so that nobody draws meanwhile.
+void ArcXe::screenSpeedTest()
+{
+    const size_t mib = 1u << 20;
+    if (!fProbe) fProbe = (uint8_t *)IOMallocAligned(mib, PAGE_SIZE);
+    if (!fProbe) return;
+    uint64_t rd = 0, wr = 0;
+    IOLockLock(fPipeLock);
+    if (fPipeReady && fScreenImage.base && fScreenImage.bytes >= mib) {
+        IOLock *pointer = (IOLock *)fCursorShare.lock;
+        if (pointer) IOLockLock(pointer);
+        const uint64_t t0 = xe_os_time_us();
+        memcpy(fProbe, fScreenImage.base, mib);
+        const uint64_t t1 = xe_os_time_us();
+        memcpy(fScreenImage.base, fProbe, mib);
+        arcxe_sfence();
+        const uint64_t t2 = xe_os_time_us();
+        if (pointer) IOLockUnlock(pointer);
+        rd = t1 - t0; wr = t2 - t1;
+        fScreenReadUs = rd ? rd : 1; fScreenWriteUs = wr ? wr : 1;
+    }
+    IOLockUnlock(fPipeLock);
+    if (!rd && !wr) return;
+    IOLog("ArcXe: the screen's memory through the pipe's mapping: a MiB read in %llu us, written in %llu us\n", rd, wr);
+    arcxe_trace_write(&fOS, "== pipe: the screen's memory: a MiB read in %llu us, written in %llu us (a frame is %llu KiB)",
+                      rd, wr, (unsigned long long)(fScreenImage.bytes >> 10));
 }
 
 // Tells ArcXeFB that the pipe writes the screen's frames from now on (or no longer), and takes (gives back) the
@@ -2411,6 +2479,7 @@ static int pipeOpSurface(void *ctx, uint64_t, uint32_t id, int write, struct arc
         im->held[1] = md;
         im->held[2] = map;
         ok = true;
+        if (!write && client->owner()) client->owner()->sourceSpeedProbe(im);
     } while (false);
     if (ok) return 0;
     OSSafeReleaseNULL(map);
@@ -3290,6 +3359,7 @@ void ArcXe::stop(IOService *provider)
         if (freed) {
             if (fMetalLock) { IOLockFree(fMetalLock); fMetalLock = nullptr; }
             if (fPipeLock) { IOLockFree(fPipeLock); fPipeLock = nullptr; }
+            if (fProbe) { IOFreeAligned(fProbe, 1u << 20); fProbe = nullptr; }
             if (fBootLock) { IOLockFree(fBootLock); fBootLock = nullptr; }
         }
     }
