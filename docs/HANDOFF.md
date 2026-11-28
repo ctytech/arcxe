@@ -160,7 +160,7 @@ password**, so this session could only look. What it saw (three boots in the tra
     (pre-release) with `ArcXe-0.16.3-macos-x86_64.tar.gz`, sha256 `eae0c529...d2ca59`: the kexts that run on the
     PC (same checksums), packed on the development Mac with 0.16.0's Metal bundle, kept in `out/release/`.
     Release 0.16.0 is still there, with its faults (an installer that can leave the bundle unreadable, no
-    pointer, the uncached copy) and no note saying so. A Python cache file that had been in the first commit
+    pointer, the uncached copy); its description now begins with a note that 0.16.3 supersedes it and why. A Python cache file that had been in the first commit
     (it holds the path of the checkout that made it) is out of the tree and ignored; it is still in the
     history.
   - **What is left from this day:** the one stray interrupt of an engine the
