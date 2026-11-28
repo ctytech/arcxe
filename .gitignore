@@ -8,3 +8,6 @@ tools/vm.local
 # macOS
 .DS_Store
 ._*
+# Python caches (they hold the path of the checkout that made them)
+__pycache__/
+*.pyc
