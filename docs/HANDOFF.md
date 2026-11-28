@@ -96,6 +96,18 @@ password**, so this session could only look. What it saw (three boots in the tra
     timer finds what was written over the pointer and puts it back. Boot argument `arcxefbcursor=0` gives the
     old behaviour. It is a software cursor behind the hardware cursor's interface; the card's cursor plane
     needs watermarks and a buffer allocation in the display engine and is not programmed.
+  - **0.16.1 and 0.4.0 on the PC (installed by the owner, restart at 06:55): the pointer is there, the frames
+    are as slow as before.** The pointer after two minutes: 15 images (none refused), 2,852 moves, 1,510 paints,
+    5,464 frame rows written with it on them, a 16 x 32 image, "frames by the display pipe" (whether it sits
+    right under the hot spot is the owner's to say). The copies: 113 passes, 445 ms each on average, the last
+    453 ms: **the write-combining mapping changed nothing, because this machine has no write-combining.** It is
+    an AMD processor, and its OpenCore had the kernel patch "Algrey / Zormeister | _mtrr_update_action | Fix PAT
+    | 15.0+" enabled, which keeps XNU from setting up the page attribute table: the entry XNU's write-combining
+    mappings point at stays "uncached" as the firmware left it. Every such mapping in macOS is then uncached,
+    IOFramebuffer's too. With the owner's yes the configuration on the USB drive now has that patch disabled and
+    "Shaneee / Zormeister | _mtrr_update_action | Fix PAT | 15.0+" enabled instead (two booleans; the file before
+    is `config.plist.pre-shaneee-pat-20261129`). **Not yet restarted with it.** A pipe that does not depend on
+    the processor's memory types would copy with the card's copy engine (section 6), which is the real answer.
   - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the

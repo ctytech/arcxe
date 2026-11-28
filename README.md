@@ -65,6 +65,9 @@ Use a machine or a virtual machine kept for this.
   OpenCore's `Booter > Quirks > ResizeAppleGpuBars = 0`. Under a hypervisor: set the size on the host before the
   VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB.
 - macOS 26 (x86_64) booted by OpenCore; in the firmware, Above 4G Decoding on and CSM off.
+- **On an AMD processor: the "Shaneee ... Fix PAT" kernel patch, not the "Algrey ... Fix PAT" one** (the AMD
+  patch sets ship both; one is enabled). With Algrey's, macOS has no write-combining memory, every frame is
+  written to the screen uncached, and the desktop repaints about twice a second, visibly from the top down.
 - OpenCore: `csr-active-config` with kext signing and filesystem protection off (`03080000` works),
   `Misc > Security > SecureBootModel = Disabled`, `Kernel > Quirks > DisableIoMapper = true`, no `-wegnoegpu` and
   no `disable-gpu` property for the card.
@@ -137,6 +140,8 @@ sudo package/uninstall.sh
 
 - **The desktop is still drawn in software** (`BootSet=S`, and it feels like it): `tools/arcxe-report.sh`, the
   section "desktop acceleration". The usual reasons are boot arguments that are not there yet.
+- **The desktop repaints slowly, from the top down**: the same section says how long a frame takes to copy; on
+  an AMD processor see the Fix PAT patch under "Requirements".
 - **WindowServer ends** (the screen flashes back to the login window): the driver withdraws everything it gave it
   within a few hundredths of a second, and the WindowServer that follows is given nothing and composites in
   software until the next boot. The report in `/Library/Logs/DiagnosticReports` says why the first one ended.
