@@ -67,6 +67,39 @@ password**, so this session could only look. What it saw (three boots in the tra
     the pipe's frame counts under "desktop acceleration".
 - **Still unknown there:** how it holds up in use (the longest session anywhere is an hour, in the VM), and
   sleep, which nothing handles.
+- **What the owner saw on that screen: the desktop drawn right, no pointer, and every refresh painted from the
+  top down, row by row, about two a second.** Both are the pipe's, both were there in the VM unseen, and both
+  are answered in **ArcXe 0.16.1 and ArcXeFB 0.4.0, built on the development Mac and packed with 0.16.0's Metal
+  bundle (`ArcXe-0.16.1-macos-x86_64.tar.gz`, unpacked in the owner's home folder on the PC). Not run anywhere
+  yet**: the VM and its host do not answer since this morning, and on the PC only the owner can install.
+  - *The slow painting.* The pipe wrote each frame to the plane through `xe_os_vram_map`, the core's window onto
+    video memory, which is uncached on purpose (page tables and batches must be in video memory when the card
+    is told). 14.7 MB a frame of uncached stores: measured from outside, 30 pointer moves in 3 s gave 7 frames,
+    about 0.43 s each. In the VM the screen was the emulated adapter's memory, plain RAM, mapped write-combining
+    (10.8 ms a frame), so it never showed. Now `arcxe_vram_map_screen()` maps the plane write-combining, as
+    IOFramebuffer's own mapping of the same memory is; `ArcXePipe` in the registry has the copies' time
+    (`CopyPasses`, `CopyMicroseconds`, `CopyLastMicroseconds`, `CopyMaxMicroseconds`).
+  - *The pointer.* Read in the PC's CoreDisplay and SkyLight (26.7.3, extracted from its shared cache): SkyLight
+    asks CoreDisplay `CGXMPHardwareCursorActive`, which reads `hardwareCursorCapable` and `hardwareCursorActive`
+    in IOFramebuffer's shared memory. Not capable means "the cursor is in the framebuffer": the kernel's software
+    cursor draws it straight into the screen's memory and nobody composites one into a frame (only a scaled
+    accelerator-backed mode sets `gAcceleratorBackedModeForcingSWCursor`). With the pipe each frame was copied
+    over it. The screen captures of the VM show the same in hindsight (pointer there under the software
+    compositor, not under Metal); the owner had been looking at the console viewer's own pointer.
+    `HOW-IT-WORKS.md` had it as "SkyLight draws the cursor into the frame ... to be confirmed by eye": wrong.
+    Now ArcXeFB answers `kIOHardwareCursorAttribute`, takes the image through `convertCursorImage` (32 bits,
+    straight alpha, up to 256 x 256) and the place through `setCursorState`, and composites the pointer onto
+    the screen's memory itself (`kexts/ArcXe/arcxe_cursor.h`, plain C, host-tested: 6,000 random steps against a
+    model, clean under the address sanitizer). The pipe takes the pointer's lock for each frame and writes the
+    rows the pointer is on with it already on them (`arcxe_pipe_copy` with an overlay), so no frame shows
+    without it. Without a pipe (the software compositor, which does not shield a hardware cursor) the vblank
+    timer finds what was written over the pointer and puts it back. Boot argument `arcxefbcursor=0` gives the
+    old behaviour. It is a software cursor behind the hardware cursor's interface; the card's cursor plane
+    needs watermarks and a buffer allocation in the display engine and is not programmed.
+  - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
+    (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
+  - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the
+    line before freed: the test's own, older than this). Not fixed here.
 - "Let the driver light a display": it cannot. There is no mode setting (section 6); on this PC the picture is
   the firmware's and ArcXeFB adopts it. An untested thought for the AMFI argument: AMFIPass is said to let
   OpenCore Legacy Patcher's re-signed system bundles load with AMFI on; how it recognises them was not found.

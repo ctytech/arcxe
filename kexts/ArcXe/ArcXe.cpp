@@ -126,7 +126,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.16.0"
+#define ARCXE_VERSION "0.16.1"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -386,6 +386,12 @@ class ArcXe : public IOService {
     char fBootWhyNot[96] {};                        // why the boot pipe was not made, for the report
     arcxe_pipe_image fScreenImage {};               // the firmware framebuffer, kept mapped for every transaction
     size_t fScreenMapBytes = 0;
+    uint64_t fPipeCopyUs = 0, fPipeCopyLastUs = 0, fPipeCopyMaxUs = 0, fPipeCopyPasses = 0;    // under fPipeLock
+    // The pointer ArcXeFB draws on the screen the pipe copies frames to (arcxe_bridge.h, arcxe_cursor.h): its lock
+    // and its state, while the pipe is attached. Under fPipeLock; the framebuffer is retained meanwhile.
+    arcxefb_cursor_share fCursorShare {};
+    IOService *fCursorFb = nullptr;
+    void cursorAttach(bool on);
     uint32_t fBringUpsRefused = 0;                  // bring-ups refused because the device was open (0.15.2)
     IOMemoryMap *fScreenMap = nullptr;              // its mapping when it is not video memory (a console on another
                                                     // display adapter: ArcXeFB with arcxefb=2, a virtual machine)
@@ -465,7 +471,7 @@ public:
     bool bootDeviceAdmits(task_t task);
     // for ArcXeAccelerator and ArcXePipeClient
     IOReturn pipeMayOpen(UInt32 type, bool root, task_t task);
-    int pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out);  // called with the pipe lock held
+    int pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out, bool write);  // called with the pipe lock held
     bool pipeClientOpen(ArcXePipeClient *client);
     void pipeClientClose(ArcXePipeClient *client);
     void pipeLock() { IOLockLock(fPipeLock); }
@@ -1555,6 +1561,7 @@ void ArcXe::pipeReset(const char *why)
         fScreenMapBytes = 0;
     }
     IOLockUnlock(fPipeLock);
+    cursorAttach(false);                // (the pointer is ArcXeFB's alone again; nothing if it was never shared)
     reapWithdrawn();
     setProperty("ArcXePipeReady", kOSBooleanFalse);
     if (hadBoot) setProperty("ArcXePipeState", "withdrawn");
@@ -1832,6 +1839,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         }
         setProperty("ArcXePipeReady", kOSBooleanTrue);
         setProperty("ArcXePipeState", "ready");
+        cursorAttach(true);
         IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)\n", width, height, rowBytes);
         arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)",
                           width, height, rowBytes);
@@ -1860,7 +1868,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         bootPipeFailed("the plane does not fit in BAR 2");
         return;
     }
-    uint8_t *base = (uint8_t *)xe_os_vram_map(&fOS, consoleOffset, (size_t)mapped);
+    uint8_t *base = (uint8_t *)arcxe_vram_map_screen(&fOS, consoleOffset, (size_t)mapped);
     if (!base) { bootPipeFailed("the framebuffer could not be mapped"); return; }
     IOLockLock(fPipeLock);
     bool ready = false;
@@ -1884,6 +1892,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
     }
     setProperty("ArcXePipeReady", kOSBooleanTrue);
     setProperty("ArcXePipeState", "ready");
+    cursorAttach(true);
     IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u)\n", width, height, rowBytes);
     arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u)", width, height, rowBytes);
 }
@@ -2033,6 +2042,10 @@ void ArcXe::pipeReport()
         setNumber(dict, "Dropped", sum.dropped, 32);
         setNumber(dict, "Refused", sum.refused, 32);
         setNumber(dict, "Pixels", sum.pixels, 64);
+        setNumber(dict, "CopyPasses", fPipeCopyPasses, 64);             // (passes of the worker that completed a frame)
+        setNumber(dict, "CopyMicroseconds", fPipeCopyUs, 64);
+        setNumber(dict, "CopyLastMicroseconds", fPipeCopyLastUs, 64);
+        setNumber(dict, "CopyMaxMicroseconds", fPipeCopyMaxUs, 64);
         setNumber(dict, "Marked", marks.marked, 32);
         setNumber(dict, "Unmarked", marks.unmarked, 32);
         setNumber(dict, "MarksRefused", marks.refused, 32);
@@ -2114,12 +2127,84 @@ IOReturn ArcXe::pipeMayOpen(UInt32 type, bool root, task_t task)
 
 // The fixed destination, for the boot session's WindowServer, once the bring-up has checked and mapped it.
 // Called with the pipe lock held (fBootLock is a leaf).
-int ArcXe::pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out)
+// (stores that went to write-combining memory are in the card's memory when this returns)
+static inline void arcxe_sfence() { __asm__ volatile("sfence"); }
+
+int ArcXe::pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out, bool write)
 {
     if (!out || !fPipeBoot || !fPipeReady || !fScreenImage.base || !bootOwns(task, pid))
         return -1;
     *out = fScreenImage;
+    // The screen has a pointer on it that ArcXeFB draws: the frame is written under that pointer's lock and with
+    // the pointer on its rows (pipeOpRelease gives the lock back). Only for the image that is written: a
+    // transaction that names the screen as its source too must not take the lock twice.
+    if (write && fCursorShare.lock && fCursorShare.cursor) {
+        IOLockLock((IOLock *)fCursorShare.lock);
+        out->overlay = fCursorShare.cursor;
+        out->held[0] = fCursorShare.lock;
+    }
     return 0;
+}
+
+// Tells ArcXeFB that the pipe writes the screen's frames from now on (or no longer), and takes (gives back) the
+// pointer's lock and state. Never called with fPipeLock held: the framebuffer takes its own lock for it.
+void ArcXe::cursorAttach(bool on)
+{
+    if (on) {
+        IOService *fb = nullptr;
+        if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                IOService *f = OSDynamicCast(IOService, o);
+                if (f && !fb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
+            }
+            it->release();
+        }
+        if (!fb) return;
+        arcxefb_cursor_share share {};
+        share.version = ARCXEFB_CURSOR_SHARE_VERSION;
+        share.attach = 1;
+        const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE);
+        const IOReturn r = fn ? fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+        OSSafeReleaseNULL(fn);
+        bool taken = false;
+        if (r == kIOReturnSuccess && share.lock && share.cursor) {
+            IOLockLock(fPipeLock);
+            if (fPipeReady && fScreenImage.base && !fCursorFb) {
+                fCursorShare = share;
+                fCursorFb = fb;
+                taken = true;
+            }
+            IOLockUnlock(fPipeLock);
+        }
+        IOLog("ArcXe: the pointer on the pipe's screen: %s (%#x)\n", taken ? "ArcXeFB's, drawn with each frame" :
+              "not shared by the framebuffer", r);
+        arcxe_trace_write(&fOS, "== pipe: the pointer: %s (%#x)", taken ? "ArcXeFB's, drawn with each frame" : "not shared", r);
+        if (!taken) {
+            if (r == kIOReturnSuccess) {            // (said yes and the pipe went meanwhile: take the word back)
+                share.attach = 0;
+                if (const OSSymbol *fn2 = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
+                    fb->callPlatformFunction(fn2, false, &share, nullptr, nullptr, nullptr);
+                    fn2->release();
+                }
+            }
+            fb->release();
+        }
+        return;
+    }
+    IOLockLock(fPipeLock);
+    IOService *fb = fCursorFb;
+    fCursorFb = nullptr;
+    bzero(&fCursorShare, sizeof(fCursorShare));
+    IOLockUnlock(fPipeLock);
+    if (!fb) return;
+    arcxefb_cursor_share share {};
+    share.version = ARCXEFB_CURSOR_SHARE_VERSION;
+    share.attach = 0;
+    if (const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
+        fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr);
+        fn->release();
+    }
+    fb->release();
 }
 
 bool ArcXe::pipeClientOpen(ArcXePipeClient *client)
@@ -2184,7 +2269,17 @@ void ArcXe::pipeWorkEntry(thread_call_param_t p0, thread_call_param_t)
         ArcXePipeClient *c = me->fPipeClients[i];
         uint32_t wait = 0;
         if (!c) continue;
-        arcxe_pipe_work(&c->fPipe, &sPipeOps, c, &me->fPipeMarks, xe_os_time_us(), mach_absolute_time(), &wait);
+        // (how long the copies take: the one number that says whether the screen's memory is written at speed)
+        const uint32_t before = c->fPipe.s.completed;
+        const uint64_t t0 = xe_os_time_us();
+        arcxe_pipe_work(&c->fPipe, &sPipeOps, c, &me->fPipeMarks, t0, mach_absolute_time(), &wait);
+        if (c->fPipe.s.completed != before) {
+            const uint64_t us = xe_os_time_us() - t0;
+            me->fPipeCopyUs += us;
+            me->fPipeCopyLastUs = us;
+            if (us > me->fPipeCopyMaxUs) me->fPipeCopyMaxUs = us;
+            me->fPipeCopyPasses++;
+        }
         if (wait && (!again || wait < again)) again = wait;
     }
     const bool withdraw = me->fBootWithdrawPending, traceGrant = me->fGrantTracePending;
@@ -2280,7 +2375,7 @@ static int pipeOpSurface(void *ctx, uint64_t, uint32_t id, int write, struct arc
 {
     ArcXePipeClient *client = (ArcXePipeClient *)ctx;
     if (id == ARCXE_PIPE_DESTINATION_FB)
-        return client && client->owner() ? client->owner()->pipeScreenForTask(client->task(), client->pid(), im) : -1;
+        return client && client->owner() ? client->owner()->pipeScreenForTask(client->task(), client->pid(), im, write != 0) : -1;
     IOSurfaceRoot *root = arcxe_iosurface_root();
     if (!root || !id) return -1;
     IOSurface *s = arcxe_iosurface_lookup(root, id, client->task());
@@ -2327,6 +2422,12 @@ static int pipeOpSurface(void *ctx, uint64_t, uint32_t id, int write, struct arc
 
 static void pipeOpRelease(void *, uint64_t, struct arcxe_pipe_image *im)
 {
+    if (im->id == ARCXE_PIPE_DESTINATION_FB) {              // the screen: nothing of IOSurface's is held for it
+        arcxe_sfence();
+        if (im->overlay && im->held[0]) IOLockUnlock((IOLock *)im->held[0]);     // (pipeScreenForTask took it)
+        bzero(im, sizeof(*im));
+        return;
+    }
     IOMemoryMap *map = (IOMemoryMap *)im->held[2];
     IOMemoryDescriptor *md = (IOMemoryDescriptor *)im->held[1];
     OSObject *s = (OSObject *)im->held[0];

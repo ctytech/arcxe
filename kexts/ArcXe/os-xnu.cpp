@@ -610,7 +610,12 @@ void xe_os_dma_free(struct xe_os *os, struct xe_dma *dma)
 // the card is told to look. The firmware's framebuffer at the start of BAR 2 is mapped by macOS's own framebuffer
 // driver; the core never asks for that part.
 
-void *xe_os_vram_map(struct xe_os *os, u64 offset, size_t size)
+// ... except through arcxe_vram_map_screen(): the display pipe's window onto the plane it copies frames to. That
+// one is write-combining, as IOFramebuffer's own mapping of the same memory is. Uncached, a frame of 2560 x 1440
+// took about 0.4 s to write (every store its own bus cycle: the picture was seen being painted from the top
+// down, two frames a second, on the first physical display the pipe drove); nothing is read back from it and no
+// card is told to look at it at a given moment, which is what the uncached mapping is for.
+static void *vramMapWith(struct xe_os *os, u64 offset, size_t size, IOOptionBits cache)
 {
     if (!size || (offset & (PAGE_SIZE - 1)) || (size & (PAGE_SIZE - 1))) return nullptr;
     if (offset + size > os->barLen[2] || offset + size < offset) return nullptr;
@@ -619,7 +624,7 @@ void *xe_os_vram_map(struct xe_os *os, u64 offset, size_t size)
     if (slot == ARCXE_MAX_VRAM_MAPS) return nullptr;
     IODeviceMemory *mem = os->pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     if (!mem) return nullptr;
-    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache, offset, size);
+    IOMemoryMap *map = mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | cache, offset, size);
     if (!map) return nullptr;
     if (map->getLength() < size || !map->getVirtualAddress()) { map->release(); return nullptr; }
     os->vramMaps[slot].map = map;
@@ -627,6 +632,16 @@ void *xe_os_vram_map(struct xe_os *os, u64 offset, size_t size)
     os->vramMaps[slot].size = size;
     os->vramMapsLive++;
     return os->vramMaps[slot].cpu;
+}
+
+void *xe_os_vram_map(struct xe_os *os, u64 offset, size_t size)
+{
+    return vramMapWith(os, offset, size, kIOMapInhibitCache);
+}
+
+void *arcxe_vram_map_screen(struct xe_os *os, u64 offset, size_t size)
+{
+    return vramMapWith(os, offset, size, kIOMapWriteCombineCache);
 }
 
 void xe_os_vram_unmap(struct xe_os *os, void *cpu, size_t size)

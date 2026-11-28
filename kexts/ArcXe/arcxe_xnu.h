@@ -119,6 +119,8 @@ void xe_os_dma_free(struct xe_os *os, struct xe_dma *dma);
 void *xe_os_alloc(struct xe_os *os, size_t size);
 void xe_os_free(struct xe_os *os, void *p, size_t size);
 void *xe_os_vram_map(struct xe_os *os, u64 offset, size_t size);
+/* The same window, write-combining: for the plane the display pipe copies frames to (unmapped with xe_os_vram_unmap). */
+void *arcxe_vram_map_screen(struct xe_os *os, u64 offset, size_t size);
 void xe_os_vram_unmap(struct xe_os *os, void *cpu, size_t size);
 int  xe_os_firmware_get(struct xe_os *os, const char *name, const void **data, size_t *size);
 void xe_os_firmware_put(struct xe_os *os, const void *data, size_t size);

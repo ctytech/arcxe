@@ -190,6 +190,25 @@ int arcxe_core_boot_display(const void *core, struct ArcXeBootDisplay *out);
 #define ARCXEFB_PROP_HEIGHT         "ArcXeFBConsoleHeight"
 #define ARCXEFB_PROP_ROWBYTES       "ArcXeFBConsoleRowBytes"
 
+/*
+ * The pointer (arcxe_cursor.h). ArcXeFB composites it onto the screen's memory; the display pipe, which copies
+ * every frame over that memory, asks for the two things it needs to do so without painting the pointer over:
+ * callPlatformFunction(ARCXEFB_FN_CURSOR_SHARE, false, &share, 0, 0, 0) on the framebuffer. With attach 1 the
+ * caller says that from now on it writes the screen's frames, each under `lock` and each row through
+ * arcxe_cursor_row() with `cursor`; with attach 0 that it has stopped (the two pointers are then no longer its to
+ * use). They live as long as the framebuffer object does: the caller keeps it retained while attached.
+ * kIOReturnUnsupported: this framebuffer draws no pointer (boot-arg arcxefbcursor=0, or an older ArcXeFB).
+ */
+#define ARCXEFB_FN_CURSOR_SHARE         "ArcXeFBCursorShare"
+#define ARCXEFB_CURSOR_SHARE_VERSION    1u
+struct arcxe_cursor;
+struct arcxefb_cursor_share {
+    uint32_t version;               /* in: ARCXEFB_CURSOR_SHARE_VERSION */
+    uint32_t attach;                /* in */
+    void *lock;                     /* out: an IOLock */
+    struct arcxe_cursor *cursor;    /* out */
+};
+
 #ifdef __cplusplus
 }
 #endif

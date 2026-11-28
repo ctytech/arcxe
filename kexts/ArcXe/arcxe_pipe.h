@@ -34,6 +34,8 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "arcxe_cursor.h"
+
 /* IOKit's return codes, as numbers (this file sees no kernel header). */
 #define ARCXE_KIO_OK            0u
 #define ARCXE_KIO_ERROR         0xe00002bcu     /* kIOReturnError */
@@ -256,6 +258,9 @@ struct arcxe_pipe_image {
     uint32_t format;                /* the surface's four-character code */
     uint32_t id;
     void *held[3];                  /* the caller's own, from its surface() to its release() */
+    struct arcxe_cursor *overlay;   /* a destination the pointer is drawn on (arcxe_cursor.h), or NULL: rows that are
+                                     * written go through arcxe_cursor_row(). The caller holds the pointer's lock
+                                     * from its surface() to its release(). */
 };
 
 struct arcxe_pipe_rect {
@@ -322,11 +327,18 @@ static inline int arcxe_pipe_copy(const struct arcxe_pipe_image *src, const stru
         if (x0 >= x1 || y0 >= y1)
             return 0;
     }
-    for (y = y0; y < y1; y++) {
-        const uint8_t *s = src->base + (uint64_t)(sr->y + (y - dr->y)) * src->bytes_per_row + (uint64_t)(sr->x + (x0 - dr->x)) * 4;
-        uint8_t *d = dst->base + (uint64_t)y * dst->bytes_per_row + (uint64_t)x0 * 4;
+    {
+        const struct arcxe_cursor_screen screen = { dst->base, dst->width, dst->height, dst->bytes_per_row };
 
-        memcpy(d, s, (size_t)(x1 - x0) * 4);
+        for (y = y0; y < y1; y++) {
+            const uint8_t *s = src->base + (uint64_t)(sr->y + (y - dr->y)) * src->bytes_per_row + (uint64_t)(sr->x + (x0 - dr->x)) * 4;
+            uint8_t *d = dst->base + (uint64_t)y * dst->bytes_per_row + (uint64_t)x0 * 4;
+
+            if (dst->overlay)
+                arcxe_cursor_row(dst->overlay, &screen, y, x0, x1, s, d);      /* (the row, with the pointer on it) */
+            else
+                memcpy(d, s, (size_t)(x1 - x0) * 4);
+        }
     }
     if (pixels)
         *pixels = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);

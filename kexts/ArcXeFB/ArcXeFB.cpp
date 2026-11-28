@@ -63,6 +63,7 @@
 #include <IOKit/graphics/IOFramebuffer.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
 #include <kern/clock.h>
@@ -76,8 +77,9 @@
 
 #include "arcxe_bridge.h"
 #include "arcxefb_geom.h"
+#include "arcxe_cursor.h"
 
-#define ARCXEFB_VERSION "0.3.0"
+#define ARCXEFB_VERSION "0.4.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -269,6 +271,31 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     IOPCIDevice *fConsoleAdapter = nullptr;     // the other adapter the console is on (arcxefb=2), retained
     bool fPowerRegistered = false;      // the power driver is registered (enableController)
 
+    // The pointer (arcxe_cursor.h): this framebuffer says it has a hardware cursor and composites the pointer onto
+    // the screen's memory itself. fCursor is NULL when it does not (boot-arg arcxefbcursor=0, or no memory).
+    IOLock *fCursorLock = nullptr;          // held by whoever writes the screen's memory with the pointer in mind
+    IOSimpleLock *fCursorPend = nullptr;    // the latest wish (image, place), set where nothing may wait. Never
+                                            // taken at interrupt level (IOGraphics calls from threads), so
+                                            // interrupts stay on: no symbol outside the supported KPIs is needed
+    arcxe_cursor *fCursor = nullptr;        // under fCursorLock
+    uint32_t *fCursorConv = nullptr;        // convertCursorImage writes here (IOGraphics serializes setCursorImage)
+    uint32_t *fCursorStage = nullptr;       // the latest image: under fCursorPend, with the five below
+    uint32_t fStageW = 0, fStageH = 0, fStageGen = 0;
+    int32_t fPendX = 0, fPendY = 0;
+    bool fPendVisible = false;
+    uint32_t fCursorGen = 0;                // the image in fCursor (under fCursorLock)
+    thread_call_t fCursorCall = nullptr;
+    IOMemoryMap *fCursorMap = nullptr;      // the screen's memory, write-combining, for the pointer alone
+    arcxe_cursor_screen fCursorScreen {};
+    volatile uint32_t fPipeWriter = 0;      // ArcXe's display pipe writes the frames (and keeps the pointer on them)
+    volatile uint64_t fCursorImages = 0, fCursorImagesRefused = 0, fCursorMoves = 0;
+    uint64_t fCursorReported = ~0ull;
+    uint32_t fCursorTicks = 0;
+    bool cursorSetUp();
+    void cursorTearDown();
+    void cursorTick();
+    static void cursorWork(thread_call_param_t p0, thread_call_param_t p1);
+
     static void vblFire(thread_call_param_t p0, thread_call_param_t p1);
     bool adoptFirmwareFramebuffer(IOPCIDevice *pci);
     bool findForeignConsole(IOPCIDevice *card, const PE_Video &v);
@@ -324,6 +351,12 @@ public:
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
     IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
     IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
+
+    IOReturn setCursorImage(void *cursorImage) override;
+    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
+    IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *p1, void *p2, void *p3,
+                                  void *p4) override;
+    void free() override;
 };
 
 OSDefineMetaClassAndStructors(ArcXeIntelFramebuffer, IOFramebuffer)
@@ -532,11 +565,18 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     setProperty(ARCXEFB_PROP_WIDTH, (unsigned long long)fGeom.width, 32);
     setProperty(ARCXEFB_PROP_HEIGHT, (unsigned long long)fGeom.height, 32);
     setProperty(ARCXEFB_PROP_ROWBYTES, (unsigned long long)fGeom.rowBytes, 32);
+    // (before IOFramebuffer's start: its open() asks kIOHardwareCursorAttribute once, and may do so at once)
+    const bool pointer = cursorSetUp();
     if (!IOFramebuffer::start(provider)) {
         FBLOG("IOFramebuffer's start refused - leaving the firmware framebuffer");
+        fStopping = true;
+        cursorTearDown();
         OSSafeReleaseNULL(fConsoleAdapter);
         return false;
     }
+    setProperty("ArcXeFBCursor", pointer ? kOSBooleanTrue : kOSBooleanFalse);
+    FBLOG("the pointer: %s", pointer ? "drawn by this driver (it answers as a hardware cursor)" :
+          "IOFramebuffer's software cursor (arcxefbcursor=0, or no memory for it)");
     decided.ok = true;
     gForeignPhys = fGeom.foreign ? fGeom.phys : 0;
     gFbState = fGeom.foreign ? kFbForeign : kFbOnCard;
@@ -598,9 +638,224 @@ void ArcXeIntelFramebuffer::stop(IOService *provider)
         }
         fVblCall = nullptr;
     }
+    if (fCursorCall) {
+        thread_call_cancel(fCursorCall);
+        while (!thread_call_free(fCursorCall)) {
+            thread_call_cancel(fCursorCall);
+            IOSleep(5);
+        }
+        fCursorCall = nullptr;
+    }
     IOFramebuffer::stop(provider);
     gFbState = kFbDeclined;
     OSSafeReleaseNULL(fConsoleAdapter);
+}
+
+// --- The pointer --------------------------------------------------------------------------------------------------
+//
+// arcxe_cursor.h says why and how. What IOGraphics does with a framebuffer that has a hardware cursor (read in its
+// published source, IOFramebuffer.cpp): open() asks kIOHardwareCursorAttribute once; setCursorImage() comes with a
+// frame number that only convertCursorImage() understands, which writes the image in the format the descriptor
+// names (here 32 bits, straight alpha, rows of the width it reports) or refuses (an image larger than the
+// descriptor's); setCursorState() comes with the image's top left corner on this screen. Both arrive with
+// IOGraphics' gates held, and setCursorState from the pointing device's own thread with the shared cursor lock
+// taken: nothing may wait there. So both only note what is wanted and wake cursorWork, which draws.
+
+// (stores that went to write-combining memory are in the screen's memory when this returns)
+static inline void fbSfence() { __asm__ volatile("sfence"); }
+
+bool ArcXeIntelFramebuffer::cursorSetUp()
+{
+    uint32_t want = 1;
+    PE_parse_boot_argn("arcxefbcursor", &want, sizeof(want));
+    if (!want) return false;
+    const size_t pixels = (size_t)ARCXE_CURSOR_MAX * ARCXE_CURSOR_MAX * 4;
+    fCursorLock = IOLockAlloc();
+    fCursorPend = IOSimpleLockAlloc();
+    fCursor = (arcxe_cursor *)IOMallocAligned(sizeof(arcxe_cursor), PAGE_SIZE);
+    fCursorConv = (uint32_t *)IOMallocAligned(2 * pixels, PAGE_SIZE);      // (twice what the descriptor allows)
+    fCursorStage = (uint32_t *)IOMallocAligned(pixels, PAGE_SIZE);
+    if (IODeviceMemory *mem = getApertureRange(kIOFBSystemAperture)) {
+        fCursorMap = mem->map(kIOMapWriteCombineCache);
+        mem->release();
+    }
+    fCursorCall = thread_call_allocate(&ArcXeIntelFramebuffer::cursorWork, this);
+    if (!fCursorLock || !fCursorPend || !fCursor || !fCursorConv || !fCursorStage || !fCursorCall || !fCursorMap ||
+        !fCursorMap->getVirtualAddress() || fCursorMap->getLength() < fGeom.bytes) {
+        cursorTearDown();
+        return false;
+    }
+    bzero(fCursor, sizeof(arcxe_cursor));
+    fCursorScreen.base = (uint8_t *)fCursorMap->getVirtualAddress();
+    fCursorScreen.width = fGeom.width;
+    fCursorScreen.height = fGeom.height;
+    fCursorScreen.bytes_per_row = fGeom.rowBytes;
+    return true;
+}
+
+// Only when nothing can come any more: before IOFramebuffer's start, or from free().
+void ArcXeIntelFramebuffer::cursorTearDown()
+{
+    const size_t pixels = (size_t)ARCXE_CURSOR_MAX * ARCXE_CURSOR_MAX * 4;
+    if (fCursorCall) {
+        thread_call_cancel(fCursorCall);
+        while (!thread_call_free(fCursorCall)) {
+            thread_call_cancel(fCursorCall);
+            IOSleep(5);
+        }
+        fCursorCall = nullptr;
+    }
+    bzero(&fCursorScreen, sizeof(fCursorScreen));
+    OSSafeReleaseNULL(fCursorMap);
+    if (fCursor) { IOFreeAligned(fCursor, sizeof(arcxe_cursor)); fCursor = nullptr; }
+    if (fCursorConv) { IOFreeAligned(fCursorConv, 2 * pixels); fCursorConv = nullptr; }
+    if (fCursorStage) { IOFreeAligned(fCursorStage, pixels); fCursorStage = nullptr; }
+    if (fCursorPend) { IOSimpleLockFree(fCursorPend); fCursorPend = nullptr; }
+    if (fCursorLock) { IOLockFree(fCursorLock); fCursorLock = nullptr; }
+}
+
+// (the display pipe may hold the pointer's lock and state for as long as it holds this object: arcxe_bridge.h)
+void ArcXeIntelFramebuffer::free()
+{
+    fStopping = true;
+    cursorTearDown();
+    IOFramebuffer::free();
+}
+
+IOReturn ArcXeIntelFramebuffer::setCursorImage(void *cursorImage)
+{
+    if (!fCursor || fStopping) return kIOReturnUnsupported;
+    IOHardwareCursorDescriptor desc;
+    IOHardwareCursorInfo info;
+    bzero(&desc, sizeof(desc));
+    bzero(&info, sizeof(info));
+    desc.majorVersion = kHardwareCursorDescriptorMajorVersion;
+    desc.minorVersion = kHardwareCursorDescriptorMinorVersion;
+    desc.width = desc.height = ARCXE_CURSOR_MAX;
+    desc.bitDepth = 32;
+    desc.supportedSpecialEncodings = kTransparentEncodedPixel | kInvertingEncodedPixel;
+    desc.specialEncodings[kTransparentEncoding] = 0;
+    desc.specialEncodings[kInvertingEncoding] = ARCXE_CURSOR_INVERT;
+    info.majorVersion = kHardwareCursorInfoMajorVersion;
+    info.minorVersion = kHardwareCursorInfoMinorVersion;
+    info.hardwareCursorData = (UInt8 *)fCursorConv;
+    // (false also while IOFramebuffer only asks what this cursor can do, at its open())
+    const bool ok = convertCursorImage(cursorImage, &desc, &info) && info.cursorWidth && info.cursorHeight &&
+                    info.cursorWidth <= ARCXE_CURSOR_MAX && info.cursorHeight <= ARCXE_CURSOR_MAX;
+    IOSimpleLockLock(fCursorPend);
+    if (ok) {
+        memcpy(fCursorStage, fCursorConv, (size_t)info.cursorWidth * info.cursorHeight * 4);
+        fStageW = info.cursorWidth;
+        fStageH = info.cursorHeight;
+        fCursorImages = fCursorImages + 1;
+    } else {
+        // An image this cursor cannot show: IOFramebuffer takes the pointer for a software one from here on and
+        // draws none (it set none up beside a hardware cursor). The old picture must not stay standing.
+        fStageW = fStageH = 0;
+        fCursorImagesRefused = fCursorImagesRefused + 1;
+    }
+    fStageGen++;
+    IOSimpleLockUnlock(fCursorPend);
+    if (fCursorCall && !fStopping) thread_call_enter(fCursorCall);
+    return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
+IOReturn ArcXeIntelFramebuffer::setCursorState(SInt32 x, SInt32 y, bool visible)
+{
+    if (!fCursor || fStopping) return kIOReturnUnsupported;
+    IOSimpleLockLock(fCursorPend);
+    fPendX = x;
+    fPendY = y;
+    fPendVisible = visible;
+    fCursorMoves = fCursorMoves + 1;
+    IOSimpleLockUnlock(fCursorPend);
+    if (fCursorCall && !fStopping) thread_call_enter(fCursorCall);
+    return kIOReturnSuccess;
+}
+
+// The latest wish, drawn. On a thread of its own, where it may wait for whoever is writing a frame.
+void ArcXeIntelFramebuffer::cursorWork(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXeIntelFramebuffer *me = (ArcXeIntelFramebuffer *)p0;
+    if (me->fStopping || !me->fCursor) return;
+    IOLockLock(me->fCursorLock);
+    arcxe_cursor *c = me->fCursor;
+    IOSimpleLockLock(me->fCursorPend);
+    const bool newImage = me->fStageGen != me->fCursorGen;
+    IOSimpleLockUnlock(me->fCursorPend);
+    // (a new image: the old pointer comes off first, with the image it was drawn with)
+    if (newImage) arcxe_cursor_erase(c, &me->fCursorScreen);
+    IOSimpleLockLock(me->fCursorPend);
+    if (me->fStageGen != me->fCursorGen) {
+        if (c->drawn) {
+            // (it changed again between the two looks and the pointer is still on: the next pass takes it)
+        } else {
+            const uint32_t w = me->fStageW, h = me->fStageH;
+            if (w && h && w <= ARCXE_CURSOR_MAX && h <= ARCXE_CURSOR_MAX) {
+                memcpy(c->image, me->fCursorStage, (size_t)w * h * 4);
+                c->w = w; c->h = h;
+            } else {
+                c->w = c->h = 0;
+            }
+            me->fCursorGen = me->fStageGen;
+        }
+    }
+    const bool again = me->fStageGen != me->fCursorGen;
+    const int32_t x = me->fPendX, y = me->fPendY;
+    const bool visible = me->fPendVisible;
+    IOSimpleLockUnlock(me->fCursorPend);
+    arcxe_cursor_set(c, &me->fCursorScreen, nullptr, 0, 0, x, y, visible);
+    fbSfence();
+    IOLockUnlock(me->fCursorLock);
+    if (again && me->fCursorCall && !me->fStopping) thread_call_enter(me->fCursorCall);
+}
+
+// Every vertical blank (the timer's thread). While nobody keeps the pointer on the frames it writes (no display
+// pipe: CoreDisplay's software compositor writes the screen's memory as it likes, since a hardware cursor is not
+// its business), what was written over the pointer is found here and the pointer put back on it. Never waits.
+void ArcXeIntelFramebuffer::cursorTick()
+{
+    if (!fCursor || fStopping) return;
+    if (!fPipeWriter && fCursor->drawn && IOLockTryLock(fCursorLock)) {
+        if (arcxe_cursor_validate(fCursor, &fCursorScreen)) fbSfence();
+        IOLockUnlock(fCursorLock);
+    }
+    // (about once a second, when something happened: the numbers, for the registry)
+    if (++fCursorTicks < 60) return;
+    fCursorTicks = 0;
+    const uint64_t sum = fCursorImages + fCursorImagesRefused + fCursorMoves;
+    if (sum == fCursorReported || !IOLockTryLock(fCursorLock)) return;
+    fCursorReported = sum;
+    const uint64_t paints = fCursor->paints, rows = fCursor->rows, healed = fCursor->healed;
+    const bool drawn = fCursor->drawn != 0;
+    const uint32_t w = fCursor->w, h = fCursor->h;
+    IOLockUnlock(fCursorLock);
+    char text[224];
+    snprintf(text, sizeof(text), "images %llu (refused %llu), moves %llu, paints %llu, frame rows with the pointer %llu, "
+             "pixels put back %llu, %ux%u, %s, frames by %s", (unsigned long long)fCursorImages,
+             (unsigned long long)fCursorImagesRefused, (unsigned long long)fCursorMoves, (unsigned long long)paints,
+             (unsigned long long)rows, (unsigned long long)healed, w, h, drawn ? "on the screen" : "not on the screen",
+             fPipeWriter ? "the display pipe" : "nobody this driver knows");
+    setProperty("ArcXeFBCursorState", text);
+}
+
+IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *p1,
+                                                     void *p2, void *p3, void *p4)
+{
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_CURSOR_SHARE)) {
+        arcxefb_cursor_share *share = (arcxefb_cursor_share *)p1;
+        if (!share || share->version != ARCXEFB_CURSOR_SHARE_VERSION) return kIOReturnBadArgument;
+        if (!fCursor || fStopping) return kIOReturnUnsupported;
+        IOLockLock(fCursorLock);
+        fPipeWriter = share->attach ? 1 : 0;
+        IOLockUnlock(fCursorLock);
+        share->lock = fCursorLock;
+        share->cursor = fCursor;
+        FBLOG("the pointer: the display pipe %s", share->attach ? "writes the frames now and keeps it on them" :
+              "has stopped writing frames");
+        return kIOReturnSuccess;
+    }
+    return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, p1, p2, p3, p4);
 }
 
 // --- ArcXeConsoleHolder ------------------------------------------------------------------------------------------
@@ -691,6 +946,7 @@ void ArcXeIntelFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
         }
         proc(target, ref);
     }
+    me->cursorTick();
 
     uint64_t period;
     nanoseconds_to_absolutetime(kFrameNs, &period);
@@ -786,6 +1042,12 @@ IOReturn ArcXeIntelFramebuffer::setInterruptState(void *interruptRef, UInt32 sta
 IOReturn ArcXeIntelFramebuffer::getAttribute(IOSelect attribute, uintptr_t *value)
 {
     if (attribute == kIOWindowServerActiveAttribute) {
+        if (value) *value = 1;
+        return kIOReturnSuccess;
+    }
+    // "If the device supports a hardware cursor and implements the setCursorImage() and setCursorState() calls it
+    // should return true for this attribute" (IOFramebuffer.h). Asked once, by IOFramebuffer::open().
+    if (attribute == kIOHardwareCursorAttribute && fCursor) {
         if (value) *value = 1;
         return kIOReturnSuccess;
     }

@@ -62,8 +62,10 @@ desktop() {
         echo "  session: $(printf '%s' "$sess" | tr ',{}' '\n\n\n' | grep -E '^"(Bound|Pid|Granted|PipeReady|Ends|Over|GrantsRefused|FramebufferMapped)"=' | tr '\n' ' ')"
         why=$(printf '%s' "$sess" | sed -n 's/.*"PipeWhyNot"="\([^"]*\)".*/\1/p')
         [ -n "$why" ] && no "the display pipe was not made: $why"
-        v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels)"=' | tr '\n' ' ')
+        v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels|CopyPasses|CopyMicroseconds|CopyLastMicroseconds|CopyMaxMicroseconds)"=' | tr '\n' ' ')
         [ -n "$v" ] && echo "  display pipe, frames so far: $v"
+        v=$(ioreg -r -c IOFramebuffer -l -w0 2>/dev/null | sed -n 's/.*"ArcXeFBCursorState" = "\(.*\)"$/\1/p' | head -1)
+        [ -n "$v" ] && echo "  pointer: $v"
         case "$sess" in *'"Granted"=Yes'*) ;; *) case "$sess" in *'"Bound"=Yes'*) no "the session's WindowServer never took a Metal device from the driver (Granted=No): it did not load the bundle, or did not ask" ;; esac ;; esac
     fi
     bootset=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet="' 2>/dev/null | sed -n 's/.*\(BootSet=[A-Za-z]*\).*/\1/p' | tail -1)

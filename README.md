@@ -28,7 +28,8 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 - **No mode setting.** The driver cannot light a display. It adopts a picture that something else lit and
   offers that one mode: the firmware's (GOP) picture on a PC whose firmware drives the card, or, in a virtual
   machine, the emulated adapter's screen. No resolution change, no second display, no hot-plug, no sleep and
-  wake, no hardware cursor. **In a virtual machine the card's own outputs stay dark.**
+  wake. The pointer is drawn by the driver into the screen's memory (it answers macOS as a hardware cursor; the
+  card's own cursor plane is not used). **In a virtual machine the card's own outputs stay dark.**
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.
@@ -141,6 +142,8 @@ sudo package/uninstall.sh
   software until the next boot. The report in `/Library/Logs/DiagnosticReports` says why the first one ended.
   After two boots in a row in which that happens within 20 seconds, `desktop=1` stops offering the device until
   `/Library/ArcXe/desktop-guard` is removed.
+- **The pointer is missing or wrong**: boot argument `arcxefbcursor=0` gives the framebuffer back IOFramebuffer's
+  own software cursor (which the display pipe paints over: use it to tell the two apart, not to work).
 - **To switch the acceleration off**: `sudo sysctl debug.arcxe_metal=0` ends it for this boot;
   `desktop=0` in `/Library/ArcXe/config` (or `level=0`) for the boots after; boot argument `-arcxeoff` keeps both
   kexts off the card altogether; safe mode (`-x`) loads no third-party kext.
