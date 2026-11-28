@@ -79,7 +79,7 @@
 #include "arcxefb_geom.h"
 #include "arcxe_cursor.h"
 
-#define ARCXEFB_VERSION "0.4.0"
+#define ARCXEFB_VERSION "0.4.1"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -291,6 +291,7 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     volatile uint64_t fCursorImages = 0, fCursorImagesRefused = 0, fCursorMoves = 0;
     uint64_t fCursorReported = ~0ull;
     uint32_t fCursorTicks = 0;
+    uint32_t fCursorWatchRow = 0;
     bool cursorSetUp();
     void cursorTearDown();
     void cursorTick();
@@ -817,7 +818,9 @@ void ArcXeIntelFramebuffer::cursorTick()
 {
     if (!fCursor || fStopping) return;
     if (!fPipeWriter && fCursor->drawn && IOLockTryLock(fCursorLock)) {
-        if (arcxe_cursor_validate(fCursor, &fCursorScreen)) fbSfence();
+        // (a row of the pointer a blank: every pixel looked at is a load from the card's memory, about 2 us each
+        // where that memory is uncached; all of it only when the row had been written over)
+        if (arcxe_cursor_watch(fCursor, &fCursorScreen, &fCursorWatchRow)) fbSfence();
         IOLockUnlock(fCursorLock);
     }
     // (about once a second, when something happened: the numbers, for the registry)

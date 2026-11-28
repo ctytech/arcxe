@@ -206,8 +206,15 @@ static void test_cursor(void)
                     if (c->drawn && ix >= 0 && iy >= 0 && ix < c->dw && iy < c->dh && on == c->shown[iy * c->dw + ix])
                         m->frame[y * CUR_W + x] = c->under[iy * c->dw + ix];
                 }
-            arcxe_cursor_validate(c, &scr);
-            bad += arcxe_cursor_validate(c, &scr) != 0;                         /* the second look finds nothing */
+            if (cur_rand() % 2) {
+                arcxe_cursor_validate(c, &scr);
+            } else {                                                            /* the watch: a row a step, once around */
+                uint32_t row = cur_rand() % 300, n;
+
+                for (n = 0; n < ARCXE_CURSOR_MAX; n++)
+                    arcxe_cursor_watch(c, &scr, &row);
+            }
+            bad += arcxe_cursor_validate(c, &scr) != 0;                         /* the next look finds nothing */
         }
         bad += !cur_screen_is(mem, m);
         /* what is noted as drawn is what the model has */

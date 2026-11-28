@@ -62,7 +62,7 @@ desktop() {
         echo "  session: $(printf '%s' "$sess" | tr ',{}' '\n\n\n' | grep -E '^"(Bound|Pid|Granted|PipeReady|Ends|Over|GrantsRefused|FramebufferMapped)"=' | tr '\n' ' ')"
         why=$(printf '%s' "$sess" | sed -n 's/.*"PipeWhyNot"="\([^"]*\)".*/\1/p')
         [ -n "$why" ] && no "the display pipe was not made: $why"
-        v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels|CopyPasses|CopyMicroseconds|CopyLastMicroseconds|CopyMaxMicroseconds|ScreenMiBReadMicroseconds|ScreenMiBWriteMicroseconds|SourceMiBReadMicroseconds)"=' | tr '\n' ' ')
+        v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels|CopyPasses|CopyMicroseconds|CopyLastMicroseconds|CopyMaxMicroseconds|ScreenMiBReadMicroseconds|ScreenMiBWriteMicroseconds|ScreenMiBWordWriteMicroseconds|SourceMiBReadMicroseconds)"=' | tr '\n' ' ')
         [ -n "$v" ] && echo "  display pipe, frames so far: $v"
         a=$(printf '%s' "$v" | sed -n 's/.*"CopyLastMicroseconds"=\([0-9]*\).*/\1/p')
         [ "${a:-0}" -gt 100000 ] && no "the last frame took $((a / 1000)) ms to copy to the screen: ScreenMiBWriteMicroseconds and SourceMiBReadMicroseconds above say which side is slow (a MiB of write-combining or ordinary memory takes well under a millisecond). If it is the screen on an AMD processor, see the Fix PAT kernel patch in README.md"

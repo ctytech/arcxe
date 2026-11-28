@@ -82,8 +82,33 @@ static inline uint32_t arcxe_cursor_px(uint32_t s, uint32_t d)
     return rb | (g << 8);
 }
 
-static inline uint32_t arcxe_cursor_rd(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline void arcxe_cursor_wr(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
+/*
+ * The screen's memory is a card's, and on some machines it is uncached however it is mapped (an AMD processor
+ * under OpenCore's "Fix PAT" kernel patches has no write-combining for a device's memory: the first physical
+ * display this ran on). There every access is a bus cycle of its own: a store about 25 ns, a load about 2 us,
+ * whatever its width. XNU's memcpy is "rep movsb", which on such memory moves a byte at a time: a frame of
+ * 2560 x 1440 took 0.45 s. So the screen is written in the widest stores there are without the vector registers
+ * (64 bits), read as seldom as can be and never a byte at a time, and never through memcpy. The stores go through
+ * a volatile lvalue so that no compiler makes one memcpy, or vector stores, of the loop again.
+ */
+typedef uint64_t __attribute__((aligned(1), may_alias)) arcxe_u64u;
+typedef uint32_t __attribute__((aligned(1), may_alias)) arcxe_u32u;
+
+static inline uint32_t arcxe_cursor_rd(const uint8_t *p) { return *(const volatile arcxe_u32u *)p; }
+static inline void arcxe_cursor_wr(uint8_t *p, uint32_t v) { *(volatile arcxe_u32u *)p = v; }
+
+/* bytes (a multiple of 4) from plain memory to the screen's: 64-bit stores at addresses that are multiples of 8 */
+static inline void arcxe_screen_copy(uint8_t *dst, const uint8_t *src, size_t bytes)
+{
+    if (bytes >= 4 && ((uintptr_t)dst & 4)) {
+        *(volatile arcxe_u32u *)dst = *(const arcxe_u32u *)src;
+        dst += 4; src += 4; bytes -= 4;
+    }
+    for (; bytes >= 8; dst += 8, src += 8, bytes -= 8)
+        *(volatile arcxe_u64u *)dst = *(const arcxe_u64u *)src;
+    if (bytes >= 4)
+        *(volatile arcxe_u32u *)dst = *(const arcxe_u32u *)src;
+}
 
 /*
  * The part of the drawn rectangle that is on the screen: columns [*x0, *x1) and rows [*y0, *y1) in screen
@@ -190,20 +215,20 @@ static inline void arcxe_cursor_row(struct arcxe_cursor *c, const struct arcxe_c
     if (x0 >= x1)
         return;
     if (!c || !arcxe_cursor_clip(c, s, &cx0, &cy0, &cx1, &cy1) || y < cy0 || y >= cy1) {
-        if (dst) memcpy(dst, src, (size_t)(x1 - x0) * 4);
+        if (dst) arcxe_screen_copy(dst, src, (size_t)(x1 - x0) * 4);
         return;
     }
     a = cx0 > x0 ? cx0 : x0;
     b = cx1 < x1 ? cx1 : x1;
     if (a >= b) {
-        if (dst) memcpy(dst, src, (size_t)(x1 - x0) * 4);
+        if (dst) arcxe_screen_copy(dst, src, (size_t)(x1 - x0) * 4);
         return;
     }
     if (dst && a > x0)
-        memcpy(dst, src, (size_t)(a - x0) * 4);
+        arcxe_screen_copy(dst, src, (size_t)(a - x0) * 4);
     for (x = a; x < b; x++) {
         const uint64_t i = (uint64_t)(y - c->dy) * c->dw + (uint64_t)(x - c->dx);
-        const uint32_t u = arcxe_cursor_rd(src + (uint64_t)(x - x0) * 4) & 0x00ffffffu;
+        const uint32_t u = *(const arcxe_u32u *)(src + (uint64_t)(x - x0) * 4) & 0x00ffffffu;   /* (plain memory) */
         const uint32_t p = arcxe_cursor_px(c->image[i], u);
 
         c->under[i] = u;
@@ -211,22 +236,27 @@ static inline void arcxe_cursor_row(struct arcxe_cursor *c, const struct arcxe_c
         if (dst) arcxe_cursor_wr(dst + (uint64_t)(x - x0) * 4, p);
     }
     if (dst && b < x1)
-        memcpy(dst + (uint64_t)(b - x0) * 4, src + (uint64_t)(b - x0) * 4, (size_t)(x1 - b) * 4);
+        arcxe_screen_copy(dst + (uint64_t)(b - x0) * 4, src + (uint64_t)(b - x0) * 4, (size_t)(x1 - b) * 4);
     c->rows++;
 }
 
 /*
- * Did somebody write over the pointer without telling? Every pixel of the drawn rectangle that is no longer what
- * was written is taken for new content beneath, and the pointer is drawn on it again. Returns how many pixels
- * had changed.
+ * Did somebody write over the pointer without telling? Every pixel of the drawn rectangle's rows [first, last)
+ * (rows of the image, cut to what is on the screen; last 0: all of them) that is no longer what was written is
+ * taken for new content beneath, and the pointer is drawn on it again. Returns how many pixels had changed.
+ * Every pixel looked at is a load from the screen's memory: where that is slow (above), the caller looks at a row
+ * a time and at all of them only once a row has shown a change (arcxe_cursor_watch).
  */
-static inline uint32_t arcxe_cursor_validate(struct arcxe_cursor *c, const struct arcxe_cursor_screen *s)
+static inline uint32_t arcxe_cursor_validate_rows(struct arcxe_cursor *c, const struct arcxe_cursor_screen *s,
+                                                  uint32_t first, uint32_t last)
 {
     int64_t x0, y0, x1, y1, x, y;
     uint32_t changed = 0;
 
     if (!arcxe_cursor_screen_ok(s) || !arcxe_cursor_clip(c, s, &x0, &y0, &x1, &y1))
         return 0;
+    if (last && (int64_t)c->dy + last < y1) y1 = (int64_t)c->dy + last;
+    if ((int64_t)c->dy + first > y0) y0 = (int64_t)c->dy + first;
     for (y = y0; y < y1; y++) {
         const uint64_t at = (uint64_t)(y - c->dy) * c->dw + (uint64_t)(x0 - c->dx);
         uint8_t *d = s->base + (uint64_t)y * s->bytes_per_row + (uint64_t)x0 * 4;
@@ -245,6 +275,31 @@ static inline uint32_t arcxe_cursor_validate(struct arcxe_cursor *c, const struc
         }
     }
     c->healed += changed;
+    return changed;
+}
+
+static inline uint32_t arcxe_cursor_validate(struct arcxe_cursor *c, const struct arcxe_cursor_screen *s)
+{
+    return arcxe_cursor_validate_rows(c, s, 0, 0);
+}
+
+/*
+ * The watch, a step at each vertical blank: one row of the pointer, the next each time (*row is the caller's,
+ * kept between calls), and the whole pointer at once when that row had been written over. Returns how many
+ * pixels were put back.
+ */
+static inline uint32_t arcxe_cursor_watch(struct arcxe_cursor *c, const struct arcxe_cursor_screen *s, uint32_t *row)
+{
+    uint32_t changed;
+
+    if (!c->drawn || !c->dh)
+        return 0;
+    if (*row >= c->dh)
+        *row = 0;
+    changed = arcxe_cursor_validate_rows(c, s, *row, *row + 1);
+    (*row)++;
+    if (changed)
+        changed += arcxe_cursor_validate(c, s);
     return changed;
 }
 

@@ -124,6 +124,28 @@ password**, so this session could only look. What it saw (three boots in the tra
     then not known; the configuration stays on Shaneee's.
   - With the pointer a hardware cursor to IOGraphics, moving it no longer makes WindowServer present a frame
     (80 moves, no transaction): before, each move did.
+  - **0.16.2 on the PC (07:12) measured it: a MiB of a frame's surface is read in 0.36 ms; a MiB of the screen
+    is written in 24.5 ms and read in 2,068 ms** (the plane mapped write-combining through a descriptor of its
+    own; a frame still 454 ms). Two things, both now understood:
+    1. *There is no write-combining for a device's memory on this machine, with either patch.* Decoded from the
+       configuration: XNU's `mtrr_update_action` sets entry 6 of the page attribute table to write-combining
+       (its write-combining mappings are PAT+PCD, index 6). Both patches replace that with a constant: Algrey's
+       writes `0x0007010600070106` (entry 6 "uncached minus", entries 1 and 5, which XNU never uses,
+       write-combining); Shaneee's writes `0x0606060606060606`, write-back everywhere, so that the MTRRs decide,
+       and for a BAR above 4 GiB they say uncached. (Why the VM was fast says nothing either: with a passed
+       through device KVM may ignore the guest's page attributes for emulated memory altogether.)
+    2. *XNU's `memcpy` is `rep movsb`, which on uncached memory moves a byte at a time*: a store of a byte about
+       23 ns, a load about 2 us, each its own bus cycle. 14.7 MB of byte stores is the 0.45 s.
+    **ArcXe 0.16.3 and ArcXeFB 0.4.1 (built, host-tested, unpacked on the PC as `~/ArcXe-0.16.3`, not
+    installed):** the pipe writes the screen in 64-bit stores (`arcxe_screen_copy`, through a volatile lvalue;
+    the compiled loop is plain `movq` pairs), the pointer's code reads and writes the screen as 32-bit words and
+    never through `memcpy`, the watch for a pointer written over looks at one row of it a vertical blank instead
+    of all of it (every pixel looked at is a 2 us load), and the speed test also writes its MiB in 64-bit stores
+    (`ScreenMiBWordWriteMicroseconds`). Expected without write-combining: about an eighth of the time, 50 ms
+    a frame. **And, with the owner's yes, the USB drive's configuration has a third Fix PAT patch**
+    ("ArcXe | ... entry 6 write-combining"): Algrey's with one byte changed, `0x0001010600070106`, which is what
+    XNU does on Intel; 25 and 26 are disabled (the file before: `config.plist.pre-arcxe-pat-20261129`). Not
+    booted yet. If it works, `ScreenMiBWriteMicroseconds` itself drops to well under a millisecond.
   - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the

@@ -249,6 +249,7 @@ static inline void arcxe_agdc_fbs_ids(void *answer, uint64_t (*id_of)(void *ctx,
  * The copy.
  * ------------------------------------------------------------------------------------------------------------- */
 
+#define ARCXE_PIPE_DESTINATION_FB   0xffffffffu /* an image's id, internal only: the mapped firmware framebuffer, never an IOSurface */
 #define ARCXE_PIPE_FORMAT_BGRA      0x42475241u     /* 'BGRA': the one format the plane says it takes */
 
 struct arcxe_pipe_image {
@@ -336,6 +337,8 @@ static inline int arcxe_pipe_copy(const struct arcxe_pipe_image *src, const stru
 
             if (dst->overlay)
                 arcxe_cursor_row(dst->overlay, &screen, y, x0, x1, s, d);      /* (the row, with the pointer on it) */
+            else if (dst->id == ARCXE_PIPE_DESTINATION_FB)
+                arcxe_screen_copy(d, s, (size_t)(x1 - x0) * 4);                 /* (a card's memory: arcxe_cursor.h) */
             else
                 memcpy(d, s, (size_t)(x1 - x0) * 4);
         }
@@ -452,7 +455,6 @@ static inline void arcxe_pipe_marks_drop(struct arcxe_pipe_marks *t, uint64_t ow
 /* The project's own, beyond the fourteen selectors Apple's pipe client has: */
 #define ARCXE_PIPE_SEL_DESTINATION  0x41580001u /* one scalar in: the ID of the surface transactions are copied to */
 #define ARCXE_PIPE_SEL_STATE        0x41580002u /* struct out: struct arcxe_pipe_state */
-#define ARCXE_PIPE_DESTINATION_FB   0xffffffffu /* internal only: the mapped firmware framebuffer, never an IOSurface */
 
 #define ARCXE_PIPE_NOTIFY_BYTES     0x18u
 #define ARCXE_PIPE_BLOCK_BYTES      0x118u

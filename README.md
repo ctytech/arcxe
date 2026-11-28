@@ -65,10 +65,11 @@ Use a machine or a virtual machine kept for this.
   OpenCore's `Booter > Quirks > ResizeAppleGpuBars = 0`. Under a hypervisor: set the size on the host before the
   VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB.
 - macOS 26 (x86_64) booted by OpenCore; in the firmware, Above 4G Decoding on and CSM off.
-- On an AMD processor the pipe may need the "Shaneee ... Fix PAT" kernel patch rather than the "Algrey ... Fix
-  PAT" one (the AMD patch sets ship both; one is enabled): the screen's memory is written through a
-  write-combining mapping, which Algrey's patch is said to leave uncached. Not established either way yet on the
-  one AMD machine this ran on ([docs/HANDOFF.md](docs/HANDOFF.md), section 0a).
+- On an AMD processor: both "Fix PAT" kernel patches of the usual AMD patch sets (Algrey's and Shaneee's) leave
+  macOS without write-combining for a card's memory, and the pipe then writes every frame to the screen
+  uncached, which is slow (about 50 ms a frame of 2560 x 1440 expected, 450 ms before 0.16.3).
+  [docs/HANDOFF.md](docs/HANDOFF.md), section 0a, has what the two patches write and a variant that keeps
+  write-combining; whether that variant works is not established yet.
 - OpenCore: `csr-active-config` with kext signing and filesystem protection off (`03080000` works),
   `Misc > Security > SecureBootModel = Disabled`, `Kernel > Quirks > DisableIoMapper = true`, no `-wegnoegpu` and
   no `disable-gpu` property for the card.
