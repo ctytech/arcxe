@@ -154,7 +154,14 @@ password**, so this session could only look. What it saw (three boots in the tra
     patch (not measured there: expected about 50 ms a frame). The patch, for an OpenCore `Kernel > Patch` entry
     (kernel, 24.0.0 to 25.99.99): Find `89C081E2 FFFF00FF 81CA0000 00000F30`, Mask `FFFFFFFF FFFFFFFF FFFF0000
     0000FFFF`, Replace `89C0B806 010700BA 06010100 0F309090`, with the two stock Fix PAT patches disabled. Only
-    this one AMD machine has run it, for minutes.
+    this one AMD machine has run it, for minutes. **The owner, looking at the screen: "Looks right"**, the
+    pointer included (asked: the desktop, how it feels, the pointer).
+  - **What is left from this day:** the release on GitHub is still 0.16.0 (an installer that can leave the
+    bundle unreadable, no pointer, the uncached copy); 0.16.3's archive was packed with 0.16.0's Metal bundle
+    and exists only in the session's scratch folder and on the PC. The one stray interrupt of an engine the
+    card does not have (once a boot, about login) is not explained. Nothing was soaked: minutes each time.
+    Sleep is not handled. The pipe still copies with the CPU and depends on write-combining; the copy engine
+    would not.
   - What `-[AXMBuffer newTiledTextureWithDescriptor:offset:bytesPerRow:]` is: SkyLight's `MetalTiledBacking`
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the
