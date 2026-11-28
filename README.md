@@ -1,0 +1,195 @@
+# ArcXe
+
+An experimental graphics driver for Intel Arc A-series cards (DG2: A750, A770, A580, A380, A310 and the mobile
+parts) on macOS 26, for OpenCore machines. It brings the card up in a kernel extension that runs the logic of
+Linux's `xe` driver, renders through Mesa's Vulkan driver, puts a Metal driver on top of that, and lets
+WindowServer composite the desktop on the card.
+
+**This is a development project, not a finished driver.** Read "What works" and "What does not" before installing
+it anywhere you care about, and "What it does to your system's security" before installing it at all.
+
+## What works
+
+Checked on one card, an Arc A750, under macOS 26.6.1 (build 25G76) with OpenCore 1.0.7:
+
+| | |
+|---|---|
+| The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
+| Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
+| Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Common1 and of no other |
+| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in one setup only, a virtual machine with the card passed through (below): logged in, used, and left running for about an hour |
+
+How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
+state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
+
+## What does not
+
+- **No mode setting.** The driver cannot light a display. It adopts a picture that something else lit and
+  offers that one mode: the firmware's (GOP) picture on a PC whose firmware drives the card, or, in a virtual
+  machine, the emulated adapter's screen. No resolution change, no second display, no hot-plug, no sleep and
+  wake, no hardware cursor. **In a virtual machine the card's own outputs stay dark.**
+- **The accelerated desktop has only been seen in a virtual machine.** On the one physical PC it was tried on,
+  the card itself dropped off the PCI bus early in many boots (with Apple's framebuffer too), and the work moved
+  to a VM before a desktop was composited there. The framebuffer for a firmware-lit card (`arcxefb=1`) did run on
+  that PC; the display pipe on it never carried a frame.
+- **Every frame is copied.** The compositor draws into a surface, the kernel copies it to the screen's memory.
+  Fine for a desktop, not what the card can do.
+- **One GPU family.** Programs that ask for Metal features beyond Common1 (tessellation, ray tracing, Metal 3's
+  set, most games) get a "no". No video decode or encode engines, no compute-only queues.
+- **Not hardened by time.** The longest desktop session so far is about an hour. Two private Metal methods that
+  WindowServer needs were found the hard way, by WindowServer ending; there may be more
+  (`tools/arcxe-regid.m --inherited` lists the candidates).
+- Only an A750 has run it. The other DG2 cards are matched by their IDs and nothing else is known about them.
+  macOS 15 is accepted by the kexts and has not been tried.
+
+## What it does to your system's security
+
+It needs a machine set up in a way you would not want for daily use, and you should understand that first:
+
+- **System Integrity Protection relaxed**: kext signing off and filesystem protections off (the kexts are not
+  signed by Apple and go into `/Library/Extensions`).
+- **AMFI's signature enforcement off for the whole system**: boot argument `amfi_get_out_of_my_way=0x1` (or
+  `amfi=0x80`). The Metal driver is an ad hoc signed bundle, and WindowServer loads no such code otherwise. With
+  that argument macOS no longer enforces code signatures, library validation or entitlements for any process.
+  [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), "The security question", says what that means.
+- The kext hands the card physical addresses of host memory and lets processes (root's by default) submit their
+  own GPU commands. It was written to find out how the card works, not to withstand a hostile program.
+
+Use a machine or a virtual machine kept for this.
+
+## Requirements
+
+- An Intel Arc A-series (DG2) card. Resizable BAR: **BAR 2 must be smaller than 4 GiB when macOS starts** (macOS
+  cannot place a larger one and the driver then has no window onto video memory). On a PC: Resizable BAR off, or
+  OpenCore's `Booter > Quirks > ResizeAppleGpuBars = 0`. Under a hypervisor: set the size on the host before the
+  VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB.
+- macOS 26 (x86_64) booted by OpenCore; in the firmware, Above 4G Decoding on and CSM off.
+- OpenCore: `csr-active-config` with kext signing and filesystem protection off (`03080000` works),
+  `Misc > Security > SecureBootModel = Disabled`, `Kernel > Quirks > DisableIoMapper = true`, no `-wegnoegpu` and
+  no `disable-gpu` property for the card.
+- Boot arguments: `amfi_get_out_of_my_way=0x1` (above); `arcxefb=1` on a PC whose firmware lights the card, or
+  `arcxefb=2` in a virtual machine whose console is an emulated adapter; and `gfxrst=4` if WhateverGreen is
+  loaded.
+- For building: the Command Line Tools. The kexts build in a minute anywhere, on Apple silicon too. Mesa and the
+  Metal bundle need a toolchain of several gigabytes ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md), "Build and test").
+
+## Install
+
+From a release archive (kexts and Metal bundle built), or from a checkout in which `build/build_kexts.sh` and
+`build/build_metal.sh` have run, on the machine with the card:
+
+```bash
+sudo package/install.sh --desktop --dry
+```
+
+```bash
+sudo package/install.sh --desktop
+```
+
+The first changes nothing and runs every check, a test build of the kernel collection among them. The second
+backs up what it replaces (`/Library/ArcXe/backup/`), installs `ArcXe.kext` and `ArcXeFB.kext`, fetches Intel's
+GuC firmware from kernel.org's linux-firmware, installs the Metal bundle into `/Library/GPUBundles`, rebuilds the
+Auxiliary Kernel Collection, writes the settings below to `/Library/ArcXe/config`, and tells you which boot
+arguments are still missing. It does not touch OpenCore: add those arguments yourself, then restart.
+
+```
+level=8
+auto=1
+desktop=1
+boot-settle-ms=2000
+```
+
+`desktop=1` is what makes the driver bring the card up at every boot and offer the first WindowServer of the boot
+a Metal device and the display pipe. Without it (`sudo package/install.sh` alone) the kext is installed and waits:
+it does nothing at boot beyond what `level` and `auto` say, and the desktop stays on Apple's software compositor.
+
+After the restart:
+
+```bash
+tools/arcxe-report.sh
+```
+
+prints what the driver found and did, and
+
+```bash
+/usr/bin/log show --last 10m --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet"'
+```
+
+says `BootSet=M` when WindowServer composites with Metal and `BootSet=S` when it does not. On the test VM the
+login window appears about 75 seconds after the VM starts (a minute of that is WindowServer waiting for the
+emulated adapter, which the driver holds, to announce itself), and on some boots four minutes later still, when
+that VM's kernel waits on a processor node of its own ([docs/TEST-VM.md](docs/TEST-VM.md)).
+
+To remove everything:
+
+```bash
+sudo package/uninstall.sh
+```
+
+## If something goes wrong
+
+- **WindowServer ends** (the screen flashes back to the login window): the driver withdraws everything it gave it
+  within a few hundredths of a second, and the WindowServer that follows is given nothing and composites in
+  software until the next boot. The report in `/Library/Logs/DiagnosticReports` says why the first one ended.
+  After two boots in a row in which that happens within 20 seconds, `desktop=1` stops offering the device until
+  `/Library/ArcXe/desktop-guard` is removed.
+- **To switch the acceleration off**: `sudo sysctl debug.arcxe_metal=0` ends it for this boot;
+  `desktop=0` in `/Library/ArcXe/config` (or `level=0`) for the boots after; boot argument `-arcxeoff` keeps both
+  kexts off the card altogether; safe mode (`-x`) loads no third-party kext.
+- **The machine hangs at boot**: every step of the bring-up is written to `/Library/ArcXe/trace.log` and forced
+  to disk before it runs, so the last line is the step that did not return; and after an attempt that never
+  ended the driver stays off at later boots until the trace is removed or `install.sh` is run again.
+
+## How it is put together
+
+```
+WindowServer -> Metal.framework -> ArcXeMTLDriver.bundle (metal/) -> shader translator (translator/) -> SPIR-V
+             -> libvulkan_intel.dylib (Mesa ANV + anv/) -> ArcXeUserClient -> ArcXe.kext -> the card
+WindowServer -> IOPresentment -> the kext's display pipe: each frame's IOSurface copied to the screen's memory
+ArcXeFB.kext -> the IOFramebuffer on the picture somebody else lit (class ArcXeIntelFramebuffer)
+```
+
+| Path | What |
+|---|---|
+| `kexts/ArcXe/` | The kernel extension: `core/` is the bring-up and the client interface, ported file by file from Linux `xe` (v6.12) to plain C over a small OS layer (`os/xe_os.h`); `ArcXe.cpp` and `os-xnu.cpp` are that layer on XNU and the IOKit driver, with the accelerator service, the AGDC object and the display pipe |
+| `kexts/ArcXeFB/` | The framebuffer kext |
+| `vendor/linux/` | Intel's register, command and GuC interface headers from Linux v6.12, unmodified |
+| `anv/` | What Mesa needs to run on the kext: a patch to Mesa's own files and the layer that turns its DRM calls into calls to ArcXe. Mesa itself is fetched by the build |
+| `metal/` | The Metal driver bundle: Metal's objects on Vulkan |
+| `translator/` | The shader translator (Metal's AIR to SPIR-V): metal2vulkan with changes. **LGPL-3.0-or-later**, a library of its own |
+| `tests/host/` | A register-level model of a DG2 card and the tests that run the kext's core on it, with no card: `tests/run.sh` |
+| `tests/metal/`, `tests/cts/`, `tools/` | The test programs and scripts for the card itself |
+| `package/`, `build/` | Install, uninstall, firmware fetch; the builds |
+| `docs/` | [HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md): the design, and what was read in macOS to get here. [DEVELOPMENT.md](docs/DEVELOPMENT.md): status, results, every setting, building, what is left. [HANDOFF.md](docs/HANDOFF.md): the working log, newest first. [TEST-VM.md](docs/TEST-VM.md): the virtual machine it is developed in |
+
+## Build and test
+
+```bash
+tests/run.sh
+```
+
+```bash
+build/build_kexts.sh
+```
+
+The first runs the kext's core on the simulated card (about 100,000 checks, a minute); the second writes
+`out/kexts/ArcXe.kext` and `out/kexts/ArcXeFB.kext`. Building Mesa, the translator and the Metal bundle, running
+the conformance tests and the Metal regressions on a card, and every key of `/Library/ArcXe/config`, are in
+[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). `build/make_release.sh` packs the built pieces and the install
+scripts into one archive.
+
+## Licence and credits
+
+MIT (see `LICENSE`), except `translator/`, which is **LGPL-3.0-or-later** (metal2vulkan by Anees Iqbal with
+NullMoth's changes and this project's; `translator/LICENSE`, `NOTICE`). It is built as a library of its own that
+the Metal driver loads.
+
+The bring-up logic is ported from the Linux `xe` and `i915` drivers, Copyright © Intel Corporation, MIT;
+`vendor/linux/` holds their headers unmodified. `anv/` holds changes to Mesa (MIT, `licenses/Mesa-license.rst`);
+Mesa itself is not in this repository. The architecture, the kext mechanics and the install procedure follow
+[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver); no code under its own licence
+is taken from it. The GuC firmware is Intel's and is not in this repository. What the driver needs to know of
+macOS's private interfaces was read from the system it runs on, for interoperability, and is written down in
+`docs/`; nothing of Apple's is redistributed. See `NOTICE`.
+
+This project is not affiliated with Intel or Apple.

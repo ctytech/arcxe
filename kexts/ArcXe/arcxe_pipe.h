@@ -1,0 +1,939 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * The display pipe ("the middle route", docs/HOW-IT-WORKS.md section 9), ArcXe 0.10.0. Plain C, no kernel
+ * headers: ArcXe.cpp does with IOKit what this file decides, and the host model (tests/host/mock_os.c) does the
+ * same with a registry, surfaces and a message port of its own.
+ *
+ * What a display pipe is to macOS 26.6.1's presentation code (IOPresentment and CoreDisplay inside WindowServer;
+ * read from that system's binaries, nothing of them is here):
+ *
+ *   an AGDC object    a service whose class is a subclass of Apple's AppleGraphicsDeviceControl. It is asked
+ *                     "attributes": a number, bytes in, bytes out. Four matter: 1 (who it is), 0x980 (its
+ *                     framebuffers), 0x921 (the end point: the mode's size and timing), 0x711 (what its pipeline
+ *                     can do, sixteen kinds, of which only "planes" must be there).
+ *   a pipe client     IOServiceOpen type 4 on a service of class IOAccelerator, speaking selectors 0 (which
+ *                     pipe; an ID back), 2 (capabilities as serialized text), 3 (where completions go), 4 (a
+ *                     transaction begins), 8 (it ends: a block of 0x118 bytes naming an IOSurface by its ID,
+ *                     with a source, a destination and a dirty rectangle, a time and a token), 9 (wait for a
+ *                     transaction), and for every transaction that carried a token one message back.
+ *
+ * What this pipe does with a transaction: it copies the named surface into memory. In this stage that memory is
+ * a second surface the client names (ARCXE_PIPE_SEL_DESTINATION, a selector of the project's own); the firmware
+ * framebuffer comes later, and nothing here knows of it.
+ *
+ * Everything is behind one key of /Library/ArcXe/config, pipe=1, which is off unless asked for:
+ *   - the AGDC object exists only on request, for a time (sysctl debug.arcxe_agdc=<seconds>), after a bring-up
+ *     asked for by hand whose config said pipe=1 and that ended serving, and it goes with the next bring-up. The
+ *     rule is the accelerator service's (arcxe_metal.h), kept in a second struct arcxe_metal;
+ *   - the accelerator answers type 4 only while that same permission holds, and only to root;
+ *   - never at boot.
+ */
+#ifndef ARCXE_PIPE_H
+#define ARCXE_PIPE_H
+
+#include <stdint.h>
+#include <string.h>
+
+/* IOKit's return codes, as numbers (this file sees no kernel header). */
+#define ARCXE_KIO_OK            0u
+#define ARCXE_KIO_ERROR         0xe00002bcu     /* kIOReturnError */
+#define ARCXE_KIO_NO_MEMORY     0xe00002bdu
+#define ARCXE_KIO_NO_DEVICE     0xe00002c0u
+#define ARCXE_KIO_NOT_PRIVILEGED 0xe00002c1u
+#define ARCXE_KIO_BAD_ARGUMENT  0xe00002c2u
+#define ARCXE_KIO_EXCLUSIVE     0xe00002c5u     /* kIOReturnExclusiveAccess */
+#define ARCXE_KIO_UNSUPPORTED   0xe00002c7u
+#define ARCXE_KIO_BUSY          0xe00002d5u
+#define ARCXE_KIO_TIMEOUT       0xe00002d6u
+#define ARCXE_KIO_NOT_READY     0xe00002d8u
+#define ARCXE_KIO_NOT_PERMITTED 0xe00002e2u
+#define ARCXE_KIO_NOT_FOUND     0xe00002f0u
+
+static inline uint32_t arcxe_rd32(const void *p, size_t off) { uint32_t v; memcpy(&v, (const uint8_t *)p + off, 4); return v; }
+static inline uint64_t arcxe_rd64(const void *p, size_t off) { uint64_t v; memcpy(&v, (const uint8_t *)p + off, 8); return v; }
+static inline void arcxe_wr32(void *p, size_t off, uint32_t v) { memcpy((uint8_t *)p + off, &v, 4); }
+static inline void arcxe_wr64(void *p, size_t off, uint64_t v) { memcpy((uint8_t *)p + off, &v, 8); }
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * The AGDC object's answers.
+ *
+ * The layouts are those of the answers Apple's own smallest object of the class gives (the control object of
+ * the GPU of a Mac in a virtual machine), field for field, with this card's values; where a field's meaning is
+ * not known its value is that object's, and the comment says so.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_AGDC_ATTR_VENDOR      0x1u
+#define ARCXE_AGDC_ATTR_INIT        0x3u        /* the GPU wrangler's start signal: four bytes of flags */
+#define ARCXE_AGDC_ATTR_PIPELINE    0x711u
+#define ARCXE_AGDC_ATTR_ENDPOINT    0x921u
+#define ARCXE_AGDC_ATTR_FBS         0x980u
+
+#define ARCXE_AGDC_VENDOR_BYTES     0x2cu
+#define ARCXE_AGDC_FBS_BYTES        0xdcu
+#define ARCXE_AGDC_ENDPOINT_BYTES   0xb0u
+#define ARCXE_AGDC_PIPELINE_BYTES   0x196cu
+#define ARCXE_AGDC_PLANE_BYTES      0x32cu      /* one entry of kind "plane" */
+#define ARCXE_AGDC_KIND_PLANE       0x10u
+#define ARCXE_AGDC_CLASS_GPU        2u          /* the word at +0x28 of attribute 1: 1 and 2 are GPUs to user space */
+#define ARCXE_AGDC_FORMAT_BGRA      0x10000u    /* a plane record's format bit that user space takes for BGRA */
+#define ARCXE_AGDC_NAME             "ArcXe"
+
+struct arcxe_agdc {
+    uint32_t vendor, device;        /* the card's PCI IDs */
+    uint32_t width, height;         /* the one mode: what the firmware set */
+    /* The card's PCI device and its one framebuffer as the class's kernel side wants them in attribute 0x980:
+     * pointers to the registry entries themselves (Apple's base class turns them into registry IDs before the
+     * answer leaves the kernel). The model puts tokens here. 0: there is no framebuffer, and the object is not made. */
+    uint64_t pci_object, fb_object;
+    /* what was asked, for the record */
+    uint32_t asked_vendor, asked_fbs, asked_endpoint, asked_planes, asked_other_kinds, asked_init, asked_unknown;
+    uint32_t last_unknown;          /* the last attribute that is not one of the four */
+    uint32_t bad_sizes;
+};
+
+static inline void arcxe_agdc_init(struct arcxe_agdc *a, uint32_t vendor, uint32_t device, uint32_t width, uint32_t height,
+                                   uint64_t pci_object, uint64_t fb_object)
+{
+    memset(a, 0, sizeof(*a));
+    a->vendor = vendor;
+    a->device = device;
+    a->width = width;
+    a->height = height;
+    a->pci_object = pci_object;
+    a->fb_object = fb_object;
+}
+
+/* May the object be made at all: a card, a framebuffer, a mode that is one. */
+static inline int arcxe_agdc_valid(const struct arcxe_agdc *a)
+{
+    return a->vendor == 0x8086 && a->pci_object && a->fb_object && a->width >= 640 && a->height >= 480 &&
+           a->width <= 16384 && a->height <= 16384;
+}
+
+/*
+ * One attribute. in/in_size: what the caller sends (may be NULL/0); out and *out_size: where the answer goes
+ * and how large the caller says it is (may be NULL). Returns an IOKit return code. Anything but the four is
+ * "unsupported", which is what the class's callers take for "this object has no such thing".
+ */
+static inline uint32_t arcxe_agdc_attribute(struct arcxe_agdc *a, uint32_t attr, const void *in, size_t in_size, void *out,
+                                            const size_t *out_size)
+{
+    const size_t out_bytes = out && out_size ? *out_size : 0;
+
+    switch (attr) {
+    case ARCXE_AGDC_ATTR_VENDOR:
+        a->asked_vendor++;
+        if (out_bytes != ARCXE_AGDC_VENDOR_BYTES) {
+            a->bad_sizes++;
+            return ARCXE_KIO_UNSUPPORTED;
+        }
+        memset(out, 0, ARCXE_AGDC_VENDOR_BYTES);
+        arcxe_wr32(out, 0x00, 0x10000);                         /* (the virtual GPU's value; a version) */
+        memcpy((uint8_t *)out + 0x04, ARCXE_AGDC_NAME, sizeof(ARCXE_AGDC_NAME));    /* a name, 32 bytes at most */
+        arcxe_wr32(out, 0x24, (a->device << 16) | (a->vendor & 0xffff));            /* low half: the PCI vendor */
+        arcxe_wr32(out, 0x28, ARCXE_AGDC_CLASS_GPU);
+        return ARCXE_KIO_OK;
+
+    case ARCXE_AGDC_ATTR_FBS:
+        a->asked_fbs++;
+        if (out_bytes != ARCXE_AGDC_FBS_BYTES) {
+            a->bad_sizes++;
+            return ARCXE_KIO_UNSUPPORTED;
+        }
+        memset(out, 0, ARCXE_AGDC_FBS_BYTES);
+        /* four masks with one bit for each framebuffer, from bit 1 up; five counts; the device; the framebuffers */
+        arcxe_wr64(out, 0x00, 2);
+        arcxe_wr64(out, 0x08, 2);
+        arcxe_wr64(out, 0x10, 2);
+        arcxe_wr64(out, 0x18, 2);
+        arcxe_wr32(out, 0x20, 1);
+        arcxe_wr32(out, 0x24, 1);
+        arcxe_wr32(out, 0x28, 1);
+        arcxe_wr32(out, 0x2c, 1);
+        arcxe_wr32(out, 0x30, 1);                               /* how many of the entries from +0x3c count */
+        arcxe_wr64(out, 0x34, a->pci_object);
+        arcxe_wr64(out, 0x3c, a->fb_object);
+        return ARCXE_KIO_OK;
+
+    case ARCXE_AGDC_ATTR_ENDPOINT:
+        a->asked_endpoint++;
+        if (out_bytes != ARCXE_AGDC_ENDPOINT_BYTES || (in && in_size >= 4 && arcxe_rd32(in, 0) != 0)) {
+            a->bad_sizes++;
+            return ARCXE_KIO_UNSUPPORTED;
+        }
+        memset(out, 0, ARCXE_AGDC_ENDPOINT_BYTES);
+        arcxe_wr64(out, 0x08, 1);                               /* (the virtual GPU's value; bit 0 makes user space ask
+                                                                 * for link capabilities, which this object has not) */
+        arcxe_wr32(out, 0x1c, a->width);
+        arcxe_wr32(out, 0x20, a->height);
+        /* +0x2c: the pixel clock. 0: not known (the firmware's mode has no timing); user space then takes 60 Hz */
+        arcxe_wr32(out, 0x44, a->width);                        /* active pixels of a line: the end point's width */
+        arcxe_wr32(out, 0x54, a->height);                       /* active lines: its height. The blanking beside each: 0 */
+        arcxe_wr64(out, 0x84, 1);                               /* (the virtual GPU's value) */
+        return ARCXE_KIO_OK;
+
+    case ARCXE_AGDC_ATTR_PIPELINE: {
+        uint32_t kind;
+
+        if (!in || in_size != ARCXE_AGDC_PIPELINE_BYTES || out_bytes != ARCXE_AGDC_PIPELINE_BYTES) {
+            a->bad_sizes++;
+            return ARCXE_KIO_UNSUPPORTED;
+        }
+        kind = arcxe_rd32(in, 4);
+        if (arcxe_rd32(in, 0) != 0) {                           /* which framebuffer: there is one */
+            a->bad_sizes++;
+            return ARCXE_KIO_BAD_ARGUMENT;
+        }
+        if (kind != ARCXE_AGDC_KIND_PLANE) {
+            a->asked_other_kinds++;
+            return ARCXE_KIO_UNSUPPORTED;                       /* no scaler, no gamma, no matrix, no cursor plane... */
+        }
+        a->asked_planes++;
+        /* (in and out may be one buffer: the two words read above are read before anything is written) */
+        arcxe_wr32(out, 0x08, 1);                               /* one plane */
+        memset((uint8_t *)out + 0x0c, 0, ARCXE_AGDC_PLANE_BYTES);
+        /* The plane: no flags, no blending; two lists of records with one record each, as the virtual GPU's
+         * plane has them: the mode's height, width, height, width, and the formats (BGRA). */
+        arcxe_wr32(out, 0x0c + 0x1c, 1);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x00, a->height);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x04, a->width);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x08, a->height);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x0c, a->width);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x10, ARCXE_AGDC_FORMAT_BGRA);
+        arcxe_wr32(out, 0x0c + 0x1a4, 1);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x00, a->height);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x04, a->width);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x08, a->height);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x0c, a->width);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x10, ARCXE_AGDC_FORMAT_BGRA);
+        return ARCXE_KIO_OK;
+    }
+
+    case ARCXE_AGDC_ATTR_INIT:
+        /* The wrangler's "start": Apple's objects make their framebuffers and their accelerator on it. This
+         * object makes nothing (its framebuffer is the firmware's and its accelerator has its own switch), and
+         * says so by not having the attribute. */
+        a->asked_init++;
+        return ARCXE_KIO_UNSUPPORTED;
+
+    default:
+        a->asked_unknown++;
+        a->last_unknown = attr;
+        return ARCXE_KIO_UNSUPPORTED;
+    }
+}
+
+/*
+ * Attribute 0x980 as it leaves the kernel: the device and the framebuffers by their registry IDs, not by their
+ * objects. Apple's base class does this for a task that comes through the class's own user client; the door
+ * below does the same with this function before an answer goes to the test program, so that no kernel address
+ * ever does. id_of: the registry ID of an object the answer names.
+ */
+static inline void arcxe_agdc_fbs_ids(void *answer, uint64_t (*id_of)(void *ctx, uint64_t object), void *ctx)
+{
+    uint32_t n = arcxe_rd32(answer, 0x30), i;
+    uint64_t object = arcxe_rd64(answer, 0x34);
+
+    arcxe_wr64(answer, 0x34, object ? id_of(ctx, object) : 0);
+    if (n > 8)
+        n = 8;
+    for (i = 0; i < 20; i++) {
+        object = arcxe_rd64(answer, 0x3c + 8 * i);
+        arcxe_wr64(answer, 0x3c + 8 * i, i < n && object ? id_of(ctx, object) : 0);
+    }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * The copy.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_PIPE_FORMAT_BGRA      0x42475241u     /* 'BGRA': the one format the plane says it takes */
+
+struct arcxe_pipe_image {
+    uint8_t *base;                  /* first row */
+    uint64_t bytes;                 /* how much memory is there */
+    uint32_t width, height, bytes_per_row;
+    uint32_t format;                /* the surface's four-character code */
+    uint32_t id;
+    void *held[3];                  /* the caller's own, from its surface() to its release() */
+};
+
+struct arcxe_pipe_rect {
+    int64_t x, y, w, h;
+};
+
+/* An image this pipe can read or write: BGRA, with rows that hold its width and memory that holds its rows. */
+static inline int arcxe_pipe_image_ok(const struct arcxe_pipe_image *im)
+{
+    return im->base && im->format == ARCXE_PIPE_FORMAT_BGRA && im->width && im->height && im->width <= 16384 &&
+           im->height <= 16384 && im->bytes_per_row >= (uint64_t)im->width * 4 &&
+           (uint64_t)im->bytes_per_row * (im->height - 1) + (uint64_t)im->width * 4 <= im->bytes;
+}
+
+/* a rectangle that lies inside a width and a height, and is not empty */
+static inline int arcxe_pipe_rect_inside(const struct arcxe_pipe_rect *r, uint32_t width, uint32_t height)
+{
+    return r->w > 0 && r->h > 0 && r->x >= 0 && r->y >= 0 && r->x <= width && r->y <= height && r->w <= (int64_t)width - r->x &&
+           r->h <= (int64_t)height - r->y;
+}
+
+/* a rectangle's far edge: where it begins plus its length, which may not wrap whatever the two are */
+static inline int64_t arcxe_pipe_far(int64_t at, int64_t len)
+{
+    int64_t far;
+
+    if (__builtin_add_overflow(at, len, &far))
+        return len > 0 ? INT64_MAX : INT64_MIN;
+    return far;
+}
+
+/*
+ * Copies the rectangle sr of src to the rectangle dr of dst. The two must be the same size (this pipe says it
+ * has no scaler, so nobody may ask for one) and lie inside their images; dirty, if it is not NULL, is in the
+ * destination's coordinates and narrows what is written to its part of dr. Returns 0, or why not:
+ * 1 an image that cannot be read or written, 2 a rectangle outside its image or empty, 3 scaling asked for,
+ * 4 the two images are one and the same memory.
+ */
+static inline int arcxe_pipe_copy(const struct arcxe_pipe_image *src, const struct arcxe_pipe_image *dst,
+                                  const struct arcxe_pipe_rect *sr, const struct arcxe_pipe_rect *dr,
+                                  const struct arcxe_pipe_rect *dirty, uint64_t *pixels)
+{
+    int64_t x0, y0, x1, y1, y;
+
+    if (pixels)
+        *pixels = 0;
+    if (!arcxe_pipe_image_ok(src) || !arcxe_pipe_image_ok(dst))
+        return 1;
+    if (!arcxe_pipe_rect_inside(sr, src->width, src->height) || !arcxe_pipe_rect_inside(dr, dst->width, dst->height))
+        return 2;
+    if (sr->w != dr->w || sr->h != dr->h)
+        return 3;
+    if (src->base == dst->base)
+        return 4;
+    /* what is written, in the destination's coordinates */
+    x0 = dr->x; y0 = dr->y; x1 = dr->x + dr->w; y1 = dr->y + dr->h;
+    if (dirty) {
+        if (dirty->w <= 0 || dirty->h <= 0)
+            return 0;                                           /* nothing changed: nothing to do */
+        if (dirty->x > x0) x0 = dirty->x;
+        if (dirty->y > y0) y0 = dirty->y;
+        if (arcxe_pipe_far(dirty->x, dirty->w) < x1) x1 = arcxe_pipe_far(dirty->x, dirty->w);
+        if (arcxe_pipe_far(dirty->y, dirty->h) < y1) y1 = arcxe_pipe_far(dirty->y, dirty->h);
+        if (x0 >= x1 || y0 >= y1)
+            return 0;
+    }
+    for (y = y0; y < y1; y++) {
+        const uint8_t *s = src->base + (uint64_t)(sr->y + (y - dr->y)) * src->bytes_per_row + (uint64_t)(sr->x + (x0 - dr->x)) * 4;
+        uint8_t *d = dst->base + (uint64_t)y * dst->bytes_per_row + (uint64_t)x0 * 4;
+
+        memcpy(d, s, (size_t)(x1 - x0) * 4);
+    }
+    if (pixels)
+        *pixels = (uint64_t)(x1 - x0) * (uint64_t)(y1 - y0);
+    return 0;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * Surfaces the card is still writing.
+ *
+ * A transaction names a surface, and the pipe reads the surface's memory. With this project's Metal driver a
+ * surface's memory holds a frame only when the driver has brought it back from the card, some time after the
+ * command buffer that drew it was committed. Nothing in the transaction says whether that has happened (the
+ * presentation code hands over the surface's ID and no event), so the driver says it: it marks a surface when
+ * it commits work that writes it and takes the mark off when the surface's memory holds the result. A
+ * transaction whose surface is marked waits, in its place in the queue, for the mark to go or for
+ * ARCXE_PIPE_BUSY_LIMIT_US, whichever is first: a frame that is late is better than a pipe that stands still.
+ * Marks belong to the client (the process) that made them and go with it.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_PIPE_MARKS            64
+#define ARCXE_PIPE_BUSY_LIMIT_US    250000u
+
+struct arcxe_pipe_marks {
+    struct {
+        uint32_t surface;           /* 0: free */
+        uint32_t count;
+        uint64_t owner;             /* whose mark */
+    } m[ARCXE_PIPE_MARKS];
+    uint32_t marked, unmarked, refused, dropped;
+};
+
+/* delta +1: the card is to write this surface; -1: its memory holds the result. Returns an errno value. */
+static inline int arcxe_pipe_mark(struct arcxe_pipe_marks *t, uint64_t owner, uint32_t surface, int delta)
+{
+    unsigned i, free_slot = ARCXE_PIPE_MARKS;
+
+    if (!surface || !owner || (delta != 1 && delta != -1)) {
+        t->refused++;
+        return 22;                                              /* EINVAL */
+    }
+    for (i = 0; i < ARCXE_PIPE_MARKS; i++) {
+        if (t->m[i].surface == surface && t->m[i].owner == owner)
+            break;
+        if (!t->m[i].surface && free_slot == ARCXE_PIPE_MARKS)
+            free_slot = i;
+    }
+    if (i == ARCXE_PIPE_MARKS) {
+        if (delta < 0) {
+            t->refused++;
+            return 2;                                           /* ENOENT: taking off a mark that is not there */
+        }
+        if (free_slot == ARCXE_PIPE_MARKS) {
+            t->refused++;
+            return 28;                                          /* ENOSPC: the pipe then does not wait for it */
+        }
+        i = free_slot;
+        t->m[i].surface = surface;
+        t->m[i].owner = owner;
+        t->m[i].count = 0;
+    }
+    if (delta > 0) {
+        if (t->m[i].count == 0xffffffffu) {
+            t->refused++;
+            return 34;                                          /* ERANGE */
+        }
+        t->m[i].count++;
+        t->marked++;
+    } else {
+        t->unmarked++;
+        if (--t->m[i].count == 0)
+            t->m[i].surface = 0, t->m[i].owner = 0;
+    }
+    return 0;
+}
+
+static inline int arcxe_pipe_marked(const struct arcxe_pipe_marks *t, uint32_t surface)
+{
+    unsigned i;
+
+    for (i = 0; i < ARCXE_PIPE_MARKS; i++)
+        if (surface && t->m[i].surface == surface)
+            return 1;
+    return 0;
+}
+
+/* a client has gone: its marks go with it */
+static inline void arcxe_pipe_marks_drop(struct arcxe_pipe_marks *t, uint64_t owner)
+{
+    unsigned i;
+
+    for (i = 0; i < ARCXE_PIPE_MARKS; i++)
+        if (t->m[i].surface && t->m[i].owner == owner) {
+            t->m[i].surface = 0;
+            t->m[i].owner = 0;
+            t->m[i].count = 0;
+            t->dropped++;
+        }
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * The pipe's client: one for each IOServiceOpen of type 4.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_PIPE_CLIENT_TYPE      4u
+#define ARCXE_PIPE_SEL_INDEX        0u
+#define ARCXE_PIPE_SEL_CAPS         2u
+#define ARCXE_PIPE_SEL_NOTIFY       3u
+#define ARCXE_PIPE_SEL_BEGIN        4u
+#define ARCXE_PIPE_SEL_END          8u
+#define ARCXE_PIPE_SEL_WAIT         9u
+/* The project's own, beyond the fourteen selectors Apple's pipe client has: */
+#define ARCXE_PIPE_SEL_DESTINATION  0x41580001u /* one scalar in: the ID of the surface transactions are copied to */
+#define ARCXE_PIPE_SEL_STATE        0x41580002u /* struct out: struct arcxe_pipe_state */
+#define ARCXE_PIPE_DESTINATION_FB   0xffffffffu /* internal only: the mapped firmware framebuffer, never an IOSurface */
+
+#define ARCXE_PIPE_NOTIFY_BYTES     0x18u
+#define ARCXE_PIPE_BLOCK_BYTES      0x118u
+#define ARCXE_PIPE_WAIT_BYTES       0xcu
+#define ARCXE_PIPE_PLANES           2u
+#define ARCXE_PIPE_QUEUE            8u          /* transactions ended and not yet completed, one client */
+#define ARCXE_PIPE_MESSAGE_WORDS    11u
+
+/* the block's mask at +0: what a transaction sets. User space can set seven bits: the two planes, the time, and
+ * four things this pipe says it has not (a pipe scaler, bit 4; a colour matrix, 6; rotation, 11; blanking
+ * extensions, 16). A plain frame of the presentation code is 0x101. */
+#define ARCXE_PIPE_SET_PLANE0       (1ull << 0)
+#define ARCXE_PIPE_SET_PLANE1       (1ull << 1)
+#define ARCXE_PIPE_SET_TIME         (1ull << 8)
+#define ARCXE_PIPE_SET_KNOWN        (ARCXE_PIPE_SET_PLANE0 | ARCXE_PIPE_SET_PLANE1 | ARCXE_PIPE_SET_TIME)
+
+/* selector 9's flags: the level asked for in bits 0 and 1 (1: active, the frame is the one shown; 2: complete,
+ * a later one has taken its place), bit 2: do not wait, bit 3: say the state instead */
+#define ARCXE_PIPE_WAIT_LEVEL       3u
+#define ARCXE_PIPE_WAIT_ACTIVE      1u
+#define ARCXE_PIPE_WAIT_COMPLETE    2u
+#define ARCXE_PIPE_WAIT_POLL        4u
+#define ARCXE_PIPE_WAIT_QUERY       8u
+/* ... and the states a query is answered with (the numbers Apple's pipe uses, which user space translates) */
+#define ARCXE_PIPE_STATE_WAITING    0xe0078005u /* ended; the card has not finished its surface */
+#define ARCXE_PIPE_STATE_QUEUED     0xe0078007u /* ended; ready to be shown */
+#define ARCXE_PIPE_STATE_LIVE       0xe0078009u /* the one shown */
+#define ARCXE_PIPE_STATE_RETIRED    0xe007800au /* a later one is shown */
+
+/* a plane's kind */
+#define ARCXE_PIPE_PLANE_EMPTY      0u
+#define ARCXE_PIPE_PLANE_IOSURFACE  1u
+#define ARCXE_PIPE_PLANE_ACCEL      2u          /* a surface of the older kind: this pipe has none */
+
+/* the message's word 8 */
+#define ARCXE_PIPE_DONE             1u
+#define ARCXE_PIPE_FAILED           8u
+
+/* what the pipe says of itself through selector 2: the two keys the presentation code reads, and no others */
+#define ARCXE_PIPE_CAPS_TEXT \
+    "<dict><key>DisplayPipeSupported</key><true/><key>TransactionsSupported</key><true/></dict>"
+
+/* why a transaction failed (the low half of the message's word 1; 0 for one that was copied) */
+enum arcxe_pipe_why {
+    ARCXE_PIPE_WHY_NONE = 0,
+    ARCXE_PIPE_WHY_NO_DESTINATION,  /* nowhere to copy to */
+    ARCXE_PIPE_WHY_NO_SURFACE,      /* the named surface is not there (any more) */
+    ARCXE_PIPE_WHY_FORMAT,          /* ... or is not one this pipe reads */
+    ARCXE_PIPE_WHY_RECT,            /* a rectangle outside its surface */
+    ARCXE_PIPE_WHY_SCALE,           /* source and destination differ in size */
+    ARCXE_PIPE_WHY_PLANE,           /* plane 1, or a surface of the older kind */
+    ARCXE_PIPE_WHY_UNKNOWN_SET,     /* the transaction sets something this pipe has not (a table, a matrix, a scaler) */
+    ARCXE_PIPE_WHY_CLOSED,          /* the pipe went while it waited */
+    ARCXE_PIPE_WHY_COUNT
+};
+
+/* for a report: one word for each reason */
+static inline const char *arcxe_pipe_why_word(uint32_t why)
+{
+    static const char *const words[ARCXE_PIPE_WHY_COUNT] = {
+        "Copied", "NoDestination", "NoSurface", "Format", "Rectangle", "Scale", "Plane", "UnknownSet", "Closed",
+    };
+    return why < ARCXE_PIPE_WHY_COUNT ? words[why] : "?";
+}
+
+struct arcxe_pipe_txn {
+    uint32_t id;
+    uint32_t state;                 /* ARCXE_PIPE_TXN_* */
+    uint64_t token;                 /* 0: the client wants no message */
+    uint64_t set;
+    uint64_t when;                  /* the block's time, as it came */
+    uint32_t options;
+    uint32_t kind, surface;
+    struct arcxe_pipe_rect src, dst, dirty;
+    int has_dirty;
+    uint64_t ended_us;              /* when selector 8 came */
+    uint32_t why;                   /* decided at selector 8 already, or at the copy */
+};
+
+enum { ARCXE_PIPE_TXN_FREE = 0, ARCXE_PIPE_TXN_OPEN, ARCXE_PIPE_TXN_QUEUED, ARCXE_PIPE_TXN_WAITING /* queued, for the card */ };
+
+struct arcxe_pipe_state {           /* what ARCXE_PIPE_SEL_STATE returns; also the client's counters */
+    uint32_t begun, ended, completed, failed, messages, waits, waited_busy, gave_up_busy, refused, dropped;
+    uint32_t last_id, last_done_id, last_why, queued;
+    uint64_t pixels;
+};
+
+struct arcxe_pipe_client {
+    uint64_t owner;                 /* the caller's name for this client; never 0 */
+    int index_set, notify_set, closed;
+    uint32_t next_id;
+    uint32_t destination;           /* the surface transactions are copied to; 0: none */
+    struct arcxe_pipe_txn open;     /* begun and not ended */
+    struct arcxe_pipe_txn q[ARCXE_PIPE_QUEUE];  /* ended, in order; q[0] is the oldest */
+    uint32_t queued;
+    struct arcxe_pipe_state s;
+    /* how many transactions ended for each reason ([0]: copied, or nothing on the plane). Not part of the state a
+     * client is handed (ARCXE_PIPE_SEL_STATE): for the driver's own report, which could not say what a failed
+     * transaction of WindowServer's had failed on. */
+    uint32_t why_count[ARCXE_PIPE_WHY_COUNT];
+};
+
+/* What the caller does for the pipe. One caller at a time for one pipe (the caller's lock). */
+struct arcxe_pipe_ops {
+    /* Find the surface of this ID for the client's task and make its memory readable (and writable, if write):
+     * fills im and returns 0, or nonzero if there is none. Every success is followed by one release. */
+    int  (*surface)(void *ctx, uint64_t owner, uint32_t id, int write, struct arcxe_pipe_image *im);
+    void (*release)(void *ctx, uint64_t owner, struct arcxe_pipe_image *im);
+    /* the eleven words to the client's port; nonzero if they could not be sent */
+    int  (*message)(void *ctx, uint64_t owner, const uint64_t words[ARCXE_PIPE_MESSAGE_WORDS]);
+};
+
+#define ARCXE_PIPE_MAX_CLIENTS      4u
+
+/* May this task open a pipe client (IOServiceOpen type 4 on the accelerator)? allowed: the config of the last
+ * bring-up said pipe=1, that bring-up was asked for by hand and ended serving. In this stage only root's
+ * processes are let in: WindowServer, the one program on the system that opens such a client by itself, is not
+ * root's, and it is not to meet this pipe yet. */
+static inline uint32_t arcxe_pipe_may_open(int allowed, int is_root, uint32_t type, uint32_t open_now)
+{
+    if (type != ARCXE_PIPE_CLIENT_TYPE)
+        return ARCXE_KIO_UNSUPPORTED;
+    if (!allowed)
+        return ARCXE_KIO_UNSUPPORTED;                           /* as if the accelerator had no such client at all */
+    if (!is_root)
+        return ARCXE_KIO_NOT_PRIVILEGED;
+    if (open_now >= ARCXE_PIPE_MAX_CLIENTS)
+        return ARCXE_KIO_BUSY;
+    return ARCXE_KIO_OK;
+}
+
+static inline void arcxe_pipe_client_init(struct arcxe_pipe_client *c, uint64_t owner)
+{
+    memset(c, 0, sizeof(*c));
+    c->owner = owner;
+    c->next_id = 1;
+}
+
+/* selector 0: which pipe. There is one, number 0. The ID that comes back is what user space then hands to
+ * IOSurface as "the accelerator's ID" for every surface it puts on a plane; this pipe has no such ID and says 0. */
+static inline uint32_t arcxe_pipe_set_index(struct arcxe_pipe_client *c, uint64_t index, uint64_t *id_out)
+{
+    if (c->closed)
+        return ARCXE_KIO_NOT_READY;
+    if (index != 0) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    c->index_set = 1;
+    *id_out = 0;
+    return ARCXE_KIO_OK;
+}
+
+/* selector 2: the capabilities' text into out (cap bytes); *len: its length with the terminating zero */
+static inline uint32_t arcxe_pipe_caps(const struct arcxe_pipe_client *c, char *out, size_t cap, size_t *len)
+{
+    const size_t n = sizeof(ARCXE_PIPE_CAPS_TEXT);
+
+    *len = 0;
+    if (c->closed)
+        return ARCXE_KIO_NOT_READY;
+    if (!out || cap < n)
+        return ARCXE_KIO_NO_MEMORY;
+    memcpy(out, ARCXE_PIPE_CAPS_TEXT, n);
+    *len = n;
+    return ARCXE_KIO_OK;
+}
+
+/* selector 3: the client has named a port. Of the 0x18 bytes only the 32-bit word at +0x10 is set by user space
+ * (the rest is whatever was on its stack): it says which kind of message the port is for; nonzero is
+ * "transactions", zero "the blank", which this pipe never sends. */
+static inline uint32_t arcxe_pipe_notify(struct arcxe_pipe_client *c, const void *in, size_t in_size, int *transactions)
+{
+    *transactions = 0;
+    if (c->closed)
+        return ARCXE_KIO_NOT_READY;
+    if (!in || in_size != ARCXE_PIPE_NOTIFY_BYTES) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    if (arcxe_rd32(in, 0x10) == 0)                              /* (32 bits: the rest of the struct is not set by user space) */
+        return ARCXE_KIO_UNSUPPORTED;                           /* a blank interrupt: there is none to tell of */
+    c->notify_set = 1;
+    *transactions = 1;
+    return ARCXE_KIO_OK;
+}
+
+/* selector 4: a transaction begins. One at a time; a second begin before the end is "busy". */
+static inline uint32_t arcxe_pipe_begin(struct arcxe_pipe_client *c, uint64_t *id_out)
+{
+    if (c->closed || !c->index_set)
+        return ARCXE_KIO_NOT_READY;
+    if (c->open.state == ARCXE_PIPE_TXN_OPEN || c->queued == ARCXE_PIPE_QUEUE) {
+        c->s.refused++;
+        return ARCXE_KIO_BUSY;
+    }
+    memset(&c->open, 0, sizeof(c->open));
+    c->open.id = c->next_id++;
+    if (!c->next_id)
+        c->next_id = 1;                                         /* (0 is never an ID) */
+    c->open.state = ARCXE_PIPE_TXN_OPEN;
+    c->s.begun++;
+    c->s.last_id = c->open.id;
+    *id_out = c->open.id;
+    return ARCXE_KIO_OK;
+}
+
+/* a rectangle of the block: four 32-bit floats, x, y, width, height. One that is not whole numbers, or not a
+ * number, is no rectangle (w = -1). */
+static inline void arcxe_pipe_block_rect(const void *block, size_t off, struct arcxe_pipe_rect *r)
+{
+    float f[4];
+    int i;
+
+    memcpy(f, (const uint8_t *)block + off, sizeof(f));
+    r->x = r->y = 0;
+    r->w = r->h = -1;
+    for (i = 0; i < 4; i++)
+        if (!(f[i] >= -65536.0f && f[i] <= 65536.0f) || (float)(int32_t)f[i] != f[i])
+            return;
+    r->x = (int32_t)f[0];
+    r->y = (int32_t)f[1];
+    r->w = (int32_t)f[2];
+    r->h = (int32_t)f[3];
+}
+
+/*
+ * selector 8: the transaction ends; the block says what it is. A block that is not one (its size, its ID) is
+ * refused and the transaction stays open. One that is, is queued whatever it asks: what this pipe cannot do
+ * is told by the transaction's message, as a transaction that failed, because the client waits for one message
+ * for every transaction it ended with a token.
+ */
+static inline uint32_t arcxe_pipe_end(struct arcxe_pipe_client *c, const void *block, size_t size, uint64_t now_us)
+{
+    struct arcxe_pipe_txn *t = &c->open;
+    const uint8_t *p0;
+
+    if (c->closed || !c->index_set)
+        return ARCXE_KIO_NOT_READY;
+    if (!block || size != ARCXE_PIPE_BLOCK_BYTES || t->state != ARCXE_PIPE_TXN_OPEN || arcxe_rd32(block, 0x10) != t->id) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    if (c->queued == ARCXE_PIPE_QUEUE) {                        /* (begin has made room; this is belt and braces) */
+        c->s.refused++;
+        return ARCXE_KIO_BUSY;
+    }
+    p0 = (const uint8_t *)block + 0x18;
+    t->set = arcxe_rd64(block, 0x00);
+    t->when = arcxe_rd64(block, 0x08);
+    t->options = arcxe_rd32(block, 0x14);
+    t->token = arcxe_rd64(block, 0x100);
+    t->kind = arcxe_rd32(p0, 0x00);
+    t->surface = arcxe_rd32(p0, 0x08);
+    arcxe_pipe_block_rect(p0, 0x10, &t->src);
+    arcxe_pipe_block_rect(p0, 0x20, &t->dst);
+    arcxe_pipe_block_rect(p0, 0x30, &t->dirty);
+    t->has_dirty = t->dirty.w > 0 && t->dirty.h > 0;
+    t->why = ARCXE_PIPE_WHY_NONE;
+    if (t->set & ~ARCXE_PIPE_SET_KNOWN)
+        t->why = ARCXE_PIPE_WHY_UNKNOWN_SET;
+    else if ((t->set & ARCXE_PIPE_SET_PLANE1) && arcxe_rd32(p0, 0x40) != ARCXE_PIPE_PLANE_EMPTY)
+        t->why = ARCXE_PIPE_WHY_PLANE;
+    else if ((t->set & ARCXE_PIPE_SET_PLANE0) && t->kind == ARCXE_PIPE_PLANE_ACCEL)
+        t->why = ARCXE_PIPE_WHY_PLANE;
+    else if ((t->set & ARCXE_PIPE_SET_PLANE0) && t->kind == ARCXE_PIPE_PLANE_IOSURFACE && !t->surface)
+        t->why = ARCXE_PIPE_WHY_NO_SURFACE;
+    else if ((t->set & ARCXE_PIPE_SET_PLANE0) && t->kind > ARCXE_PIPE_PLANE_ACCEL)
+        t->why = ARCXE_PIPE_WHY_PLANE;
+    t->state = ARCXE_PIPE_TXN_QUEUED;
+    t->ended_us = now_us;
+    c->q[c->queued++] = *t;
+    memset(t, 0, sizeof(*t));
+    c->s.ended++;
+    c->s.queued = c->queued;
+    return ARCXE_KIO_OK;
+}
+
+/* the eleven words of a transaction's message */
+static inline void arcxe_pipe_words(const struct arcxe_pipe_txn *t, uint32_t why, uint64_t now_ticks,
+                                    uint64_t words[ARCXE_PIPE_MESSAGE_WORDS])
+{
+    memset(words, 0, ARCXE_PIPE_MESSAGE_WORDS * sizeof(words[0]));
+    words[0] = t->token;                                        /* the token, as it came */
+    words[1] = ((uint64_t)t->id << 32) | why;                   /* high half the ID, low half a status */
+    words[2] = now_ticks;                                       /* when it was shown: now, there is no blank to wait for */
+    words[3] = now_ticks;                                       /* when it was completed */
+    /* 4 to 7: left 0. Word 6 at 0 says "no blank timing in this message": the client keeps its own pacing */
+    words[8] = why ? ARCXE_PIPE_FAILED : ARCXE_PIPE_DONE;
+}
+
+/* Does the oldest transaction's copy: 0, or why not. */
+static inline uint32_t arcxe_pipe_perform(struct arcxe_pipe_client *c, const struct arcxe_pipe_txn *t,
+                                          const struct arcxe_pipe_ops *ops, void *ctx)
+{
+    struct arcxe_pipe_image src, dst;
+    struct arcxe_pipe_rect sr = t->src, dr = t->dst;
+    uint64_t pixels = 0;
+    uint32_t why = ARCXE_PIPE_WHY_NONE;
+    int r;
+
+    if (t->why)
+        return t->why;
+    if (!(t->set & ARCXE_PIPE_SET_PLANE0) || t->kind == ARCXE_PIPE_PLANE_EMPTY)
+        return ARCXE_PIPE_WHY_NONE;                             /* nothing on the plane: nothing to copy */
+    if (!c->destination)
+        return ARCXE_PIPE_WHY_NO_DESTINATION;
+    memset(&src, 0, sizeof(src));
+    memset(&dst, 0, sizeof(dst));
+    if (ops->surface(ctx, c->owner, t->surface, 0, &src))
+        return ARCXE_PIPE_WHY_NO_SURFACE;
+    if (ops->surface(ctx, c->owner, c->destination, 1, &dst)) {
+        ops->release(ctx, c->owner, &src);
+        return ARCXE_PIPE_WHY_NO_DESTINATION;
+    }
+    /* a rectangle the block left empty is the whole of its surface */
+    if (sr.w == 0 && sr.h == 0 && sr.x == 0 && sr.y == 0)
+        sr.w = src.width, sr.h = src.height;
+    if (dr.w == 0 && dr.h == 0 && dr.x == 0 && dr.y == 0)
+        dr.w = dst.width, dr.h = dst.height;
+    r = arcxe_pipe_copy(&src, &dst, &sr, &dr, t->has_dirty ? &t->dirty : NULL, &pixels);
+    if (r == 1 || r == 4)
+        why = ARCXE_PIPE_WHY_FORMAT;
+    else if (r == 2)
+        why = ARCXE_PIPE_WHY_RECT;
+    else if (r == 3)
+        why = ARCXE_PIPE_WHY_SCALE;
+    c->s.pixels += pixels;
+    ops->release(ctx, c->owner, &dst);
+    ops->release(ctx, c->owner, &src);
+    return why;
+}
+
+/*
+ * The pipe's work: the transactions that have ended, oldest first. One whose surface the card is still writing
+ * (marks; may be NULL) stays where it is, and so does everything behind it, until the mark goes or the limit is
+ * over. Returns how many were completed; *again_us: 0, or in how many microseconds to call this again for the
+ * one that waits. Called from the caller's worker, never from inside selector 8.
+ */
+static inline uint32_t arcxe_pipe_work(struct arcxe_pipe_client *c, const struct arcxe_pipe_ops *ops, void *ctx,
+                                       const struct arcxe_pipe_marks *marks, uint64_t now_us, uint64_t now_ticks,
+                                       uint32_t *again_us)
+{
+    uint32_t done = 0;
+
+    *again_us = 0;
+    while (c->queued && !c->closed) {
+        struct arcxe_pipe_txn t = c->q[0];
+        uint64_t words[ARCXE_PIPE_MESSAGE_WORDS];
+        uint32_t why;
+
+        if (!t.why && marks && (t.set & ARCXE_PIPE_SET_PLANE0) && t.kind == ARCXE_PIPE_PLANE_IOSURFACE &&
+            arcxe_pipe_marked(marks, t.surface)) {
+            if (now_us - t.ended_us < ARCXE_PIPE_BUSY_LIMIT_US) {
+                if (c->q[0].state == ARCXE_PIPE_TXN_QUEUED) {
+                    c->q[0].state = ARCXE_PIPE_TXN_WAITING;     /* (counted once) */
+                    c->s.waited_busy++;
+                }
+                *again_us = 500;
+                break;
+            }
+            c->s.gave_up_busy++;
+        }
+        why = arcxe_pipe_perform(c, &t, ops, ctx);
+        memmove(&c->q[0], &c->q[1], (ARCXE_PIPE_QUEUE - 1) * sizeof(c->q[0]));
+        memset(&c->q[ARCXE_PIPE_QUEUE - 1], 0, sizeof(c->q[0]));
+        c->queued--;
+        c->s.queued = c->queued;
+        c->s.last_done_id = t.id;
+        c->s.last_why = why;
+        c->why_count[why < ARCXE_PIPE_WHY_COUNT ? why : ARCXE_PIPE_WHY_NONE]++;
+        if (why)
+            c->s.failed++;
+        else
+            c->s.completed++;
+        if (t.token && c->notify_set) {
+            arcxe_pipe_words(&t, why, now_ticks, words);
+            if (!ops->message(ctx, c->owner, words))
+                c->s.messages++;
+            else
+                c->s.dropped++;
+        }
+        done++;
+    }
+    return done;
+}
+
+/* Is this transaction still in the pipe (begun or queued)? IDs count up, so one that is not is over. */
+static inline int arcxe_pipe_pending(const struct arcxe_pipe_client *c, uint32_t id)
+{
+    uint32_t i;
+
+    if (c->open.state == ARCXE_PIPE_TXN_OPEN && c->open.id == id)
+        return 1;
+    for (i = 0; i < c->queued; i++)
+        if (c->q[i].id == id)
+            return 1;
+    return 0;
+}
+
+/*
+ * selector 9: wait for a transaction. The 0xc bytes: the ID, flags, a time in milliseconds. A transaction is
+ * "active" once the pipe has done it (it is the frame shown) and "complete" once a later one has been done.
+ * OK: the level asked for is reached. "Timeout": not yet; *wait_ms then says for how long the caller may
+ * sleep and ask again (0: the client asked not to wait). With the query flag the answer is the state itself.
+ */
+static inline uint32_t arcxe_pipe_wait(struct arcxe_pipe_client *c, const void *in, size_t in_size, uint32_t *id, uint32_t *wait_ms)
+{
+    uint32_t flags, level, i;
+    int done, older;
+
+    *id = 0;
+    *wait_ms = 0;
+    if (c->closed)
+        return ARCXE_KIO_NOT_READY;
+    if (!in || in_size != ARCXE_PIPE_WAIT_BYTES) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    *id = arcxe_rd32(in, 0);
+    flags = arcxe_rd32(in, 4);
+    level = flags & ARCXE_PIPE_WAIT_LEVEL;
+    c->s.waits++;
+    /* an ID that was never handed out (IDs count up from 1; next_id is the next one) */
+    if (!*id || !c->s.last_id || (int32_t)(c->s.last_id - *id) < 0) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    if (c->open.state == ARCXE_PIPE_TXN_OPEN && c->open.id == *id)
+        return ARCXE_KIO_NOT_READY;                             /* begun and not ended: there is nothing to wait for yet */
+    for (i = 0; i < c->queued; i++)
+        if (c->q[i].id == *id) {
+            if (flags & ARCXE_PIPE_WAIT_QUERY)
+                return c->q[i].state == ARCXE_PIPE_TXN_WAITING ? ARCXE_PIPE_STATE_WAITING : ARCXE_PIPE_STATE_QUEUED;
+            if (!(flags & ARCXE_PIPE_WAIT_POLL))
+                *wait_ms = arcxe_rd32(in, 8) > 1000 ? 1000 : arcxe_rd32(in, 8);
+            return ARCXE_KIO_TIMEOUT;
+        }
+    /* it is over: the last one done is the live one, the ones before it are retired */
+    done = c->s.last_done_id && (int32_t)(c->s.last_done_id - *id) >= 0;
+    older = done && c->s.last_done_id != *id;
+    if (flags & ARCXE_PIPE_WAIT_QUERY)
+        return older ? ARCXE_PIPE_STATE_RETIRED : ARCXE_PIPE_STATE_LIVE;
+    if (level == ARCXE_PIPE_WAIT_COMPLETE && !older) {
+        /* complete only when a later frame has taken its place, which may never come */
+        if (!(flags & ARCXE_PIPE_WAIT_POLL))
+            *wait_ms = arcxe_rd32(in, 8) > 1000 ? 1000 : arcxe_rd32(in, 8);
+        return ARCXE_KIO_TIMEOUT;
+    }
+    return ARCXE_KIO_OK;
+}
+
+/* the project's own selector: where transactions are copied to */
+static inline uint32_t arcxe_pipe_set_destination(struct arcxe_pipe_client *c, uint64_t surface)
+{
+    if (c->closed)
+        return ARCXE_KIO_NOT_READY;
+    if (surface > 0xffffffffu) {
+        c->s.refused++;
+        return ARCXE_KIO_BAD_ARGUMENT;
+    }
+    c->destination = (uint32_t)surface;
+    return ARCXE_KIO_OK;
+}
+
+/* The client closes or dies: what waited is dropped (there is nobody to tell), and nothing is accepted after. */
+static inline void arcxe_pipe_close(struct arcxe_pipe_client *c)
+{
+    c->s.dropped += c->queued + (c->open.state == ARCXE_PIPE_TXN_OPEN);
+    c->queued = 0;
+    c->s.queued = 0;
+    memset(&c->open, 0, sizeof(c->open));
+    memset(c->q, 0, sizeof(c->q));
+    c->notify_set = 0;
+    c->closed = 1;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * The door: the test program's way to the AGDC object's attributes and to the marks, through the driver's own
+ * user client (ArcXeUserClient), for root, while the pipe is allowed. The AGDC class's own user client lets in
+ * only a task that holds an entitlement of Apple's, and this object lets in nobody at all in this stage.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_DOOR_AGDC             0x41580010u /* struct in: arcxe_door_agdc + bytes; struct out: the same + answer */
+#define ARCXE_DOOR_AGDC_DIRECT      0x80000000u /* in the attribute: ask the object's own method, not through Apple's base class */
+#define ARCXE_DOOR_MARK             0x41580011u /* scalars in: surface ID, 1 or 0 (mark, unmark) */
+#define ARCXE_DOOR_MAX              0x2000u
+
+struct arcxe_door_agdc {
+    uint32_t attribute;
+    uint32_t in_bytes;              /* how many bytes after this head go in */
+    uint32_t out_bytes;             /* how large an answer is asked for; out: how large it is */
+    uint32_t result;                /* out: the IOKit return code of the attribute call */
+};
+
+#endif

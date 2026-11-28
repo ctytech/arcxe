@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXe</string>
+  <key>CFBundleName</key><string>ArcXe</string>
+  <key>CFBundleExecutable</key><string>ArcXe</string>
+  <key>CFBundlePackageType</key><string>KEXT</string>
+  <key>CFBundleVersion</key><string>0.16.0</string>
+  <key>CFBundleShortVersionString</key><string>0.16.0</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>IOKitPersonalities</key><dict>
+    <key>ArcXe</key><dict>
+      <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXe</string>
+      <key>IOClass</key><string>ArcXe</string>
+      <key>IOUserClientClass</key><string>ArcXeUserClient</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <!-- Intel Arc A-series (DG2), the device IDs of Linux's xe_pciids.h; probe() checks them again -->
+      <key>IOPCIPrimaryMatch</key><string>0x56908086 0x56918086 0x56928086 0x56a08086 0x56a18086 0x56a28086 0x56be8086 0x56bf8086 0x56938086 0x56948086 0x56958086 0x56a58086 0x56a68086 0x56b08086 0x56b18086 0x56ba8086 0x56bb8086 0x56bc8086 0x56bd8086 0x56968086 0x56978086 0x56a38086 0x56a48086 0x56b28086 0x56b38086</string>
+      <!-- its own category: the display driver (ArcXeFB, or Apple's firmware framebuffer) attaches beside it -->
+      <key>IOMatchCategory</key><string>ArcXe</string>
+      <key>IOProbeScore</key><integer>1000</integer>
+    </dict>
+  </dict>
+  <key>OSBundleLibraries</key><dict>
+    <key>com.apple.kpi.iokit</key><string>8.0</string>
+    <key>com.apple.kpi.libkern</key><string>8.0</string>
+    <key>com.apple.kpi.mach</key><string>8.0</string>
+    <key>com.apple.kpi.bsd</key><string>8.0</string>
+    <key>com.apple.iokit.IOPCIFamily</key><string>1.0.0</string>
+    <!-- for IOAccelerator, the class of the service Metal looks for (arcxe_metal.h) -->
+    <key>com.apple.iokit.IOGraphicsFamily</key><string>1.0.0</string>
+    <!-- for the display pipe (arcxe_pipe.h, arcxe_agdc_class.h): the class its AGDC object is a subclass of, and
+         the functions that find an IOSurface by its ID and give its memory -->
+    <key>com.apple.AppleGraphicsDeviceControl</key><string>1.0.0</string>
+    <key>com.apple.iokit.IOSurface</key><string>1.0</string>
+  </dict>
+</dict></plist>

@@ -1,0 +1,590 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Copyright (c) 2026 the ArcXe project
+ *
+ * How Mesa's Intel drivers reach ArcXe.kext on macOS: see intel_arcxe.h.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <os/log.h>
+
+#include "arcxe_uapi.h"         /* Linux's xe_drm.h and drm.h, and ArcXe's three calls of its own */
+#include "arcxe_metal.h"        /* the accelerator client type WindowServer uses */
+#include "intel_arcxe.h"
+
+/* --- descriptors and their connections ---------------------------------------------------------------------- */
+
+/* Descriptors are small numbers: macOS gives a process 256 by default and 10240 at most (OPEN_MAX). */
+#define ARCXE_MAX_FD 10240
+
+static _Atomic uint32_t arcxe_conn[ARCXE_MAX_FD];       /* the io_connect_t behind a descriptor, or 0 */
+static uint64_t arcxe_entry[ARCXE_MAX_FD];              /* the registry entry ID of its service */
+
+static io_connect_t
+arcxe_conn_of(int fd)
+{
+   if (fd < 0 || fd >= ARCXE_MAX_FD)
+      return IO_OBJECT_NULL;
+   return (io_connect_t)atomic_load_explicit(&arcxe_conn[fd], memory_order_acquire);
+}
+
+bool
+intel_arcxe_is_fd(int fd)
+{
+   return arcxe_conn_of(fd) != IO_OBJECT_NULL;
+}
+
+/* --- what the I/O registry says about a device --------------------------------------------------------------- */
+
+/* A property of a PCI device: up to four bytes, little endian ("vendor-id", "device-id", "revision-id", ...). */
+static bool
+arcxe_pci_prop(io_registry_entry_t pci, CFStringRef key, uint32_t *value)
+{
+   CFTypeRef prop = IORegistryEntryCreateCFProperty(pci, key, kCFAllocatorDefault, 0);
+   bool ok = false;
+
+   if (prop && CFGetTypeID(prop) == CFDataGetTypeID()) {
+      const CFIndex len = CFDataGetLength((CFDataRef)prop);
+      uint8_t bytes[4] = { 0 };
+
+      if (len >= 1) {
+         CFDataGetBytes((CFDataRef)prop, CFRangeMake(0, len < 4 ? len : 4), bytes);
+         *value = (uint32_t)bytes[0] | (uint32_t)bytes[1] << 8 | (uint32_t)bytes[2] << 16 | (uint32_t)bytes[3] << 24;
+         ok = true;
+      }
+   }
+   if (prop)
+      CFRelease(prop);
+   return ok;
+}
+
+static bool
+arcxe_describe(io_service_t service, struct intel_arcxe_device_desc *d)
+{
+   io_registry_entry_t pci = IO_OBJECT_NULL;
+   uint32_t vendor = 0, device = 0, revision = 0, subvendor = 0, subdevice = 0, reg = 0;
+
+   memset(d, 0, sizeof(*d));
+   if (IORegistryEntryGetRegistryEntryID(service, &d->entry_id) != KERN_SUCCESS)
+      return false;
+   snprintf(d->node, sizeof(d->node), INTEL_ARCXE_NODE_PREFIX "%llx", (unsigned long long)d->entry_id);
+
+   /* ArcXe is attached to the card's IOPCIDevice */
+   if (IORegistryEntryGetParentEntry(service, kIOServicePlane, &pci) != KERN_SUCCESS)
+      return false;
+   const bool ok = arcxe_pci_prop(pci, CFSTR("vendor-id"), &vendor) &&
+                   arcxe_pci_prop(pci, CFSTR("device-id"), &device) &&
+                   arcxe_pci_prop(pci, CFSTR("revision-id"), &revision);
+   arcxe_pci_prop(pci, CFSTR("subsystem-vendor-id"), &subvendor);
+   arcxe_pci_prop(pci, CFSTR("subsystem-id"), &subdevice);
+   /* "reg": the first cell is the device's address, bus << 16 | device << 11 | function << 8 */
+   if (arcxe_pci_prop(pci, CFSTR("reg"), &reg)) {
+      d->pci_bus = (reg >> 16) & 0xff;
+      d->pci_dev = (reg >> 11) & 0x1f;
+      d->pci_func = (reg >> 8) & 0x7;
+   }
+   IOObjectRelease(pci);
+
+   d->vendor_id = (uint16_t)vendor;
+   d->device_id = (uint16_t)device;
+   d->revision_id = (uint8_t)revision;
+   d->subvendor_id = (uint16_t)subvendor;
+   d->subdevice_id = (uint16_t)subdevice;
+   return ok;
+}
+
+int
+intel_arcxe_enumerate(struct intel_arcxe_device_desc *out, int max)
+{
+   io_iterator_t it = IO_OBJECT_NULL;
+   io_service_t service;
+   int n = 0;
+
+   if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("ArcXe"), &it) != KERN_SUCCESS)
+      return 0;
+   while ((service = IOIteratorNext(it)) != IO_OBJECT_NULL) {
+      if (n < max && arcxe_describe(service, &out[n]))
+         n++;
+      IOObjectRelease(service);
+   }
+   IOObjectRelease(it);
+   return n;
+}
+
+bool
+intel_arcxe_describe_fd(int fd, struct intel_arcxe_device_desc *out)
+{
+   if (!arcxe_conn_of(fd))
+      return false;
+
+   /* by the entry ID the descriptor was opened with: a connection does not say which service it is on
+    * (IOConnectGetService asks the user client, and ArcXe's does not answer). The dictionary is consumed. */
+   const io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(arcxe_entry[fd]));
+   if (!service)
+      return false;
+   const bool ok = arcxe_describe(service, out);
+   IOObjectRelease(service);
+   return ok;
+}
+
+/* --- views of buffers in this process ------------------------------------------------------------------------ */
+
+/*
+ * The driver maps a whole buffer, at an address it chooses, and unmaps it by that address. Mesa maps parts of a
+ * buffer, the same buffer several times over when it holds many small allocations (a slab), and unmaps each part
+ * by itself. So there is one view of a buffer in the process, made when Mesa first maps any part of it and taken
+ * away when its last part is unmapped; Mesa's mappings are pointers into it, and are counted.
+ *
+ * As on Linux, a view outlives the handle: when the handle is closed the view stays until it is unmapped, but
+ * the number may name another buffer from then on, so the view is no longer found by it for a new mapping.
+ */
+struct arcxe_view {
+   struct arcxe_view *next;
+   int fd;
+   uint32_t handle;
+   bool closed;               /* the handle was closed while parts of the buffer were mapped */
+   uint32_t refs;             /* Mesa's mappings in this view */
+   uint64_t base;             /* where the driver put the buffer, and what it unmaps it by */
+   uint64_t size;
+};
+
+#define ARCXE_VIEW_BUCKETS 1024
+
+/* Held across the driver's map and unmap calls, so that a buffer never has two views. */
+static pthread_mutex_t arcxe_view_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct arcxe_view *arcxe_views[ARCXE_VIEW_BUCKETS];
+
+static unsigned
+arcxe_view_bucket(int fd, uint32_t handle)
+{
+   return (((unsigned)fd * 2654435761u) ^ (handle * 2246822519u)) % ARCXE_VIEW_BUCKETS;
+}
+
+/* The connection is closing: the driver takes every view of this client out of the process. */
+static void
+arcxe_views_forget(int fd)
+{
+   pthread_mutex_lock(&arcxe_view_lock);
+   for (unsigned b = 0; b < ARCXE_VIEW_BUCKETS; b++) {
+      struct arcxe_view **link = &arcxe_views[b];
+
+      while (*link) {
+         struct arcxe_view *v = *link;
+
+         if (v->fd == fd) {
+            *link = v->next;
+            free(v);
+         } else {
+            link = &v->next;
+         }
+      }
+   }
+   pthread_mutex_unlock(&arcxe_view_lock);
+}
+
+/* DRM_IOCTL_GEM_CLOSE went through: what is still mapped of that buffer stays, under no name. */
+static void
+arcxe_views_handle_closed(int fd, uint32_t handle)
+{
+   pthread_mutex_lock(&arcxe_view_lock);
+   for (struct arcxe_view *v = arcxe_views[arcxe_view_bucket(fd, handle)]; v; v = v->next) {
+      if (v->fd == fd && v->handle == handle)
+         v->closed = true;
+   }
+   pthread_mutex_unlock(&arcxe_view_lock);
+}
+
+/* --- open and close ------------------------------------------------------------------------------------------ */
+
+int
+intel_arcxe_open(const char *node)
+{
+   const size_t prefix = strlen(INTEL_ARCXE_NODE_PREFIX);
+   unsigned long long id;
+   char *end;
+
+   if (!node || strncmp(node, INTEL_ARCXE_NODE_PREFIX, prefix) != 0) {
+      errno = ENOENT;
+      return -1;
+   }
+   errno = 0;
+   id = strtoull(node + prefix, &end, 16);
+   if (errno || end == node + prefix || *end) {
+      errno = ENOENT;
+      return -1;
+   }
+
+   /* IOServiceGetMatchingService consumes the dictionary */
+   io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IORegistryEntryIDMatching(id));
+   if (!service) {
+      errno = ENOENT;
+      return -1;
+   }
+
+   uint32_t client_type = ARCXE_USER_CLIENT_TYPE;
+   const char *process = getprogname();
+   if (process && !strcmp(process, "WindowServer")) {
+      /* WindowServer's sandbox admits the published accelerator, not the bare ArcXe service. Keep `id` as the
+       * device description's ArcXe entry, but open the same user client on its one accelerator child. */
+      io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXeAccelerator"));
+      io_registry_entry_t parent = IO_OBJECT_NULL;
+      unsigned long long parent_id = 0;
+      bool same = false;
+
+      if (accel && IORegistryEntryGetParentEntry(accel, kIOServicePlane, &parent) == KERN_SUCCESS) {
+         same = IORegistryEntryGetRegistryEntryID(parent, &parent_id) == KERN_SUCCESS && parent_id == id;
+         IOObjectRelease(parent);
+      }
+      if (same) {
+         IOObjectRelease(service);
+         service = accel;
+         client_type = ARCXE_ACCEL_CLIENT_TYPE;
+      } else if (accel) {
+         IOObjectRelease(accel);
+      }
+   }
+
+   io_connect_t conn = IO_OBJECT_NULL;
+   const kern_return_t kr = IOServiceOpen(service, mach_task_self(), client_type, &conn);
+   IOObjectRelease(service);
+   if (kr != KERN_SUCCESS) {
+      /* Only an administrator's process may open the device unless client-any-user=1; the kernel reports a
+       * refused user client as "unsupported". When the driver is not serving it reports the same to root. */
+      if (kr == kIOReturnNoMemory)
+         errno = ENOMEM;
+      else if (kr == kIOReturnNotPrivileged || (kr == kIOReturnUnsupported && geteuid() != 0))
+         errno = EACCES;
+      else
+         errno = ENXIO;
+      return -1;
+   }
+
+   const int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+   if (fd < 0 || fd >= ARCXE_MAX_FD) {
+      if (fd >= 0)
+         close(fd);
+      IOServiceClose(conn);
+      errno = EMFILE;
+      return -1;
+   }
+   arcxe_entry[fd] = id;
+   atomic_store_explicit(&arcxe_conn[fd], conn, memory_order_release);
+   return fd;
+}
+
+int
+intel_arcxe_close(int fd)
+{
+   if (fd >= 0 && fd < ARCXE_MAX_FD) {
+      const io_connect_t conn = (io_connect_t)atomic_exchange_explicit(&arcxe_conn[fd], 0, memory_order_acq_rel);
+
+      if (conn) {
+         arcxe_views_forget(fd);
+         IOServiceClose(conn);
+      }
+   }
+   /* last, so that the number cannot be handed out again while the table still names the old connection */
+   return close(fd);
+}
+
+/* --- calls --------------------------------------------------------------------------------------------------- */
+
+/* A no-copy Metal buffer may be backed by VM_PROT_READ memory (Core Animation does this in WindowServer). The
+ * mapping must then be read-only on the GPU too, and IOMemoryDescriptor must wire it for a device that only reads. */
+static bool
+arcxe_range_read_only(uintptr_t pointer, uint64_t bytes)
+{
+   mach_vm_address_t at = pointer;
+
+   if (!pointer || !bytes || bytes > UINT64_MAX - at)
+      return false;
+   const mach_vm_address_t end = at + bytes;
+   while (at < end) {
+      mach_vm_address_t base = at;
+      mach_vm_size_t size = 0;
+      struct vm_region_basic_info_64 info;
+      mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+      mach_port_t object = MACH_PORT_NULL;
+      const kern_return_t kr = mach_vm_region(mach_task_self(), &base, &size, VM_REGION_BASIC_INFO_64,
+                                              (vm_region_info_t)&info, &count, &object);
+      if (object != MACH_PORT_NULL)
+         mach_port_deallocate(mach_task_self(), object);
+      if (kr != KERN_SUCCESS || (info.protection & (VM_PROT_READ | VM_PROT_WRITE)) != VM_PROT_READ ||
+          base > at || size < at - base || base + size <= at)
+         return false;
+      at = base + size;
+   }
+   return true;
+}
+
+static int
+arcxe_call(io_connect_t conn, unsigned long request, void *arg)
+{
+   /* <sys/ioccom.h>: the size of the structure is part of the request, as on Linux */
+   const size_t size = IOCPARM_LEN(request);
+   uint64_t err = 0;
+   uint32_t nerr = 1;
+   size_t out = size;
+
+   const kern_return_t kr = IOConnectCallMethod(conn, ARCXE_NR(request), NULL, 0, arg, size, &err, &nerr, arg, &out);
+   if (kr != KERN_SUCCESS) {
+      /* the connection is gone (the driver was stopped, or the service terminated) or the call never arrived */
+      errno = (kr == MACH_SEND_INVALID_DEST || kr == kIOReturnNotOpen || kr == kIOReturnNoDevice) ? ENODEV : EIO;
+      return -1;
+   }
+   if (nerr < 1) {
+      errno = EIO;
+      return -1;
+   }
+   if (err) {
+      if (request == DRM_IOCTL_XE_VM_BIND) {
+         const struct drm_xe_vm_bind *bind = arg;
+         os_log_error(OS_LOG_DEFAULT, "ArcXe ANV: VM_BIND failed with errno %d (%u operations, exec queue %u)",
+                      (int)err, bind->num_binds, bind->exec_queue_id);
+      }
+      errno = (int)err;
+      return -1;
+   }
+   return 0;
+}
+
+/*
+ * An absolute time on Mesa's clock as the same moment on the driver's. Zero and negative values (do not wait) and
+ * INT64_MAX (wait for ever) mean the same on both.
+ */
+static int64_t
+arcxe_abs_time(int64_t t)
+{
+   if (t <= 0 || t == INT64_MAX)
+      return t;
+
+   const int64_t mesa_now = (int64_t)clock_gettime_nsec_np(INTEL_ARCXE_MESA_CLOCK);
+   const int64_t left = t > mesa_now ? t - mesa_now : 0;
+   const int64_t driver_now = (int64_t)clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+   return left > INT64_MAX - driver_now ? INT64_MAX : driver_now + left;
+}
+
+/* DRM_XE_DEVICE_QUERY_ENGINE_CYCLES: asked on the driver's clock, answered on the clock the caller named. */
+static int
+arcxe_engine_cycles(io_connect_t conn, unsigned long request, struct drm_xe_device_query *query)
+{
+   struct drm_xe_query_engine_cycles *cycles = (struct drm_xe_query_engine_cycles *)(uintptr_t)query->data;
+   const __s32 asked = cycles->clockid;
+
+   cycles->clockid = ARCXE_CLOCK_ID;
+   const int ret = arcxe_call(conn, request, query);
+   const int err = errno;
+   cycles->clockid = asked;
+   if (ret) {
+      errno = err;
+      return ret;
+   }
+
+   /* how far the clock that was asked for is ahead of the driver's, read between two looks at the driver's */
+   const uint64_t before = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+   const uint64_t there = clock_gettime_nsec_np((clockid_t)asked);
+   const uint64_t after = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+
+   if (!there) {
+      errno = EINVAL;           /* not a clock of this system, as the driver on Linux would say */
+      return -1;
+   }
+   cycles->cpu_timestamp += there - (before + (after - before) / 2);
+   return 0;
+}
+
+int
+intel_arcxe_ioctl(int fd, unsigned long request, void *arg)
+{
+   const io_connect_t conn = arcxe_conn_of(fd);
+
+   if (!conn) {
+      errno = EBADF;
+      return -1;
+   }
+
+   if (request == DRM_IOCTL_XE_VM_BIND) {
+      const struct drm_xe_vm_bind *bind = arg;
+      struct drm_xe_vm_bind copy = *bind;
+      struct drm_xe_vm_bind_op *ops = NULL;
+      bool changed = false;
+
+      if (copy.num_binds > 1) {
+         const size_t ops_bytes = (size_t)copy.num_binds * sizeof(*ops);
+         if (ops_bytes / copy.num_binds != sizeof(*ops)) {
+            errno = ENOMEM;
+            return -1;
+         }
+         ops = malloc(ops_bytes);
+         if (!ops) {
+            errno = ENOMEM;
+            return -1;
+         }
+         memcpy(ops, (const void *)(uintptr_t)copy.vector_of_binds, ops_bytes);
+         copy.vector_of_binds = (uintptr_t)ops;
+      }
+      for (uint32_t i = 0; i < copy.num_binds; i++) {
+         struct drm_xe_vm_bind_op *op = copy.num_binds == 1 ? &copy.bind : &ops[i];
+
+         if (op->op == DRM_XE_VM_BIND_OP_MAP_USERPTR && !(op->flags & DRM_XE_VM_BIND_FLAG_READONLY) &&
+             arcxe_range_read_only((uintptr_t)op->userptr, op->range)) {
+            op->flags |= DRM_XE_VM_BIND_FLAG_READONLY;
+            changed = true;
+         }
+      }
+      const int ret = arcxe_call(conn, request, changed ? &copy : arg);
+      free(ops);
+      return ret;
+   }
+
+   /* The structures of the waits are copied, so that a call that is made again (EAGAIN) converts the caller's
+    * time again and not a converted one. */
+   if (request == DRM_IOCTL_SYNCOBJ_WAIT) {
+      struct drm_syncobj_wait *wait = arg, copy = *wait;
+
+      copy.timeout_nsec = arcxe_abs_time(wait->timeout_nsec);
+      const int ret = arcxe_call(conn, request, &copy);
+      wait->first_signaled = copy.first_signaled;
+      return ret;
+   }
+   if (request == DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT) {
+      struct drm_syncobj_timeline_wait *wait = arg, copy = *wait;
+
+      copy.timeout_nsec = arcxe_abs_time(wait->timeout_nsec);
+      const int ret = arcxe_call(conn, request, &copy);
+      wait->first_signaled = copy.first_signaled;
+      return ret;
+   }
+   if (request == DRM_IOCTL_XE_DEVICE_QUERY) {
+      struct drm_xe_device_query *query = arg;
+
+      if (query->query == DRM_XE_DEVICE_QUERY_ENGINE_CYCLES && query->data &&
+          query->size == sizeof(struct drm_xe_query_engine_cycles) &&
+          ((struct drm_xe_query_engine_cycles *)(uintptr_t)query->data)->clockid != ARCXE_CLOCK_ID)
+         return arcxe_engine_cycles(conn, request, query);
+   }
+   if (request == DRM_IOCTL_GEM_CLOSE) {
+      const uint32_t handle = ((const struct drm_gem_close *)arg)->handle;
+      const int ret = arcxe_call(conn, request, arg);
+
+      if (!ret)
+         arcxe_views_handle_closed(fd, handle);
+      return ret;
+   }
+   return arcxe_call(conn, request, arg);
+}
+
+/* A call that is made again while the driver says "not yet", as intel_ioctl() and drmIoctl() do. */
+static int
+arcxe_ioctl_retry(int fd, unsigned long request, void *arg)
+{
+   int ret;
+
+   do {
+      ret = intel_arcxe_ioctl(fd, request, arg);
+   } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+   return ret;
+}
+
+/* --- mapping buffers ----------------------------------------------------------------------------------------- */
+
+void *
+intel_arcxe_bo_mmap(int fd, uint32_t handle, uint64_t offset, uint64_t size)
+{
+   const unsigned bucket = arcxe_view_bucket(fd, handle);
+   struct arcxe_view *view;
+   void *ptr = MAP_FAILED;
+   int err = 0;
+
+   pthread_mutex_lock(&arcxe_view_lock);
+   for (view = arcxe_views[bucket]; view; view = view->next) {
+      if (view->fd == fd && view->handle == handle && !view->closed)
+         break;
+   }
+   if (!view) {
+      struct drm_arcxe_gem_mmap map = { .handle = handle };
+
+      view = calloc(1, sizeof(*view));
+      if (!view) {
+         err = ENOMEM;
+      } else if (arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MMAP, &map)) {
+         err = errno;
+         free(view);
+         view = NULL;
+      } else {
+         view->fd = fd;
+         view->handle = handle;
+         view->base = map.addr;
+         view->size = map.size;
+         view->next = arcxe_views[bucket];
+         arcxe_views[bucket] = view;
+      }
+   }
+   if (view) {
+      if (offset > view->size || size > view->size - offset) {
+         err = EINVAL;
+         if (!view->refs) {
+            struct drm_arcxe_gem_munmap unmap = { .addr = view->base };
+            struct arcxe_view **link = &arcxe_views[bucket];
+
+            arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+            while (*link != view)
+               link = &(*link)->next;
+            *link = view->next;
+            free(view);
+         }
+      } else {
+         view->refs++;
+         ptr = (void *)(uintptr_t)(view->base + offset);
+      }
+   }
+   pthread_mutex_unlock(&arcxe_view_lock);
+   if (ptr == MAP_FAILED)
+      errno = err;
+   return ptr;
+}
+
+int
+intel_arcxe_bo_munmap(int fd, uint32_t handle, void *ptr)
+{
+   const uint64_t addr = (uint64_t)(uintptr_t)ptr;
+   struct arcxe_view **link, *view;
+   int ret = 0;
+
+   pthread_mutex_lock(&arcxe_view_lock);
+   for (link = &arcxe_views[arcxe_view_bucket(fd, handle)]; *link; link = &(*link)->next) {
+      view = *link;
+      if (view->fd == fd && view->handle == handle && addr >= view->base && addr - view->base < view->size)
+         break;
+   }
+   view = *link;
+   if (!view) {
+      pthread_mutex_unlock(&arcxe_view_lock);
+      errno = ENOENT;
+      return -1;
+   }
+   if (--view->refs == 0) {
+      struct drm_arcxe_gem_munmap unmap = { .addr = view->base };
+
+      *link = view->next;
+      free(view);
+      ret = arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+   }
+   pthread_mutex_unlock(&arcxe_view_lock);
+   return ret;
+}

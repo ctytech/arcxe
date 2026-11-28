@@ -1,0 +1,273 @@
+# The part of Khronos's Vulkan conformance tests (dEQP-VK, vulkan-cts-1.4.6.2) that is run on the card.
+#
+# The whole list (mustpass/main/vk-default) is 3,247,552 cases; this is 252,646 of them, chosen for what
+# ArcXe.kext and the Mesa port do, not for coverage of Vulkan: what the kext is asked for directly (objects,
+# buffers, memory, synchronization, sparse binds, draws) is taken whole or nearly, the rest of Vulkan is
+# sampled. tests/cts/make_lists.py turns it into one case list per group. On an A750 the whole of it takes about
+# an hour and a half, one process at a time; three hours are allowed for it. (A first, thinner version of this
+# file, 82,292 cases, took 37 minutes.)
+#
+#   group   file under mustpass/vk-default   case-name prefix   step
+#
+# "step" n takes every n-th case of those the prefix selects, in the order of the file, starting with the first
+# (1 = all of them). A sample is a sample: it says how a kind of test fares here, not that all of them pass.
+#
+# Left out altogether, and why:
+#   wsi                  there is no surface and no swapchain in this build (by design, until the Metal layer)
+#   video                the CTS leaves its video tests out of a macOS build; the kext has no media engines
+#   cooperative-vector, data-graph, tensor     extensions ANV does not have on any system
+#   pipeline/shader-object-*-binary, shader-object/binary and most of image/*   variants of what is sampled
+
+# --- does it start at all ---------------------------------------------------------------------------------------
+info            info.txt            dEQP-VK.info.                                   1
+api.smoke       api.txt             dEQP-VK.api.smoke.                              1
+
+# --- instance and device: creation, what is offered (the port changed the extension table) ----------------------
+api.device      api.txt             dEQP-VK.api.version_check.                      1
+api.device      api.txt             dEQP-VK.api.device_init.                        1
+api.device      api.txt             dEQP-VK.api.extension_duplicates.               1
+api.device      api.txt             dEQP-VK.api.get_device_proc_addr.               1
+api.device      api.txt             dEQP-VK.api.driver_properties.                  1
+api.device      api.txt             dEQP-VK.api.tooling_info.                       1
+api.device      api.txt             dEQP-VK.api.debug_utils.                        1
+api.device      api.txt             dEQP-VK.api.device_drm_properties.              1
+api.device      api.txt             dEQP-VK.api.invariance.                         1
+api.device      api.txt             dEQP-VK.api.maintenance                         1
+api.info        api.txt             dEQP-VK.api.info.                               1
+api.info        api.txt             dEQP-VK.api.format_feature_flags2.              1
+
+# --- objects: every kind created and destroyed, also from several threads and with allocations failing ----------
+api.objects     api.txt             dEQP-VK.api.object_management.                  1
+api.objects     api.txt             dEQP-VK.api.command_buffers.                    1
+api.objects     api.txt             dEQP-VK.api.descriptor_pool.                    1
+api.objects     api.txt             dEQP-VK.api.descriptor_set.                     1
+api.objects     api.txt             dEQP-VK.api.null_handle.                        1
+api.objects     api.txt             dEQP-VK.api.pipeline.                           1
+api.objects     api.txt             dEQP-VK.api.device_address.                     1
+
+# --- buffers: creation in every size and usage, views, requirements, fills (GEM create, bind, the copy engine) --
+api.buffers     api.txt             dEQP-VK.api.buffer.                             1
+api.buffers     api.txt             dEQP-VK.api.buffer_view.                        1
+api.buffers     api.txt             dEQP-VK.api.buffer_memory_requirements.         1
+api.buffers     api.txt             dEQP-VK.api.fill_and_update_buffer.             1
+api.buffers     api.txt             dEQP-VK.api.buffer_marker.                      1
+api.buffers     api.txt             dEQP-VK.api.get_memory_commitment.              1
+api.buffers     api.txt             dEQP-VK.api.granularity.                        1
+
+# --- images: copies, blits and clears, a sample (video memory, blorp, the copy queue) ---------------------------
+api.images      api.txt             dEQP-VK.api.copy_and_blit.core.                 40
+api.images      api.txt             dEQP-VK.api.copy_and_blit.dedicated_allocation. 40
+api.images      api.txt             dEQP-VK.api.copy_and_blit.copy_commands2.       40
+api.images      api.txt             dEQP-VK.api.copy_and_blit.sparse.               1
+api.images      api.txt             dEQP-VK.api.copy_and_blit.reinterpret.          1
+api.images      api.txt             dEQP-VK.api.image_clearing.                     10
+api.images      api.txt             dEQP-VK.api.ds_color_copy.                      2
+api.images      api.txt             dEQP-VK.api.image_compression_control.          10
+
+# --- external handles: what passes a file descriptor is not offered here by design; host pointers are -----------
+api.external    api.txt             dEQP-VK.api.external.                           1
+api.external    drm-format-modifiers.txt   dEQP-VK.drm_format_modifiers.            50
+api.external    protected-memory.txt       dEQP-VK.protected_memory.                100
+
+# --- memory: allocation, mapping, binding, barriers, host pointers (GEM create and mmap, VM bind, userptr) ------
+memory          memory.txt          dEQP-VK.memory.                                 1
+memory          device-group.txt    dEQP-VK.device_group.                           1
+
+# --- synchronization: fences, semaphores, timelines (sync objects, exec with syncs, two queues) -----------------
+sync            synchronization.txt dEQP-VK.synchronization.basic.                  1
+sync            synchronization.txt dEQP-VK.synchronization.smoke.                  1
+sync            synchronization.txt dEQP-VK.synchronization.internally_synchronized_objects.  1
+sync            synchronization.txt dEQP-VK.synchronization.implicit.               1
+sync            synchronization.txt dEQP-VK.synchronization.global_priority_transition.  1
+sync            synchronization.txt dEQP-VK.synchronization.timeline_semaphore.     1
+sync            synchronization.txt dEQP-VK.synchronization.signal_order.timeline_semaphore.  1
+sync            synchronization.txt dEQP-VK.synchronization.signal_order.binary_semaphore.    1
+sync            synchronization.txt dEQP-VK.synchronization.signal_order.shared_    1
+sync            synchronization.txt dEQP-VK.synchronization.op.single_queue.        1
+sync            synchronization.txt dEQP-VK.synchronization.op.multi_queue.         1
+sync            synchronization.txt dEQP-VK.synchronization.cross_instance.         20
+sync2           synchronization2.txt dEQP-VK.synchronization2.basic.                1
+sync2           synchronization2.txt dEQP-VK.synchronization2.smoke.                1
+sync2           synchronization2.txt dEQP-VK.synchronization2.layout_transition.    1
+sync2           synchronization2.txt dEQP-VK.synchronization2.none_stage.           1
+sync2           synchronization2.txt dEQP-VK.synchronization2.internally_synchronized_queues.  1
+sync2           synchronization2.txt dEQP-VK.synchronization2.implicit.             1
+sync2           synchronization2.txt dEQP-VK.synchronization2.timeline_semaphore.   1
+sync2           synchronization2.txt dEQP-VK.synchronization2.signal_order.         4
+sync2           synchronization2.txt dEQP-VK.synchronization2.op.                   4
+sync2           synchronization2.txt dEQP-VK.synchronization2.cross_instance.       50
+
+# --- sparse resources: the partial binds of level 9 (MAP over a range, UNMAP of any range, the null heap) -------
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.buffer.               1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.queue_bind.           1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.transfer_queue.       1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.image_sparse_binding. 1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.image_sparse_residency.  1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.mipmap_sparse_residency. 1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.image_sparse_memory_aliasing.  1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.image_rebind.         1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.aligned_mip_size.     1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.image_block_shapes.   1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.shader_intrinsics.    1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.multisampled_         1
+sparse          sparse-resources.txt dEQP-VK.sparse_resources.device_group_         10
+
+# --- draws: plain, indexed, indirect (ANV's own OpenCL shaders), instanced; a sample of the rest -----------------
+draw            draw.txt            dEQP-VK.draw.renderpass.simple_draw.            1
+draw            draw.txt            dEQP-VK.draw.renderpass.basic_draw.             1
+draw            draw.txt            dEQP-VK.draw.renderpass.indexed_draw.           1
+draw            draw.txt            dEQP-VK.draw.renderpass.indirect_               1
+draw            draw.txt            dEQP-VK.draw.renderpass.instanced.              1
+draw            draw.txt            dEQP-VK.draw.renderpass.multi_draw.             1
+draw            draw.txt            dEQP-VK.draw.renderpass.vertex_attribute_divisor.  1
+draw            draw.txt            dEQP-VK.draw.renderpass.multiple_clears_within_render_pass.  1
+draw            draw.txt            dEQP-VK.draw.renderpass.depth_                  1
+draw            draw.txt            dEQP-VK.draw.renderpass.discard_rectangles.     1
+draw            draw.txt            dEQP-VK.draw.renderpass.non_line_with_params.   1
+draw            draw.txt            dEQP-VK.draw.renderpass.shader_                 1
+draw            draw.txt            dEQP-VK.draw.renderpass.explicit_vertex_parameter.  1
+draw            draw.txt            dEQP-VK.draw.renderpass.output_location.        1
+draw            draw.txt            dEQP-VK.draw.renderpass.multiple_interpolation. 1
+draw            draw.txt            dEQP-VK.draw.renderpass.scissor.                1
+draw            draw.txt            dEQP-VK.draw.renderpass.linear_interpolation.   1
+draw            draw.txt            dEQP-VK.draw.renderpass.offscreen_viewport.     1
+draw            draw.txt            dEQP-VK.draw.renderpass.inverted_depth_ranges.  1
+draw            draw.txt            dEQP-VK.draw.renderpass.zero_viewport_height.   1
+draw            draw.txt            dEQP-VK.draw.renderpass.negative_viewport_height.  1
+draw            draw.txt            dEQP-VK.draw.renderpass.differing_interpolation.   1
+draw            draw.txt            dEQP-VK.draw.renderpass.implicit_sample_shading.   1
+draw            draw.txt            dEQP-VK.draw.renderpass.point_size_clamp.       1
+draw            draw.txt            dEQP-VK.draw.renderpass.concurrent.             1
+draw            draw.txt            dEQP-VK.draw.renderpass.ahb                     1
+draw            draw.txt            dEQP-VK.draw.dynamic_rendering.                 4
+
+# --- render passes: attachments, load and store operations, formats ---------------------------------------------
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.suballocation.         2
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.dedicated_allocation.  4
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.custom_resolve.        1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.fragment_density_map.  4
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.dithering.             1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.depth_stencil_write_conditions.  1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.remaining_array_layers.  1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.nested_command_buffers.  1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.multiple_subpasses_multiple_command_buffers.  1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.no_draws.              1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass1.performance_counters_by_region.  1
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.renderpass2.                       8
+renderpass      renderpasses.txt    dEQP-VK.renderpasses.dynamic_rendering.                 8
+renderpass      imageless-framebuffer.txt  dEQP-VK.imageless_framebuffer.                   1
+
+# --- pipelines (the monolithic variant): the small groups whole, the big ones sampled ---------------------------
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.input_assembly.          1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.input_attribute_offset.  1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.push_constant.           1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.push_descriptor.         1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.framebuffer_attachment.  1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.timestamp.               1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.cache.                   1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.pipeline_cache.          1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.creation_                1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.misc.                    1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.early_destroy.           1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.empty_fs.                1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.matched_attachments.     1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.derivative.              1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.dynamic_                 1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.logic_op.                1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.executable_properties.   1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.max_varyings.            1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.shader_stencil_export.   1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.bind_buffers_2.          1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.multisample_interpolation.  1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.multisample_shader_builtin. 1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.bind_point.              1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.render_to_image.         1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.no_position.             1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.color_write_enable.      1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.spec_constant.           1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.interface_matching.      1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.descriptor_limits.       1
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.shader_module_identifier.  2
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.depth.                   2
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.extended_dynamic_state.  2
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.blend.                   5
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.vertex_input.            5
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.multisample.             5
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.image_view.              10
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.stencil.                 20
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.image.                   50
+pipeline        pipeline/monolithic/monolithic.txt  dEQP-VK.pipeline.monolithic.sampler.                 60
+pipeline        pipeline/pipeline-library.txt       dEQP-VK.pipeline.pipeline_library.                   100
+pipeline        pipeline/fast-linked-library.txt    dEQP-VK.pipeline.fast_linked_library.                100
+
+# --- compute ----------------------------------------------------------------------------------------------------
+compute         compute.txt         dEQP-VK.compute.pipeline.basic.                 1
+compute         compute.txt         dEQP-VK.compute.pipeline.indirect_dispatch.     1
+compute         compute.txt         dEQP-VK.compute.pipeline.builtin_var.           1
+compute         compute.txt         dEQP-VK.compute.pipeline.64b_indexing.          1
+compute         compute.txt         dEQP-VK.compute.pipeline.device_group.          1
+compute         compute.txt         dEQP-VK.compute.pipeline.zero_initialize_workgroup_memory.  1
+compute         compute.txt         dEQP-VK.compute.pipeline.workgroup_memory_explicit_layout.  4
+compute         compute.txt         dEQP-VK.compute.pipeline.cooperative_matrix.    20
+
+# --- descriptors: binding buffers and images to shaders ---------------------------------------------------------
+descriptors     binding-model.txt   dEQP-VK.binding_model.descriptor_update.        1
+descriptors     binding-model.txt   dEQP-VK.binding_model.descriptor_copy.          1
+descriptors     binding-model.txt   dEQP-VK.binding_model.dynamic_offset.           1
+descriptors     binding-model.txt   dEQP-VK.binding_model.stages.                   1
+descriptors     binding-model.txt   dEQP-VK.binding_model.unused_invalid_descriptor.  1
+descriptors     binding-model.txt   dEQP-VK.binding_model.inline_uniform_blocks.    1
+descriptors     binding-model.txt   dEQP-VK.binding_model.push_constant_bank.       1
+descriptors     binding-model.txt   dEQP-VK.binding_model.descriptor_combination.   1
+descriptors     binding-model.txt   dEQP-VK.binding_model.buffer_device_address.    4
+descriptors     binding-model.txt   dEQP-VK.binding_model.descriptor_buffer.        10
+descriptors     binding-model.txt   dEQP-VK.binding_model.mutable_descriptor.       20
+descriptors     binding-model.txt   dEQP-VK.binding_model.shader_access.            40
+descriptors     binding-model.txt   dEQP-VK.binding_model.descriptorset_random.     40
+descriptors     descriptor-indexing.txt  dEQP-VK.descriptor_indexing.               1
+descriptors     ubo.txt             dEQP-VK.ubo.                                    8
+descriptors     ssbo.txt            dEQP-VK.ssbo.                                   8
+
+# --- the rest of Vulkan, thinly: what the shader compiler, samplers, queries and the other stages do here -------
+shaders         glsl.txt            dEQP-VK.glsl.                                   4
+shaders         spirv-assembly.txt  dEQP-VK.spirv_assembly.                         10
+shaders         subgroups.txt       dEQP-VK.subgroups.                              20
+shaders         memory-model.txt    dEQP-VK.memory_model.                           10
+shaders         reconvergence.txt   dEQP-VK.reconvergence.                          10
+shaders         graphicsfuzz.txt    dEQP-VK.graphicsfuzz.                           1
+shaders         robustness.txt      dEQP-VK.robustness.                             20
+textures        texture.txt         dEQP-VK.texture.                                4
+textures        ycbcr.txt           dEQP-VK.ycbcr.                                  20
+textures        image/load-store.txt       dEQP-VK.image.                           2
+textures        image/store.txt            dEQP-VK.image.                           2
+textures        image/format-reinterpret.txt  dEQP-VK.image.                        4
+textures        image/queue-transfer.txt   dEQP-VK.image.                           1
+textures        image/host-image-copy.txt  dEQP-VK.image.                           20
+stages          query-pool.txt      dEQP-VK.query_pool.occlusion_query.             1
+stages          query-pool.txt      dEQP-VK.query_pool.statistics_query.            8
+stages          query-pool.txt      dEQP-VK.query_pool.discard.                     1
+stages          query-pool.txt      dEQP-VK.query_pool.frag_invocations.            1
+stages          query-pool.txt      dEQP-VK.query_pool.concurrent_queries.          1
+stages          query-pool.txt      dEQP-VK.query_pool.maintenance7.                1
+stages          query-pool.txt      dEQP-VK.query_pool.performance_query.           1
+stages          rasterization.txt   dEQP-VK.rasterization.                          4
+stages          tessellation.txt    dEQP-VK.tessellation.                           1
+stages          geometry.txt        dEQP-VK.geometry.                               1
+stages          multiview.txt       dEQP-VK.multiview.                              1
+stages          dynamic-state.txt   dEQP-VK.dynamic_state.                          1
+stages          fragment-operations.txt  dEQP-VK.fragment_operations.               1
+stages          clipping.txt        dEQP-VK.clipping.                               1
+stages          depth.txt           dEQP-VK.depth.                                  1
+stages          conditional-rendering.txt  dEQP-VK.conditional_rendering.           1
+stages          transform-feedback.txt     dEQP-VK.transform_feedback.              40
+stages          fragment-shading-rate.txt  dEQP-VK.fragment_shading_rate.           40
+stages          fragment-shading-barycentric.txt  dEQP-VK.fragment_shading_barycentric.  50
+stages          fragment-shader-interlock.txt     dEQP-VK.fragment_shader_interlock.     1
+stages          mesh-shader.txt     dEQP-VK.mesh_shader.                            10
+stages          dgc.txt             dEQP-VK.dgc.                                    2
+stages          shader-object/rendering.txt  dEQP-VK.shader_object.                 100
+stages          shader-object/misc.txt       dEQP-VK.shader_object.                 1
+stages          shader-object/create.txt     dEQP-VK.shader_object.                 1
+stages          shader-object/api.txt        dEQP-VK.shader_object.                 1
+raytracing      ray-query.txt       dEQP-VK.ray_query.                              20
+raytracing      ray-tracing-pipeline.txt  dEQP-VK.ray_tracing_pipeline.             10

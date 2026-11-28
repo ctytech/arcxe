@@ -1,0 +1,3605 @@
+// SPDX-License-Identifier: MIT
+//
+// ArcXe: the core kext for Intel Arc A-series (DG2) cards. It claims the card's PCI device beside whatever drives
+// the display, runs the bring-up in core/ on its own thread, and publishes what it found in the I/O registry.
+//
+//   boot-arg        effect
+//   -arcxeoff       the driver leaves the card alone (the way back from any problem)
+//   arcxe=1         default: look only (identity, memory layout, the firmware's display); no register is written
+//                   except the GT wake request and the power controller's status mailbox
+//   arcxe=2         also load the GuC firmware and ask it for its hwconfig table
+//   arcxe=3         also reload the GuC for submission, open its buffer channel, set up the render engine and have
+//                   the GPU execute a self-test batch
+//   arcxe=4         also manage video memory and run the memory self-test
+//   arcxe=5         also set up the copy engine, give it a context of its own, and have it clear and copy buffers
+//   arcxe=6         also record the default context images, try the client interface from inside the driver, and
+//                   then serve processes through it (ArcXeUserClient, at the end of this file; arcxe_uapi.h)
+//   arcxe=7         also take the card's interrupt (MSI), unmask the GuC's and the engines' interrupts and prove
+//                   each, so that a wait for the GuC or for a job sleeps instead of polling
+//   arcxe=8         also set up the register state a 3D job relies on: the GT's workarounds and tunings, the
+//                   engines' whitelists, the context workarounds in the default context images, the MOCS table, the
+//                   GuC's frequency control, and a timer for jobs that never end
+//   -arcxenoguard   ignore the boot guard
+// /Library/ArcXe/config, lines of "key=<number>", is read at every run and can be changed without touching
+// OpenCore:
+//   level=<n>          overrides arcxe=<n>; 0 keeps the driver off
+//   auto=0             do not run the bring-up at boot; wait for `sudo sysctl debug.arcxe_run=1`
+//   busmaster=1        enable bus mastering before the first register access (Linux always does)
+//   skip-pcode=1, settle-ms=<n>, stop-after=<stage number>, fw-timeout-ms=<n>     experiments (core/xe_core.h)
+//   ggtt-batch=1, simple-ring=1, only-rcs=1, skip-reg-sr=1, no-slpc=1, skip-ct-probe=1, keep-context=1,
+//   no-engine-check=1, batch-timeout-ms=<n>, guc-log-level=<n>
+//                      level 3 experiments (core/xe_core.h, struct xe_options)
+//   mem-no-scratch=1, mem-big-mb=<n>, mem-no-inval=1, mem-keep=1, mem-ro-batch=1         level 4 experiments
+//   mig-size-kb=<n>, mig-no-ccs=1, mig-no-identity=1, mig-no-clear=1, mig-no-lrc-regs=1   level 5 experiments
+//   client-empty-lrc=1, client-no-fw=1, client-job-timeout-ms=<n>, client-sysmem-mb=<n>   level 6 experiments
+//   irq=0              level 7: take no interrupt; every wait polls, as at level 6
+//   irq-no-guc=1, irq-no-engine=1      level 7 controls: leave that interrupt masked; its stage must then fail
+//   wa-no-gt=1, wa-no-whitelist=1, wa-no-lrc=1, no-mocs=1, pc-no-start=1, no-job-timer=1
+//                      level 8 controls: leave that stage's subject out; the stage must then fail (skip-reg-sr=1
+//                      is the control of stage wa-engine)
+//   no-slpc=1          level 8: leave the GuC's frequency control off (stage guc-pc is passed over)
+//   pc-gucrc=1         level 8: also hand RC6 to the GuC, as Linux does (default: RC6 is left as it was found)
+//   guc-regset-linux=1 level 8: give the GuC exactly Linux xe's save/restore list, without the whitelist slots and
+//                      MOCS registers
+//   st-go-on=1         level 8: a stage that fails does not end the run; the stages after it are tried too, and the
+//                      run ends as failed at the first that did. For finding out what a card makes of each stage
+//   pc-wait-ms=<n>     level 8: how long the GuC's frequency control is given to report a state (default: 5 ms)
+//   clients=0          level 6: run the driver's own client test but let no process open the device
+//   client-any-user=1  level 6: let any user's processes open the device (default: administrators only)
+//   watch-ms=<n>, watch-step-ms=<n>, watch-mmio=1     before the run, sample the card's and its bridges' PCI
+//                      configuration space for that long and log every change (nothing is written)
+//   boot-settle-ms=<n> how long a run at boot waits before its first access to the card (default 20000)
+//   boot-aer=1|2        diagnostics: at boot, one trace line per device from the root port down to the card with its
+//                      PCIe AER status (sticky: what went wrong before the last warm reset); 2 also clears it. Nothing
+//                      of the card is read if the root port reports an error in this boot. Default 0, off
+//   boot-heartbeat-s=<n> diagnostics: from the start at boot until n s of uptime (at most 600), also when the
+//                      driver then stays off, a trace line about the link above the card each time it changes
+//                      and every 5 s, read from the root port only (nothing of the card). Default 0, off
+//   metal=1            allow the service Metal looks for (arcxe_metal.h). It is still not there: after a bring-up
+//                      asked for by hand that ended serving, `sudo sysctl debug.arcxe_metal=<seconds>` publishes it
+//                      for that long, and `=0` takes it away. Never at boot.
+//   pipe=1             allow the display pipe (arcxe_pipe.h; docs/HOW-IT-WORKS.md section 9). Nothing is there by
+//                      it alone. After a bring-up asked for by hand that ended serving:
+//                      `sudo sysctl debug.arcxe_agdc=<seconds>` makes the AGDC object for that long (`=0` takes it
+//                      away), and while the accelerator service is published (metal=1 and debug.arcxe_metal) it
+//                      answers IOServiceOpen type 4, the pipe's client, to root's processes. Never at boot, and
+//                      gone with the next bring-up.
+//   metal-at-boot=1, windowserver-at-boot=1, pipe-at-boot=1
+//                      the one-shot boot experiment: removed from this file before anything is published, then
+//                      one session for this boot, bound to one WindowServer (arcxe_boot.h): the service at boot
+//                      (no timer), its Metal grant, and the display pipe with its AGDC object made before
+//                      IOPresentment's map. Only if this boot's bring-up will run (auto=1, guard open).
+//   desktop=1          the same session at every boot, and the setting stays (0.16.0): WindowServer composites on
+//                      the card whenever this boot's bring-up runs (level 8, auto=1, the boot guard open). Its
+//                      own brake: after two sessions in a row whose WindowServer ended within 20 s of taking the
+//                      device, none is offered until /Library/ArcXe/desktop-guard is removed (arcxe_guard.h).
+//   boot-rehearsal=1   with metal=1 and pipe=1, after a bring-up by hand: the same session at once, bound to the
+//                      test program arcxe-rehearse instead of WindowServer (tests/metal/run_lifecycle.sh)
+//
+// Why a run at boot waits: this kext and Apple's firmware framebuffer driver (IONDRVFramebuffer) are matched on the
+// card in the same instant, when macOS loads its System and Auxiliary kernel collections about 14 s into boot. On
+// the A750 test machine, every boot in which this driver touched the card in the first few hundred milliseconds
+// after that (registers, or configuration space alone) ended with the card gone from the PCI bus and the machine
+// frozen; the same accesses a minute later succeeded every time. So at boot nothing reads or writes the card until
+// the settle time is over; meanwhile only IOKit's own power-state bookkeeping is watched and logged. That goes for
+// probe() and start() too, which run in that same instant: they use IOKit's cached properties only.
+// `sudo sysctl debug.arcxe_run=1` runs the bring-up again on the running system, with the config as it is then.
+//
+// Trace and boot guard (arcxe_guard.h): every step of the bring-up is written to /Library/ArcXe/trace.log and
+// forced to disk before it runs, so a machine that freezes says where. When the last attempt began and never ended,
+// the driver stays off until the trace is removed. Nothing touches the card unless the trace can be written.
+// (The first version kept a counter in NVRAM instead; on its first run on hardware the write was never flushed and
+// the "sync now" request it sent was stored as a variable of its own, so the guard did not work. No NVRAM is used.)
+//
+// The mechanics here (own _start/_stop, one driver per match category on the PCI device, a start-up thread, named
+// platform functions between kexts, a boot guard) follow nullmoth/nvidia-macos-driver's NVRM.kext; no code is
+// taken from it.
+
+#include <IOKit/IOLib.h>
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#include <IOKit/IOService.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
+#include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOLocks.h>
+#include <pexpert/pexpert.h>
+#include <kern/thread.h>
+#include <kern/thread_call.h>
+#include <kern/clock.h>
+#include <IOKit/graphics/IOAccelerator.h>
+#include <IOKit/graphics/IOFramebuffer.h>
+#include <libkern/version.h>
+#include <mach/kmod.h>
+#include <sys/errno.h>
+#include <sys/proc.h>
+#include <sys/sysctl.h>
+
+#include "arcxe_xnu.h"
+#include "arcxe_bridge.h"
+#include "arcxe_guard.h"
+#include "arcxe_metal.h"
+#include "arcxe_pipe.h"
+#include "arcxe_boot.h"
+#include "arcxe_agdc_class.h"
+#include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
+
+#define ARCXE_VERSION "0.16.0"
+
+extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
+extern "C" { KMOD_EXPLICIT_DECL(com.arcxe.driver.ArcXe, ARCXE_VERSION, _start, _stop) }
+extern "C" kern_return_t _start(kmod_info_t *ki, void *d) { return KERN_SUCCESS; }
+extern "C" kern_return_t _stop(kmod_info_t *ki, void *d)  { return KERN_SUCCESS; }
+
+namespace {
+
+void setNumber(OSDictionary *d, const char *key, uint64_t value, unsigned bits = 64)
+{
+    if (OSNumber *n = OSNumber::withNumber(value, bits)) { d->setObject(key, n); n->release(); }
+}
+
+void setString(OSDictionary *d, const char *key, const char *value)
+{
+    if (OSString *s = OSString::withCString(value)) { d->setObject(key, s); s->release(); }
+}
+
+} // namespace
+
+// The service Metal looks for (arcxe_metal.h): a subclass of IOGraphicsFamily's IOAccelerator, because Metal asks
+// IOKit for the services of that class, and nothing more than that. It has no user client and no method of its own.
+// The reserved bytes are not used: they make the object large enough for IOAccelerator's own members should a
+// later macOS give that class some (in the SDK and in macOS 26 it has none), and ArcXe checks the size the running
+// kernel reports before it makes one.
+//
+// Since 0.10.0 it answers one kind of IOServiceOpen, type 4, the display pipe's client (ArcXePipeClient below),
+// and that only while the pipe is allowed (pipe=1 and the rest: arcxe_pipe.h) and only to root's processes. For
+// everything else, and whenever the pipe is not allowed, the answer is IOService's own, as in 0.9.0.
+class ArcXe;
+
+class ArcXeAccelerator : public IOAccelerator {
+    OSDeclareDefaultStructors(ArcXeAccelerator)
+public:
+    uint8_t reserved[256];
+    ArcXe *fOwner;                                  // set before the service is attached; ArcXe outlives it
+
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                           IOUserClient **handler) override;
+};
+
+OSDefineMetaClassAndStructors(ArcXeAccelerator, IOAccelerator)
+
+static IOReturn arcxe_new_accelerator_client(ArcXeAccelerator *accel, task_t owningTask, void *securityID, UInt32 type,
+                                             OSDictionary *properties, IOUserClient **handler);
+
+// The AGDC object (arcxe_pipe.h, arcxe_agdc_class.h): a subclass of Apple's AppleGraphicsDeviceControl. What it
+// answers is arcxe_agdc_attribute(); what it is here is what the reading of the class's other users asks of it
+// (docs/HOW-IT-WORKS.md section 9, "The middle route, read to its end"):
+//   - it carries the property NeedsPolicyDriver = false before it is started, so AppleGraphicsDevicePolicy's
+//     probe declines it;
+//   - it refuses attribute 3, the GPU wrangler's start signal, like everything else that is not one of the four;
+//   - it hangs under ArcXe, not directly under the card's PCI device (AppleGraphicsPowerManagement keeps a
+//     pointer to an object whose parent is named like a GPU, and never lets go of it);
+//   - attribute 0x980 names the PCI device and the framebuffer as the objects they are, which this object holds
+//     for as long as it lives;
+//   - it lets no task open it: Apple's base class would let in WindowServer, which is not to meet it yet;
+//   - it can be taken away: the base class's terminate refuses while the provider lives, so this one goes
+//     straight to IOService's.
+// It holds everything it needs itself (the answers, a lock, the two objects), so a late question from the
+// wrangler, which keeps a reference of its own for a while after the object was taken away, finds all of it.
+class ArcXeGraphicsDeviceControl : public AppleGraphicsDeviceControl {
+    OSDeclareDefaultStructors(ArcXeGraphicsDeviceControl)
+
+    IOLock *fLock;
+    arcxe_agdc fDesc;
+    IOPCIDevice *fCard;
+    IOFramebuffer *fFramebuffer;
+    ArcXe *fOwner;                                  // the boot session's admission; ArcXe outlives the object
+
+public:
+    bool setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer, ArcXe *owner);
+    void copyDesc(arcxe_agdc *out);
+    uint64_t registryIDOf(uint64_t object);
+    void free() override;
+
+    using AppleGraphicsDeviceControl::vendor_doDeviceAttribute;
+    IOReturn vendor_doDeviceAttribute(unsigned int attribute, unsigned long *in, unsigned long inSize, unsigned long *out,
+                                      unsigned long *outSize, IOExternalMethodArguments *arguments) override;
+    bool terminate(IOOptionBits options = 0) override;
+    IOReturn message(UInt32 type, IOService *provider, void *argument = NULL) override;
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                           IOUserClient **handler) override;
+};
+
+OSDefineMetaClassAndStructors(ArcXeGraphicsDeviceControl, AppleGraphicsDeviceControl)
+
+bool ArcXeGraphicsDeviceControl::setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer, ArcXe *owner)
+{
+    if (!desc || !card || !framebuffer || !arcxe_agdc_valid(desc)) return false;
+    fLock = IOLockAlloc();
+    if (!fLock) return false;
+    fOwner = owner;
+    fDesc = *desc;
+    fCard = card;
+    fCard->retain();
+    fFramebuffer = framebuffer;
+    fFramebuffer->retain();
+    return true;
+}
+
+void ArcXeGraphicsDeviceControl::free()
+{
+    OSSafeReleaseNULL(fFramebuffer);
+    OSSafeReleaseNULL(fCard);
+    if (fLock) { IOLockFree(fLock); fLock = nullptr; }
+    AppleGraphicsDeviceControl::free();
+}
+
+void ArcXeGraphicsDeviceControl::copyDesc(arcxe_agdc *out)
+{
+    bzero(out, sizeof(*out));
+    if (!fLock) return;
+    IOLockLock(fLock);
+    *out = fDesc;
+    IOLockUnlock(fLock);
+}
+
+// The registry ID of one of the two objects attribute 0x980 names; 0 for anything else.
+uint64_t ArcXeGraphicsDeviceControl::registryIDOf(uint64_t object)
+{
+    if (object && object == (uint64_t)(uintptr_t)fFramebuffer) return fFramebuffer->getRegistryEntryID();
+    if (object && object == (uint64_t)(uintptr_t)fCard) return fCard->getRegistryEntryID();
+    return 0;
+}
+
+IOReturn ArcXeGraphicsDeviceControl::vendor_doDeviceAttribute(unsigned int attribute, unsigned long *in, unsigned long inSize,
+                                                              unsigned long *out, unsigned long *outSize,
+                                                              IOExternalMethodArguments *arguments)
+{
+    if (!fLock) return kIOReturnUnsupported;
+    size_t size = outSize ? (size_t)*outSize : 0;
+    IOLockLock(fLock);
+    const uint32_t r = arcxe_agdc_attribute(&fDesc, attribute, in, (size_t)inSize, out, outSize ? &size : nullptr);
+    IOLockUnlock(fLock);
+    return (IOReturn)r;
+}
+
+bool ArcXeGraphicsDeviceControl::terminate(IOOptionBits options)
+{
+    return IOService::terminate(options);
+}
+
+// The class's one message asks for the GPU's PCI device. The base class answers with the object's provider if that
+// is one; this object's provider is ArcXe, so it answers with the card itself.
+IOReturn ArcXeGraphicsDeviceControl::message(UInt32 type, IOService *provider, void *argument)
+{
+    if (type == 0xe001400a && argument && fCard) {
+        *(IOPCIDevice **)argument = fCard;
+        return kIOReturnSuccess;
+    }
+    return AppleGraphicsDeviceControl::message(type, provider, argument);
+}
+
+// (newUserClient is defined after ArcXe: the boot session decides who may open the object)
+
+// The pipe's client: one for each IOServiceOpen of type 4 on the accelerator. What the selectors do is
+// arcxe_pipe.h's; this class carries the calls there and back, under ArcXe's pipe lock. Defined after ArcXe.
+class ArcXePipeClient : public IOUserClient {
+    OSDeclareDefaultStructors(ArcXePipeClient)
+
+    ArcXe *fOwner;
+    task_t fTask;
+    int fPid;                                       // the opener's, for the boot session's identity
+    bool fRoot, fListed, fAsyncSet;
+    OSAsyncReference64 fAsync;
+
+    void closePipe();
+
+public:
+    arcxe_pipe_client fPipe;                        // under the owner's pipe lock
+
+    task_t task() const { return fTask; }
+    int pid() const { return fPid; }
+    ArcXe *owner() const { return fOwner; }
+    int sendWords(const uint64_t *words);
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+                            OSObject *target, void *reference) override;
+};
+
+OSDefineMetaClassAndStructors(ArcXePipeClient, IOUserClient)
+
+class ArcXe : public IOService {
+    OSDeclareDefaultStructors(ArcXe)
+
+    IOPCIDevice *fPCI = nullptr;
+    xe_os fOS {};
+    IOBufferMemoryDescriptor *fCoreMem = nullptr;   // struct xe_device, owned by the C core
+    IOBufferMemoryDescriptor *fLogMem = nullptr;
+    void *fCore = nullptr;
+    uint32_t fLevel = 1;
+    volatile UInt32 fThread = 0;                    // 0 none, 1 running, 2 bring-up finished, 3 stayed off
+    uint32_t fBootLevel = 1;                        // from boot-args, before the config file
+    bool fNoGuard = false;
+    bool fManual = false;                           // this run was asked for through the sysctl
+    bool fCoreUsed = false;                         // the core holds state from an earlier run
+    bool fSysctl = false;
+    // The core is not reentrant. Whoever calls into it is "in the core" from coreEnter() to coreLeave(): a client's
+    // call, a bring-up, the removal. The lock, and how the card's interrupt (level 7) fits in, are in arcxe_xnu.h.
+    bool fServing = false;                          // processes may open the device (under the core's lock)
+    bool fServeClients = true;                      // config: clients=
+    bool fAnyUser = false;                          // config: client-any-user=
+    // The service Metal looks for: when it may exist is arcxe_metal.h's to say. All of this is under fMetalLock.
+    IOLock *fMetalLock = nullptr;
+    arcxe_metal fMetal {};
+    ArcXeAccelerator *fAccel = nullptr;
+    // Withdrawn but not yet terminated. A withdrawal under a lock only takes the object out of fAccel/fAgdc;
+    // reapWithdrawn() terminates it after every lock is let go, never from a client's own call (a synchronous
+    // termination waits for the clients' calls to end, and their stop() takes these locks: 0.13.1 deadlocked so).
+    ArcXeAccelerator *fAccelGoing = nullptr;        // under fMetalLock
+    thread_call_t fMetalCall = nullptr;             // takes the service away when its time is up
+    bool fMetalSysctl = false;
+    // The one-shot boot experiment's session (arcxe_boot.h): which WindowServer it belongs to, and whether it is
+    // over. fBootLock is a leaf: nothing else is taken while it is held.
+    IOLock *fBootLock = nullptr;
+    arcxe_boot fBoot {};
+    // A rehearsal of the session after a bring-up by hand (boot-rehearsal=1 with metal=1 and pipe=1): the same
+    // objects and rules, bound to a test program of that name instead of WindowServer, which it never admits.
+    bool fBootRehearsal = false;                    // under fBootLock
+    bool bootNameMatches(const char *name);
+    static const arcxe_metal_ops sMetalOps;
+    static int metalOpPublish(void *ctx);
+    static void metalOpWithdraw(void *ctx);
+    static void metalOpTimerArm(void *ctx, uint64_t when_us);
+    static void metalOpTimerCancel(void *ctx);
+    static void metalTimerEntry(thread_call_param_t p0, thread_call_param_t p1);
+    void metalReset(const char *why);
+    void metalReport();
+    void reapWithdrawn();
+    void bootWithdraw(const char *why);
+    void bootReport();
+
+    // The display pipe (arcxe_pipe.h). fPipeLock: the AGDC object's switch and the object, whether a pipe client
+    // may be opened, the open clients and each one's state, the marks. Never taken while fMetalLock is wanted
+    // (the accelerator's end, under fMetalLock, ends its clients, which take fPipeLock: that order and no other).
+    IOLock *fPipeLock = nullptr;
+    arcxe_metal fAgdcSwitch {};                     // when the AGDC object may exist: the accelerator service's rule
+    ArcXeGraphicsDeviceControl *fAgdc = nullptr;
+    ArcXeGraphicsDeviceControl *fAgdcGoing = nullptr;   // withdrawn, not yet terminated (reapWithdrawn)
+    thread_call_t fAgdcCall = nullptr;              // takes the object away when its time is up
+    thread_call_t fPipeCall = nullptr;              // the pipe's work: copies and messages
+    bool fAgdcSysctl = false;
+    bool fPipeAllowed = false;                      // pipe=1, a bring-up by hand, serving (the test's surface pipe)
+    bool fPipeBoot = false;                         // pipe-at-boot=1 consumed at this boot: the boot session's pipe
+    bool fPipeReady = false;                        // the fixed framebuffer is mapped and the AGDC object exists
+    bool fBootWithdrawPending = false;              // the session's WindowServer died: the worker withdraws
+    bool fGrantTracePending = false;                // the grant was given: the worker writes the trace line
+    int fGrantTracePid = 0;
+    bool fDesktop = false;                          // this boot's session came from desktop=1 (it has a guard)
+    uint32_t fDesktopEarlyEnds = 0;                 // what /Library/ArcXe/desktop-guard said at this boot
+    uint64_t fGrantUs = 0;                          // when the session's WindowServer took the device
+    char fBootWhyNot[96] {};                        // why the boot pipe was not made, for the report
+    arcxe_pipe_image fScreenImage {};               // the firmware framebuffer, kept mapped for every transaction
+    size_t fScreenMapBytes = 0;
+    uint32_t fBringUpsRefused = 0;                  // bring-ups refused because the device was open (0.15.2)
+    IOMemoryMap *fScreenMap = nullptr;              // its mapping when it is not video memory (a console on another
+                                                    // display adapter: ArcXeFB with arcxefb=2, a virtual machine)
+    uint32_t fModeWidth = 0, fModeHeight = 0;       // the firmware's mode, as the last bring-up read it
+    uint16_t fDeviceID = 0;
+    arcxe_pipe_marks fPipeMarks {};
+    ArcXePipeClient *fPipeClients[ARCXE_PIPE_MAX_CLIENTS] {};
+    arcxe_pipe_state fPipeClosed {};                // the sum of what closed clients did
+    uint32_t fPipeClosedWhy[ARCXE_PIPE_WHY_COUNT] = {};     // ... and why their transactions ended
+    uint32_t fPipeOpens = 0, fPipeOpensRefused = 0, fAgdcClassRefusals = 0;
+    char fAgdcWhyNot[96] {};
+    static const arcxe_metal_ops sAgdcOps;
+    static int agdcOpPublish(void *ctx);
+    static void agdcOpWithdraw(void *ctx);
+    static void agdcOpTimerArm(void *ctx, uint64_t when_us);
+    static void agdcOpTimerCancel(void *ctx);
+    static void agdcTimerEntry(thread_call_param_t p0, thread_call_param_t p1);
+    static void pipeWorkEntry(thread_call_param_t p0, thread_call_param_t p1);
+    static uint64_t doorRegistryID(void *ctx, uint64_t object);
+    void pipeReset(const char *why);
+    void pipeReport();
+    void bootPipeEarly();
+    bool consoleMode(uint32_t *width, uint32_t *height, uint32_t *rowBytes, char *why, size_t whyLen);
+    IOMemoryMap *bootPipeMapForeign(IOService *fb, uint32_t width, uint32_t height, uint32_t rowBytes, char *why,
+                                    size_t whyLen);
+    void bootPipeFailed(const char *why);
+    void bootPipeAfterBringUp(const ArcXeInfo &info);
+    // the boot console's rows (the firmware framebuffer), read before the card may be touched
+    uint32_t fConsoleRowBytes = 0;
+    // The boot heartbeat (config boot-heartbeat-s=<seconds>, diagnostics only): from this driver's start until that
+    // much uptime, a trace line about the link above the card, read from the root port only (nothing of the card),
+    // each second it changes and every five seconds anyway. The trace is forced to disk line by line, so after a
+    // boot that froze it shows how long the kernel lived and whether the link was up until then.
+    thread_call_t fBeatCall = nullptr;
+    uint32_t fBeatUntilMs = 0, fBeatTicks = 0;
+    char fBeatLast[200] {};
+    bool fBeatDumped = false;           // the PCI snapshot of an error the root port reported was taken
+    static void beatEntry(thread_call_param_t p0, thread_call_param_t p1);
+    void beatStart(uint32_t seconds);
+
+    void stayOff(const char *why);
+    void coreEnter();
+    void coreLeave();
+    bool coreIdleSleep(uint32_t usec);
+
+public:
+    // What the boot session's WindowServer did with the device (diagnostics only, for the trace line written when it
+    // has gone): its connections, its calls, the failed ones, the last call and the last failure. Racy by design.
+    volatile SInt32 fSessOpens = 0, fSessCalls = 0, fSessFails = 0, fSessLastErr = 0;
+    volatile UInt32 fSessLastNr = 0, fSessLastFailNr = 0;
+    void sessionCall(uint32_t nr, int err)
+    {
+        OSIncrementAtomic(&fSessCalls);
+        fSessLastNr = nr;
+        if (err) {
+            OSIncrementAtomic(&fSessFails);
+            fSessLastFailNr = nr;
+            fSessLastErr = err;
+        }
+    }
+    void sessionCountsReset()
+    {
+        fSessOpens = fSessCalls = fSessFails = fSessLastErr = 0;
+        fSessLastNr = fSessLastFailNr = 0;
+    }
+    bool requestRun();
+    int metalRequest(uint32_t seconds);
+    IOReturn windowServerOnce(IOExternalMethodArguments *args, task_t task, int pid, bool *holder);
+    void grantHolderClosed(task_t task, int pid, bool died);
+    uint32_t metalSecondsLeft();
+    int agdcRequest(uint32_t seconds);
+    uint32_t agdcSecondsLeft();
+    void reportsRefresh() { if (!fOS.stopping) pipeReport(); }
+    // the boot session (arcxe_boot.h), asked in the opener's own context: binds the first WindowServer
+    arcxe_boot_answer bootAdmit(arcxe_boot_part part, task_t task, bool commit);
+    bool bootOwns(task_t task, int pid);
+    bool bootDeviceAdmits(task_t task);
+    // for ArcXeAccelerator and ArcXePipeClient
+    IOReturn pipeMayOpen(UInt32 type, bool root, task_t task);
+    int pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out);  // called with the pipe lock held
+    bool pipeClientOpen(ArcXePipeClient *client);
+    void pipeClientClose(ArcXePipeClient *client);
+    void pipeLock() { IOLockLock(fPipeLock); }
+    void pipeUnlock() { IOLockUnlock(fPipeLock); }
+    void pipeKick(uint32_t after_us = 0);
+    static const arcxe_pipe_ops sPipeOps;
+    // for ArcXeUserClient: the door (arcxe_pipe.h)
+    IOReturn door(uint32_t selector, IOExternalMethodArguments *args, task_t task, bool admin, bool *marked);
+    void pipeMarksDrop(task_t task);
+    // for ArcXeUserClient
+    IOReturn clientOpen(task_t task, bool admin, bool bootAdmitted, void **client);
+    void clientClose(void *client);
+    int clientCall(void *client, uint32_t nr, void *arg, uint32_t size);
+
+private:
+
+    static void bringUpEntry(void *arg, wait_result_t);
+    void bringUp();
+    void publishReport();
+    void publishLog();
+
+public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override;
+};
+
+OSDefineMetaClassAndStructors(ArcXe, IOService)
+
+// Only the boot session's object opens, and only to its WindowServer (arcxe_boot.h): IOPresentment opens it while
+// CoreDisplay builds its map at WindowServer's start, which binds the session to that process if nothing has yet.
+// Apple's base class then makes the client and checks the entitlement (com.apple.private.gpuwrangler or
+// ...applegraphicsdevicecontrol: WindowServer has one). Every other process, and every process once the session is
+// over, is refused as if no AGDC object would open: no map, no display pipe, the ordinary software path.
+IOReturn ArcXeGraphicsDeviceControl::newUserClient(task_t owningTask, void *securityID, UInt32 type,
+                                                   OSDictionary *properties, IOUserClient **handler)
+{
+    if (handler) *handler = nullptr;
+    if (getProperty("ArcXeBootPipe") != kOSBooleanTrue || !fOwner || isInactive()) return kIOReturnNotPermitted;
+    const arcxe_boot_answer would = fOwner->bootAdmit(ARCXE_BOOT_AGDC_CLIENT, owningTask, false);
+    if (would != ARCXE_BOOT_ADMIT) {
+        IOLog("ArcXe: AGDC client of type %u refused to pid %d: %s\n", type, proc_selfpid(), arcxe_boot_words(would));
+        return kIOReturnNotPermitted;
+    }
+    const IOReturn r = AppleGraphicsDeviceControl::newUserClient(owningTask, securityID, type, properties, handler);
+    const bool made = r == kIOReturnSuccess && handler && *handler;
+    if (made) fOwner->bootAdmit(ARCXE_BOOT_AGDC_CLIENT, owningTask, true);
+    IOLog("ArcXe: AGDC client of the boot session, type %u, pid %d: %#x%s\n", type, proc_selfpid(), r,
+          made ? "" : ", no client");
+    return r;
+}
+
+// debug.arcxe_run: writing 1 (root only) runs the bring-up again, now, on its own thread.
+static ArcXe *gArcXe;
+
+static int arcxe_sysctl_run SYSCTL_HANDLER_ARGS
+{
+    int value = 0;
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value != 1) return EINVAL;
+    ArcXe *me = gArcXe;
+    if (!me) return ENXIO;
+    return me->requestRun() ? 0 : EBUSY;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_run, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_run, "I",
+            "write 1 to run the ArcXe bring-up now");
+
+// debug.arcxe_metal: reading gives the seconds for which Metal still finds the accelerator service (0: it is not
+// there). Writing a number (root only) publishes it for that many seconds, if the last bring-up allows it; writing
+// 0 takes it away.
+static int arcxe_sysctl_metal SYSCTL_HANDLER_ARGS
+{
+    ArcXe *me = gArcXe;
+    int value = me ? (int)me->metalSecondsLeft() : 0;
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value < 0) return EINVAL;
+    me = gArcXe;
+    if (!me) return ENXIO;
+    return me->metalRequest((uint32_t)value);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_metal, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_metal,
+            "I", "seconds for which Metal finds the ArcXe accelerator service; write 0 to take it away");
+
+// debug.arcxe_agdc: the same for the display pipe's AGDC object (arcxe_pipe.h). Reading gives the seconds it still
+// has (0: it is not there). Root writes a number of seconds to make it for that long, or 0 to take it away.
+// A read also writes the pipe's and the boot session's reports anew (`ioreg -r -c ArcXe`: ArcXePipe,
+// ArcXeBootSession): otherwise they are written only when something of the pipe comes or goes, and for the whole of
+// a session's life they showed the counts of its first second (0.15.1).
+static int arcxe_sysctl_agdc SYSCTL_HANDLER_ARGS
+{
+    ArcXe *me = gArcXe;
+    int value = me ? (int)me->agdcSecondsLeft() : 0;
+    if (me && !req->newptr) me->reportsRefresh();
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value < 0) return EINVAL;
+    me = gArcXe;
+    if (!me) return ENXIO;
+    return me->agdcRequest((uint32_t)value);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_agdc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_agdc,
+            "I", "seconds for which the ArcXe display pipe's AGDC object exists; write 0 to take it away");
+
+// One thread at a time is in the core. It may sleep in there (xe_os_irq_wait lets go of the lock, so that the
+// interrupt's thread can run the core's handler); the flag keeps every other caller out meanwhile.
+void ArcXe::coreEnter()
+{
+    IOLockLock(fOS.coreLock);
+    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    fOS.coreBusy = true;
+}
+
+void ArcXe::coreLeave()
+{
+    fOS.coreBusy = false;
+    IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
+    IOLockUnlock(fOS.coreLock);
+}
+
+// A thread that is in the core, but between two calls of a client: it sleeps until an interrupt has been handled
+// that woke the waiters (true) or until the time is up, and other callers may be in the core meanwhile. It is in
+// the core again when this returns.
+bool ArcXe::coreIdleSleep(uint32_t usec)
+{
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(usec ? usec : 1, kMicrosecondScale, &deadline);
+    fOS.coreBusy = false;
+    IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
+    const int how = IOLockSleepDeadline(fOS.coreLock, &fOS.irqEvent, deadline, THREAD_UNINT);
+    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    fOS.coreBusy = true;
+    return how == THREAD_AWAKENED;
+}
+
+bool ArcXe::requestRun()
+{
+    const UInt32 state = fThread;
+    if (state == 1 || !OSCompareAndSwap(state, 1, &fThread)) return false;     // a run is in progress
+    fManual = true;
+    retain();
+    thread_t th = THREAD_NULL;
+    if (kernel_thread_start(&ArcXe::bringUpEntry, this, &th) != KERN_SUCCESS) {
+        fManual = false;
+        fThread = state;
+        release();
+        return false;
+    }
+    thread_deallocate(th);
+    return true;
+}
+
+IOService *ArcXe::probe(IOService *provider, SInt32 *score)
+{
+    if (version_major != 24 && version_major != 25) return nullptr;     // macOS 15 (Darwin 24) and 26 (Darwin 25)
+    IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return nullptr;
+    char flag[8];
+    if (PE_parse_boot_argn("-arcxeoff", flag, sizeof(flag))) { IOLog("ArcXe: off by boot-arg\n"); return nullptr; }
+    // The IDs come from the properties IOPCIFamily recorded when it enumerated the bus, not from the card: probe()
+    // runs in the instant the display stack starts on this device, and nothing may touch the card then (see above).
+    uint32_t ven = 0, dev = 0;
+    if (OSData *d = OSDynamicCast(OSData, pci->getProperty("vendor-id"))) {
+        if (d->getLength() >= 4) ven = *(const uint32_t *)d->getBytesNoCopy();
+    }
+    if (OSData *d = OSDynamicCast(OSData, pci->getProperty("device-id"))) {
+        if (d->getLength() >= 4) dev = *(const uint32_t *)d->getBytesNoCopy();
+    }
+    const char *name = nullptr;
+    if (ven != 0x8086 || arcxe_core_identify((uint16_t)dev, &name)) return nullptr;
+    return IOService::probe(provider, score);
+}
+
+bool ArcXe::start(IOService *provider)
+{
+    fPCI = OSDynamicCast(IOPCIDevice, provider);
+    if (!fPCI || !IOService::start(provider)) return false;
+
+    uint32_t level = 1;
+    PE_parse_boot_argn("arcxe", &level, sizeof(level));
+    if (level > arcxe_core_max_level()) level = arcxe_core_max_level();
+    fLevel = fBootLevel = level;
+
+    char flag[8];
+    fNoGuard = PE_parse_boot_argn("-arcxenoguard", flag, sizeof(flag));
+
+    fCoreMem = IOBufferMemoryDescriptor::withCapacity(arcxe_core_size(), kIODirectionInOut);
+    fLogMem = IOBufferMemoryDescriptor::withCapacity(ARCXE_LOG_BYTES, kIODirectionInOut);
+    fOS.logLock = IOLockAlloc();
+    fOS.coreLock = IOLockAlloc();
+    fOS.service = this;
+    fMetalLock = IOLockAlloc();
+    fMetalCall = thread_call_allocate(&ArcXe::metalTimerEntry, (thread_call_param_t)this);
+    fPipeLock = IOLockAlloc();
+    fAgdcCall = thread_call_allocate(&ArcXe::agdcTimerEntry, (thread_call_param_t)this);
+    fPipeCall = thread_call_allocate(&ArcXe::pipeWorkEntry, (thread_call_param_t)this);
+    fBootLock = IOLockAlloc();
+    if (!fCoreMem || !fLogMem || !fOS.logLock || !fOS.coreLock || !fMetalLock || !fPipeLock || !fBootLock) {
+        stop(provider);
+        return false;
+    }
+    fCore = fCoreMem->getBytesNoCopy();
+    bzero(fCore, arcxe_core_size());
+    fOS.log = (char *)fLogMem->getBytesNoCopy();
+    fOS.logSize = ARCXE_LOG_BYTES;
+    fOS.pci = fPCI;
+
+    for (unsigned i = 0; i < 6; i++) {
+        if (IODeviceMemory *m = fPCI->getDeviceMemoryWithRegister((UInt8)(kIOPCIConfigBaseAddress0 + 4 * i))) {
+            fOS.barStart[i] = m->getPhysicalAddress();
+            fOS.barLen[i] = m->getLength();
+        }
+    }
+
+    setProperty("ArcXeVersion", ARCXE_VERSION);
+    setProperty("ArcXeState", "starting");
+    setProperty("ArcXeServing", kOSBooleanFalse);
+    setProperty("ArcXeBringUpEnded", kOSBooleanFalse);
+
+    // The parent and its sysctls are registered before the thread can publish a child at boot.
+    gArcXe = this;
+    sysctl_register_oid(&sysctl__debug_arcxe_run);
+    fSysctl = true;
+    sysctl_register_oid(&sysctl__debug_arcxe_metal);
+    fMetalSysctl = true;
+    sysctl_register_oid(&sysctl__debug_arcxe_agdc);
+    fAgdcSysctl = true;
+    registerService();
+
+    // start() itself touches neither the card nor anything persistent: all of that is the thread's, after the trace
+    // file has taken its first line.
+    retain();
+    fThread = 1;
+    thread_t th = THREAD_NULL;
+    if (kernel_thread_start(&ArcXe::bringUpEntry, this, &th) == KERN_SUCCESS) {
+        thread_deallocate(th);
+    } else {
+        fThread = 0;
+        release();
+        IOLog("ArcXe: could not start the bring-up thread\n");
+        setProperty("ArcXeState", "off: no thread");
+    }
+    return true;
+}
+
+void ArcXe::bringUpEntry(void *arg, wait_result_t)
+{
+    ArcXe *me = (ArcXe *)arg;
+    me->bringUp();
+    me->release();
+    thread_terminate(current_thread());
+}
+
+void ArcXe::stayOff(const char *why)
+{
+    IOLog("ArcXe: not running: %s\n", why);
+    setProperty("ArcXeState", why);
+    setProperty("ArcXeBringUpEnded", kOSBooleanTrue);
+    fManual = false;
+    OSCompareAndSwap(1, 3, &fThread);
+}
+
+void ArcXe::bringUp()
+{
+    const bool manual = fManual;
+
+    // Not while a process has the device open, and that is looked at before anything else (0.15.2). Until 0.15.1
+    // the refusal came after the boot session, the service Metal looks for and the display pipe had been withdrawn
+    // and the config read (who may open the device among it): a `sysctl debug.arcxe_run=1` beside a WindowServer
+    // that composites on the card (it holds the device open for its whole life) would have taken its pipe and its
+    // accelerator and then been refused. A bring-up that is refused changes nothing. (The same question is asked
+    // again further down, where the answer also closes the device to new clients for the length of the run.)
+    {
+        coreEnter();
+        const uint32_t openNow = fCoreUsed ? arcxe_core_client_count(fCore) : 0;
+        coreLeave();
+        if (openNow) {
+            arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (%u client(s) have the device open: no bring-up while they do; "
+                              "nothing was withdrawn)", openNow);
+            IOLog("ArcXe: no bring-up while %u client(s) have the device open; nothing was withdrawn\n", openNow);
+            setProperty("ArcXeBringUpRefused", (unsigned long long)++fBringUpsRefused, 32);
+            fManual = false;
+            OSCompareAndSwap(1, 2, &fThread);
+            return;
+        }
+    }
+
+    // Whatever comes of this run, a boot session ends, and the service Metal looks for goes, and with it the
+    // permission to publish it. The AGDC object goes before the service (a display must never be left with a
+    // map and no device), and with the service go the pipe's clients, which hang on it.
+    bootWithdraw("a bring-up begins");
+    setProperty("ArcXeServing", kOSBooleanFalse);
+    setProperty("ArcXeBringUpEnded", kOSBooleanFalse);
+
+    // 1. The trace must take a line before anything else happens. /Library is on the Data volume, which can still be
+    //    mounting when the kext starts, so "not there" is retried for a while.
+    int err = ENOENT;
+    for (int tries = 0; tries < 40 && !fOS.stopping; tries++) {
+        // (not even the card's ID is read here: at boot this line is written while the display stack starts)
+        err = arcxe_trace_write(&fOS, "%s: ArcXe " ARCXE_VERSION, manual ? "run" : "boot");
+        if (err != ENOENT) break;
+        IOSleep(250);
+    }
+    if (err) {
+        IOLog("ArcXe: cannot write " ARCXE_TRACE_PATH " (error %d)\n", err);
+        stayOff("off: the trace file cannot be written (is /Library/ArcXe there?)");
+        return;
+    }
+    fOS.traceOn = true;
+
+    // 2. The boot guard, from what earlier runs left in the trace, and the settings from the config file.
+    unsigned unfinished = 0;
+    int autoRun = 1, busMaster = 0, watchMs = 0, watchStepMs = 50, watchMmio = 0, bootSettleMs = 20000, metal = 0, pipe = 0;
+    int metalAtBoot = -1, windowServerAtBoot = -1, pipeAtBoot = -1, rehearsal = 0, heartbeatS = 0, bootAer = 0;
+    int desktop = 0;
+    bool bootMetal = false;
+    ArcXeOptions opt = {};
+    fLevel = fBootLevel;
+    if (IOBufferMemoryDescriptor *scratch = IOBufferMemoryDescriptor::withCapacity(16384, kIODirectionInOut)) {
+        char *text = (char *)scratch->getBytesNoCopy();
+        size_t len = 0;
+        if (!arcxe_read_small(ARCXE_TRACE_PATH, text, 16384, &len, true))
+            unfinished = arcxe_guard_unfinished(text, len);
+        if (!arcxe_read_small(ARCXE_CONFIG_PATH, text, 16384, &len, false)) {
+            const int level = arcxe_config_int(text, len, "level=", -1);
+            if (level >= 0) fLevel = (uint32_t)level > arcxe_core_max_level() ? arcxe_core_max_level() : (uint32_t)level;
+            autoRun = arcxe_config_int(text, len, "auto=", 1);
+            busMaster = arcxe_config_int(text, len, "busmaster=", 0);
+            watchMs = arcxe_config_int(text, len, "watch-ms=", 0);
+            watchStepMs = arcxe_config_int(text, len, "watch-step-ms=", 50);
+            watchMmio = arcxe_config_int(text, len, "watch-mmio=", 0);
+            bootSettleMs = arcxe_config_int(text, len, "boot-settle-ms=", 20000);
+            opt.skipPcode = (uint32_t)arcxe_config_int(text, len, "skip-pcode=", 0);
+            opt.settleMs = (uint32_t)arcxe_config_int(text, len, "settle-ms=", 0);
+            opt.stopAfter = (uint32_t)arcxe_config_int(text, len, "stop-after=", 0);
+            opt.fwTimeoutMs = (uint32_t)arcxe_config_int(text, len, "fw-timeout-ms=", 0);
+            opt.noSlpc = (uint32_t)arcxe_config_int(text, len, "no-slpc=", 0);
+            opt.skipCtProbe = (uint32_t)arcxe_config_int(text, len, "skip-ct-probe=", 0);
+            opt.ggttBatch = (uint32_t)arcxe_config_int(text, len, "ggtt-batch=", 0);
+            opt.batchTimeoutMs = (uint32_t)arcxe_config_int(text, len, "batch-timeout-ms=", 0);
+            opt.gucLogLevel = (uint32_t)arcxe_config_int(text, len, "guc-log-level=", 0);
+            opt.keepContext = (uint32_t)arcxe_config_int(text, len, "keep-context=", 0);
+            opt.onlyRcs = (uint32_t)arcxe_config_int(text, len, "only-rcs=", 0);
+            opt.skipRegSr = (uint32_t)arcxe_config_int(text, len, "skip-reg-sr=", 0);
+            opt.simpleRing = (uint32_t)arcxe_config_int(text, len, "simple-ring=", 0);
+            opt.noEngineCheck = (uint32_t)arcxe_config_int(text, len, "no-engine-check=", 0);
+            opt.memNoScratch = (uint32_t)arcxe_config_int(text, len, "mem-no-scratch=", 0);
+            opt.memBigMb = (uint32_t)arcxe_config_int(text, len, "mem-big-mb=", 0);
+            opt.memNoInval = (uint32_t)arcxe_config_int(text, len, "mem-no-inval=", 0);
+            opt.memKeep = (uint32_t)arcxe_config_int(text, len, "mem-keep=", 0);
+            opt.memRoBatch = (uint32_t)arcxe_config_int(text, len, "mem-ro-batch=", 0);
+            opt.migSizeKb = (uint32_t)arcxe_config_int(text, len, "mig-size-kb=", 0);
+            opt.migNoCcs = (uint32_t)arcxe_config_int(text, len, "mig-no-ccs=", 0);
+            opt.migNoIdentity = (uint32_t)arcxe_config_int(text, len, "mig-no-identity=", 0);
+            opt.migNoClear = (uint32_t)arcxe_config_int(text, len, "mig-no-clear=", 0);
+            opt.migNoLrcRegs = (uint32_t)arcxe_config_int(text, len, "mig-no-lrc-regs=", 0);
+            opt.clientEmptyLrc = (uint32_t)arcxe_config_int(text, len, "client-empty-lrc=", 0);
+            opt.clientNoFw = (uint32_t)arcxe_config_int(text, len, "client-no-fw=", 0);
+            opt.clientJobTimeoutMs = (uint32_t)arcxe_config_int(text, len, "client-job-timeout-ms=", 0);
+            opt.clientSysmemMb = (uint32_t)arcxe_config_int(text, len, "client-sysmem-mb=", 0);
+            opt.irqOff = arcxe_config_int(text, len, "irq=", 1) == 0;
+            opt.irqNoGuc = (uint32_t)arcxe_config_int(text, len, "irq-no-guc=", 0);
+            opt.irqNoEngine = (uint32_t)arcxe_config_int(text, len, "irq-no-engine=", 0);
+            opt.waNoGt = (uint32_t)arcxe_config_int(text, len, "wa-no-gt=", 0);
+            opt.waNoWhitelist = (uint32_t)arcxe_config_int(text, len, "wa-no-whitelist=", 0);
+            opt.waNoLrc = (uint32_t)arcxe_config_int(text, len, "wa-no-lrc=", 0);
+            opt.noMocs = (uint32_t)arcxe_config_int(text, len, "no-mocs=", 0);
+            opt.pcNoStart = (uint32_t)arcxe_config_int(text, len, "pc-no-start=", 0);
+            opt.pcGucRc = (uint32_t)arcxe_config_int(text, len, "pc-gucrc=", 0);
+            opt.noJobTimer = (uint32_t)arcxe_config_int(text, len, "no-job-timer=", 0);
+            opt.gucRegsetLinux = (uint32_t)arcxe_config_int(text, len, "guc-regset-linux=", 0);
+            opt.stateGoOn = (uint32_t)arcxe_config_int(text, len, "st-go-on=", 0);
+            opt.pcWaitMs = (uint32_t)arcxe_config_int(text, len, "pc-wait-ms=", 0);
+            fServeClients = arcxe_config_int(text, len, "clients=", 1) != 0;
+            fAnyUser = arcxe_config_int(text, len, "client-any-user=", 0) != 0;
+            metal = arcxe_config_int(text, len, "metal=", 0);
+            pipe = arcxe_config_int(text, len, "pipe=", 0);
+            rehearsal = arcxe_config_int(text, len, "boot-rehearsal=", 0);
+            heartbeatS = arcxe_config_int(text, len, "boot-heartbeat-s=", 0);
+            bootAer = arcxe_config_int(text, len, "boot-aer=", 0);
+            metalAtBoot = arcxe_config_int(text, len, "metal-at-boot=", -1);
+            windowServerAtBoot = arcxe_config_int(text, len, "windowserver-at-boot=", -1);
+            pipeAtBoot = arcxe_config_int(text, len, "pipe-at-boot=", -1);
+            desktop = arcxe_config_int(text, len, "desktop=", 0);
+            if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
+                len = arcxe_config_without(text, len, "metal-at-boot=");
+                len = arcxe_config_without(text, len, "windowserver-at-boot=");
+                len = arcxe_config_without(text, len, "pipe-at-boot=");
+                const int consumeError = arcxe_replace_small(ARCXE_CONFIG_PATH, text, len);
+                arcxe_trace_write(&fOS, "== metal: one-shot boot marks %s (error %d)",
+                                  consumeError ? "could not be consumed" : "consumed before publishing", consumeError);
+                // (nothing of a session exists unless the marks are gone from the file: a boot after a failure
+                // must be an ordinary one; and none unless this boot's bring-up will run, for without it the card
+                // never serves and WindowServer would wait for a device that cannot come)
+                const bool willRun = fLevel > 0 && autoRun && (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
+                bootMetal = !consumeError && metalAtBoot == 1 && willRun;
+                if (!consumeError && metalAtBoot == 1 && !willRun)
+                    arcxe_trace_write(&fOS, "== metal: one-shot boot marks consumed, but this boot has no bring-up "
+                                      "(level %u, auto %d, unfinished %u): nothing is published", fLevel, autoRun,
+                                      unfinished);
+                const bool grant = bootMetal && windowServerAtBoot == 1;
+                const bool pipeBoot = grant && pipeAtBoot == 1;     // a pipe without a device is an assertion
+                if (bootMetal) {
+                    IOLockLock(fBootLock);
+                    arcxe_boot_start(&fBoot, grant, pipeBoot);
+                    fBootRehearsal = false;
+                    IOLockUnlock(fBootLock);
+                    sessionCountsReset();
+                }
+                IOLockLock(fPipeLock);
+                fPipeBoot = pipeBoot;
+                fBootWhyNot[0] = 0;
+                IOLockUnlock(fPipeLock);
+            } else if (!manual && desktop == 1) {
+                // desktop=1: the same session, at every boot, the setting left where it is. Whether it is offered
+                // is the guard's (arcxe_guard.h): not after two sessions in a row that ended at once.
+                char guard[64];
+                size_t guardLen = 0;
+                const bool haveGuard = !arcxe_read_small(ARCXE_DESKTOP_GUARD_PATH, guard, sizeof(guard), &guardLen, false);
+                fDesktopEarlyEnds = haveGuard ? arcxe_desktop_early_ends(guard, guardLen) : 0;
+                const bool willRun = fLevel >= arcxe_core_max_level() && autoRun &&
+                                     (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
+                if (!arcxe_desktop_guard_open(fDesktopEarlyEnds)) {
+                    arcxe_trace_write(&fOS, "== desktop: no session at this boot: the last %u in a row ended within %u s of "
+                                      "WindowServer taking the device (remove " ARCXE_DESKTOP_GUARD_PATH ", or run "
+                                      "install.sh, to try again)", fDesktopEarlyEnds, ARCXE_DESKTOP_EARLY_MS / 1000);
+                    IOLog("ArcXe: desktop=1, but the last %u sessions ended at once: none at this boot\n", fDesktopEarlyEnds);
+                } else if (!willRun) {
+                    arcxe_trace_write(&fOS, "== desktop: no session at this boot: it has no full bring-up (level %u, auto "
+                                      "%d, unfinished %u)", fLevel, autoRun, unfinished);
+                } else {
+                    bootMetal = true;
+                    fDesktop = true;
+                    IOLockLock(fBootLock);
+                    arcxe_boot_start(&fBoot, 1, 1);
+                    fBootRehearsal = false;
+                    IOLockUnlock(fBootLock);
+                    sessionCountsReset();
+                    IOLockLock(fPipeLock);
+                    fPipeBoot = true;
+                    fBootWhyNot[0] = 0;
+                    IOLockUnlock(fPipeLock);
+                    arcxe_trace_write(&fOS, "== desktop: a session for this boot's WindowServer (desktop=1; %u early "
+                                      "end(s) before it)", fDesktopEarlyEnds);
+                }
+            }
+        }
+        scratch->release();
+    }
+    // (before the guard and the other reasons to stay off: a boot on which the driver does nothing can freeze too)
+    if (!manual && heartbeatS > 0) beatStart((uint32_t)(heartbeatS > 600 ? 600 : heartbeatS));
+    // What the last boot's link errors left in the sticky AER registers (config boot-aer=1, 2 also clears them).
+    if (!manual && bootAer > 0) arcxe_aer_report(&fOS, bootAer >= 2);
+    setProperty("ArcXePipeExpected", fPipeBoot ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("ArcXePipeReady", kOSBooleanFalse);
+    setProperty("ArcXePipeState", fPipeBoot ? "expected" : "none");
+    // A one-shot boot experiment publishes the bare service before the bring-up, for the whole boot (no timer:
+    // arcxe_metal_boot_keep). It grants nothing by itself: the bundle's gate gives WindowServer a device only if
+    // windowserver-at-boot=1 was consumed and the card serves processes.
+    if (bootMetal) {
+        IOLockLock(fMetalLock);
+        const arcxe_metal_result bootResult = arcxe_metal_boot_keep(&fMetal, &sMetalOps, this);
+        IOLockUnlock(fMetalLock);
+        IOLog("ArcXe: %s accelerator service at boot %s\n", fDesktop ? "desktop=1:" : "one-shot",
+              bootResult == ARCXE_METAL_OK ? "published" : "failed");
+        arcxe_trace_write(&fOS, "== metal: %s accelerator service at boot %s (result %d), kept for the boot",
+                          fDesktop ? "desktop=1:" : "one-shot", bootResult == ARCXE_METAL_OK ? "published" : "failed",
+                          (int)bootResult);
+        metalReport();
+        // The display pipe's AGDC object must be there before WindowServer's CoreDisplay builds IOPresentment's
+        // map (about a second after this point at boot; one attempt only), so it is made now, from what the boot
+        // console says of the firmware framebuffer, without touching the card. The mapping of the framebuffer
+        // and every copy wait for the bring-up.
+        if (fPipeBoot && bootResult == ARCXE_METAL_OK) bootPipeEarly();
+        else if (fPipeBoot) bootPipeFailed("the accelerator service was not published");
+    }
+    setProperty("ArcXeLevel", (unsigned long long)fLevel, 32);
+    if (fLevel == 0) {
+        arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (level 0)");
+        stayOff("off: level 0");
+        return;
+    }
+    if (!manual && !autoRun) {
+        arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (auto=0: waiting for sysctl debug.arcxe_run=1)");
+        stayOff("idle: auto=0, waiting for `sudo sysctl debug.arcxe_run=1`");
+        return;
+    }
+    // A run asked for by hand is its own permission; only automatic starts are held back by the guard.
+    if (!manual && unfinished >= ARCXE_GUARD_LIMIT && !fNoGuard) {
+        arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (boot guard: %u attempt(s) before this boot never finished)", unfinished);
+        stayOff("off: boot guard (the last attempt never finished; see /Library/ArcXe/trace.log)");
+        return;
+    }
+
+    // A bring-up takes the card apart and puts it together again: not while a process has it open. From here until
+    // the run has ended no process can open it either.
+    coreEnter();
+    const uint32_t clientsOpen = fCoreUsed ? arcxe_core_client_count(fCore) : 0;
+    if (!clientsOpen) {
+        fServing = false;
+        fOS.serving = false;
+    }
+    coreLeave();
+    if (clientsOpen) {
+        arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (%u client(s) have the device open: no bring-up while they do)",
+                          clientsOpen);
+        IOLog("ArcXe: no bring-up while %u client(s) have the device open\n", clientsOpen);
+        setProperty("ArcXeServing", fServing ? kOSBooleanTrue : kOSBooleanFalse);     // (as it was: still serving)
+        setProperty("ArcXeBringUpEnded", kOSBooleanTrue);
+        fManual = false;
+        OSCompareAndSwap(1, 2, &fThread);
+        return;
+    }
+
+    // 3. The attempt.
+    arcxe_trace_write(&fOS, ARCXE_TRACE_BEGIN " level=%u version=" ARCXE_VERSION " %s unfinished-before=%u "
+                      "busmaster=%d skip-pcode=%u settle-ms=%u stop-after=%u fw-timeout-ms=%u boot-settle-ms=%d "
+                      "ggtt-batch=%u no-slpc=%u skip-ct-probe=%u batch-timeout-ms=%u guc-log-level=%u keep-context=%u "
+                      "only-rcs=%u skip-reg-sr=%u simple-ring=%u no-engine-check=%u mem-no-scratch=%u mem-big-mb=%u "
+                      "mem-no-inval=%u mem-keep=%u mem-ro-batch=%u mig-size-kb=%u mig-no-ccs=%u mig-no-identity=%u "
+                      "mig-no-clear=%u mig-no-lrc-regs=%u client-empty-lrc=%u client-no-fw=%u "
+                      "client-job-timeout-ms=%u client-sysmem-mb=%u clients=%d client-any-user=%d irq=%d "
+                      "irq-no-guc=%u irq-no-engine=%u wa-no-gt=%u wa-no-whitelist=%u wa-no-lrc=%u no-mocs=%u "
+                      "pc-no-start=%u pc-gucrc=%u no-job-timer=%u guc-regset-linux=%u st-go-on=%u pc-wait-ms=%u "
+                      "metal=%d pipe=%d",
+                      fLevel, manual ? "manual" : "boot", unfinished, busMaster, opt.skipPcode, opt.settleMs,
+                      opt.stopAfter, opt.fwTimeoutMs, manual ? 0 : bootSettleMs, opt.ggttBatch, opt.noSlpc,
+                      opt.skipCtProbe, opt.batchTimeoutMs, opt.gucLogLevel, opt.keepContext, opt.onlyRcs,
+                      opt.skipRegSr, opt.simpleRing, opt.noEngineCheck, opt.memNoScratch, opt.memBigMb,
+                      opt.memNoInval, opt.memKeep, opt.memRoBatch, opt.migSizeKb, opt.migNoCcs, opt.migNoIdentity,
+                      opt.migNoClear, opt.migNoLrcRegs, opt.clientEmptyLrc, opt.clientNoFw, opt.clientJobTimeoutMs,
+                      opt.clientSysmemMb, fServeClients ? 1 : 0, fAnyUser ? 1 : 0, opt.irqOff ? 0 : 1, opt.irqNoGuc,
+                      opt.irqNoEngine, opt.waNoGt, opt.waNoWhitelist, opt.waNoLrc, opt.noMocs, opt.pcNoStart,
+                      opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs, metal, pipe);
+    setProperty("ArcXeState", "running");
+    if (fCoreUsed) {
+        coreEnter();
+        xe_os_checkpoint(&fOS, "release what the previous run held");
+        arcxe_core_remove(fCore);
+        fCoreUsed = false;
+        coreLeave();
+    }
+    IOLockLock(fOS.logLock);
+    fOS.logUsed = fOS.logLines = fOS.logDropped = 0;
+    IOLockUnlock(fOS.logLock);
+
+    xe_os_log(&fOS, "ArcXe %s, level %u, %s run, BAR0 %#llx+%#llx, BAR2 %#llx+%#llx", ARCXE_VERSION, fLevel,
+              manual ? "manual" : "boot", fOS.barStart[0], fOS.barLen[0], fOS.barStart[2], fOS.barLen[2]);
+
+    // At boot the display stack is starting on this very card right now (see the top of this file): keep off it.
+    if (!manual && bootSettleMs > 0) {
+        xe_os_checkpoint(&fOS, "settle: waiting for the display stack, no hardware access");
+        arcxe_pm_watch(&fOS, (uint32_t)bootSettleMs, 2);
+        if (fOS.stopping) {
+            if (fPipeBoot) bootPipeFailed("the driver stopped while waiting");
+            stayOff("off: stopped while waiting");
+            return;
+        }
+    }
+
+    xe_os_checkpoint(&fOS, "pci: is the card in D0 with memory decode on");
+    if (!arcxe_pci_ready(&fOS)) {
+        // Where it went: configuration space of the card and of every port above it (link status, device status),
+        // which tells a link that is down from a card that answers but is off or not decoding.
+        // (the root port's view only when it reports an error: arcxe_link_words then reads nothing of the card)
+        char words[200];
+        arcxe_link_words(&fOS, words, sizeof(words), true);
+        arcxe_trace_write(&fOS, "  link: %s", words);
+        arcxe_trace_write(&fOS, ARCXE_TRACE_END " (the card is not in a state to be touched)");
+        setProperty("ArcXeState", "stopped: the card is not in D0");
+        if (fPipeBoot) bootPipeFailed("the card is not in D0");
+        setProperty("ArcXeBringUpEnded", kOSBooleanTrue);
+        fManual = false;
+        OSCompareAndSwap(1, 3, &fThread);
+        return;
+    }
+    arcxe_pci_snapshot(&fOS, "before anything is touched");
+
+    // The firmware leaves both of these on; the command register is only written when it has to be.
+    const uint16_t command = fPCI->configRead16(kIOPCIConfigCommand);
+    if (!(command & kIOPCICommandMemorySpace)) {
+        xe_os_checkpoint(&fOS, "pci: enable memory decode");
+        fPCI->setMemoryEnable(true);
+    }
+    if ((busMaster || fLevel >= 2) && !(command & kIOPCICommandBusMaster)) {
+        // Needed for the firmware load (the card reads host memory); Linux enables it before any register access.
+        xe_os_checkpoint(&fOS, "pci: enable bus mastering");
+        fPCI->setBusMasterEnable(true);
+    }
+    if (watchMs > 0 && !watchMmio) {
+        xe_os_checkpoint(&fOS, "watch: PCI configuration space only");
+        arcxe_pci_watch(&fOS, (uint32_t)watchMs, (uint32_t)watchStepMs, false);
+    }
+    if (!fOS.bar0Map) {
+        xe_os_checkpoint(&fOS, "pci: map BAR 0");
+        fOS.bar0Map = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0, kIOMapInhibitCache);
+        if (fOS.bar0Map) {
+            fOS.bar0 = (volatile uint8_t *)fOS.bar0Map->getVirtualAddress();
+            fOS.bar0Len = fOS.bar0Map->getLength();
+        }
+    }
+
+    if (watchMs > 0 && watchMmio) {
+        xe_os_checkpoint(&fOS, "watch: PCI configuration space and one register");
+        arcxe_pci_watch(&fOS, (uint32_t)watchMs, (uint32_t)watchStepMs, true);
+    }
+
+    // The run is in the core from its first step to its last: once it has taken the card's interrupt (level 7), the
+    // handler runs only while the run sleeps in one of its waits.
+    coreEnter();
+    bzero(fCore, arcxe_core_size());
+    arcxe_core_init(fCore, &fOS, fLevel);
+    arcxe_core_set_options(fCore, &opt);
+    fCoreUsed = true;
+    arcxe_core_probe(fCore);
+    coreLeave();
+
+    arcxe_pci_snapshot(&fOS, "after the run");
+    xe_os_checkpoint(&fOS, "publish: report in the I/O registry");
+    publishReport();
+
+    ArcXeInfo info;
+    coreEnter();
+    arcxe_core_info(fCore, &info);
+    coreLeave();
+    arcxe_trace_write(&fOS, ARCXE_TRACE_END " reached=%s%s%s%s", info.reachedName, info.failed ? " stopped-at=" : "",
+                      info.failed ? info.failedName : "",
+                      info.serving ? (fServeClients ? " serving" : " not-serving(clients=0)") : "");
+    // From here on processes may open the device, if the run got that far and the config lets them.
+    coreEnter();
+    fOS.servingLogLines = 0;
+    fOS.serving = info.serving != 0;
+    fServing = fServeClients && arcxe_core_serving(fCore);
+    coreLeave();
+    // What this run leaves for the service Metal looks for: the permission at most. Publishing it takes the sysctl.
+    IOLockLock(fMetalLock);
+    arcxe_metal_bringup_done(&fMetal, manual ? 1 : 0, metal, fServing ? 1 : 0);
+    IOLockUnlock(fMetalLock);
+    metalReport();
+    // ... and for the display pipe: a manual run keeps the test-only surface destination; at a boot with the
+    // session's pipe the AGDC object is already there (bootPipeEarly), and now the firmware's plane, as the
+    // display engine says it is, is checked against what the console said and mapped for the copies.
+    IOLockLock(fPipeLock);
+    arcxe_metal_bringup_done(&fAgdcSwitch, manual ? 1 : 0, pipe, fServing ? 1 : 0);
+    fPipeAllowed = manual && pipe == 1 && fServing;
+    bool modeFromConsole = false;
+    if (!fPipeBoot) {
+        fModeWidth = fModeHeight = 0;
+        for (unsigned i = 0; i < ARCXE_MAX_PIPES; i++) {
+            if (info.pipe[i].enabled && info.pipe[i].hactive && info.pipe[i].vactive) {
+                fModeWidth = info.pipe[i].hactive;
+                fModeHeight = info.pipe[i].vactive;
+                break;
+            }
+        }
+        // No pipe of the card's is running (the card passed through to a virtual machine, where no firmware lit
+        // it): the mode the AGDC object answers with is then the boot console's, the screen the desktop is on.
+        if (!fModeWidth) {
+            uint32_t w = 0, h = 0, rowBytes = 0;
+            if (consoleMode(&w, &h, &rowBytes, nullptr, 0)) {
+                fModeWidth = w;
+                fModeHeight = h;
+                modeFromConsole = true;
+            }
+        }
+        fDeviceID = info.deviceID;
+    }
+    IOLockUnlock(fPipeLock);
+    if (modeFromConsole)
+        IOLog("ArcXe: display pipe: no pipe of the card's is running; the mode is the boot console's, %ux%u\n",
+              fModeWidth, fModeHeight);
+    if (!manual && fPipeBoot) bootPipeAfterBringUp(info);
+    // The rehearsal: a session as a boot would make it, now, for the test program arcxe-rehearse.
+    if (manual && rehearsal == 1 && metal == 1 && pipe == 1 && fServing) {
+        IOLockLock(fBootLock);
+        arcxe_boot_start(&fBoot, 1, 1);
+        fBootRehearsal = true;
+        IOLockUnlock(fBootLock);
+        sessionCountsReset();
+        IOLockLock(fPipeLock);
+        fPipeBoot = true;
+        fPipeAllowed = false;                       // (not the test's surface pipe: the session's)
+        fBootWhyNot[0] = 0;
+        IOLockUnlock(fPipeLock);
+        setProperty("ArcXePipeExpected", kOSBooleanTrue);
+        setProperty("ArcXePipeState", "expected");
+        // (the pipe first, then the service: the running WindowServer's Metal asks the bundle at the publish, and
+        // its gate then finds the pipe decided and is refused at once, by name)
+        bootPipeEarly();
+        bootPipeAfterBringUp(info);
+        IOLockLock(fMetalLock);
+        const arcxe_metal_result r = arcxe_metal_boot_keep(&fMetal, &sMetalOps, this);
+        IOLockUnlock(fMetalLock);
+        arcxe_trace_write(&fOS, "== boot: rehearsal of the boot session for arcxe-rehearse (service %s)",
+                          r == ARCXE_METAL_OK ? "published" : "not published");
+        IOLog("ArcXe: rehearsal of the boot session for arcxe-rehearse (service %s)\n", r == ARCXE_METAL_OK ? "published" : "not published");
+        metalReport();
+    }
+    setProperty("ArcXeServing", fServing ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("ArcXeBringUpEnded", kOSBooleanTrue);
+    pipeReport();
+    fManual = false;
+    OSCompareAndSwap(1, 2, &fThread);
+}
+
+// --- the service Metal looks for (arcxe_metal.h) ---------------------------------------------------------------------
+
+const arcxe_metal_ops ArcXe::sMetalOps = {
+    &ArcXe::metalOpPublish, &ArcXe::metalOpWithdraw, &ArcXe::metalOpTimerArm, &ArcXe::metalOpTimerCancel,
+};
+
+int ArcXe::metalOpPublish(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    arcxe_metal_service svc;
+    arcxe_metal_describe(&svc);
+    // Without the timer nothing would take the service away again: then it is not made. Nor while the last one
+    // is still being terminated.
+    if (!me->fMetalCall || me->fAccel || me->fAccelGoing) return EBUSY;
+    // The classes are what arcxe_metal.h says they are, and the object holds the running kernel's IOAccelerator.
+    const OSMetaClass *cls = ArcXeAccelerator::metaClass, *above = cls ? cls->getSuperClass() : nullptr;
+    if (!cls || !above || strcmp(cls->getClassName(), svc.class_name) || strcmp(above->getClassName(), svc.super_name) ||
+        strcmp(me->getMetaClass()->getClassName(), svc.parent_class) || above->getClassSize() > sizeof(ArcXeAccelerator)) {
+        IOLog("ArcXe: the accelerator service's classes are not as expected (%s is %u bytes here): not published\n",
+              above ? above->getClassName() : "?", above ? above->getClassSize() : 0);
+        return EINVAL;
+    }
+    ArcXeAccelerator *a = OSTypeAlloc(ArcXeAccelerator);
+    if (!a) return ENOMEM;
+    if (!a->init()) { a->release(); return ENOMEM; }
+    for (unsigned i = 0; i < 2; i++) a->setProperty(svc.keys[i], svc.values[i]);
+    a->setProperty("ArcXeVersion", ARCXE_VERSION);
+    a->fOwner = me;
+    if (!a->attach(me)) { a->release(); return EIO; }
+    a->registerService(kIOServiceSynchronous);
+    me->fAccel = a;
+    return 0;
+}
+
+// Called under fMetalLock: only takes the object out of fAccel. reapWithdrawn() terminates it after the lock.
+void ArcXe::metalOpWithdraw(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    ArcXeAccelerator *a = me->fAccel;
+    me->fAccel = nullptr;
+    if (!a) return;
+    if (me->fAccelGoing) {                      // (cannot happen: publish refuses while one is going)
+        IOLog("ArcXe: an accelerator withdrawn while another was still going: terminated asynchronously\n");
+        a->terminate(kIOServiceRequired);
+        a->release();
+        return;
+    }
+    me->fAccelGoing = a;
+}
+
+// Terminates what the withdrawals took out, with no lock of this driver held. Synchronous: when it returns the
+// objects are out of the registry and every client of theirs has been stopped. Never called from a client's own
+// call (a synchronous termination waits for the clients' calls to return), only from the sysctls, the timers,
+// the pipe's worker, a bring-up and the driver's stop.
+void ArcXe::reapWithdrawn()
+{
+    ArcXeGraphicsDeviceControl *d = nullptr;
+    ArcXeAccelerator *a = nullptr;
+    if (fPipeLock) {
+        IOLockLock(fPipeLock);
+        d = fAgdcGoing;
+        fAgdcGoing = nullptr;
+        IOLockUnlock(fPipeLock);
+    }
+    if (d) {
+        d->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        d->release();
+    }
+    if (fMetalLock) {
+        IOLockLock(fMetalLock);
+        a = fAccelGoing;
+        fAccelGoing = nullptr;
+        IOLockUnlock(fMetalLock);
+    }
+    if (a) {
+        a->terminate(kIOServiceRequired | kIOServiceSynchronous);
+        a->release();
+    }
+}
+
+void ArcXe::metalOpTimerArm(void *ctx, uint64_t when_us)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    if (!me->fMetalCall) return;
+    const uint64_t now = xe_os_time_us();
+    const uint64_t ms = when_us > now ? (when_us - now + 999) / 1000 : 1;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline((uint32_t)ms, kMillisecondScale, &deadline);
+    thread_call_cancel(me->fMetalCall);
+    thread_call_enter_delayed(me->fMetalCall, deadline);
+}
+
+void ArcXe::metalOpTimerCancel(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    if (me->fMetalCall) thread_call_cancel(me->fMetalCall);
+}
+
+void ArcXe::metalTimerEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    IOLockLock(me->fMetalLock);
+    const int was = me->fMetal.published;
+    arcxe_metal_timer(&me->fMetal, &sMetalOps, me, xe_os_time_us());
+    const bool gone = was && !me->fMetal.published;
+    IOLockUnlock(me->fMetalLock);
+    if (!gone) return;
+    me->reapWithdrawn();
+    IOLog("ArcXe: the accelerator service's time is up: taken away\n");
+    if (!me->fOS.stopping) {
+        arcxe_trace_write(&me->fOS, "== metal: time is up, the accelerator service is taken away");
+        me->metalReport();
+    }
+}
+
+// The service goes and nothing allows a new one until a bring-up says so. Not from a client's own call.
+void ArcXe::metalReset(const char *why)
+{
+    if (!fMetalLock) return;
+    IOLockLock(fMetalLock);
+    const int was = fMetal.published;
+    arcxe_metal_reset(&fMetal, &sMetalOps, this);
+    IOLockUnlock(fMetalLock);
+    reapWithdrawn();
+    metalReport();
+    if (!was) return;
+    IOLog("ArcXe: the accelerator service is taken away (%s)\n", why);
+    if (!fOS.stopping) arcxe_trace_write(&fOS, "== metal: the accelerator service is taken away (%s)", why);
+}
+
+// A boot session ends: nobody is admitted any more, then the AGDC object, the framebuffer's mapping and the pipe's
+// permission go (the next WindowServer must find no map), then the accelerator with every client of it. Safe to
+// call when there is no session. Not from a client's own call (the pipe's worker does it for a dead WindowServer).
+void ArcXe::bootWithdraw(const char *why)
+{
+    bool ended = false;
+    if (fBootLock) {
+        IOLockLock(fBootLock);
+        ended = arcxe_boot_end(&fBoot) != 0;
+        IOLockUnlock(fBootLock);
+    }
+    // (fBootRehearsal stays as it was until the next session starts: a session that is over admits nobody, and
+    // the name it would have bound is only reported)
+    pipeReset(why);
+    metalReset(why);
+    bootReport();
+    if (!ended) return;
+    IOLog("ArcXe: the boot session is over (%s)\n", why);
+    if (!fOS.stopping) arcxe_trace_write(&fOS, "== boot: the session is over (%s)", why);
+}
+
+uint32_t ArcXe::metalSecondsLeft()
+{
+    if (!fMetalLock) return 0;
+    IOLockLock(fMetalLock);
+    const uint32_t left = arcxe_metal_seconds_left(&fMetal, xe_os_time_us());
+    IOLockUnlock(fMetalLock);
+    return left;
+}
+
+// What the sysctl asks for. The answer is an errno value.
+int ArcXe::metalRequest(uint32_t seconds)
+{
+    if (!fMetalLock || fOS.stopping) return ENXIO;
+    if (seconds && fThread == 1) return EBUSY;      // a bring-up is running: it took the service away and decides anew
+    IOLockLock(fMetalLock);
+    const bool bootService = fMetal.published && fMetal.persistent;
+    IOLockUnlock(fMetalLock);
+    if (!seconds && bootService) {
+        // the boot session's service: the whole session goes, the AGDC object before the accelerator
+        bootWithdraw("asked through debug.arcxe_metal=0");
+        return 0;
+    }
+    IOLockLock(fMetalLock);
+    const int was = fMetal.published;
+    const arcxe_metal_result r = arcxe_metal_request(&fMetal, &sMetalOps, this, seconds, xe_os_time_us());
+    const int is = fMetal.published;
+    IOLockUnlock(fMetalLock);
+    reapWithdrawn();
+    static const char *const why[] = {
+        "", "the config of the last bring-up has no metal=1", "the last bring-up was not asked for by hand",
+        "the device is not serving processes", "too long", "the registry did not take the service",
+    };
+    if (r != ARCXE_METAL_OK) {
+        IOLog("ArcXe: no accelerator service: %s\n", why[r]);
+        arcxe_trace_write(&fOS, "== metal: asked for %u s, refused: %s", seconds, why[r]);
+    } else if (seconds) {
+        IOLog("ArcXe: the accelerator service is %s for %u s: Metal finds " ARCXE_METAL_PLUGIN "\n",
+              was ? "kept" : "published", seconds);
+        arcxe_trace_write(&fOS, "== metal: the accelerator service is %s for %u s", was ? "kept" : "published", seconds);
+    } else if (was && !is) {
+        IOLog("ArcXe: the accelerator service is taken away (asked)\n");
+        arcxe_trace_write(&fOS, "== metal: the accelerator service is taken away (asked)");
+    }
+    metalReport();
+    switch (r) {
+    case ARCXE_METAL_OK:            return 0;
+    case ARCXE_METAL_NOT_ALLOWED:
+    case ARCXE_METAL_BOOT_RUN:      return EPERM;
+    case ARCXE_METAL_NOT_SERVING:   return ENXIO;
+    case ARCXE_METAL_TOO_LONG:      return EINVAL;
+    default:                        return EIO;
+    }
+}
+
+// `ioreg -r -c ArcXe`: ArcXeMetal says whether the service may be published, whether it is, and what has happened.
+void ArcXe::metalReport()
+{
+    if (!fMetalLock) return;
+    IOLockLock(fMetalLock);
+    const arcxe_metal m = fMetal;
+    const uint32_t left = arcxe_metal_seconds_left(&fMetal, xe_os_time_us());
+    IOLockUnlock(fMetalLock);
+    IOLockLock(fMetalLock);
+    const bool object = fAccel != nullptr, going = fAccelGoing != nullptr;
+    IOLockUnlock(fMetalLock);
+    if (OSDictionary *d = OSDictionary::withCapacity(16)) {
+        d->setObject("ConfigAllows", m.config ? kOSBooleanTrue : kOSBooleanFalse);
+        d->setObject("RunByHand", m.manual ? kOSBooleanTrue : kOSBooleanFalse);
+        d->setObject("Serving", m.serving ? kOSBooleanTrue : kOSBooleanFalse);
+        d->setObject("Published", m.published ? kOSBooleanTrue : kOSBooleanFalse);
+        d->setObject("Persistent", m.persistent ? kOSBooleanTrue : kOSBooleanFalse);
+        d->setObject("Object", object ? kOSBooleanTrue : kOSBooleanFalse);          // fAccel, as the driver holds it
+        d->setObject("Terminating", going ? kOSBooleanTrue : kOSBooleanFalse);
+        setNumber(d, "SecondsLeftWhenReported", left, 32);
+        setNumber(d, "Publishes", m.publishes, 32);
+        setNumber(d, "Withdrawals", m.withdrawals, 32);
+        setNumber(d, "Expiries", m.expiries, 32);
+        setNumber(d, "Refused", m.refused, 32);
+        setNumber(d, "Failed", m.failed, 32);
+        setString(d, "Plugin", ARCXE_METAL_PLUGIN);
+        setProperty("ArcXeMetal", d);
+        d->release();
+    }
+}
+
+// --- the display pipe (arcxe_pipe.h) ---------------------------------------------------------------------------------
+
+const arcxe_metal_ops ArcXe::sAgdcOps = {
+    &ArcXe::agdcOpPublish, &ArcXe::agdcOpWithdraw, &ArcXe::agdcOpTimerArm, &ArcXe::agdcOpTimerCancel,
+};
+
+// Makes the AGDC object. Called under fPipeLock. Nothing is called on the card or on its framebuffer: the mode is
+// what the last bring-up read from the display engine's registers, and the framebuffer is only found and held.
+int ArcXe::agdcOpPublish(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    me->fAgdcWhyNot[0] = 0;
+    // Without the timer nothing would take the object away again: then it is not made. Nor while the last one is
+    // still being terminated.
+    if (!me->fAgdcCall || me->fAgdc || me->fAgdcGoing) return EBUSY;
+    // The class the running kernel has must be the one arcxe_agdc_class.h describes, slot for slot.
+    const char *why = arcxe_agdc_class_check();
+    if (!why && ArcXeGraphicsDeviceControl::metaClass->getSuperClass() != AppleGraphicsDeviceControl::metaClass)
+        why = "the subclass does not sit on the class";
+    if (why) {
+        me->fAgdcClassRefusals++;
+        strlcpy(me->fAgdcWhyNot, why, sizeof(me->fAgdcWhyNot));
+        IOLog("ArcXe: AppleGraphicsDeviceControl is not the class this driver knows (%s): no AGDC object\n", why);
+        return EINVAL;
+    }
+    // The card's framebuffer: the one service directly under the card's PCI device that is an IOFramebuffer.
+    IOFramebuffer *fb = nullptr;
+    unsigned found = 0;
+    if (OSIterator *it = me->fPCI->getChildIterator(gIOServicePlane)) {
+        while (OSObject *o = it->getNextObject()) {
+            if (IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o)) {
+                if (!found++) { fb = f; fb->retain(); }
+            }
+        }
+        it->release();
+    }
+    if (found != 1) {
+        OSSafeReleaseNULL(fb);
+        snprintf(me->fAgdcWhyNot, sizeof(me->fAgdcWhyNot), "%u framebuffers under the card, not one", found);
+        IOLog("ArcXe: no AGDC object: %s\n", me->fAgdcWhyNot);
+        return ENODEV;
+    }
+    arcxe_agdc desc;
+    arcxe_agdc_init(&desc, 0x8086, me->fDeviceID, me->fModeWidth, me->fModeHeight, (uint64_t)(uintptr_t)me->fPCI,
+                    (uint64_t)(uintptr_t)fb);
+    ArcXeGraphicsDeviceControl *d = arcxe_agdc_valid(&desc) ? OSTypeAlloc(ArcXeGraphicsDeviceControl) : nullptr;
+    if (!d || !d->init() || !d->setUp(&desc, me->fPCI, fb, me)) {
+        OSSafeReleaseNULL(d);
+        fb->release();
+        strlcpy(me->fAgdcWhyNot, "no mode read from the card, or no memory", sizeof(me->fAgdcWhyNot));
+        IOLog("ArcXe: no AGDC object: %s (%ux%u)\n", me->fAgdcWhyNot, me->fModeWidth, me->fModeHeight);
+        return EINVAL;
+    }
+    fb->release();                                          // (the object holds it now)
+    d->setProperty("NeedsPolicyDriver", kOSBooleanFalse);   // before the start: AppleGraphicsDevicePolicy declines
+    d->setProperty("ArcXeVersion", ARCXE_VERSION);
+    if (me->fPipeBoot) d->setProperty("ArcXeBootPipe", kOSBooleanTrue);
+    if (!d->attach(me)) { d->release(); return EIO; }
+    // Apple's start asks the object its two questions, enters it in the class's table and registers it.
+    if (!d->start(me)) {
+        d->detach(me);
+        d->release();
+        strlcpy(me->fAgdcWhyNot, "the class's start refused", sizeof(me->fAgdcWhyNot));
+        return EIO;
+    }
+    me->fAgdc = d;
+    return 0;
+}
+
+// Called under fPipeLock: only takes the object out of fAgdc. reapWithdrawn() terminates it after the lock.
+void ArcXe::agdcOpWithdraw(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    ArcXeGraphicsDeviceControl *d = me->fAgdc;
+    me->fAgdc = nullptr;
+    if (!d) return;
+    if (me->fAgdcGoing) {                       // (cannot happen: publish refuses while one is going)
+        IOLog("ArcXe: an AGDC object withdrawn while another was still going: terminated asynchronously\n");
+        d->terminate(kIOServiceRequired);
+        d->release();
+        return;
+    }
+    me->fAgdcGoing = d;
+}
+
+void ArcXe::agdcOpTimerArm(void *ctx, uint64_t when_us)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    if (!me->fAgdcCall) return;
+    const uint64_t now = xe_os_time_us();
+    const uint64_t ms = when_us > now ? (when_us - now + 999) / 1000 : 1;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline((uint32_t)ms, kMillisecondScale, &deadline);
+    thread_call_cancel(me->fAgdcCall);
+    thread_call_enter_delayed(me->fAgdcCall, deadline);
+}
+
+void ArcXe::agdcOpTimerCancel(void *ctx)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    if (me->fAgdcCall) thread_call_cancel(me->fAgdcCall);
+}
+
+void ArcXe::agdcTimerEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    IOLockLock(me->fPipeLock);
+    const int was = me->fAgdcSwitch.published;
+    arcxe_metal_timer(&me->fAgdcSwitch, &sAgdcOps, me, xe_os_time_us());
+    const bool gone = was && !me->fAgdcSwitch.published;
+    IOLockUnlock(me->fPipeLock);
+    if (!gone) return;
+    me->reapWithdrawn();
+    IOLog("ArcXe: the AGDC object's time is up: taken away\n");
+    if (!me->fOS.stopping) {
+        arcxe_trace_write(&me->fOS, "== pipe: time is up, the AGDC object is taken away");
+        me->pipeReport();
+    }
+}
+
+// A bring-up begins, a boot session ends, root takes the object away, or the driver stops: the AGDC object goes,
+// the framebuffer's mapping is released, the pipe is not allowed (neither the test's nor the boot session's), the
+// marks are forgotten. The pipe's clients stay with the accelerator: a transaction of theirs fails from now on
+// ("no destination") and is still answered. Not from a client's own call.
+void ArcXe::pipeReset(const char *why)
+{
+    if (!fPipeLock) return;
+    IOLockLock(fPipeLock);
+    const int was = fAgdcSwitch.published;
+    const bool hadScreen = fScreenImage.base != nullptr, hadBoot = fPipeBoot;
+    arcxe_metal_reset(&fAgdcSwitch, &sAgdcOps, this);
+    fPipeAllowed = false;
+    fPipeBoot = false;
+    fPipeReady = false;
+    bzero(&fPipeMarks, sizeof(fPipeMarks));
+    // (the copies run under this lock: none is using the mapping now)
+    if (hadScreen) {
+        if (fScreenMap) OSSafeReleaseNULL(fScreenMap);              // (a console outside the card)
+        else xe_os_vram_unmap(&fOS, fScreenImage.base, fScreenMapBytes);
+        bzero(&fScreenImage, sizeof(fScreenImage));
+        fScreenMapBytes = 0;
+    }
+    IOLockUnlock(fPipeLock);
+    reapWithdrawn();
+    setProperty("ArcXePipeReady", kOSBooleanFalse);
+    if (hadBoot) setProperty("ArcXePipeState", "withdrawn");
+    pipeReport();
+    if (hadScreen && !fOS.stopping) arcxe_trace_write(&fOS, "== pipe: the framebuffer mapping is released (%s)", why);
+    if (!was) return;
+    IOLog("ArcXe: the AGDC object is taken away (%s)\n", why);
+    if (!fOS.stopping) arcxe_trace_write(&fOS, "== pipe: the AGDC object is taken away (%s)", why);
+}
+
+// --- the boot session's display pipe ---
+
+// The boot console's mode (IOPlatformExpert::getConsoleInfo): 32 bits a pixel, rows long enough. The console's
+// address is not looked at. False, with the reason in why (if given), when there is none that can be used.
+bool ArcXe::consoleMode(uint32_t *width, uint32_t *height, uint32_t *rowBytes, char *why, size_t whyLen)
+{
+    PE_Video console;
+    bzero(&console, sizeof(console));
+    IOPlatformExpert *platform = getPlatform();
+    const IOReturn got = platform ? platform->getConsoleInfo(&console) : kIOReturnNotFound;
+    const uint64_t rb = console.v_rowBytes, w = console.v_width, h = console.v_height;
+    char text[96] = "";
+    if (got != kIOReturnSuccess)
+        snprintf(text, sizeof(text), "no boot console information (%#x)", got);
+    else if (console.v_depth != 32)
+        snprintf(text, sizeof(text), "the boot console is not 32 bits a pixel (%lu)", (unsigned long)console.v_depth);
+    else if (!w || !h || w > 16384 || h > 16384 || rb < w * 4 || rb > (1u << 20))
+        snprintf(text, sizeof(text), "the boot console's mode is not usable (%llux%llu, %llu a row)", w, h, rb);
+    if (text[0]) {
+        if (why && whyLen) strlcpy(why, text, whyLen);
+        return false;
+    }
+    *width = (uint32_t)w;
+    *height = (uint32_t)h;
+    *rowBytes = (uint32_t)rb;
+    return true;
+}
+
+// The boot session's pipe on a console that is not the card's (ArcXeFB with arcxefb=2: the card in a virtual
+// machine, the console on the emulated display adapter). ArcXeFB says where the picture it adopted is; that is
+// believed only if it is the console's mode and lies wholly inside a memory range of a display adapter (PCI class
+// 03) other than the card, as the registry has them. Then the range is mapped, write-combined as IOFramebuffer maps
+// it. Returns the mapping (the caller's to release) or nothing, with the reason in why.
+IOMemoryMap *ArcXe::bootPipeMapForeign(IOService *fb, uint32_t width, uint32_t height, uint32_t rowBytes, char *why,
+                                       size_t whyLen)
+{
+    OSNumber *physN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_PHYSICAL));
+    OSNumber *wN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_WIDTH));
+    OSNumber *hN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_HEIGHT));
+    OSNumber *rbN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_ROWBYTES));
+    if (!physN || !wN || !hN || !rbN) {
+        strlcpy(why, "the framebuffer does not say where its console is", whyLen);
+        return nullptr;
+    }
+    const uint64_t phys = physN->unsigned64BitValue();
+    if (wN->unsigned32BitValue() != width || hN->unsigned32BitValue() != height || rbN->unsigned32BitValue() != rowBytes) {
+        snprintf(why, whyLen, "the framebuffer's console (%ux%u, %u a row) is not the boot console's %ux%u, %u",
+                 wN->unsigned32BitValue(), hN->unsigned32BitValue(), rbN->unsigned32BitValue(), width, height, rowBytes);
+        return nullptr;
+    }
+    const uint64_t bytes = (uint64_t)rowBytes * height;
+    const uint64_t mapped = (bytes + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (!bytes || mapped < bytes || (phys & (PAGE_SIZE - 1))) {
+        strlcpy(why, "the framebuffer's console is not a whole number of pages from a page's start", whyLen);
+        return nullptr;
+    }
+    bool inside = false;
+    char where[40] = "";
+    OSDictionary *match = IOService::serviceMatching("IOPCIDevice");
+    OSIterator *it = match ? IOService::getMatchingServices(match) : nullptr;
+    OSSafeReleaseNULL(match);
+    while (it && !inside) {
+        IOPCIDevice *other = OSDynamicCast(IOPCIDevice, it->getNextObject());
+        if (!other) break;
+        uint32_t classCode = 0;
+        if (OSData *d = OSDynamicCast(OSData, other->getProperty("class-code")))
+            if (d->getLength() >= 4) classCode = *(const uint32_t *)d->getBytesNoCopy();
+        if (other == fPCI || ((classCode >> 16) & 0xff) != 0x03) continue;
+        arcxefb_bar bars[8];
+        unsigned n = 0;
+        const UInt32 count = other->getDeviceMemoryCount();
+        for (UInt32 i = 0; i < count && n < 8; i++) {
+            if (IODeviceMemory *m = other->getDeviceMemoryWithIndex(i)) {
+                bars[n].phys = m->getPhysicalAddress();
+                bars[n].len = m->getLength();
+                n++;
+            }
+        }
+        // (the whole pages that will be mapped, not only the rows)
+        if (arcxefb_range_in_bars(phys, mapped, bars, n) >= 0) {
+            inside = true;
+            strlcpy(where, other->getName() ? other->getName() : "?", sizeof(where));
+        }
+    }
+    OSSafeReleaseNULL(it);
+    if (!inside) {
+        snprintf(why, whyLen, "the framebuffer's console (%#llx) is not inside another display adapter's memory", phys);
+        return nullptr;
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)phys, (IOByteCount)mapped,
+                                                                     kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+    OSSafeReleaseNULL(md);
+    if (!map) {
+        strlcpy(why, "the console on the other display adapter could not be mapped", whyLen);
+        return nullptr;
+    }
+    IOLog("ArcXe: boot display pipe: the console is on another display adapter (%s), %#llx, %llu bytes\n", where, phys, bytes);
+    arcxe_trace_write(&fOS, "== pipe: the console is on another display adapter (%s) at %#llx: mapped there, the display "
+                      "engine has no part in it", where, phys);
+    return map;
+}
+
+// The boot session's AGDC object, made before the card may be touched (bringUp, before the settle). What it answers
+// needs the mode and the two objects attribute 0x980 names. The mode is the boot console's: the firmware
+// framebuffer the booter left (IOPlatformExpert::getConsoleInfo; 32 bits a pixel, rows long enough). It is taken
+// only if that console is this card's, which the registry says without the card: the one framebuffer under the
+// card is the card's boot display and holds exactly the console's rows (IOFBMemorySize). That framebuffer is
+// either this project's own `ArcXeIntelFramebuffer` (ArcXeFB, which must be in the seat for a frame to reach the
+// screen at all: section 9, the CoreDisplay vendor test) or, if ArcXeFB did not start, Apple's `IONDRVFramebuffer`
+// boot display (named "Display_boot"). The AGDC object names whichever it is in attribute 0x980, and IOPresentment
+// keys the pipe by that framebuffer's registry ID. The console's address is not used: by now it is the kernel's
+// mapping of it, not a physical address (seen on the A750: 0xffffffee86000000).
+// Nothing is read from the card or its configuration space, and nothing is called on the framebuffer. The
+// bring-up later checks the display engine's own plane against the console's mode (bootPipeAfterBringUp) and
+// takes the framebuffer's place in video memory from the plane, before anything is copied.
+void ArcXe::bootPipeEarly()
+{
+    uint32_t width32 = 0, height32 = 0, rowBytes32 = 0;
+    const uint64_t bar2Len = fOS.barLen[2];
+    char why[96] = "";
+    if (!consoleMode(&width32, &height32, &rowBytes32, why, sizeof(why))) {
+        bootPipeFailed(why);
+        return;
+    }
+    const uint64_t rowBytes = rowBytes32, width = width32, height = height32;
+    // The card's framebuffer: ArcXeFB (ArcXeIntelFramebuffer) or Apple's boot display (.Display_boot), both matched
+    // on the card in the same instant as this driver and usually registered already. Waited for in the registry
+    // only, never on the card. The one found is what the AGDC object names; its memory must be the console's rows.
+    unsigned found = 0;
+    char fbName[48] = "";
+    uint64_t fbMemory = 0;
+    bool fbForeign = false;
+    for (unsigned tries = 0; tries < 100 && !fOS.stopping; tries++) {
+        found = 0;
+        if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+            while (OSObject *o = it->getNextObject()) {
+                IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o);
+                if (!f || found++) continue;
+                strlcpy(fbName, f->getName() ? f->getName() : "", sizeof(fbName));
+                if (OSNumber *n = OSDynamicCast(OSNumber, f->getProperty("IOFBMemorySize"))) fbMemory = n->unsigned64BitValue();
+                fbForeign = f->getProperty(ARCXEFB_PROP_FOREIGN) == kOSBooleanTrue;
+            }
+            it->release();
+        }
+        if (found) break;
+        IOSleep(50);
+    }
+    const char *bare = fbName[0] == '.' ? fbName + 1 : fbName;
+    const bool knownFb = !strcmp(bare, "ArcXeIntelFramebuffer") || !strcmp(bare, "Display_boot");
+    char text[96] = "";
+    if (found != 1)
+        snprintf(text, sizeof(text), "%u framebuffers under the card after waiting, not one", found);
+    else if (!knownFb)
+        snprintf(text, sizeof(text), "the card's framebuffer (%s) is not ArcXeFB or the boot display", fbName);
+    // IOFBMemorySize is a sanity cross-check, not the source of truth: the AGDC object names the framebuffer by
+    // its registry ID and takes the mode from the boot console (already validated), not from the framebuffer. At
+    // boot this runs in a ~0.4 s window before CoreDisplay builds IOPresentment's map, racing the framebuffer's
+    // own start() (where IOFBMemorySize is set), so a not-yet-started framebuffer reads 0 here. Reject only a
+    // size that is set and wrong; 0 (not started) is accepted on the console's word, and waited on no further.
+    else if (fbMemory && fbMemory != rowBytes * height)
+        snprintf(text, sizeof(text), "the card's framebuffer holds %llu bytes, the console's rows %llu", fbMemory, rowBytes * height);
+    // (a console in the card's video memory must fit in BAR 2; one on another adapter, which ArcXeFB says it
+    // adopted, is not there at all: bootPipeAfterBringUp checks where that one is)
+    else if (!fbForeign && (!bar2Len || rowBytes * height > bar2Len))
+        snprintf(text, sizeof(text), "the boot console's %llu bytes do not fit in BAR 2 (%#llx)", rowBytes * height, bar2Len);
+    if (text[0]) {
+        bootPipeFailed(text);
+        return;
+    }
+    IOLog("ArcXe: boot pipe: the card's framebuffer is %s (IOFBMemorySize %llu)\n", fbName, fbMemory);
+    // The device ID as IOPCIFamily recorded it (probe() reads it the same way: no access to the card).
+    uint32_t dev = 0;
+    if (OSData *d = OSDynamicCast(OSData, fPCI->getProperty("device-id")))
+        if (d->getLength() >= 4) dev = *(const uint32_t *)d->getBytesNoCopy();
+    IOLockLock(fPipeLock);
+    fModeWidth = (uint32_t)width;
+    fModeHeight = (uint32_t)height;
+    fDeviceID = (uint16_t)dev;
+    fConsoleRowBytes = (uint32_t)rowBytes;
+    const arcxe_metal_result r = fPipeBoot ? arcxe_metal_boot_keep(&fAgdcSwitch, &sAgdcOps, this) : ARCXE_METAL_FAILED;
+    char whyNot[96];
+    strlcpy(whyNot, fAgdcWhyNot, sizeof(whyNot));
+    IOLockUnlock(fPipeLock);
+    if (r != ARCXE_METAL_OK) {
+        snprintf(text, sizeof(text), "the AGDC object was not made%s%s", whyNot[0] ? ": " : "", whyNot);
+        bootPipeFailed(text);
+        return;
+    }
+    IOLog("ArcXe: boot display pipe: AGDC object made before the bring-up, for the console's %llux%llu "
+          "(%llu bytes a row) on the card's boot display %s\n", width, height, rowBytes, fbName);
+    arcxe_trace_write(&fOS, "== pipe: boot session AGDC object made early: console %llux%llu, %llu a row, framebuffer %s%s",
+                      width, height, rowBytes, fbName, fbForeign ? " (the console is another display adapter's)" : "");
+    pipeReport();
+}
+
+// The boot session's pipe cannot be: said in the registry at once, so that the bundle's gate stops waiting and
+// refuses WindowServer a device (a pipe that does not work, with or without a device, is worse than none). The AGDC
+// object is taken away if nobody has opened it yet: then CoreDisplay has no map, and WindowServer the software path.
+void ArcXe::bootPipeFailed(const char *why)
+{
+    IOLockLock(fBootLock);
+    const bool bound = fBoot.bound != 0;
+    IOLockUnlock(fBootLock);
+    IOLockLock(fPipeLock);
+    strlcpy(fBootWhyNot, why, sizeof(fBootWhyNot));
+    fPipeReady = false;
+    const bool hadAgdc = fAgdcSwitch.published != 0;
+    if (!bound) arcxe_metal_take_away(&fAgdcSwitch, &sAgdcOps, this);
+    IOLockUnlock(fPipeLock);
+    reapWithdrawn();
+    setProperty("ArcXePipeReady", kOSBooleanFalse);
+    setProperty("ArcXePipeState", "failed");
+    IOLog("ArcXe: boot display pipe not made: %s%s\n", why,
+          hadAgdc ? (bound ? " (its AGDC object stays: WindowServer has opened it)" : " (its AGDC object is taken away)") : "");
+    if (!fOS.stopping) arcxe_trace_write(&fOS, "== pipe: boot display pipe not made: %s", why);
+    pipeReport();
+}
+
+// The bring-up has ended. The display engine's own plane must be the console's (the AGDC object has answered with
+// that mode since boot) before the framebuffer is mapped and the pipe is ready.
+void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
+{
+    IOLockLock(fPipeLock);
+    const bool early = fAgdcSwitch.published != 0;
+    const uint32_t width = fModeWidth, height = fModeHeight, rowBytes = fConsoleRowBytes;
+    IOLockUnlock(fPipeLock);
+    if (!early) return;                                     // (bootPipeFailed has said why)
+    if (!fServing) { bootPipeFailed("the bring-up did not end serving"); return; }
+    // The card's framebuffer may be ArcXeFB on a console that is another display adapter's (a virtual machine):
+    // then there is no plane to check and the framebuffer's memory is not video memory.
+    IOService *foreignFb = nullptr;
+    if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
+        while (OSObject *o = it->getNextObject()) {
+            IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o);
+            if (f && !foreignFb && f->getProperty(ARCXEFB_PROP_FOREIGN) == kOSBooleanTrue) { foreignFb = f; foreignFb->retain(); }
+        }
+        it->release();
+    }
+    if (foreignFb) {
+        char whyNot[128] = "";
+        IOMemoryMap *map = bootPipeMapForeign(foreignFb, width, height, rowBytes, whyNot, sizeof(whyNot));
+        foreignFb->release();
+        if (!map) { bootPipeFailed(whyNot); return; }
+        IOLockLock(fPipeLock);
+        bool ready = false;
+        if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
+            fScreenMap = map;
+            fScreenMapBytes = (size_t)map->getLength();
+            fScreenImage.base = (uint8_t *)map->getVirtualAddress();
+            fScreenImage.bytes = (uint64_t)rowBytes * height;
+            fScreenImage.width = width;
+            fScreenImage.height = height;
+            fScreenImage.bytes_per_row = rowBytes;
+            fScreenImage.format = ARCXE_PIPE_FORMAT_BGRA;
+            fScreenImage.id = ARCXE_PIPE_DESTINATION_FB;
+            fPipeReady = true;
+            ready = true;
+        }
+        IOLockUnlock(fPipeLock);
+        if (!ready) {
+            map->release();
+            bootPipeFailed("the session's pipe went while the console was mapped");
+            return;
+        }
+        setProperty("ArcXePipeReady", kOSBooleanTrue);
+        setProperty("ArcXePipeState", "ready");
+        IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)\n", width, height, rowBytes);
+        arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u, a console on another display adapter)",
+                          width, height, rowBytes);
+        return;
+    }
+    const ArcXePipeInfo *screen = nullptr;
+    for (unsigned i = 0; i < ARCXE_MAX_PIPES; i++) {
+        if (info.pipe[i].enabled && info.pipe[i].hactive && info.pipe[i].vactive) { screen = &info.pipe[i]; break; }
+    }
+    char why[96] = "";
+    if (!screen)
+        snprintf(why, sizeof(why), "the display engine has no enabled pipe");
+    else if (!screen->planeEnabled || !screen->linear || !screen->xrgb8888)
+        snprintf(why, sizeof(why), "the plane is not an enabled linear XRGB8888 one");
+    else if (screen->hactive != width || screen->vactive != height || screen->planeWidth != width ||
+             screen->planeHeight != height)
+        snprintf(why, sizeof(why), "the plane (%ux%u, pipe %ux%u) is not the console's %ux%u", screen->planeWidth,
+                 screen->planeHeight, screen->hactive, screen->vactive, width, height);
+    else if (screen->strideBytes != rowBytes)
+        snprintf(why, sizeof(why), "the plane's stride %u is not the console's %u", screen->strideBytes, rowBytes);
+    if (why[0]) { bootPipeFailed(why); return; }
+    const uint64_t consoleOffset = screen->lmemOffset;      // the framebuffer's place in video memory, by the plane
+    const uint64_t bytes = (uint64_t)rowBytes * height;
+    const uint64_t mapped = (bytes + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
+    if (!bytes || mapped < bytes || consoleOffset > fOS.barLen[2] || mapped > fOS.barLen[2] - consoleOffset) {
+        bootPipeFailed("the plane does not fit in BAR 2");
+        return;
+    }
+    uint8_t *base = (uint8_t *)xe_os_vram_map(&fOS, consoleOffset, (size_t)mapped);
+    if (!base) { bootPipeFailed("the framebuffer could not be mapped"); return; }
+    IOLockLock(fPipeLock);
+    bool ready = false;
+    if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
+        fScreenMapBytes = (size_t)mapped;
+        fScreenImage.base = base;
+        fScreenImage.bytes = bytes;
+        fScreenImage.width = width;
+        fScreenImage.height = height;
+        fScreenImage.bytes_per_row = rowBytes;
+        fScreenImage.format = ARCXE_PIPE_FORMAT_BGRA;
+        fScreenImage.id = ARCXE_PIPE_DESTINATION_FB;
+        fPipeReady = true;
+        ready = true;
+    }
+    IOLockUnlock(fPipeLock);
+    if (!ready) {
+        xe_os_vram_unmap(&fOS, base, (size_t)mapped);
+        bootPipeFailed("the session's pipe went while the framebuffer was mapped");
+        return;
+    }
+    setProperty("ArcXePipeReady", kOSBooleanTrue);
+    setProperty("ArcXePipeState", "ready");
+    IOLog("ArcXe: boot display pipe ready (%ux%u, stride %u)\n", width, height, rowBytes);
+    arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u)", width, height, rowBytes);
+}
+
+uint32_t ArcXe::agdcSecondsLeft()
+{
+    if (!fPipeLock) return 0;
+    IOLockLock(fPipeLock);
+    const uint32_t left = arcxe_metal_seconds_left(&fAgdcSwitch, xe_os_time_us());
+    IOLockUnlock(fPipeLock);
+    return left;
+}
+
+// What the sysctl asks for. The answer is an errno value.
+int ArcXe::agdcRequest(uint32_t seconds)
+{
+    if (!fPipeLock || fOS.stopping) return ENXIO;
+    if (seconds && fThread == 1) return EBUSY;      // a bring-up is running: it took the object away and decides anew
+    IOLockLock(fPipeLock);
+    const bool bootPipe = fPipeBoot;
+    IOLockUnlock(fPipeLock);
+    if (!seconds && bootPipe) {
+        // the boot session's pipe: the object, the framebuffer's mapping and the pipe's permission go together;
+        // the accelerator (WindowServer's device) stays, and the pipe's transactions fail from now on
+        pipeReset("asked through debug.arcxe_agdc=0");
+        return 0;
+    }
+    IOLockLock(fPipeLock);
+    const int was = fAgdcSwitch.published;
+    const arcxe_metal_result r = arcxe_metal_request(&fAgdcSwitch, &sAgdcOps, this, seconds, xe_os_time_us());
+    const int is = fAgdcSwitch.published;
+    char whyNot[96];
+    strlcpy(whyNot, fAgdcWhyNot, sizeof(whyNot));
+    IOLockUnlock(fPipeLock);
+    reapWithdrawn();
+    static const char *const why[] = {
+        "", "the config of the last bring-up has no pipe=1", "the last bring-up was not asked for by hand",
+        "the device is not serving processes", "too long", "the object was not made",
+    };
+    if (r != ARCXE_METAL_OK) {
+        IOLog("ArcXe: no AGDC object: %s%s%s\n", why[r], whyNot[0] ? ": " : "", whyNot);
+        arcxe_trace_write(&fOS, "== pipe: AGDC object asked for %u s, refused: %s%s%s", seconds, why[r], whyNot[0] ? ": " : "",
+                          whyNot);
+    } else if (seconds) {
+        IOLog("ArcXe: the AGDC object is %s for %u s\n", was ? "kept" : "made", seconds);
+        arcxe_trace_write(&fOS, "== pipe: the AGDC object is %s for %u s", was ? "kept" : "made", seconds);
+    } else if (was && !is) {
+        IOLog("ArcXe: the AGDC object is taken away (asked)\n");
+        arcxe_trace_write(&fOS, "== pipe: the AGDC object is taken away (asked)");
+    }
+    pipeReport();
+    switch (r) {
+    case ARCXE_METAL_OK:            return 0;
+    case ARCXE_METAL_NOT_ALLOWED:
+    case ARCXE_METAL_BOOT_RUN:      return EPERM;
+    case ARCXE_METAL_NOT_SERVING:   return ENXIO;
+    case ARCXE_METAL_TOO_LONG:      return EINVAL;
+    default:                        return EIO;
+    }
+}
+
+// `ioreg -r -c ArcXe`: ArcXePipe says whether the pipe is allowed, what of it is there, and what has happened.
+void ArcXe::pipeReport()
+{
+    if (!fPipeLock) return;
+    IOLockLock(fPipeLock);
+    const arcxe_metal m = fAgdcSwitch;
+    const uint32_t left = arcxe_metal_seconds_left(&fAgdcSwitch, xe_os_time_us());
+    const bool allowed = fPipeAllowed;
+    arcxe_pipe_state sum = fPipeClosed;
+    uint32_t whySum[ARCXE_PIPE_WHY_COUNT];
+    for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] = fPipeClosedWhy[w];
+    uint32_t open = 0, queuedNow = 0, lastWhy = 0;
+    for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
+        if (!fPipeClients[i]) continue;
+        const arcxe_pipe_state *c = &fPipeClients[i]->fPipe.s;
+        for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] += fPipeClients[i]->fPipe.why_count[w];
+        queuedNow += c->queued;
+        lastWhy = c->last_why;
+        open++;
+        sum.begun += c->begun; sum.ended += c->ended; sum.completed += c->completed; sum.failed += c->failed;
+        sum.messages += c->messages; sum.waits += c->waits; sum.waited_busy += c->waited_busy;
+        sum.gave_up_busy += c->gave_up_busy; sum.refused += c->refused; sum.dropped += c->dropped; sum.pixels += c->pixels;
+    }
+    const arcxe_pipe_marks marks = fPipeMarks;
+    const uint32_t opens = fPipeOpens, opensRefused = fPipeOpensRefused, classRefusals = fAgdcClassRefusals;
+    const uint32_t width = fModeWidth, height = fModeHeight;
+    const bool bootPipe = fPipeBoot;
+    const bool agdcGoing = fAgdcGoing != nullptr;
+    ArcXeGraphicsDeviceControl *d = fAgdc;
+    if (d) d->retain();
+    IOLockUnlock(fPipeLock);
+    bootReport();
+    arcxe_agdc desc;
+    bzero(&desc, sizeof(desc));
+    if (d) { d->copyDesc(&desc); d->release(); }
+    if (OSDictionary *dict = OSDictionary::withCapacity(40)) {
+        dict->setObject("ConfigAllows", m.config ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("RunByHand", m.manual ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("Serving", m.serving ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("ClientsAllowed", allowed ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("MarksAllowed", (allowed || bootPipe) ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("AGDCPublished", m.published ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("AGDCObject", d ? kOSBooleanTrue : kOSBooleanFalse);         // fAgdc, as the driver holds it
+        dict->setObject("AGDCTerminating", agdcGoing ? kOSBooleanTrue : kOSBooleanFalse);
+        dict->setObject("AGDCPersistent", m.persistent ? kOSBooleanTrue : kOSBooleanFalse);
+        setNumber(dict, "AGDCSecondsLeftWhenReported", left, 32);
+        setNumber(dict, "AGDCPublishes", m.publishes, 32);
+        setNumber(dict, "AGDCWithdrawals", m.withdrawals, 32);
+        setNumber(dict, "AGDCExpiries", m.expiries, 32);
+        setNumber(dict, "AGDCRefused", m.refused, 32);
+        setNumber(dict, "AGDCFailed", m.failed, 32);
+        setNumber(dict, "AGDCClassRefusals", classRefusals, 32);
+        setNumber(dict, "ModeWidth", width, 32);
+        setNumber(dict, "ModeHeight", height, 32);
+        if (m.published) {
+            setNumber(dict, "AskedVendor", desc.asked_vendor, 32);
+            setNumber(dict, "AskedFramebuffers", desc.asked_fbs, 32);
+            setNumber(dict, "AskedEndPoint", desc.asked_endpoint, 32);
+            setNumber(dict, "AskedPlanes", desc.asked_planes, 32);
+            setNumber(dict, "AskedOtherKinds", desc.asked_other_kinds, 32);
+            setNumber(dict, "AskedInit", desc.asked_init, 32);
+            setNumber(dict, "AskedUnknown", desc.asked_unknown, 32);
+            setNumber(dict, "LastUnknown", desc.last_unknown, 32);
+            setNumber(dict, "BadSizes", desc.bad_sizes, 32);
+        }
+        setNumber(dict, "ClientsOpen", open, 32);
+        setNumber(dict, "ClientOpens", opens, 32);
+        setNumber(dict, "ClientOpensRefused", opensRefused, 32);
+        setNumber(dict, "Begun", sum.begun, 32);
+        setNumber(dict, "Ended", sum.ended, 32);
+        setNumber(dict, "Completed", sum.completed, 32);
+        setNumber(dict, "Failed", sum.failed, 32);
+        // (why: one count for each reason a transaction can fail for, arcxe_pipe.h; only those that occurred)
+        for (unsigned w = 1; w < ARCXE_PIPE_WHY_COUNT; w++) {
+            if (!whySum[w]) continue;
+            char key[40];
+            snprintf(key, sizeof(key), "Failed%s", arcxe_pipe_why_word(w));
+            setNumber(dict, key, whySum[w], 32);
+        }
+        setNumber(dict, "QueuedNow", queuedNow, 32);
+        setString(dict, "LastEndedAs", arcxe_pipe_why_word(lastWhy));
+        setNumber(dict, "ReportedAtMs", xe_os_time_us() / 1000, 64);
+        setNumber(dict, "Messages", sum.messages, 32);
+        setNumber(dict, "WaitedForTheCard", sum.waited_busy, 32);
+        setNumber(dict, "GaveUpWaiting", sum.gave_up_busy, 32);
+        setNumber(dict, "Dropped", sum.dropped, 32);
+        setNumber(dict, "Refused", sum.refused, 32);
+        setNumber(dict, "Pixels", sum.pixels, 64);
+        setNumber(dict, "Marked", marks.marked, 32);
+        setNumber(dict, "Unmarked", marks.unmarked, 32);
+        setNumber(dict, "MarksRefused", marks.refused, 32);
+        setNumber(dict, "MarksDropped", marks.dropped, 32);
+        setProperty("ArcXePipe", dict);
+        dict->release();
+    }
+}
+
+// `ioreg -r -c ArcXe`: ArcXeBootSession, the boot session as it is now (arcxe_boot.h), written whenever it changes.
+// Takes the pipe lock and then the boot lock, each alone; not called with either held.
+void ArcXe::bootReport()
+{
+    if (!fPipeLock || !fBootLock) return;
+    IOLockLock(fPipeLock);
+    const bool bootPipe = fPipeBoot, ready = fPipeReady, mapped = fScreenImage.base != nullptr, foreign = fScreenMap != nullptr;
+    char bootWhyNot[96];
+    strlcpy(bootWhyNot, fBootWhyNot, sizeof(bootWhyNot));
+    IOLockUnlock(fPipeLock);
+    IOLockLock(fBootLock);
+    const arcxe_boot boot = fBoot;
+    const bool rehearsal = fBootRehearsal;
+    IOLockUnlock(fBootLock);
+    if (OSDictionary *b = OSDictionary::withCapacity(20)) {
+        b->setObject("Active", boot.active ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Rehearsal", rehearsal ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Grant", boot.grant ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Pipe", boot.pipe ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Bound", boot.bound ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Granted", boot.granted ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("Over", boot.over ? kOSBooleanTrue : kOSBooleanFalse);
+        setNumber(b, "Pid", (uint64_t)(uint32_t)boot.pid, 32);
+        setNumber(b, "AGDCClientsAdmitted", boot.admitted[ARCXE_BOOT_AGDC_CLIENT], 32);
+        setNumber(b, "AGDCClientsRefused", boot.refused[ARCXE_BOOT_AGDC_CLIENT], 32);
+        setNumber(b, "PipeClientsAdmitted", boot.admitted[ARCXE_BOOT_PIPE_CLIENT], 32);
+        setNumber(b, "PipeClientsRefused", boot.refused[ARCXE_BOOT_PIPE_CLIENT], 32);
+        setNumber(b, "GrantsRefused", boot.refused[ARCXE_BOOT_GRANT], 32);
+        setNumber(b, "HolderCloses", boot.holder_closes, 32);
+        setNumber(b, "HolderExits", boot.holder_exits, 32);
+        setNumber(b, "Ends", boot.ends, 32);
+        b->setObject("PipeOfTheSession", bootPipe ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("PipeReady", ready ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("FramebufferMapped", mapped ? kOSBooleanTrue : kOSBooleanFalse);
+        b->setObject("FramebufferOnAnotherAdapter", foreign ? kOSBooleanTrue : kOSBooleanFalse);
+        setString(b, "PipeWhyNot", bootWhyNot);
+        setProperty("ArcXeBootSession", b);
+        b->release();
+    }
+}
+
+// --- the pipe's clients ---
+
+// Called in the opener's context (newUserClient). The boot session's pipe is for its WindowServer only, from
+// the start: IOPresentment opens it while CoreDisplay builds its map, before Metal is asked and before the card
+// serves processes. The test's pipe (pipe=1, by hand) is root's.
+IOReturn ArcXe::pipeMayOpen(UInt32 type, bool root, task_t task)
+{
+    if (!fPipeLock || fOS.stopping || type != ARCXE_PIPE_CLIENT_TYPE) return kIOReturnUnsupported;
+    IOLockLock(fPipeLock);
+    uint32_t open = 0;
+    for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) open += fPipeClients[i] != nullptr;
+    const bool boot = fPipeBoot, allowed = fPipeAllowed;
+    IOLockUnlock(fPipeLock);
+    uint32_t r;
+    if (boot) {
+        const arcxe_boot_answer a = bootAdmit(ARCXE_BOOT_PIPE_CLIENT, task, true);
+        r = a != ARCXE_BOOT_ADMIT ? ARCXE_KIO_UNSUPPORTED : open >= ARCXE_PIPE_MAX_CLIENTS ? ARCXE_KIO_BUSY : ARCXE_KIO_OK;
+        if (a != ARCXE_BOOT_ADMIT) IOLog("ArcXe: a display pipe client refused: %s\n", arcxe_boot_words(a));
+    } else {
+        r = arcxe_pipe_may_open(allowed ? 1 : 0, root ? 1 : 0, type, open);
+    }
+    if (r != ARCXE_KIO_OK) {
+        IOLockLock(fPipeLock);
+        fPipeOpensRefused++;
+        IOLockUnlock(fPipeLock);
+    }
+    return (IOReturn)r;
+}
+
+// The fixed destination, for the boot session's WindowServer, once the bring-up has checked and mapped it.
+// Called with the pipe lock held (fBootLock is a leaf).
+int ArcXe::pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out)
+{
+    if (!out || !fPipeBoot || !fPipeReady || !fScreenImage.base || !bootOwns(task, pid))
+        return -1;
+    *out = fScreenImage;
+    return 0;
+}
+
+bool ArcXe::pipeClientOpen(ArcXePipeClient *client)
+{
+    bool ok = false;
+    IOLockLock(fPipeLock);
+    const bool boot = fPipeBoot && bootOwns(client->task(), client->pid());
+    if (!fOS.stopping && (boot || (!fPipeBoot && fPipeAllowed))) {
+        for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS && !ok; i++) {
+            if (!fPipeClients[i]) {
+                fPipeClients[i] = client;
+                arcxe_pipe_client_init(&client->fPipe, (uint64_t)(uintptr_t)client->task());
+                if (boot)
+                    client->fPipe.destination = ARCXE_PIPE_DESTINATION_FB;
+                fPipeOpens++;
+                ok = true;
+            }
+        }
+    }
+    if (!ok) fPipeOpensRefused++;
+    IOLockUnlock(fPipeLock);
+    return ok;
+}
+
+void ArcXe::pipeClientClose(ArcXePipeClient *client)
+{
+    if (!fPipeLock) return;
+    IOLockLock(fPipeLock);
+    for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
+        if (fPipeClients[i] != client) continue;
+        fPipeClients[i] = nullptr;
+        arcxe_pipe_close(&client->fPipe);
+        const arcxe_pipe_state *c = &client->fPipe.s;
+        fPipeClosed.begun += c->begun; fPipeClosed.ended += c->ended; fPipeClosed.completed += c->completed;
+        fPipeClosed.failed += c->failed; fPipeClosed.messages += c->messages; fPipeClosed.waits += c->waits;
+        fPipeClosed.waited_busy += c->waited_busy; fPipeClosed.gave_up_busy += c->gave_up_busy;
+        fPipeClosed.refused += c->refused; fPipeClosed.dropped += c->dropped; fPipeClosed.pixels += c->pixels;
+        for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) fPipeClosedWhy[w] += client->fPipe.why_count[w];
+    }
+    IOLockUnlock(fPipeLock);
+}
+
+void ArcXe::pipeKick(uint32_t after_us)
+{
+    if (!fPipeCall || fOS.stopping) return;
+    if (!after_us) {
+        thread_call_enter(fPipeCall);
+        return;
+    }
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(after_us, kMicrosecondScale, &deadline);
+    thread_call_enter_delayed(fPipeCall, deadline);
+}
+
+// The pipe's work, on its own thread call: every client's transactions that have ended, oldest first.
+void ArcXe::pipeWorkEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    uint32_t again = 0;
+    IOLockLock(me->fPipeLock);
+    for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
+        ArcXePipeClient *c = me->fPipeClients[i];
+        uint32_t wait = 0;
+        if (!c) continue;
+        arcxe_pipe_work(&c->fPipe, &sPipeOps, c, &me->fPipeMarks, xe_os_time_us(), mach_absolute_time(), &wait);
+        if (wait && (!again || wait < again)) again = wait;
+    }
+    const bool withdraw = me->fBootWithdrawPending, traceGrant = me->fGrantTracePending;
+    const int grantPid = me->fGrantTracePid;
+    me->fBootWithdrawPending = me->fGrantTracePending = false;
+    IOLockUnlock(me->fPipeLock);
+    if (again) me->pipeKick(again);
+    // What a client's call may not do itself: write the trace (a file write in WindowServer's context is checked
+    // against its sandbox, which refuses it) and withdraw (a synchronous termination waits for the calls of the
+    // clients it ends). Here, on the worker's own thread, both are safe.
+    if (traceGrant && !me->fOS.stopping)
+        arcxe_trace_write(&me->fOS, "== metal: WindowServer (pid %d) took the boot session's one-shot grant", grantPid);
+    if (withdraw && !me->fOS.stopping) {
+        // What it had done with the device, and whether the card was still on the bus when it went: a WindowServer
+        // that died because the card vanished, and one that died while the card answered, are different problems.
+        char words[200];
+        arcxe_link_words(&me->fOS, words, sizeof(words), true);
+        arcxe_trace_write(&me->fOS, "== boot: the session's WindowServer has gone: its objects are withdrawn (it had "
+                          "%d connection(s), %d call(s), %d failed; last call %#x, last failure %#x error %d; %s)",
+                          (int)me->fSessOpens, (int)me->fSessCalls, (int)me->fSessFails, (unsigned)me->fSessLastNr,
+                          (unsigned)me->fSessLastFailNr, (int)me->fSessLastErr, words);
+        me->bootWithdraw("WindowServer went away");
+        // desktop=1's brake: how long that WindowServer had the device, counted in the guard's file.
+        if (me->fDesktop && me->fGrantUs) {
+            const uint64_t livedMs = (xe_os_time_us() - me->fGrantUs) / 1000;
+            const uint32_t before = me->fDesktopEarlyEnds, after = arcxe_desktop_after_end(before, livedMs);
+            me->fGrantUs = 0;
+            me->fDesktopEarlyEnds = after;
+            int err = 0;
+            if (after != before) {
+                char line[32];
+                const size_t n = arcxe_desktop_guard_line(line, after);
+                err = arcxe_replace_small(ARCXE_DESKTOP_GUARD_PATH, line, n);
+            }
+            arcxe_trace_write(&me->fOS, "== desktop: the session's WindowServer left %llu.%03llu s after it took the "
+                              "device%s (early ends in a row: %u -> %u%s)", livedMs / 1000, livedMs % 1000,
+                              livedMs < ARCXE_DESKTOP_EARLY_MS ? ": EARLY" : "", before, after,
+                              err ? ", the guard's file could not be written" : "");
+        }
+    }
+}
+
+void ArcXe::beatStart(uint32_t seconds)
+{
+    if (!fBeatCall) fBeatCall = thread_call_allocate_with_options(&ArcXe::beatEntry, this, THREAD_CALL_PRIORITY_KERNEL,
+                                                                 THREAD_CALL_OPTIONS_ONCE);
+    if (!fBeatCall) return;
+    fBeatUntilMs = seconds * 1000;
+    fBeatTicks = 0;
+    fBeatLast[0] = 0;
+    fBeatDumped = false;
+    arcxe_trace_write(&fOS, "  heartbeat: every second until %u s of uptime, the root port only (nothing of the card "
+                      "is read); a line when it changes and every 5 s", seconds);
+    thread_call_enter(fBeatCall);
+}
+
+void ArcXe::beatEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    thread_call_t call = me->fBeatCall;             // (stop() clears the member before it cancels and frees)
+    if (me->fOS.stopping || !call) return;
+    const uint32_t now = (uint32_t)(xe_os_time_us() / 1000);
+    char words[200];
+    uint16_t devsta = 0xffff;
+    arcxe_link_words(&me->fOS, words, sizeof(words), false, &devsta);
+    const bool changed = strncmp(words, me->fBeatLast, sizeof(me->fBeatLast)) != 0;
+    if (changed || (me->fBeatTicks % 5) == 0)
+        arcxe_trace_write(&me->fOS, "  heartbeat %s: %s", changed ? "(changed)" : "", words);
+    strlcpy(me->fBeatLast, words, sizeof(me->fBeatLast));
+    // The root port reports an error (Device Status: correctable, non-fatal, fatal): said once, and nothing of the
+    // card is read. (0.14.2 read the card's and its ports' configuration space here: on the A750 the card was then
+    // gone from the bus every time, each read waited for a completion timeout, and every such boot died within a
+    // second of it. Reads of a device that is gone are the one thing a driver can add to that.)
+    if (devsta != 0xffff && (devsta & 0x7) && !me->fBeatDumped) {
+        me->fBeatDumped = true;
+        arcxe_trace_write(&me->fOS, "  heartbeat: the root port reports a PCIe error (Device Status %04x: %s%s%s); "
+                          "nothing of the card is read", devsta, (devsta & 4) ? "fatal " : "",
+                          (devsta & 2) ? "non-fatal " : "", (devsta & 1) ? "correctable" : "");
+    }
+    me->fBeatTicks++;
+    if (now >= me->fBeatUntilMs) {
+        arcxe_trace_write(&me->fOS, "  heartbeat: done after %u samples", me->fBeatTicks);
+        return;
+    }
+    uint64_t deadline;
+    clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+    if (!me->fOS.stopping) thread_call_enter_delayed(call, deadline);
+}
+
+// A surface by its ID, for the client's task, with its memory wired and mapped: IOSurface's own functions
+// (arcxe_agdc_class.h). im->held: the surface, its memory, the mapping, for the release.
+static int pipeOpSurface(void *ctx, uint64_t, uint32_t id, int write, struct arcxe_pipe_image *im)
+{
+    ArcXePipeClient *client = (ArcXePipeClient *)ctx;
+    if (id == ARCXE_PIPE_DESTINATION_FB)
+        return client && client->owner() ? client->owner()->pipeScreenForTask(client->task(), client->pid(), im) : -1;
+    IOSurfaceRoot *root = arcxe_iosurface_root();
+    if (!root || !id) return -1;
+    IOSurface *s = arcxe_iosurface_lookup(root, id, client->task());
+    if (!s) return -1;
+    IOMemoryDescriptor *md = nullptr;
+    IOMemoryMap *map = nullptr;
+    bool prepared = false, ok = false;
+    do {
+        if (arcxe_iosurface_protection(s)) break;                       // protected content is not copied
+        if (arcxe_iosurface_plane_count(s) > 1) break;                  // a planar surface is not BGRA
+        md = arcxe_iosurface_memory(s);
+        if (!md) break;
+        md->retain();
+        const uint64_t width = arcxe_iosurface_plane_width(s, 0), height = arcxe_iosurface_plane_height(s, 0);
+        const uint64_t row = arcxe_iosurface_plane_bytes_per_row(s, 0);
+        const uint64_t offset = arcxe_iosurface_aligned_offset(s) + arcxe_iosurface_plane_offset(s, 0);
+        const uint64_t length = md->getLength();
+        if (!width || !height || width > 16384 || height > 16384 || row < width * 4 || row > (1u << 20)) break;
+        if (offset > length || row * (height - 1) + width * 4 > length - offset) break;
+        if (md->prepare() != kIOReturnSuccess) break;                   // pageable memory: wired for the copy
+        prepared = true;
+        map = md->map(write ? 0 : kIOMapReadOnly);
+        if (!map || !map->getVirtualAddress()) break;
+        bzero(im, sizeof(*im));
+        im->base = (uint8_t *)map->getVirtualAddress() + offset;
+        im->bytes = length - offset;
+        im->width = (uint32_t)width;
+        im->height = (uint32_t)height;
+        im->bytes_per_row = (uint32_t)row;
+        im->format = arcxe_iosurface_format(s);
+        im->id = id;
+        im->held[0] = s;
+        im->held[1] = md;
+        im->held[2] = map;
+        ok = true;
+    } while (false);
+    if (ok) return 0;
+    OSSafeReleaseNULL(map);
+    if (prepared) md->complete();
+    OSSafeReleaseNULL(md);
+    ((OSObject *)s)->release();
+    return -1;
+}
+
+static void pipeOpRelease(void *, uint64_t, struct arcxe_pipe_image *im)
+{
+    IOMemoryMap *map = (IOMemoryMap *)im->held[2];
+    IOMemoryDescriptor *md = (IOMemoryDescriptor *)im->held[1];
+    OSObject *s = (OSObject *)im->held[0];
+    if (map) map->release();
+    if (md) { md->complete(); md->release(); }
+    if (s) s->release();
+    bzero(im, sizeof(*im));
+}
+
+static int pipeOpMessage(void *ctx, uint64_t, const uint64_t words[ARCXE_PIPE_MESSAGE_WORDS])
+{
+    return ((ArcXePipeClient *)ctx)->sendWords(words);
+}
+
+const arcxe_pipe_ops ArcXe::sPipeOps = { &pipeOpSurface, &pipeOpRelease, &pipeOpMessage };
+
+// The boot session's one Metal device grant (arcxe_boot.h), asked for by the bundle's gate in WindowServer through
+// the accelerator's client. Its windowserver-at-boot=1 mark was removed before anything was published; nothing is
+// read or written here but kernel memory (the trace line is the worker's: WindowServer's sandbox refuses the file).
+// *holder: this connection is the grant's, which the bundle keeps open for the process's life; its death is the
+// process's end (grantHolderClosed).
+IOReturn ArcXe::windowServerOnce(IOExternalMethodArguments *args, task_t task, int pid, bool *holder)
+{
+    if (!args || args->scalarInputCount || args->scalarOutputCount < 1 || !args->scalarOutput)
+        return kIOReturnBadArgument;
+    if (!fMetalLock || !fPipeLock || fOS.stopping || fThread == 1 || !fServing)
+        return kIOReturnNotReady;
+
+    int err = 0;
+    IOLockLock(fMetalLock);
+    const bool published = fMetal.published && fMetal.persistent;
+    IOLockUnlock(fMetalLock);
+    IOLockLock(fPipeLock);
+    const bool pipeOk = !fPipeBoot || fPipeReady;           // a session's pipe that is not ready: no device either
+    IOLockUnlock(fPipeLock);
+    arcxe_boot_answer a = ARCXE_BOOT_ADMIT;
+    if (!published)
+        err = ENXIO;
+    else if (!pipeOk)
+        err = EAGAIN;
+    else if ((a = bootAdmit(ARCXE_BOOT_GRANT, task, true)) != ARCXE_BOOT_ADMIT)
+        err = a == ARCXE_BOOT_OTHER_PROCESS || a == ARCXE_BOOT_NOT_WINDOWSERVER ? EPERM : ENOENT;
+    if (!err) {
+        *holder = true;
+        IOLockLock(fPipeLock);
+        fGrantTracePending = true;
+        fGrantTracePid = pid;
+        fGrantUs = xe_os_time_us();
+        IOLockUnlock(fPipeLock);
+        pipeKick();
+        IOLog("ArcXe: WindowServer (pid %d) took the boot session's one-shot Metal grant\n", pid);
+    } else {
+        IOLog("ArcXe: the one-shot Metal grant refused to pid %d: error %d (%s)\n", pid, err,
+              err == EAGAIN ? "the session's display pipe is not ready" : err == ENXIO ? "no boot service" : arcxe_boot_words(a));
+    }
+    args->scalarOutput[0] = (uint64_t)err;
+    args->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}
+
+// The grant's connection has closed. died: IOKit said its last send right went away (clientDied), as it does when
+// the process ends. Only that, with the process gone or exiting, is WindowServer's end: then the session is over
+// and its objects are withdrawn, by the worker, after this close has returned. Anything else (a close while the
+// process lives, a withdrawal that stops the client) changes nothing. Never waits, never terminates anything.
+void ArcXe::grantHolderClosed(task_t task, int pid, bool died)
+{
+    if (!fBootLock) return;
+    bool alive = true;
+    if (died) {
+        alive = false;
+        if (proc_t p = proc_find(pid)) {
+            alive = !proc_exiting(p);
+            proc_rele(p);
+        }
+    }
+    IOLockLock(fBootLock);
+    const int end = arcxe_boot_holder_closed(&fBoot, (uint64_t)(uintptr_t)task, pid, died ? 1 : 0, alive ? 1 : 0);
+    IOLockUnlock(fBootLock);
+    bootReport();
+    IOLog("ArcXe: the boot grant's connection of pid %d %s (the process is %s)%s\n", pid, died ? "died" : "was closed",
+          alive ? "alive" : "gone or exiting", end ? ": WindowServer has gone, the session's objects will be withdrawn" : "");
+    if (!end || !fPipeLock) return;
+    IOLockLock(fPipeLock);
+    fBootWithdrawPending = true;
+    IOLockUnlock(fPipeLock);
+    pipeKick();
+}
+
+// Is this the process the session is for: WindowServer, or in a rehearsal only the test program arcxe-rehearse.
+bool ArcXe::bootNameMatches(const char *name)
+{
+    IOLockLock(fBootLock);
+    const bool rehearsal = fBootRehearsal;
+    IOLockUnlock(fBootLock);
+    return !strncmp(name, rehearsal ? "arcxe-rehearse" : "WindowServer", 32);
+}
+
+// Asked in the opener's own context (newUserClient, start, an external method): the opener's pid and name are
+// the current process's. commit: admit and bind; otherwise only say what would be answered.
+arcxe_boot_answer ArcXe::bootAdmit(arcxe_boot_part part, task_t task, bool commit)
+{
+    if (!fBootLock || !task || task != current_task()) return ARCXE_BOOT_NOT_WINDOWSERVER;
+    char name[32] = "";
+    proc_selfname(name, sizeof(name));
+    const int pid = proc_selfpid();
+    const int windowServer = bootNameMatches(name);
+    IOLockLock(fBootLock);
+    const arcxe_boot_answer a = commit ? arcxe_boot_admit(&fBoot, part, (uint64_t)(uintptr_t)task, pid, windowServer) :
+                                         arcxe_boot_check(&fBoot, part, (uint64_t)(uintptr_t)task, pid, windowServer);
+    const bool counted = commit && fBoot.active;
+    IOLockUnlock(fBootLock);
+    if (counted) bootReport();
+    return a;
+}
+
+bool ArcXe::bootOwns(task_t task, int pid)
+{
+    if (!fBootLock) return false;
+    IOLockLock(fBootLock);
+    const bool owns = arcxe_boot_owns(&fBoot, (uint64_t)(uintptr_t)task, pid) != 0;
+    IOLockUnlock(fBootLock);
+    return owns;
+}
+
+// May this process (not an administrator's) open the device through the accelerator? Only the boot session's
+// WindowServer, or a WindowServer the session would still give its grant to: no config switch for any user.
+bool ArcXe::bootDeviceAdmits(task_t task)
+{
+    if (!fBootLock || !task || task != current_task()) return false;
+    const int pid = proc_selfpid();
+    char name[32] = "";
+    proc_selfname(name, sizeof(name));
+    const int windowServer = bootNameMatches(name);
+    IOLockLock(fBootLock);
+    const bool ok = arcxe_boot_owns(&fBoot, (uint64_t)(uintptr_t)task, pid) ||
+                    arcxe_boot_check(&fBoot, ARCXE_BOOT_GRANT, (uint64_t)(uintptr_t)task, pid, windowServer) == ARCXE_BOOT_ADMIT;
+    IOLockUnlock(fBootLock);
+    return ok;
+}
+
+// --- the door (arcxe_pipe.h): the test program's way to the AGDC object's attributes, and the Metal driver's to
+// the marks, through ArcXeUserClient ---
+
+uint64_t ArcXe::doorRegistryID(void *ctx, uint64_t object)
+{
+    return ((ArcXeGraphicsDeviceControl *)ctx)->registryIDOf(object);
+}
+
+void ArcXe::pipeMarksDrop(task_t task)
+{
+    if (!fPipeLock) return;
+    IOLockLock(fPipeLock);
+    arcxe_pipe_marks_drop(&fPipeMarks, (uint64_t)(uintptr_t)task);
+    IOLockUnlock(fPipeLock);
+    pipeKick();
+}
+
+IOReturn ArcXe::door(uint32_t selector, IOExternalMethodArguments *args, task_t task, bool admin, bool *marked)
+{
+    if (!fPipeLock || fOS.stopping) return kIOReturnUnsupported;
+    if (selector == ARCXE_DOOR_MARK) {
+        // any process that may open the device may mark its own surfaces: two scalars in, one out (an errno value)
+        if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount < 1 || !args->scalarOutput)
+            return kIOReturnBadArgument;
+        // (the test's pipe, or the boot session's: its WindowServer's Metal driver marks what the card still writes)
+        IOLockLock(fPipeLock);
+        const bool allowed = fPipeAllowed || fPipeBoot;
+        const int err = allowed ? arcxe_pipe_mark(&fPipeMarks, (uint64_t)(uintptr_t)task, (uint32_t)args->scalarInput[0],
+                                                  args->scalarInput[1] ? 1 : -1) : 0;
+        IOLockUnlock(fPipeLock);
+        if (!allowed) return kIOReturnUnsupported;
+        if (!err && args->scalarInput[1]) *marked = true;
+        if (!err && !args->scalarInput[1]) pipeKick();              // a transaction may have waited for this
+        args->scalarOutput[0] = (uint64_t)err;
+        args->scalarOutputCount = 1;
+        return kIOReturnSuccess;
+    }
+    if (selector != ARCXE_DOOR_AGDC) return kIOReturnUnsupported;
+    if (!admin) return kIOReturnNotPrivileged;
+    // the request and the answer: a head and bytes, in the call's own buffers or, when larger than IOKit carries
+    // in a message, in memory descriptors
+    const uint64_t inTotal = args->structureInputDescriptor ? args->structureInputDescriptor->getLength() : args->structureInputSize;
+    const uint64_t outTotal = args->structureOutputDescriptor ? args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+    if (inTotal < sizeof(arcxe_door_agdc) || inTotal > ARCXE_DOOR_MAX || outTotal < sizeof(arcxe_door_agdc) || outTotal > ARCXE_DOOR_MAX)
+        return kIOReturnBadArgument;
+    if (!args->structureInputDescriptor && !args->structureInput) return kIOReturnBadArgument;
+    if (!args->structureOutputDescriptor && !args->structureOutput) return kIOReturnBadArgument;
+    IOLockLock(fPipeLock);
+    const bool allowed = fPipeAllowed;
+    ArcXeGraphicsDeviceControl *d = fAgdc;
+    if (d) d->retain();
+    IOLockUnlock(fPipeLock);
+    if (!allowed) { OSSafeReleaseNULL(d); return kIOReturnUnsupported; }
+    if (!d) return kIOReturnNoDevice;
+    IOReturn ret = kIOReturnNoMemory;
+    // (two buffers of whole words: the class's methods take their bytes as pointers to unsigned long)
+    uint64_t *in = (uint64_t *)IOMallocZero(ARCXE_DOOR_MAX), *out = (uint64_t *)IOMallocZero(ARCXE_DOOR_MAX);
+    if (in && out) {
+        ret = kIOReturnSuccess;
+        if (args->structureInputDescriptor) {
+            IOMemoryDescriptor *md = args->structureInputDescriptor;
+            if (md->prepare() != kIOReturnSuccess) ret = kIOReturnVMError;
+            else {
+                if (md->readBytes(0, in, (IOByteCount)inTotal) != inTotal) ret = kIOReturnVMError;
+                md->complete();
+            }
+        } else {
+            memcpy(in, args->structureInput, (size_t)inTotal);
+        }
+    }
+    if (ret == kIOReturnSuccess) {
+        arcxe_door_agdc head;
+        memcpy(&head, in, sizeof(head));
+        const bool direct = (head.attribute & ARCXE_DOOR_AGDC_DIRECT) != 0;
+        const uint32_t attribute = head.attribute & ~ARCXE_DOOR_AGDC_DIRECT;
+        if (head.in_bytes != inTotal - sizeof(head) || head.out_bytes > outTotal - sizeof(head)) {
+            ret = kIOReturnBadArgument;
+        } else {
+            unsigned long outSize = head.out_bytes;
+            unsigned long *inBytes = head.in_bytes ? (unsigned long *)(in + sizeof(head) / 8) : nullptr;
+            unsigned long *outBytes = head.out_bytes ? (unsigned long *)(out + sizeof(head) / 8) : nullptr;
+            // through Apple's base class, as a caller in the kernel asks (its filter, then the object), or, with
+            // the flag, the object's own method alone
+            if (direct)
+                head.result = (uint32_t)d->vendor_doDeviceAttribute(attribute, inBytes, head.in_bytes, outBytes,
+                                                                     head.out_bytes ? &outSize : nullptr,
+                                                                     (IOExternalMethodArguments *)nullptr);
+            else
+                head.result = (uint32_t)d->doDeviceAttribute(attribute, inBytes, head.in_bytes, outBytes,
+                                                             head.out_bytes ? &outSize : nullptr);
+            if (outSize > head.out_bytes) outSize = head.out_bytes;
+            // no address leaves the kernel: the objects attribute 0x980 names become their registry IDs
+            if (attribute == ARCXE_AGDC_ATTR_FBS && outBytes) {
+                if (head.result == ARCXE_KIO_OK && head.out_bytes == ARCXE_AGDC_FBS_BYTES) arcxe_agdc_fbs_ids(outBytes, &ArcXe::doorRegistryID, d);
+                else bzero(outBytes, head.out_bytes);
+            }
+            head.out_bytes = (uint32_t)outSize;
+            memcpy(out, &head, sizeof(head));
+            if (args->structureOutputDescriptor) {
+                IOMemoryDescriptor *md = args->structureOutputDescriptor;
+                if (md->prepare() != kIOReturnSuccess) ret = kIOReturnVMError;
+                else {
+                    if (md->writeBytes(0, out, (IOByteCount)outTotal) != outTotal) ret = kIOReturnVMError;
+                    md->complete();
+                    args->structureOutputDescriptorSize = (uint32_t)outTotal;
+                }
+            } else {
+                memcpy(args->structureOutput, out, (size_t)outTotal);
+                args->structureOutputSize = (uint32_t)outTotal;
+            }
+        }
+    }
+    if (in) IOFree(in, ARCXE_DOOR_MAX);
+    if (out) IOFree(out, ARCXE_DOOR_MAX);
+    d->release();
+    return ret;
+}
+
+// --- clients ---------------------------------------------------------------------------------------------------------
+
+IOReturn ArcXe::clientOpen(task_t task, bool admin, bool bootAdmitted, void **client)
+{
+    *client = nullptr;
+    if (!fOS.coreLock || !fCore) return kIOReturnNotReady;
+    if (!admin && !fAnyUser && !bootAdmitted) return kIOReturnNotPrivileged;
+    if (fThread == 1) return kIOReturnNotReady;         // a bring-up is running: it has the core until it ends
+    coreEnter();
+    int ret = -ENODEV;
+    if (fServing && !fOS.stopping) ret = arcxe_core_client_open(fCore, task, admin ? 1 : 0, client);
+    coreLeave();
+    switch (ret) {
+    case 0:         return kIOReturnSuccess;
+    case -EBUSY:    return kIOReturnBusy;               // as many clients as the driver takes
+    case -ENOMEM:   return kIOReturnNoMemory;
+    default:        return kIOReturnNotReady;           // not brought up to level 6, or wedged
+    }
+}
+
+void ArcXe::clientClose(void *client)
+{
+    if (!client || !fOS.coreLock) return;
+    coreEnter();
+    if (fCore && fCoreUsed) arcxe_core_client_close(fCore, client);
+    coreLeave();
+}
+
+// One call of a client. "Again" from the core means the call would have to wait (for a job, for room in a ring).
+// The thread then waits outside the core and makes the call again, for a tenth of a second at most; after that the
+// process is told to make it again itself (EAGAIN), so that a thread never stays in the kernel for long.
+//   With interrupts (level 7): it sleeps until the interrupt handler has woken the waiters (a job ended, the GuC
+//   wrote a message), and tells the core how the sleep ended: one that the clock ended makes the core look for
+//   itself, in case an interrupt was lost.
+//   Without (levels below 7, irq=0, or an interrupt the driver had to give up): it pauses and tries again, as it
+//   did at level 6.
+int ArcXe::clientCall(void *client, uint32_t nr, void *arg, uint32_t size)
+{
+    const uint64_t start = xe_os_time_us();
+    const uint64_t limit = 100 * 1000;
+    for (;;) {
+        coreEnter();
+        const bool alive = fCore && fCoreUsed && !fOS.stopping;
+        const int ret = alive ? arcxe_core_client_call(fCore, client, nr, arg, size) : -ENODEV;
+        const uint64_t waited = xe_os_time_us() - start;
+        if (ret != -ARCXE_EAGAIN || waited > limit) {
+            coreLeave();
+            return ret;
+        }
+        if (arcxe_core_irq_armed(fCore)) {
+            // (the call may have named a moment of its own: a wait's time running out, a job's time limit)
+            const uint32_t usec = arcxe_core_client_sleep_us(fCore, (uint32_t)(limit - waited) + 1);
+            if (usec) {
+                const bool woken = coreIdleSleep(usec);
+                if (fCore && fCoreUsed && !fOS.stopping) arcxe_core_client_waited(fCore, woken ? 1 : 0);
+            }
+            coreLeave();
+        } else {
+            coreLeave();
+            if (waited < 2000) IODelay(20);             // a job is usually done within a few tens of microseconds
+            else IOSleep(1);
+        }
+    }
+}
+
+void ArcXe::publishLog()
+{
+    OSArray *lines = OSArray::withCapacity(64);
+    if (!lines) return;
+    IOLockLock(fOS.logLock);
+    uint32_t start = 0;
+    for (uint32_t i = 0; i < fOS.logUsed; i++) {
+        if (fOS.log[i] != '\n') continue;
+        char line[400];
+        const uint32_t n = (i - start) < sizeof(line) - 1 ? (i - start) : (uint32_t)sizeof(line) - 1;
+        memcpy(line, fOS.log + start, n);
+        line[n] = 0;
+        if (OSString *s = OSString::withCString(line)) { lines->setObject(s); s->release(); }
+        start = i + 1;
+    }
+    IOLockUnlock(fOS.logLock);
+    setProperty("ArcXeLog", lines);
+    lines->release();
+}
+
+// Everything a report needs, readable with `ioreg -l -w0 -r -c ArcXe` (tools/arcxe-report.sh).
+void ArcXe::publishReport()
+{
+    ArcXeInfo info;
+    coreEnter();
+    arcxe_core_info(fCore, &info);
+    coreLeave();
+
+    setProperty("ArcXeDevice", info.name);
+    setProperty("ArcXeStage", info.reachedName);
+    setProperty("ArcXeStageNumber", (unsigned long long)info.reached, 32);
+    if (info.failed) {
+        setProperty("ArcXeFailedStage", info.failedName);
+        setProperty("ArcXeError", (unsigned long long)(uint32_t)(-info.error), 32);
+    } else {
+        removeProperty("ArcXeFailedStage");
+        removeProperty("ArcXeError");
+    }
+    setProperty("ArcXeDeviceLost", (unsigned long long)fOS.deviceLost, 32);
+    setProperty("ArcXeState", info.failed ? "stopped" : "done");
+
+    if (info.vramActual) {
+        if (OSDictionary *d = OSDictionary::withCapacity(8)) {
+            setNumber(d, "ActualMB", info.vramActual >> 20);
+            setNumber(d, "UsableMB", info.vramUsable >> 20);
+            setNumber(d, "CpuVisibleMB", info.vramCpuVisible >> 20);
+            setNumber(d, "BarStart", info.vramBarStart);
+            setNumber(d, "BarMB", info.vramBarSize >> 20);
+            setNumber(d, "StolenBase", info.stolenBase);
+            setNumber(d, "StolenMB", info.stolenSize >> 20);
+            setProperty("ArcXeVRAM", d);
+            d->release();
+        }
+    }
+    if (info.ggttSize) {
+        if (OSDictionary *d = OSDictionary::withCapacity(2)) {
+            setNumber(d, "SizeMB", info.ggttSize >> 20);
+            setNumber(d, "EntriesWritten", info.ggttWrites, 32);
+            setProperty("ArcXeGGTT", d);
+            d->release();
+        }
+    }
+    if (info.gucMajor) {
+        if (OSDictionary *d = OSDictionary::withCapacity(8)) {
+            char ver[32];
+            snprintf(ver, sizeof(ver), "%u.%u.%u", info.gucMajor, info.gucMinor, info.gucPatch);
+            setString(d, "Firmware", ver);
+            setNumber(d, "Status", info.gucStatus);
+            setNumber(d, "LoadMs", info.gucLoadMs, 32);
+            d->setObject("Running", info.gucRunning ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "HwconfigBytes", info.hwconfigSize, 32);
+            setNumber(d, "WopcmGucBase", info.wopcmGucBase, 32);
+            setNumber(d, "WopcmGucSize", info.wopcmGucSize, 32);
+            d->setObject("WopcmLockedBeforeStart", info.wopcmLockedByFirmware ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "Rp0MHz", info.rp0MHz, 32);
+            d->setObject("FullLoad", info.gucFullLoad ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("Submission", info.gucSubmission ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "WorkaroundFlags", info.gucWaFlags, 32);
+            setNumber(d, "FeatureFlags", info.gucFeatureFlags, 32);
+            setProperty("ArcXeGuC", d);
+            d->release();
+        }
+        uint32_t size = 0;
+        if (const void *table = arcxe_core_hwconfig(fCore, &size)) {
+            if (OSData *data = OSData::withBytes(table, size)) { setProperty("ArcXeHwconfig", data); data->release(); }
+        }
+    }
+    // Level 3: the engines, the GuC's buffer channel, and the self-test batch.
+    if (info.engineCount) {
+        if (OSDictionary *d = OSDictionary::withCapacity(6)) {
+            setString(d, "Names", info.engines);
+            setNumber(d, "Count", info.engineCount, 32);
+            setNumber(d, "Mask", info.engineMask);
+            setNumber(d, "GeometryDSS", info.dssGeometry);
+            setNumber(d, "ComputeDSS", info.dssCompute);
+            d->setObject("RenderEngineReady", info.engineReady ? kOSBooleanTrue : kOSBooleanFalse);
+            setProperty("ArcXeEngines", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeEngines");
+    }
+    if (info.ctSent || info.ctEnabled) {
+        if (OSDictionary *d = OSDictionary::withCapacity(6)) {
+            d->setObject("Enabled", info.ctEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "Sent", info.ctSent, 32);
+            setNumber(d, "Received", info.ctReceived, 32);
+            setNumber(d, "Refused", info.ctRefused, 32);
+            setNumber(d, "LastError", info.ctLastError, 32);
+            setNumber(d, "LastHint", info.ctLastHint, 32);
+            setProperty("ArcXeCT", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeCT");
+    }
+    if (info.batchRan) {
+        if (OSDictionary *d = OSDictionary::withCapacity(8)) {
+            d->setObject("Passed", info.batchPassed ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("ThroughPageTables", info.batchPageTables ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "Stored", info.batchValue);        // 64-bit numbers: ioreg prints a 32-bit one with its
+            setNumber(d, "Found", info.batchResult);        // top bit set as if it were negative
+            setNumber(d, "Microseconds", info.batchMicroseconds, 32);
+            setNumber(d, "EngineResets", info.gucResets, 32);
+            setNumber(d, "MemoryFaults", info.gucCatErrors, 32);
+            setProperty("ArcXeBatch", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeBatch");
+    }
+    // Level 4: the video memory manager, and the memory self-test.
+    if (info.memManagerReady || info.memChecks) {
+        if (OSDictionary *d = OSDictionary::withCapacity(24)) {
+            setNumber(d, "FreeBytes", info.memFree);
+            setNumber(d, "FreeReachableBytes", info.memFreeVisible);
+            setNumber(d, "ReservedBytes", info.memReserved);
+            setNumber(d, "Allocations", info.memAllocations, 32);
+            setNumber(d, "Buffers", info.memBuffers, 32);
+            setNumber(d, "PageTables", info.memPageTables, 32);
+            setNumber(d, "PageTablesEver", info.memPageTablesTotal, 32);
+            setNumber(d, "WindowsOpen", fOS.vramMapsLive, 32);
+            setNumber(d, "WindowErrors", fOS.vramBadUnmaps, 32);
+            setNumber(d, "BookkeepingAllocations", (uint32_t)fOS.heapLive, 32);
+            setNumber(d, "BookkeepingBytes", fOS.heapBytes);
+            setNumber(d, "BookkeepingFailures", info.heapFailures, 32);
+            if (info.memObjectsOk || info.memChecks) {
+                d->setObject("TestBuffers", info.memObjectsOk ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("TestMappings", info.memBindOk ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("TestBatch", info.memBatchOk ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("TestScratch", info.memScratchOk ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("TestScratchTried", info.memScratch ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("TestRebind", info.memRebindOk ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("HiddenBufferBeyondBAR2", info.memHiddenBeyondBar ? kOSBooleanTrue : kOSBooleanFalse);
+                setNumber(d, "ValuesChecked", info.memChecks, 32);
+                setNumber(d, "ValuesWrong", info.memMismatches, 32);
+                setNumber(d, "Jobs", info.memJobs, 32);
+                setNumber(d, "BAR2QwordsChecked", info.memBarChecks, 32);
+                setNumber(d, "RangeInvalidations", info.memInvalidations, 32);
+                setNumber(d, "BatchMicroseconds", info.memMicroseconds[0], 32);
+                setNumber(d, "ScratchMicroseconds", info.memMicroseconds[1], 32);
+                setNumber(d, "RebindMicroseconds", info.memMicroseconds[2], 32);
+            }
+            setProperty("ArcXeMemory", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeMemory");
+    }
+    // Level 6: default context images, the driver's own client test, and whether processes are served.
+    if (info.defaultLrcRenderBytes || info.ctCalls) {
+        if (OSDictionary *d = OSDictionary::withCapacity(32)) {
+            setNumber(d, "DefaultImageRenderBytes", info.defaultLrcRenderBytes, 32);
+            setNumber(d, "DefaultImageCopyBytes", info.defaultLrcCopyBytes, 32);
+            setNumber(d, "TimestampHz", info.referenceClockHz, 32);
+            setNumber(d, "EUsPerDSSMask", info.euMaskPerDss);
+            setNumber(d, "L3BankMask", info.l3BankMask);
+            d->setObject("CoreServing", info.serving ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("Wedged", info.wedged ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("AnyUser", fAnyUser ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "SystemMemoryLimitBytes", info.clientSysmemLimit);
+            d->setObject("TestOpen", info.ctOpenOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestExec", info.ctExecOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestIsolation", info.ctIsolationOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestClose", info.ctCloseOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("RegistersChecked", info.ctRegsChecked ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("RegistersLeaked", info.ctRegsLeaked ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("MemoryIsolated", info.ctMemIsolated ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("HandlesIsolated", info.ctHandlesIsolated ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("HiddenBufferBeyondBAR2", info.ctTargetBeyondBar ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "QueriesAnswered", info.ctQueries, 32);
+            setNumber(d, "Calls", info.ctCalls, 32);
+            setNumber(d, "Jobs", info.ctJobs, 32);
+            setNumber(d, "ValuesChecked", info.ctChecks, 32);
+            setNumber(d, "ValuesWrong", info.ctMismatches, 32);
+            setNumber(d, "FirstJobMicroseconds", info.ctMicroseconds[0], 32);
+            setNumber(d, "SecondJobMicroseconds", info.ctMicroseconds[1], 32);
+            setNumber(d, "OtherClientJobMicroseconds", info.ctMicroseconds[2], 32);
+            setNumber(d, "JobAfterOtherClientMicroseconds", info.ctMicroseconds[3], 32);
+            setProperty("ArcXeClients", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeClients");
+    }
+    // Level 8: the register state. Which workarounds apply, and what each stage of the self-test showed.
+    setProperty("ArcXeStepping", info.stepping ? info.stepping : "?");
+    if (info.stGtEntries || info.stGtOk) {
+        if (OSDictionary *d = OSDictionary::withCapacity(96)) {
+            setNumber(d, "WorkaroundsOutOfBand", info.waOutOfBand);
+            setNumber(d, "WorkaroundsGT", info.waGt);
+            setNumber(d, "WorkaroundsEngine", info.waEngine);
+            setNumber(d, "WorkaroundsContext", info.waContext);
+            d->setObject("TestGT", info.stGtOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestEngines", info.stEngineOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestWhitelist", info.stWhitelistOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestContext", info.stContextOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestMOCS", info.stMocsOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestFrequencyControl", info.stPcOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestJobTimer", info.stTimerOk ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "GTRegisters", info.stGtEntries, 32);
+            setNumber(d, "GTRegistersReadBack", info.stGtChecked, 32);
+            setNumber(d, "GTRegistersWrong", info.stGtWrong, 32);
+            setNumber(d, "GTWorkarounds", info.stGtWorkarounds, 32);
+            setNumber(d, "GTTuningRegisters", info.stGtTunings, 32);
+            setNumber(d, "MediaWellsWoken", info.stMediaWells, 32);
+            setNumber(d, "ClockGateRegister", info.stTileRegister);
+            for (unsigned e = 0; e < 2; e++) {
+                char key[48];
+                const char *engine = e ? "Copy" : "Render";
+                snprintf(key, sizeof(key), "%sEngineRegisters", engine);
+                setNumber(d, key, info.stEngineEntries[e], 32);
+                snprintf(key, sizeof(key), "%sEngineRegistersReadBack", engine);
+                setNumber(d, key, info.stEngineChecked[e], 32);
+                snprintf(key, sizeof(key), "%sEngineRegistersWrong", engine);
+                setNumber(d, key, info.stEngineWrong[e], 32);
+                snprintf(key, sizeof(key), "%sWhitelistEntries", engine);
+                setNumber(d, key, info.stWlEntries[e], 32);
+                snprintf(key, sizeof(key), "%sWhitelistSlotsReadBack", engine);
+                setNumber(d, key, info.stWlSlotsOk[e], 32);
+                snprintf(key, sizeof(key), "%sWhitelistSlotsWrong", engine);
+                setNumber(d, key, info.stWlSlotsWrong[e], 32);
+                snprintf(key, sizeof(key), "%sContextRegisters", engine);
+                setNumber(d, key, info.stLrcEntries[e], 32);
+            }
+            setNumber(d, "WhitelistReadsAllowed", info.stWlReadAllowed, 32);
+            setNumber(d, "WhitelistReadsDropped", info.stWlReadDropped, 32);
+            setNumber(d, "WhitelistOtherReads", info.stWlOtherRead, 32);
+            setNumber(d, "GTRegistersUnsetAsFound", info.stGtUnsetFound, 32);
+            setNumber(d, "GTRegistersUnsetAsFoundFirst", info.stGtUnsetFoundFirst, 32);
+            setNumber(d, "GTRegistersUnsetAfterSleep", info.stGtUnsetSlept, 32);
+            setNumber(d, "GTRegistersUnsetAfterSleepFirst", info.stGtUnsetSleptFirst, 32);
+            setNumber(d, "GTRegistersUnsetAfterReset", info.stGtUnsetReset, 32);
+            setNumber(d, "GTRegistersUnsetAfterResetFirst", info.stGtUnsetResetFirst, 32);
+            setNumber(d, "WhitelistRefusedWithSlotsEmpty", info.stWlRefusedBefore, 32);
+            setNumber(d, "WhitelistGivenThroughSlots", info.stWlProven, 32);
+            setNumber(d, "CopyTimestampWithSlotsEmpty", info.stWlTimestampBefore, 32);
+            setNumber(d, "CopyTimestampThroughSlot", info.stWlTimestampAfter, 32);
+            if (info.stWlTestRan) {
+                d->setObject("WhitelistTestEntryShown", info.stWlTestShown ? kOSBooleanTrue : kOSBooleanFalse);
+                setNumber(d, "WhitelistTestEntryRegister", info.stWlTestRegister, 32);
+                setNumber(d, "WhitelistTestEntrySlot", info.stWlTestSlot, 32);
+                setNumber(d, "WhitelistTestEntryRegisterHolds", info.stWlTestValue, 32);
+                setNumber(d, "WhitelistTestEntryStoredBefore", info.stWlTestBefore, 32);
+                setNumber(d, "WhitelistTestEntryStoredWith", info.stWlTestWith, 32);
+                setNumber(d, "WhitelistTestEntryStoredAfter", info.stWlTestAfter, 32);
+            }
+            setNumber(d, "ContextRegistersInImage", info.stLrcInImage, 32);
+            setNumber(d, "ContextRegistersInImageSet", info.stLrcImageOk, 32);
+            setNumber(d, "ContextRegistersChangedFirst", info.stLrcDirtied, 32);
+            setNumber(d, "ContextRegistersRead", info.stLrcContextChecked, 32);
+            setNumber(d, "ContextRegistersReadSet", info.stLrcContextOk, 32);
+            setNumber(d, "ContextRegistersReadByClient", info.stLrcUserRead, 32);
+            setNumber(d, "ContextRegistersReadByClientSet", info.stLrcUserOk, 32);
+            setNumber(d, "ContextRegistersRefusedToClient", info.stLrcUserRefused, 32);
+            setNumber(d, "ContextRegistersInClientContext", info.stLrcUserInImage, 32);
+            setNumber(d, "ContextRegistersInClientContextSet", info.stLrcUserImageOk, 32);
+            setNumber(d, "StateInstructionsBefore", info.stSvgBefore, 32);
+            setNumber(d, "StateInstructionsAfter", info.stSvgAfter, 32);
+            setNumber(d, "MOCSRegisters", info.stMocsRegisters, 32);
+            setNumber(d, "MOCSRegistersReadBack", info.stMocsRegistersOk, 32);
+            setNumber(d, "MOCSFirstRegisterBefore", info.stMocsFirstBefore);
+            d->setObject("FrequencyControlStarted", info.pcStarted ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("RC6GivenToGuC", info.pcGucRc ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "FrequencyControlState", info.pcState, 32);
+            setNumber(d, "FrequencyControlStartMicroseconds", info.pcStartMicroseconds, 32);
+            setNumber(d, "RP0MHz", info.pcRp0, 32);
+            setNumber(d, "RPeMHz", info.pcRpe, 32);
+            setNumber(d, "RPnMHz", info.pcRpn, 32);
+            setNumber(d, "GuCMinMHz", info.pcMin, 32);
+            setNumber(d, "GuCMaxMHz", info.pcMax, 32);
+            setNumber(d, "IdleMHz", info.pcFreqIdle, 32);
+            setNumber(d, "LoadMinMHz", info.pcFreqLoadMin, 32);
+            setNumber(d, "LoadMaxMHz", info.pcFreqLoadMax, 32);
+            setNumber(d, "IdleRequestedMHz", info.pcRequestedIdle, 32);
+            setNumber(d, "LoadRequestedMHz", info.pcRequestedLoad, 32);
+            setNumber(d, "LoadReadings", info.pcReadings, 32);
+            d->setObject("TimerInstalled", info.timerInstalled ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "TimerSet", info.timerArms, 32);
+            setNumber(d, "TimerRan", info.timerFired, 32);
+            setNumber(d, "TimerTookContexts", info.timerBans, 32);
+            setNumber(d, "TimerFoundReset", info.timerFoundReset, 32);
+            setNumber(d, "TimerRetries", info.timerRetries, 32);
+            setNumber(d, "TimerThreadCalls", fOS.timerFires, 32);
+            setNumber(d, "TimerThreadCallsIgnored", fOS.timerIgnored, 32);
+            setNumber(d, "TestJobLimitMilliseconds", info.stTimerLimitMs, 32);
+            setNumber(d, "TestJobTakenMicroseconds", info.stTimerBanMicroseconds, 32);
+            setNumber(d, "TestEngineResets", info.stTimerResets, 32);
+            setNumber(d, "TestJobAfter", info.stTimerJobAfter, 32);
+            setNumber(d, "AfterResetEngineRegistersWrong", info.stResetEngineWrong, 32);
+            setNumber(d, "AfterResetWhitelistSlotsWrong", info.stResetSlotsWrong, 32);
+            setNumber(d, "AfterResetMOCSRegistersWrong", info.stResetMocsWrong, 32);
+            setNumber(d, "EngineResetsReported", info.gucEngineResets, 32);
+            setNumber(d, "ContextsTakenAway", info.clientBans, 32);
+            setProperty("ArcXeRegisterState", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeRegisterState");
+    }
+    // Level 7: the card's interrupt. What arrived since it was taken, and what the self-test showed.
+    if (info.irqInstalled || info.itQuietMicroseconds || fOS.irqSource) {
+        if (OSDictionary *d = OSDictionary::withCapacity(64)) {
+            d->setObject("Installed", info.irqInstalled ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("On", info.irqEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("GuC", info.irqGuc ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("Engines", info.irqEngines ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("SwitchedOffStorm", info.irqStorm ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("DeviceLost", info.irqLostDevice ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "IOKitIndex", (uint32_t)fOS.irqIndex, 32);
+            setNumber(d, "IOKitType", (uint32_t)fOS.irqType, 32);
+            setNumber(d, "MSIControlBefore", fOS.msiControlBefore, 32);
+            setNumber(d, "MSIControlAfter", fOS.msiControlAfter, 32);
+            setNumber(d, "IOKitActions", fOS.irqActions, 32);
+            setNumber(d, "IOKitActionsIgnored", fOS.irqIgnored, 32);
+            setNumber(d, "FoundMasterTile", info.irqFoundTile);
+            setNumber(d, "FoundMaster", info.irqFoundMaster);
+            setNumber(d, "FoundRenderCopyEnable", info.irqFoundRenderEnable);
+            setNumber(d, "FoundGuCEnable", info.irqFoundGucEnable);
+            setNumber(d, "Handled", info.irqHandled, 32);
+            setNumber(d, "Empty", info.irqEmpty, 32);
+            setNumber(d, "WhileOff", info.irqWhileOff, 32);
+            setNumber(d, "FromGuC", info.irqFromGuc, 32);
+            setNumber(d, "UserRender", info.irqUserRender, 32);
+            setNumber(d, "UserCopy", info.irqUserCopy, 32);
+            setNumber(d, "OtherVectors", info.irqOtherEngine, 32);
+            setNumber(d, "Unknown", info.irqUnknown, 32);
+            setNumber(d, "NotTheGTs", info.irqNotGt, 32);
+            setNumber(d, "LastNotTheGTs", info.irqLastNotGt);
+            setNumber(d, "IdentityInvalid", info.irqInvalidIdentity, 32);
+            setNumber(d, "Sleeps", info.irqSleeps, 32);
+            setNumber(d, "SleepsEndedByInterrupt", info.irqWoken, 32);
+            setNumber(d, "SleepsEndedByClock", info.irqByClock, 32);
+            setNumber(d, "FoundPendingByClock", info.irqPolled, 32);
+            setNumber(d, "FoundUnannouncedByClock", info.irqMissed, 32);
+            setNumber(d, "Wakes", info.irqWakes, 32);
+            d->setObject("TestInstall", info.itInstallOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestGuC", info.itGucOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestEngines", info.itEngineOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestClient", info.itClientOk ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "QuietMicroseconds", info.itQuietMicroseconds, 32);
+            setNumber(d, "QuietInterrupts", info.itQuietInterrupts, 32);
+            setNumber(d, "GuCRequests", info.itGucRequests, 32);
+            setNumber(d, "GuCInterrupts", info.itGucInterrupts, 32);
+            setNumber(d, "GuCWaitsEndedByInterrupt", info.itGucWoken, 32);
+            setNumber(d, "GuCMicroseconds", info.itGucMicroseconds, 32);
+            setNumber(d, "RenderJobs", info.itJobs[0], 32);
+            setNumber(d, "RenderUserInterrupts", info.itUserInterrupts[0], 32);
+            setNumber(d, "RenderWaitsEndedByInterrupt", info.itJobWoken[0], 32);
+            setNumber(d, "CopyJobs", info.itJobs[1], 32);
+            setNumber(d, "CopyUserInterrupts", info.itUserInterrupts[1], 32);
+            setNumber(d, "CopyWaitsEndedByInterrupt", info.itJobWoken[1], 32);
+            for (unsigned e = 0; e < 2; e++) {
+                for (unsigned j = 0; j < 4; j++) {
+                    char key[40];
+                    snprintf(key, sizeof(key), "%sJob%uMicroseconds", e ? "Copy" : "Render", j + 1);
+                    setNumber(d, key, info.itJobMicroseconds[e][j], 32);
+                }
+            }
+            setNumber(d, "ClientJobs", info.itClientJobs, 32);
+            setNumber(d, "ClientCalls", info.itClientCalls, 32);
+            setNumber(d, "ClientSleeps", info.itClientSleeps, 32);
+            setNumber(d, "ClientSleepsEndedByInterrupt", info.itClientWoken, 32);
+            setNumber(d, "ClientExecAgain", info.itClientAgain, 32);
+            setNumber(d, "ClientJobMicroseconds", info.itClientMicroseconds[0], 32);
+            setNumber(d, "ClientExecWaitMicroseconds", info.itClientMicroseconds[1], 32);
+            setNumber(d, "ClientWaitedJobMicroseconds", info.itClientMicroseconds[2], 32);
+            setNumber(d, "ValuesChecked", info.itChecks, 32);
+            setNumber(d, "ValuesWrong", info.itMismatches, 32);
+            setProperty("ArcXeInterrupts", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeInterrupts");
+    }
+    // Level 5: the copy engine, two contexts at once, and the copy engine's own context.
+    if (info.copyEngineReady || info.migTestBytes || info.copyBatchPassed) {
+        if (OSDictionary *d = OSDictionary::withCapacity(32)) {
+            d->setObject("CopyEngineReady", info.copyEngineReady ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "ContextIDsInUse", info.gucIdsInUse, 32);
+            d->setObject("TwoContexts", info.copyBatchPassed ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "RenderStored", info.copyBatchValue[0]);
+            setNumber(d, "RenderFound", info.copyBatchResult[0]);
+            setNumber(d, "CopyStored", info.copyBatchValue[1]);
+            setNumber(d, "CopyFound", info.copyBatchResult[1]);
+            setNumber(d, "TwoContextsMicroseconds", info.copyBatchMicroseconds, 32);
+            d->setObject("ContextReady", info.migReady ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("ContextFailed", info.migFailed ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "ContextID", info.migGucId, 32);
+            setNumber(d, "Jobs", info.migJobs, 32);
+            setNumber(d, "Clears", info.migClears, 32);
+            setNumber(d, "Copies", info.migCopies, 32);
+            setNumber(d, "BytesCleared", info.migBytesCleared);
+            setNumber(d, "BytesCopied", info.migBytesCopied);
+            setNumber(d, "PageTableEntriesWritten", info.migPtes, 32);
+            setNumber(d, "CcsBlits", info.migCcsBlits, 32);
+            d->setObject("TestFirstJob", info.migProbeOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestClear", info.migClearOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestCopy", info.migCopyOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestNewBuffer", info.migFreshOk ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "TestBytes", info.migTestBytes);
+            setNumber(d, "TestSamples", info.migSamples, 32);
+            setNumber(d, "ValuesChecked", info.migChecks, 32);
+            setNumber(d, "ValuesWrong", info.migMismatches, 32);
+            setNumber(d, "RenderJobs", info.migRenderJobs, 32);
+            d->setObject("ClearedBufferBeyondBAR2", info.migDirtyBeyondBar ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("CopyBeyondBAR2", info.migMidBeyondBar ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("NewBufferWhereDataWas", info.migFreshSamePlace ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "ClearMicroseconds", info.migClearMicroseconds, 32);
+            setNumber(d, "CopyInMicroseconds", info.migCopyMicroseconds[0], 32);
+            setNumber(d, "CopyOutMicroseconds", info.migCopyMicroseconds[1], 32);
+            setNumber(d, "NewBufferMicroseconds", info.migFreshMicroseconds, 32);
+            setNumber(d, "ClearPasses", info.migPasses[0], 32);
+            setNumber(d, "CopyInPasses", info.migPasses[1], 32);
+            setNumber(d, "CopyOutPasses", info.migPasses[2], 32);
+            setNumber(d, "NewBufferPasses", info.migPasses[3], 32);
+            setProperty("ArcXeMigrate", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeMigrate");
+    }
+    for (unsigned p = 0; p < ARCXE_MAX_PIPES; p++) {
+        const ArcXePipeInfo &pi = info.pipe[p];
+        if (!pi.enabled) continue;
+        if (OSDictionary *d = OSDictionary::withCapacity(16)) {
+            char key[24];
+            setNumber(d, "HActive", pi.hactive, 32);
+            setNumber(d, "VActive", pi.vactive, 32);
+            setNumber(d, "HTotal", pi.htotal, 32);
+            setNumber(d, "VTotal", pi.vtotal, 32);
+            d->setObject("PlaneEnabled", pi.planeEnabled ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("PlaneLinear", pi.linear ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("PlaneXRGB8888", pi.xrgb8888 ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "PlaneWidth", pi.planeWidth, 32);
+            setNumber(d, "PlaneHeight", pi.planeHeight, 32);
+            setNumber(d, "PlaneStride", pi.strideBytes, 32);
+            setNumber(d, "PlaneGTTAddress", pi.planeSurf, 32);
+            setNumber(d, "PlaneGTTEntry", pi.pte);
+            setNumber(d, "PlaneVRAMOffset", pi.lmemOffset);
+            setNumber(d, "PlanePhysical", pi.phys);
+            snprintf(key, sizeof(key), "ArcXePipe%c", 'A' + p);
+            setProperty(key, d);
+            d->release();
+        }
+    }
+
+    // What System Information shows for the card. A model the user set in OpenCore's DeviceProperties is kept.
+    xe_os_checkpoint(&fOS, "publish: model and VRAM properties on the PCI device");
+    if (info.reached >= 1 && !fPCI->getProperty("model")) {
+        if (OSData *model = OSData::withBytes(info.name, (unsigned int)strlen(info.name) + 1)) {
+            fPCI->setProperty("model", model);
+            model->release();
+        }
+    }
+    if (info.vramUsable) {
+        fPCI->setProperty("VRAM,totalsize", info.vramUsable, 64);
+        fPCI->setProperty("VRAM,totalMB", info.vramUsable >> 20, 32);
+    }
+
+    if (fOS.logDropped) setProperty("ArcXeLogDropped", (unsigned long long)fOS.logDropped, 32);
+    if (fOS.traceErrors) setProperty("ArcXeTraceErrors", (unsigned long long)fOS.traceErrors, 32);
+    xe_os_checkpoint(&fOS, "publish: log");
+    publishLog();
+}
+
+IOReturn ArcXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
+{
+    if (fn && fn->isEqualTo(ARCXE_FN_BOOT_DISPLAY)) {
+        ArcXeBootDisplay *req = (ArcXeBootDisplay *)p1;
+        if (!req || req->version != ARCXE_BOOT_DISPLAY_VERSION) return kIOReturnBadArgument;
+        req->state = kArcXeBootDisplayNotReady;
+        if (fThread == 1) return kIOReturnNotReady;             // still starting: ask again
+        if (fThread != 2 || !fCore) return kIOReturnUnsupported; // off, or never started
+        if (arcxe_core_boot_display(fCore, req)) return kIOReturnBadArgument;
+        // finished, but stopped before the display was read
+        return req->state == kArcXeBootDisplayNotReady ? kIOReturnUnsupported : kIOReturnSuccess;
+    }
+    return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+}
+
+void ArcXe::stop(IOService *provider)
+{
+    fOS.stopping = true;
+    if (fOS.coreLock) {
+        IOLockLock(fOS.coreLock);
+        fServing = false;
+        IOLockUnlock(fOS.coreLock);
+    }
+    if (fSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_run); fSysctl = false; }
+    if (fMetalSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_metal); fMetalSysctl = false; }
+    if (fAgdcSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_agdc); fAgdcSysctl = false; }
+    if (gArcXe == this) gArcXe = nullptr;
+    while (fThread == 1) IOSleep(50);
+    // A boot session ends; the AGDC object and the service Metal looks for go before anything they stand for
+    // does, and their timers with them.
+    bootWithdraw("the driver stops");
+    // The three calls go now (none starts again: they check fOS.stopping). Only when every one is freed is nothing
+    // left that could take the locks, which are then freed; a call that could not be freed keeps them all, and they
+    // are lost with the driver.
+    {
+        bool freed = true;
+        thread_call_t calls[4] = { fMetalCall, fAgdcCall, fPipeCall, fBeatCall };
+        fMetalCall = fAgdcCall = fPipeCall = fBeatCall = nullptr;
+        for (unsigned i = 0; i < 4; i++) {
+            if (!calls[i]) continue;
+            bool one = false;
+            thread_call_cancel(calls[i]);
+            // (cancelled again on each try: a call running now may have queued itself once more before it saw
+            // fOS.stopping, and a queued call is not freed)
+            for (int tries = 0; tries < 1000 && !(one = thread_call_free(calls[i])); tries++) {
+                thread_call_cancel(calls[i]);
+                IOSleep(1);
+            }
+            freed = freed && one;
+        }
+        if (freed) {
+            if (fMetalLock) { IOLockFree(fMetalLock); fMetalLock = nullptr; }
+            if (fPipeLock) { IOLockFree(fPipeLock); fPipeLock = nullptr; }
+            if (fBootLock) { IOLockFree(fBootLock); fBootLock = nullptr; }
+        }
+    }
+    // (a client that is still open is closed by the core: ArcXeUserClient::stop has run for each before this)
+    if (fOS.coreLock) coreEnter();
+    if (fCore && fCoreUsed) arcxe_core_remove(fCore);           // gives the interrupt back, stops the GuC, frees
+    fCoreUsed = false;
+    if (fOS.coreLock) coreLeave();
+    arcxe_timer_teardown(&fOS);                                 // (without the lock: see os-xnu.cpp)
+    arcxe_irq_teardown(&fOS);
+    fThread = 0;
+    fCore = nullptr;
+    for (unsigned slot = 0; slot < ARCXE_MAX_VRAM_MAPS; slot++) {
+        OSSafeReleaseNULL(fOS.vramMaps[slot].map);
+        fOS.vramMaps[slot].cpu = nullptr;
+    }
+    OSSafeReleaseNULL(fOS.bar0Map);
+    fOS.bar0 = nullptr;
+    fOS.bar0Len = 0;
+    if (fOS.logLock) {
+        IOLock *lock = fOS.logLock;
+        fOS.logLock = nullptr;
+        fOS.log = nullptr;
+        IOLockFree(lock);
+    }
+    OSSafeReleaseNULL(fLogMem);
+    OSSafeReleaseNULL(fCoreMem);
+    if (fOS.coreLock) {
+        IOLock *lock = fOS.coreLock;
+        fOS.coreLock = nullptr;
+        IOLockFree(lock);
+    }
+    IOService::stop(provider);
+}
+
+// --- the accelerator's one user client: the display pipe's (arcxe_pipe.h) ----------------------------------------------
+
+IOReturn ArcXeAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
+                                         IOUserClient **handler)
+{
+    if (type == ARCXE_ACCEL_CLIENT_TYPE)
+        return arcxe_new_accelerator_client(this, owningTask, securityID, type, properties, handler);
+    const bool root = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    // Anything but an allowed type 4 is answered as an accelerator without user clients answers it (0.9.0).
+    if (type != ARCXE_PIPE_CLIENT_TYPE || !fOwner || !handler)
+        return IOAccelerator::newUserClient(owningTask, securityID, type, properties, handler);
+    const IOReturn may = fOwner->pipeMayOpen(type, root, owningTask);
+    if (may == kIOReturnUnsupported)
+        return IOAccelerator::newUserClient(owningTask, securityID, type, properties, handler);
+    if (may != kIOReturnSuccess) return may;
+    ArcXePipeClient *client = OSTypeAlloc(ArcXePipeClient);
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(owningTask, securityID, type, properties)) {
+        client->release();
+        return kIOReturnBadArgument;
+    }
+    if (!client->attach(this)) {
+        client->release();
+        return kIOReturnError;
+    }
+    if (!client->start(this)) {
+        client->detach(this);
+        client->release();
+        return kIOReturnBusy;
+    }
+    *handler = client;
+    return kIOReturnSuccess;
+}
+
+bool ArcXePipeClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+    if (type != ARCXE_PIPE_CLIENT_TYPE || !owningTask) return false;
+    if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+    fTask = owningTask;
+    fPid = proc_selfpid();                          // (newUserClient runs in the opener's context)
+    fRoot = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    // who may open one is pipeMayOpen's to say (root for the test's pipe, the boot session's WindowServer for its
+    // own), and it has said yes before this object is made
+    return true;
+}
+
+bool ArcXePipeClient::start(IOService *provider)
+{
+    ArcXeAccelerator *accel = OSDynamicCast(ArcXeAccelerator, provider);
+    fOwner = accel ? accel->fOwner : nullptr;
+    if (!fOwner || !IOUserClient::start(provider)) return false;
+    if (!fOwner->pipeClientOpen(this)) {
+        IOUserClient::stop(provider);
+        return false;
+    }
+    fListed = true;
+    return true;
+}
+
+// The client closes, dies, or its accelerator goes: what waited is dropped, the port's right is given back.
+// Safe to call more than once.
+void ArcXePipeClient::closePipe()
+{
+    if (!fOwner || !fListed) return;
+    fOwner->pipeLock();
+    const bool listed = fListed, async = fAsyncSet;
+    fListed = false;
+    fAsyncSet = false;
+    fOwner->pipeUnlock();
+    if (!listed) return;
+    fOwner->pipeClientClose(this);
+    if (async) releaseAsyncReference64(fAsync);
+    // (a pipe client's close is not WindowServer's end: IOPresentment may close and reopen its pipe, and a
+    // withdrawal closes it too. Only the grant's connection stands for the process: grantHolderClosed)
+}
+
+IOReturn ArcXePipeClient::clientClose()
+{
+    closePipe();
+    terminate();
+    return kIOReturnSuccess;
+}
+
+void ArcXePipeClient::stop(IOService *provider)
+{
+    closePipe();
+    IOUserClient::stop(provider);
+}
+
+// The eleven words to the port the client named with selector 3. Called under the owner's pipe lock.
+int ArcXePipeClient::sendWords(const uint64_t *words)
+{
+    if (!fAsyncSet) return -1;
+    io_user_reference_t args[ARCXE_PIPE_MESSAGE_WORDS];
+    for (unsigned i = 0; i < ARCXE_PIPE_MESSAGE_WORDS; i++) args[i] = words[i];
+    return sendAsyncResult64(fAsync, kIOReturnSuccess, args, ARCXE_PIPE_MESSAGE_WORDS) == kIOReturnSuccess ? 0 : -1;
+}
+
+IOReturn ArcXePipeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
+                                         OSObject *, void *)
+{
+    if (!args || !fOwner) return kIOReturnBadArgument;
+    if (current_task() != fTask) return kIOReturnNotPermitted;
+    IOReturn r = kIOReturnUnsupported;
+    switch (selector) {
+    case ARCXE_PIPE_SEL_INDEX: {
+        if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarOutputCount < 1 || !args->scalarOutput)
+            return kIOReturnBadArgument;
+        uint64_t id = 0;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_set_index(&fPipe, args->scalarInput[0], &id);
+        fOwner->pipeUnlock();
+        if (r == kIOReturnSuccess) { args->scalarOutput[0] = id; args->scalarOutputCount = 1; }
+        return r;
+    }
+    case ARCXE_PIPE_SEL_CAPS: {
+        // user space gives room for 0x4000 bytes, more than IOKit carries in the message: a memory descriptor
+        char text[256];
+        size_t len = 0;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_caps(&fPipe, text, sizeof(text), &len);
+        fOwner->pipeUnlock();
+        if (r != kIOReturnSuccess) return r;
+        if (IOMemoryDescriptor *md = args->structureOutputDescriptor) {
+            if (md->getLength() < len) return kIOReturnNoSpace;
+            if (md->prepare() != kIOReturnSuccess) return kIOReturnVMError;
+            const bool whole = md->writeBytes(0, text, len) == len;
+            md->complete();
+            if (!whole) return kIOReturnVMError;
+            args->structureOutputDescriptorSize = (uint32_t)len;
+            return kIOReturnSuccess;
+        }
+        if (!args->structureOutput || args->structureOutputSize < len) return kIOReturnNoSpace;
+        memcpy(args->structureOutput, text, len);
+        args->structureOutputSize = (uint32_t)len;
+        return kIOReturnSuccess;
+    }
+    case ARCXE_PIPE_SEL_NOTIFY: {
+        if (args->asyncWakePort == MACH_PORT_NULL || !args->asyncReference || !args->asyncReferenceCount ||
+            args->structureInputDescriptor || !args->structureInput)
+            return kIOReturnBadArgument;
+        int transactions = 0;
+        OSAsyncReference64 old;
+        bool hadOld = false;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_notify(&fPipe, args->structureInput, args->structureInputSize, &transactions);
+        if (r == kIOReturnSuccess) {
+            // the reference as IOKit handed it over, port and all, for every message from now on
+            hadOld = fAsyncSet;
+            if (hadOld) bcopy(fAsync, old, sizeof(old));
+            bzero(fAsync, sizeof(fAsync));
+            const uint32_t n = args->asyncReferenceCount < kOSAsyncRef64Count ? args->asyncReferenceCount : kOSAsyncRef64Count;
+            bcopy(args->asyncReference, fAsync, n * sizeof(fAsync[0]));
+            fAsyncSet = true;
+        }
+        fOwner->pipeUnlock();
+        if (hadOld) releaseAsyncReference64(old);
+        return r;
+    }
+    case ARCXE_PIPE_SEL_BEGIN: {
+        if (args->scalarOutputCount < 1 || !args->scalarOutput) return kIOReturnBadArgument;
+        uint64_t id = 0;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_begin(&fPipe, &id);
+        fOwner->pipeUnlock();
+        if (r == kIOReturnSuccess) { args->scalarOutput[0] = id; args->scalarOutputCount = 1; }
+        return r;
+    }
+    case ARCXE_PIPE_SEL_END: {
+        if (args->structureInputDescriptor || !args->structureInput) return kIOReturnBadArgument;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_end(&fPipe, args->structureInput, args->structureInputSize, xe_os_time_us());
+        fOwner->pipeUnlock();
+        if (r == kIOReturnSuccess) fOwner->pipeKick();              // the copy and the message are the worker's
+        return r;
+    }
+    case ARCXE_PIPE_SEL_WAIT: {
+        if (args->structureInputDescriptor || !args->structureInput) return kIOReturnBadArgument;
+        uint64_t deadline = 0;
+        for (;;) {
+            uint32_t id = 0, ms = 0;
+            fOwner->pipeLock();
+            r = (IOReturn)arcxe_pipe_wait(&fPipe, args->structureInput, args->structureInputSize, &id, &ms);
+            fOwner->pipeUnlock();
+            if (r != (IOReturn)ARCXE_KIO_TIMEOUT || !ms) return r;
+            if (isInactive()) return r;                 // being terminated: a withdrawal waits for this call
+            const uint64_t now = xe_os_time_us();
+            if (!deadline) deadline = now + (uint64_t)ms * 1000;
+            if (now >= deadline) return r;
+            IOSleep(1);
+        }
+    }
+    case ARCXE_PIPE_SEL_DESTINATION: {
+        if (args->scalarInputCount != 1 || !args->scalarInput) return kIOReturnBadArgument;
+        fOwner->pipeLock();
+        r = (IOReturn)arcxe_pipe_set_destination(&fPipe, args->scalarInput[0]);
+        fOwner->pipeUnlock();
+        return r;
+    }
+    case ARCXE_PIPE_SEL_STATE: {
+        if (args->structureOutputDescriptor || !args->structureOutput || args->structureOutputSize != sizeof(arcxe_pipe_state))
+            return kIOReturnBadArgument;
+        fOwner->pipeLock();
+        memcpy(args->structureOutput, &fPipe.s, sizeof(arcxe_pipe_state));
+        fOwner->pipeUnlock();
+        return kIOReturnSuccess;
+    }
+    default:
+        // Apple's client has eight selectors more (the display mode's scaler, gamma and linearization tables, a
+        // surface copy, a diagnostic text): this pipe says it has none of that, and nobody is to ask
+        return kIOReturnUnsupported;
+    }
+}
+
+// --- the user client -------------------------------------------------------------------------------------------------
+// One per IOServiceOpen. A call is IOConnectCallMethod with the selector the number of Linux's ioctl, the call's
+// structure as both structure input and structure output, and one scalar output: 0 or a Darwin errno value
+// (arcxe_uapi.h). The connection belongs to the task that opened it: lists the structures point at are read from
+// that task's memory, so calls from any other task are refused.
+
+class ArcXeUserClient : public IOUserClient {
+    OSDeclareDefaultStructors(ArcXeUserClient)
+
+    ArcXe *fOwner = nullptr;
+    task_t fTask = TASK_NULL;
+    void *fClient = nullptr;            // the core's name for this client; nullptr once closed
+    bool fAdmin = false;
+    bool fMarked = false;               // it has marked a surface for the pipe (arcxe_pipe.h): its marks go with it
+    bool fGrant = false;                // this connection took the boot session's grant (the bundle keeps it open)
+    bool fSession = false;              // opened by the boot session's WindowServer: its calls are counted
+    volatile bool fDied = false;        // IOKit called clientDied: the last send right went away
+    int fPid = 0;                       // the opener's
+
+    void closeClient();
+
+public:
+    bool initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties) override;
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+    IOReturn clientClose() override;
+    IOReturn clientDied() override;
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *dispatch,
+                            OSObject *target, void *reference) override;
+};
+
+OSDefineMetaClassAndStructors(ArcXeUserClient, IOUserClient)
+
+#define ARCXE_USER_CLIENT_TYPE 0x41584531u      // "AXE1": arcxe_uapi.h, which is C and is not included here
+#define ARCXE_CALL_MAX_BYTES   512u
+
+static IOReturn arcxe_new_accelerator_client(ArcXeAccelerator *accel, task_t owningTask, void *securityID, UInt32 type,
+                                             OSDictionary *properties, IOUserClient **handler)
+{
+    if (!handler) return kIOReturnBadArgument;
+    *handler = nullptr;
+    if (!accel || !accel->fOwner || type != ARCXE_ACCEL_CLIENT_TYPE) return kIOReturnUnsupported;
+    ArcXeUserClient *client = OSTypeAlloc(ArcXeUserClient);
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(owningTask, securityID, type, properties)) {
+        client->release();
+        return kIOReturnBadArgument;
+    }
+    if (!client->attach(accel)) {
+        client->release();
+        return kIOReturnError;
+    }
+    if (!client->start(accel)) {
+        client->detach(accel);
+        client->release();
+        return kIOReturnNotPermitted;
+    }
+    *handler = client;
+    return kIOReturnSuccess;
+}
+
+bool ArcXeUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties)
+{
+    if ((type != ARCXE_USER_CLIENT_TYPE && type != ARCXE_ACCEL_CLIENT_TYPE) || !owningTask) return false;
+    if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) return false;
+    fTask = owningTask;
+    fPid = proc_selfpid();              // (newUserClient runs in the opener's context)
+    fAdmin = IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+    return true;
+}
+
+bool ArcXeUserClient::start(IOService *provider)
+{
+    fOwner = OSDynamicCast(ArcXe, provider);
+    if (!fOwner) {
+        ArcXeAccelerator *accel = OSDynamicCast(ArcXeAccelerator, provider);
+        fOwner = accel ? accel->fOwner : nullptr;
+    }
+    if (!fOwner || !IOUserClient::start(provider)) return false;
+    // A process that is not an administrator's opens the device only if the config lets any user, or, through the
+    // accelerator, if it is the boot session's WindowServer (arcxe_boot.h).
+    const bool viaAccelerator = OSDynamicCast(ArcXeAccelerator, provider) != nullptr;
+    const bool bootAdmitted = viaAccelerator && !fAdmin && fOwner->bootDeviceAdmits(fTask);
+    if (fOwner->clientOpen(fTask, fAdmin, bootAdmitted, &fClient) != kIOReturnSuccess) {
+        IOUserClient::stop(provider);
+        return false;
+    }
+    if (bootAdmitted) {
+        fSession = true;
+        OSIncrementAtomic(&fOwner->fSessOpens);
+    }
+    return true;
+}
+
+// Everything the client held goes: its contexts are taken back from the GuC, its views are taken out of the process,
+// its buffers are freed. Safe to call more than once, and from stop() as well as from clientClose().
+void ArcXeUserClient::closeClient()
+{
+    void *client = fClient;
+    if (client && OSCompareAndSwapPtr(client, nullptr, &fClient) && fOwner) {
+        fOwner->clientClose(client);
+        if (fMarked) fOwner->pipeMarksDrop(fTask);
+        // A close is not the process's end (ANV reconnects, a connection the sandbox refuses is closed by IOKit at
+        // once, a withdrawal stops every client). Only the grant's connection can say so, and only if it died.
+        if (fGrant) fOwner->grantHolderClosed(fTask, fPid, fDied);
+    }
+}
+
+// The last send right of the connection went away: the process ended (or let go of it without a close). Then
+// IOUserClient's own clientDied closes it, as a close would.
+IOReturn ArcXeUserClient::clientDied()
+{
+    fDied = true;
+    return IOUserClient::clientDied();
+}
+
+IOReturn ArcXeUserClient::clientClose()
+{
+    closeClient();
+    terminate();
+    return kIOReturnSuccess;
+}
+
+void ArcXeUserClient::stop(IOService *provider)
+{
+    closeClient();
+    IOUserClient::stop(provider);
+}
+
+IOReturn ArcXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+                                         IOExternalMethodDispatch *dispatch, OSObject *target, void *reference)
+{
+    if (!args || !fOwner) return kIOReturnBadArgument;
+    if (current_task() != fTask) return kIOReturnNotPermitted;
+    if (selector == ARCXE_DOOR_WS_ONCE) {
+        if (!fClient) return kIOReturnNotReady;
+        return fOwner->windowServerOnce(args, fTask, fPid, &fGrant);
+    }
+    // the door to the display pipe (arcxe_pipe.h): two selectors of ArcXe's own, far from Linux's numbers
+    if (selector == ARCXE_DOOR_AGDC || selector == ARCXE_DOOR_MARK) {
+        if (!fClient) return kIOReturnNotReady;
+        return fOwner->door(selector, args, fTask, fAdmin, &fMarked);
+    }
+    if (args->scalarOutputCount < 1 || !args->scalarOutput) return kIOReturnBadArgument;
+    // the call's structure, in and out, the size the call takes and no other; never out of line
+    const uint32_t size = arcxe_core_client_call_size(selector);
+    int err;
+    if (!size) {
+        err = ENOTTY;
+    } else if (size > ARCXE_CALL_MAX_BYTES || args->structureInputDescriptor || args->structureOutputDescriptor ||
+               !args->structureInput || !args->structureOutput || args->structureInputSize != size ||
+               args->structureOutputSize != size) {
+        err = EINVAL;
+    } else {
+        uint8_t buf[ARCXE_CALL_MAX_BYTES];
+        memcpy(buf, args->structureInput, size);
+        void *client = fClient;
+        err = client ? -fOwner->clientCall(client, selector, buf, size) : ENODEV;
+        memcpy(args->structureOutput, buf, size);
+    }
+    if (fSession) fOwner->sessionCall(selector, err);
+    args->scalarOutput[0] = (uint64_t)err;
+    args->scalarOutputCount = 1;
+    return kIOReturnSuccess;
+}

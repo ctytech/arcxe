@@ -1,0 +1,36 @@
+The Rust crates the shader translator (translator/, libnvmtl_translate.dylib) is built with
+
+None of them is in this repository. build/build_translator.sh has cargo download them from crates.io, each at the
+version and with the checksum translator/wrapper/Cargo.lock names, and puts their licence files, with those of
+Rust's standard library, beside the library it builds (<out>/licenses); build/build_metal.sh copies them into the
+bundle (Contents/Resources/licenses). A bundle that is handed on therefore carries their texts.
+
+Linked into the library:
+
+  crate          version                licence                        source
+  bitflags       2.13.2                 MIT OR Apache-2.0              https://github.com/bitflags/bitflags
+  itoa           1.0.18                 MIT OR Apache-2.0              https://github.com/dtolnay/itoa
+  libc           0.2.189                MIT OR Apache-2.0              https://github.com/rust-lang/libc
+  memchr         2.8.3                  Unlicense OR MIT               https://github.com/BurntSushi/memchr
+  rspirv         0.13.0+sdk-1.4.341.0   Apache-2.0                     https://github.com/gfx-rs/rspirv
+  rustc-hash     1.1.0                  Apache-2.0 OR MIT              https://github.com/rust-lang-nursery/rustc-hash
+  serde          1.0.229                MIT OR Apache-2.0              https://github.com/serde-rs/serde
+  serde_core     1.0.229                MIT OR Apache-2.0              https://github.com/serde-rs/serde
+  serde_json     1.0.151                MIT OR Apache-2.0              https://github.com/serde-rs/json
+  spirv          0.4.0+sdk-1.4.341.0    Apache-2.0                     https://github.com/gfx-rs/rspirv
+  wait-timeout   0.2.1                  MIT OR Apache-2.0              https://github.com/alexcrichton/wait-timeout
+  zmij           1.0.23                 MIT                            https://github.com/dtolnay/zmij
+  Rust's standard library 1.91.1 (std, core, alloc and what they are built with), MIT OR Apache-2.0, with the
+  notices in its COPYRIGHT file; from static.rust-lang.org (rust-std for x86_64-apple-darwin).
+
+Used by the build only (procedural macros; no code of theirs is in the library):
+
+  proc-macro2    1.0.107                MIT OR Apache-2.0              https://github.com/dtolnay/proc-macro2
+  quote          1.0.47                 MIT OR Apache-2.0              https://github.com/dtolnay/quote
+  serde_derive   1.0.229                MIT OR Apache-2.0              https://github.com/serde-rs/serde
+  syn            3.0.5                  MIT OR Apache-2.0              https://github.com/dtolnay/syn
+  unicode-ident  1.0.24                 (MIT OR Apache-2.0) AND Unicode-3.0   https://github.com/dtolnay/unicode-ident
+
+The lock file names nine more crates that only the translator's own tests use (cc, cfg-if, find-msvc-tools,
+getrandom, jobserver, r-efi, shlex, spirv-tools, spirv-tools-sys). A build of the library neither downloads nor
+compiles them.

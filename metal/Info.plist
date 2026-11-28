@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXeMTLDriver</string>
+  <key>CFBundleName</key><string>ArcXeMTLDriver</string>
+  <key>CFBundleExecutable</key><string>ArcXeMTLDriver</string>
+  <key>CFBundlePackageType</key><string>BNDL</string>
+  <key>CFBundleVersion</key><string>0.13.0</string>
+  <key>CFBundleShortVersionString</key><string>0.13.0</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <!-- the class the ArcXe accelerator service names in MetalPluginClassName (kexts/ArcXe/arcxe_metal.h) -->
+  <key>NSPrincipalClass</key><string>ArcXeMTLDevice</string>
+</dict></plist>

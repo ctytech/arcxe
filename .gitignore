@@ -1,0 +1,10 @@
+# build outputs, test records, readings and captures from the test machine
+out/
+# Intel's GuC firmware for the host tests (not redistributed here; package/fw_fetch.sh fetches it)
+tests/host/fw/
+# this development machine's own addresses and names
+docs/LOCAL.md
+tools/vm.local
+# macOS
+.DS_Store
+._*

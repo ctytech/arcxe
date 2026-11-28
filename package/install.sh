@@ -1,0 +1,186 @@
+#!/bin/bash
+# Installs ArcXe.kext and ArcXeFB.kext into /Library/Extensions, the GuC firmware into /Library/ArcXe/firmware, and
+# rebuilds the Auxiliary Kernel Collection. It does not touch OpenCore: see README.md for the settings it needs.
+#
+# Usage: sudo package/install.sh [--desktop] [--kexts <dir>] [--with-fb] [--firmware <dg2_guc_70.bin>] [--no-firmware]
+#                                [--bundle <ArcXeMTLDriver.bundle>] [--dry]
+#   --desktop          everything for a desktop composited on the card: both kexts (as --with-fb), the Metal driver
+#                      bundle (package/install_metal.sh), and the settings in /Library/ArcXe/config that make the
+#                      driver bring the card up at every boot and offer WindowServer the device and the display
+#                      pipe (level=8, auto=1, desktop=1, boot-settle-ms=2000). What it cannot do is add the boot
+#                      arguments ArcXeFB needs: it says which are missing. README.md, "Install".
+#   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
+#   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
+#   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
+#                      earlier install is removed: a framebuffer kext is a candidate for the card's display from the
+#                      moment it is installed, whether or not its boot-arg is set.
+#   --firmware <file>  use this firmware file instead of downloading it
+#   --no-firmware      install without firmware (enough for arcxe=1)
+#   --dry              run every check, including the test build of the kernel collection, and change nothing
+#
+# The order follows nullmoth/nvidia-macos-driver's install.sh: test-build the collection with the new kexts before
+# anything on the system changes, back up, install, build the real collection, verify it, then swap it in.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/.." && pwd)
+SRC="$ROOT/out/kexts"; FW=""; NOFW=0; DRY=0; KEXTS="ArcXe"; DESKTOP=0; BUNDLE="$ROOT/out/metal/ArcXeMTLDriver.bundle"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --kexts) SRC=${2:?}; shift 2 ;;
+        --firmware) FW=${2:?}; shift 2 ;;
+        --no-firmware) NOFW=1; shift ;;
+        --with-fb) KEXTS="ArcXe ArcXeFB"; shift ;;
+        --desktop) KEXTS="ArcXe ArcXeFB"; DESKTOP=1; shift ;;
+        --bundle) BUNDLE=${2:?}; shift 2 ;;
+        --dry) DRY=1; shift ;;
+        *) echo "unknown argument: $1" >&2; exit 2 ;;
+    esac
+done
+EXT=/Library/Extensions
+KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
+KB=/System/Library/KernelCollections/BootKernelExtensions.kc
+KS=/System/Library/KernelCollections/SystemKernelExtensions.kc
+K=/System/Library/Kernels/kernel
+STATE=/Library/ArcXe
+
+die() { echo "install: $*" >&2; exit 1; }
+say() { echo "install: $*"; }
+
+# --- what this machine is ---------------------------------------------------------------------------------------
+[ "$(id -u)" -eq 0 ] || die "run with sudo"
+[ "$(uname -m)" = x86_64 ] || die "this is a $(uname -m) Mac; the driver is for an Intel/OpenCore machine"
+MAJ=$(sw_vers -productVersion | cut -d. -f1)
+[ "$MAJ" = 15 ] || [ "$MAJ" = 26 ] || die "macOS $MAJ: the kexts start on macOS 15 and 26 only"
+for k in $KEXTS; do
+    [ -f "$SRC/$k.kext/Contents/MacOS/$k" ] && [ -f "$SRC/$k.kext/Contents/Info.plist" ] || die "$SRC/$k.kext is missing; run build/build_kexts.sh"
+    lipo -archs "$SRC/$k.kext/Contents/MacOS/$k" | grep -qw x86_64 || die "$k.kext is not built for x86_64"
+done
+# device-id as ioreg prints it: little endian
+ioreg -r -c IOPCIDevice -l -w0 2>/dev/null | grep -Eiq '"device-id" = <(9056|9156|9256|9356|9456|9556|9656|9756|a056|a156|a256|a356|a456|a556|a656|b056|b156|b256|b356|ba56|bb56|bc56|bd56|be56|bf56)0000>' \
+    || die "no Intel Arc A-series card found on the PCI bus"
+csrutil status 2>/dev/null | grep -q "Filesystem Protections: enabled\|status: enabled" && \
+    die "System Integrity Protection is on: /Library/Extensions cannot be changed and unsigned kexts cannot load (OpenCore csr-active-config, see README.md)"
+
+T=$(mktemp -d) || die "no temporary directory"
+trap 'rm -rf "${T:?}"' EXIT
+KARG=(--allow-missing-kdk); [ -f "$K" ] && KARG+=(--kernel "$K")
+
+# --- test build: the collection as it would be, before anything changes -----------------------------------------
+mkdir -p "$T/repo"
+for e in "$EXT"/*.kext; do
+    [ -d "$e" ] || continue
+    case "$(basename "$e")" in ArcXe.kext|ArcXeFB.kext) continue ;; esac
+    ditto "$e" "$T/repo/$(basename "$e")"
+done
+for k in $KEXTS; do ditto "$SRC/$k.kext" "$T/repo/$k.kext"; done
+# kmutil on macOS 26 silently skips kexts that are not root's
+chown -R root:wheel "$T/repo"; chmod -R go-w "$T/repo"
+say "test-building the kernel collection"
+kmutil create -n aux --volume-root / "${KARG[@]}" -B "$KB" -S "$KS" --repository "$T/repo" -A "$T/aux.kc" -z > "$T/kmutil.log" 2>&1 \
+    || { tail -25 "$T/kmutil.log"; die "the kernel collection does not build with these kexts (log above); nothing was changed"; }
+INS=$(kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null) || die "cannot inspect the test collection; nothing was changed"
+for k in $KEXTS; do
+    printf '%s\n' "$INS" | grep -q "com\.arcxe\.driver\.$k\b" || { tail -25 "$T/kmutil.log"; die "kmutil left $k.kext out of the collection (log above); nothing was changed"; }
+done
+say "test collection holds: $(printf '%s\n' "$INS" | grep -o 'com\.arcxe\.driver\.[A-Za-z]*' | sort -u | tr '\n' ' ')"
+
+# --- firmware, into a staging folder first ----------------------------------------------------------------------
+if [ $NOFW -eq 0 ]; then
+    if [ -n "$FW" ]; then "$HERE/fw_fetch.sh" "$T/fw" "$FW" || die "firmware file rejected; nothing was changed"
+    elif [ -f "$STATE/firmware/i915/dg2_guc_70.bin" ]; then "$HERE/fw_fetch.sh" "$T/fw" "$STATE/firmware/i915/dg2_guc_70.bin" || die "installed firmware no longer passes the checks"
+    else "$HERE/fw_fetch.sh" "$T/fw" || die "firmware could not be fetched (use --firmware <file> or --no-firmware); nothing was changed"
+    fi
+fi
+
+if [ $DESKTOP -eq 1 ]; then
+    [ $NOFW -eq 0 ] || [ -f "$STATE/firmware/i915/dg2_guc_70.bin" ] || die "--desktop needs the GuC firmware: there is none installed, so leave --no-firmware out"
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" --dry > "$T/metal.log" 2>&1 \
+        || { cat "$T/metal.log"; die "the Metal driver bundle cannot be installed (above); nothing was changed"; }
+fi
+
+if [ $DRY -eq 1 ]; then say "dry run: every check passed, nothing was changed"; exit 0; fi
+
+# --- back up, install -------------------------------------------------------------------------------------------
+BK="$STATE/backup/$(date +%Y%m%d-%H%M%S)"
+mkdir -p "$BK" || die "cannot create $BK"
+[ -d /Library/Extensions/ArcXe.kext ] && ditto /Library/Extensions/ArcXe.kext "$BK/ArcXe.kext"
+[ -d /Library/Extensions/ArcXeFB.kext ] && ditto /Library/Extensions/ArcXeFB.kext "$BK/ArcXeFB.kext"
+[ -f "$KC" ] && cp -p "$KC" "$BK/"
+
+# Only ever these two literal paths are removed or replaced.
+put_kext() {    # <name> <source bundle, or empty to only remove>
+    case "$1" in ArcXe|ArcXeFB) ;; *) return 1 ;; esac
+    rm -rf "/Library/Extensions/$1.kext"
+    [ -n "$2" ] || return 0
+    ditto "$2" "/Library/Extensions/$1.kext" || return 1
+    chown -R root:wheel "/Library/Extensions/$1.kext"; chmod -R 755 "/Library/Extensions/$1.kext"
+}
+restore() {
+    for k in ArcXe ArcXeFB; do
+        if [ -d "$BK/$k.kext" ]; then put_kext "$k" "$BK/$k.kext"; else put_kext "$k" ""; fi
+    done
+    echo "install: $1; the previous state of /Library/Extensions was put back (backup: $BK)" >&2; exit 1
+}
+for k in ArcXe ArcXeFB; do
+    case " $KEXTS " in
+        *" $k "*) put_kext "$k" "$SRC/$k.kext" || restore "could not copy $k.kext" ;;
+        *)        put_kext "$k" "" ;;           # not asked for: make sure an earlier copy is gone
+    esac
+done
+if [ $NOFW -eq 0 ]; then
+    mkdir -p "$STATE/firmware" && ditto "$T/fw" "$STATE/firmware" || restore "could not install the firmware"
+    chown -R root:wheel "$STATE/firmware"; chmod -R go-w,a+rX "$STATE/firmware"
+fi
+
+# --- the real collection: build beside the live one, verify, swap ------------------------------------------------
+NEWKC="$KC.arcxe-new"
+rm -f "$NEWKC"
+kmutil create -n aux --volume-root / "${KARG[@]}" -B "$KB" -S "$KS" --repository "$EXT" -A "$NEWKC" -z > "$T/kmutil2.log" 2>&1 \
+    || { tail -25 "$T/kmutil2.log"; rm -f "$NEWKC"; restore "the kernel collection build failed"; }
+INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || { rm -f "$NEWKC"; restore "cannot inspect the new kernel collection"; }
+for k in $KEXTS; do
+    printf '%s\n' "$INS" | grep -q "com\.arcxe\.driver\.$k\b" || { rm -f "$NEWKC"; restore "$k.kext is not in the new kernel collection"; }
+done
+mv "$NEWKC" "$KC" || { rm -f "$NEWKC"; restore "could not replace the kernel collection"; }
+
+# The kext records every step of its bring-up in $STATE/trace.log and refuses to touch the card if it cannot write
+# there. A fresh install starts with a clean boot guard: an attempt left open in the trace is closed.
+mkdir -p "$STATE" && chown root:wheel "$STATE" && chmod 755 "$STATE"
+if [ -f "$STATE/trace.log" ]; then
+    echo "== end (reset by install $(date +%Y-%m-%dT%H:%M:%S))" >> "$STATE/trace.log"
+fi
+# ... and with desktop=1's guard open (the count of sessions that ended at once: kexts/ArcXe/arcxe_guard.h)
+rm -f "$STATE/desktop-guard"
+
+if [ $DESKTOP -eq 1 ]; then
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
+    [ -f "$STATE/config" ] && cp -p "$STATE/config" "$BK/config"
+    printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n' > "$STATE/config" && chown root:wheel "$STATE/config" && chmod 644 "$STATE/config" \
+        || echo "install: could not write $STATE/config" >&2
+    say "settings written to $STATE/config: $(tr '\n' ' ' < "$STATE/config")"
+    # The boot arguments are the machine owner's (OpenCore's config.plist); this only says what is missing.
+    ARGS=$(nvram boot-args 2>/dev/null | cut -f2-)
+    NEED=""
+    case " $ARGS " in *" arcxefb=1 "*|*" arcxefb=2 "*) ;; *) NEED="$NEED arcxefb=1 (the card's own firmware-lit display) or arcxefb=2 (a virtual machine: the console on an emulated adapter);" ;; esac
+    if kmutil showloaded --list-only 2>/dev/null | grep -q "WhateverGreen"; then
+        case " $ARGS " in *" gfxrst=4 "*) ;; *) NEED="$NEED gfxrst=4 (WhateverGreen is loaded);" ;; esac
+    fi
+    case " $ARGS " in *" -arcxeoff "*) NEED="$NEED and -arcxeoff must go;" ;; esac
+    if [ -n "$NEED" ]; then
+        echo "install: BOOT ARGUMENTS still needed in OpenCore (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args):$NEED"
+        echo "install: without them ArcXeFB does not start, Apple's framebuffer keeps the screen and the desktop stays on the software compositor."
+    else
+        say "boot arguments: arcxefb and gfxrst are as ArcXeFB needs them"
+    fi
+fi
+
+cat <<MSG
+install: done. Backup of what was replaced: $BK
+
+Next:
+  1. If macOS asks, allow the extensions in System Settings > Privacy & Security.
+  2. Check the OpenCore settings in README.md (boot-args decide what the driver does; without any, it only looks).
+  3. Restart. Afterwards:  tools/arcxe-report.sh
+  To take it all out again:  sudo package/uninstall.sh
+MSG

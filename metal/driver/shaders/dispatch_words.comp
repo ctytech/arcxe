@@ -1,0 +1,32 @@
+#version 450
+// ArcXe's Metal driver: the 12 words that tell a kernel of the translator's where a dispatch lies in the grid
+// (metal/driver/axm_bind.h, axm_dispatch_words), made on the card from the three counts of threadgroups in an
+// indirect buffer, just before the dispatch that reads them. For a buffer the card itself filled earlier in the
+// same command buffer, the counts are not known when the dispatch is recorded.
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) readonly buffer Counts {
+    uint v[];
+} counts;                               // the indirect buffer, whole
+layout(set = 0, binding = 1, std430) writeonly buffer Words {
+    uint v[];
+} words;                                // the driver's buffer for this dispatch, whole
+layout(push_constant) uniform Params {
+    uint local_x, local_y, local_z;     // threads in a threadgroup
+    uint counts_at;                     // where the three counts are, in words
+    uint words_at;                      // where the 12 words go, in words
+} p;
+
+void main()
+{
+    uvec3 groups = uvec3(counts.v[p.counts_at], counts.v[p.counts_at + 1], counts.v[p.counts_at + 2]);
+    uvec3 local = uvec3(p.local_x, p.local_y, p.local_z);
+    // (a product that does not fit stays at the largest value, as it does when the driver computes it)
+    for (int d = 0; d < 3; d++) {
+        uint hi, lo;
+        umulExtended(groups[d], local[d], hi, lo);
+        words.v[p.words_at + d] = hi != 0u ? 0xffffffffu : lo;      // the grid in threads
+        words.v[p.words_at + 3 + d] = 0u;                            // the first thread of the dispatch
+        words.v[p.words_at + 6 + d] = 0u;                            // its first group
+        words.v[p.words_at + 9 + d] = groups[d];                     // the grid in groups
+    }
+}

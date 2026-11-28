@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXeFB</string>
+  <key>CFBundleName</key><string>ArcXeFB</string>
+  <key>CFBundleExecutable</key><string>ArcXeFB</string>
+  <key>CFBundlePackageType</key><string>KEXT</string>
+  <key>CFBundleVersion</key><string>0.3.0</string>
+  <key>CFBundleShortVersionString</key><string>0.3.0</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>IOKitPersonalities</key><dict>
+    <key>ArcXeFB</key><dict>
+      <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXeFB</string>
+      <key>IOClass</key><string>ArcXeIntelFramebuffer</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <!-- Intel Arc A-series (DG2), the device IDs of Linux's xe_pciids.h; probe() checks them again -->
+      <key>IOPCIPrimaryMatch</key><string>0x56908086 0x56918086 0x56928086 0x56a08086 0x56a18086 0x56a28086 0x56be8086 0x56bf8086 0x56938086 0x56948086 0x56958086 0x56a58086 0x56a68086 0x56b08086 0x56b18086 0x56ba8086 0x56bb8086 0x56bc8086 0x56bd8086 0x56968086 0x56978086 0x56a38086 0x56a48086 0x56b28086 0x56b38086</string>
+      <!-- above Apple's firmware framebuffer (IONDRVFramebuffer, 20000); if start() declines, that one takes over -->
+      <key>IOMatchCategory</key><string>IOFramebuffer</string>
+      <key>IOProbeScore</key><integer>30000</integer>
+    </dict>
+    <!-- boot-arg arcxefb=2 only (the card in a virtual machine): holds the emulated display adapter that has the
+         boot console, so that Apple's firmware framebuffer does not also drive the picture ArcXeIntelFramebuffer
+         publishes from the card. probe() declines everywhere else, and on every Intel adapter. -->
+    <key>ArcXeConsoleHolder</key><dict>
+      <key>CFBundleIdentifier</key><string>com.arcxe.driver.ArcXeFB</string>
+      <key>IOClass</key><string>ArcXeConsoleHolder</string>
+      <key>IOProviderClass</key><string>IOPCIDevice</string>
+      <key>IOPCIClassMatch</key><string>0x03000000&amp;0xff000000</string>
+      <key>IOMatchCategory</key><string>IOFramebuffer</string>
+      <key>IOProbeScore</key><integer>29000</integer>
+    </dict>
+  </dict>
+  <key>OSBundleLibraries</key><dict>
+    <key>com.apple.kpi.iokit</key><string>8.0</string>
+    <key>com.apple.kpi.libkern</key><string>8.0</string>
+    <key>com.apple.kpi.mach</key><string>8.0</string>
+    <key>com.apple.kpi.bsd</key><string>8.0</string>
+    <key>com.apple.iokit.IOPCIFamily</key><string>1.0.0</string>
+    <key>com.apple.iokit.IOGraphicsFamily</key><string>1.0.0</string>
+  </dict>
+</dict></plist>

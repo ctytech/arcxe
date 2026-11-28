@@ -1,0 +1,1 @@
+# "<sha256>  i915/dg2_guc_70.bin": when a line is present, fw_fetch.sh refuses any other file.

@@ -1,0 +1,1641 @@
+/* SPDX-License-Identifier: MIT */
+/* See axm_vk.h. The driver is loaded the way tools/arcxe-vk.c loads it: its two vk_icd entry points, no loader. */
+#include "axm_vk.h"
+
+#include <dlfcn.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define VK_FUNCTIONS(X) \
+    X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties) \
+    X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) \
+    X(vkGetPhysicalDeviceImageFormatProperties) X(vkEnumerateDeviceExtensionProperties) \
+    X(vkCreateDevice) X(vkGetDeviceQueue) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
+    X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) \
+    X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
+    X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) \
+    X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
+    X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) \
+    X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+    X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
+    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
+    X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkDestroyPipeline) \
+    X(vkCmdPipelineBarrier) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) \
+    X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) \
+    X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
+    X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
+    X(vkCmdSetStencilReference) X(vkCmdSetDepthBiasEnable) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
+    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
+    X(vkCmdDrawIndexedIndirect) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
+    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdCopyImage) \
+    X(vkCmdBlitImage) X(vkGetDeviceBufferMemoryRequirements) X(vkGetDeviceImageMemoryRequirements) \
+    X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+    X(vkGetPhysicalDeviceProperties2) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) \
+    X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetBufferDeviceAddress)
+/* (of extensions: there if the driver has them) */
+#define VK_OPTIONAL(X) X(vkCmdSetSampleLocationsEXT) X(vkCmdSetSampleLocationsEnableEXT)
+
+static struct {
+    void *lib;
+    PFN_vkGetInstanceProcAddr get;
+#define X(name) PFN_##name name;
+    VK_FUNCTIONS(X)
+    VK_OPTIONAL(X)
+#undef X
+    VkInstance instance;
+    VkPhysicalDevice phys;
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t family;
+    VkPhysicalDeviceMemoryProperties mem;
+    struct axm_vk_info info;
+    pthread_mutex_t queue_lock;         /* a Vulkan queue takes one submit at a time */
+    bool up;
+    char why_not[256];                  /* why the last attempt to come up failed */
+    atomic_bool lost;
+    atomic_ullong allocated;
+} vk = { .queue_lock = PTHREAD_MUTEX_INITIALIZER };
+
+static pthread_mutex_t g_up_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const char *axm_vk_result(VkResult r)
+{
+    switch (r) {
+    case VK_SUCCESS:                        return "VK_SUCCESS";
+    case VK_TIMEOUT:                        return "VK_TIMEOUT";
+    case VK_NOT_READY:                      return "VK_NOT_READY";
+    case VK_ERROR_OUT_OF_HOST_MEMORY:       return "VK_ERROR_OUT_OF_HOST_MEMORY";
+    case VK_ERROR_OUT_OF_DEVICE_MEMORY:     return "VK_ERROR_OUT_OF_DEVICE_MEMORY";
+    case VK_ERROR_INITIALIZATION_FAILED:    return "VK_ERROR_INITIALIZATION_FAILED";
+    case VK_ERROR_DEVICE_LOST:              return "VK_ERROR_DEVICE_LOST";
+    case VK_ERROR_INCOMPATIBLE_DRIVER:      return "VK_ERROR_INCOMPATIBLE_DRIVER";
+    case VK_ERROR_FEATURE_NOT_PRESENT:      return "VK_ERROR_FEATURE_NOT_PRESENT";
+    case VK_ERROR_FORMAT_NOT_SUPPORTED:     return "VK_ERROR_FORMAT_NOT_SUPPORTED";
+    case VK_ERROR_INVALID_SHADER_NV:        return "VK_ERROR_INVALID_SHADER";
+    case VK_ERROR_OUT_OF_POOL_MEMORY:       return "VK_ERROR_OUT_OF_POOL_MEMORY";
+    case VK_ERROR_FRAGMENTED_POOL:          return "VK_ERROR_FRAGMENTED_POOL";
+    case VK_ERROR_INVALID_EXTERNAL_HANDLE:  return "VK_ERROR_INVALID_EXTERNAL_HANDLE";
+    default:                                return "a Vulkan error";
+    }
+}
+
+static VkResult note(VkResult r)
+{
+    if (r == VK_ERROR_DEVICE_LOST)
+        atomic_store(&vk.lost, true);
+    return r;
+}
+
+static int fail(char *err, size_t errlen, const char *what, VkResult r)
+{
+    if (r != VK_SUCCESS)
+        snprintf(err, errlen, "%s: %s (%d)", what, axm_vk_result(r), r);
+    else
+        snprintf(err, errlen, "%s", what);
+    return -1;
+}
+
+static bool has_extension(const VkExtensionProperties *list, uint32_t n, const char *name)
+{
+    for (uint32_t i = 0; i < n; i++)
+        if (!strcmp(list[i].extensionName, name))
+            return true;
+    return false;
+}
+
+static int up_locked(const char *driver_path, char *err, size_t errlen)
+{
+    const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "ArcXeMTLDriver",
+                                    .apiVersion = VK_API_VERSION_1_4 };
+    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    /* Everything the card has is switched on, as a Metal device has no switches. Two are not: bounds checks on
+     * every buffer access (Metal does not promise them, and they cost), and protected memory (not offered). */
+    VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
+    VkPhysicalDeviceVulkan14Features f14 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES };
+    VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &f14 };
+    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13 };
+    VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
+    VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
+    const float priority = 1.0f;
+    VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                    .pQueuePriorities = &priority };
+    const char *extensions[12];
+    bool has_locations = false, has_eds3 = false;
+    VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1,
+                               .pQueueCreateInfos = &qci, .ppEnabledExtensionNames = extensions };
+    VkResult (*negotiate)(uint32_t *);
+    PFN_vkCreateInstance create_instance;
+    VkQueueFamilyProperties families[8];
+    VkExtensionProperties *ext = NULL;
+    VkPhysicalDeviceProperties props;
+    VkPhysicalDevice devices[4];
+    uint32_t version = 5, n = 4, next = 0, i;
+    const char *missing = NULL;
+    VkResult r;
+
+    vk.lib = dlopen(driver_path, RTLD_NOW | RTLD_LOCAL);
+    if (!vk.lib) {
+        snprintf(err, errlen, "cannot load %s: %s", driver_path, dlerror());
+        return -1;
+    }
+    negotiate = (VkResult (*)(uint32_t *))dlsym(vk.lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    vk.get = (PFN_vkGetInstanceProcAddr)dlsym(vk.lib, "vk_icdGetInstanceProcAddr");
+    if (!negotiate || !vk.get)
+        return fail(err, errlen, "the Vulkan driver lacks its two vk_icd entry points", VK_SUCCESS);
+    if ((r = negotiate(&version)) != VK_SUCCESS)
+        return fail(err, errlen, "the Vulkan driver refused loader interface version 5", r);
+    create_instance = (PFN_vkCreateInstance)vk.get(NULL, "vkCreateInstance");
+    if (!create_instance)
+        return fail(err, errlen, "the Vulkan driver has no vkCreateInstance", VK_SUCCESS);
+    if ((r = create_instance(&ici, NULL, &vk.instance)) != VK_SUCCESS)
+        return fail(err, errlen, "vkCreateInstance", r);
+#define X(name) vk.name = (PFN_##name)vk.get(vk.instance, #name); if (!vk.name && !missing) missing = #name;
+    VK_FUNCTIONS(X)
+#undef X
+    if (missing) {
+        snprintf(err, errlen, "the Vulkan driver has no %s", missing);
+        return -1;
+    }
+    /* No card here means the kext is not serving processes, or this user may not open it (client-any-user). */
+    r = vk.vkEnumeratePhysicalDevices(vk.instance, &n, devices);
+    if ((r != VK_SUCCESS && r != VK_INCOMPLETE) || !n)
+        return fail(err, errlen, "the Vulkan driver found no card (is ArcXe serving processes, and may this user open it?)",
+                    r == VK_INCOMPLETE ? VK_SUCCESS : r);
+    vk.phys = devices[0];
+    vk.vkGetPhysicalDeviceProperties(vk.phys, &props);
+    if (props.apiVersion < VK_API_VERSION_1_4)
+        return fail(err, errlen, "the Vulkan driver is older than Vulkan 1.4, which this driver is written against", VK_SUCCESS);
+    vk.vkGetPhysicalDeviceMemoryProperties(vk.phys, &vk.mem);
+    n = 8;
+    vk.vkGetPhysicalDeviceQueueFamilyProperties(vk.phys, &n, families);
+    vk.family = UINT32_MAX;
+    for (i = 0; i < n; i++)
+        if ((families[i].queueFlags & (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) == (VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT)) {
+            vk.family = i;
+            break;
+        }
+    if (vk.family == UINT32_MAX)
+        return fail(err, errlen, "the card has no queue that draws and computes", VK_SUCCESS);
+    qci.queueFamilyIndex = vk.family;
+
+    /* what the device has beyond Vulkan 1.4 that this driver uses */
+    n = 0;
+    if (vk.vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &n, NULL) == VK_SUCCESS && n && (ext = calloc(n, sizeof(*ext)))) {
+        if (vk.vkEnumerateDeviceExtensionProperties(vk.phys, NULL, &n, ext) != VK_SUCCESS)
+            n = 0;
+        /* a buffer on a program's own pages (newBufferWithBytesNoCopy) */
+        if (has_extension(ext, n, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
+            extensions[next++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
+            vk.info.host_pointers = true;
+            vk.info.host_pointer_align = 4096;
+        }
+        /* a fragment shader that writes the stencil reference (shaders/stencil_pick.frag) */
+        if (has_extension(ext, n, VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME)) {
+            extensions[next++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
+            vk.info.stencil_export = true;
+        }
+        has_locations = has_extension(ext, n, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
+        has_eds3 = has_extension(ext, n, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        free(ext);
+    }
+    if (has_eds3)
+        f14.pNext = &eds3;
+    vk.vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
+    f2.features.robustBufferAccess = VK_FALSE;
+    /* Where the samples of a pixel lie (Metal's programmable sample positions): only with the switch for it as
+     * dynamic state, so that one pipeline serves passes with and without. Nothing else of that extension is asked for. */
+    {
+        const VkBool32 can = has_locations && has_eds3 && eds3.extendedDynamicState3SampleLocationsEnable;
+
+        memset(&eds3, 0, sizeof(eds3));
+        eds3.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT;
+        eds3.extendedDynamicState3SampleLocationsEnable = can;
+        if (can) {
+            VkPhysicalDeviceSampleLocationsPropertiesEXT sl = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SAMPLE_LOCATIONS_PROPERTIES_EXT };
+            VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sl };
+
+            vk.vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+            extensions[next++] = VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME;
+            extensions[next++] = VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME;
+            vk.info.sample_locations = true;
+            vk.info.sample_location_bits = sl.sampleLocationSubPixelBits;
+            vk.info.sample_location_counts = sl.sampleLocationSampleCounts;
+        } else {
+            f14.pNext = NULL;
+        }
+    }
+    f11.protectedMemory = VK_FALSE;
+    if (!f13.dynamicRendering || !f2.features.shaderStorageImageReadWithoutFormat || !f2.features.shaderStorageImageWriteWithoutFormat)
+        return fail(err, errlen, "the Vulkan driver lacks dynamic rendering or storage images without a format", VK_SUCCESS);
+
+    dci.enabledExtensionCount = next;
+
+    /* (ANV sets the card's state up with batches of its own in here, and waits for each) */
+    if ((r = vk.vkCreateDevice(vk.phys, &dci, NULL, &vk.dev)) != VK_SUCCESS)
+        return fail(err, errlen, "vkCreateDevice", r);
+    vk.vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);
+    if (!vk.queue)
+        return fail(err, errlen, "the device gave no queue", VK_SUCCESS);
+#define X(name) vk.name = (PFN_##name)vk.get(vk.instance, #name);
+    VK_OPTIONAL(X)
+#undef X
+    if (!vk.vkCmdSetSampleLocationsEXT || !vk.vkCmdSetSampleLocationsEnableEXT)
+        vk.info.sample_locations = false;
+
+    /* how many textures and samplers one set may hold that is written while it is bound (the heap of all textures);
+     * and whether a kernel can be made to run 32 threads in step */
+    {
+        VkPhysicalDeviceVulkan13Properties p13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES };
+        VkPhysicalDeviceVulkan12Properties p12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, .pNext = &p13 };
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &p12 };
+
+        vk.vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.info.simd_groups = f13.subgroupSizeControl && (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                              p13.minSubgroupSize <= AXM_SIMD_GROUP_THREADS && p13.maxSubgroupSize >= AXM_SIMD_GROUP_THREADS;
+        vk.info.heap_textures = p12.maxDescriptorSetUpdateAfterBindSampledImages < p12.maxDescriptorSetUpdateAfterBindStorageImages ?
+                                p12.maxDescriptorSetUpdateAfterBindSampledImages : p12.maxDescriptorSetUpdateAfterBindStorageImages;
+        if (p12.maxPerStageDescriptorUpdateAfterBindSampledImages < vk.info.heap_textures)
+            vk.info.heap_textures = p12.maxPerStageDescriptorUpdateAfterBindSampledImages;
+        if (p12.maxPerStageDescriptorUpdateAfterBindStorageImages < vk.info.heap_textures)
+            vk.info.heap_textures = p12.maxPerStageDescriptorUpdateAfterBindStorageImages;
+        /* (both arrays and the samplers are one set, and a stage has all of it) */
+        if (p12.maxPerStageUpdateAfterBindResources / 2 < vk.info.heap_textures)
+            vk.info.heap_textures = p12.maxPerStageUpdateAfterBindResources / 2;
+        if (p12.maxUpdateAfterBindDescriptorsInAllPools / 2 < vk.info.heap_textures)
+            vk.info.heap_textures = p12.maxUpdateAfterBindDescriptorsInAllPools / 2;
+        vk.info.heap_samplers = p12.maxDescriptorSetUpdateAfterBindSamplers < p12.maxPerStageDescriptorUpdateAfterBindSamplers ?
+                                p12.maxDescriptorSetUpdateAfterBindSamplers : p12.maxPerStageDescriptorUpdateAfterBindSamplers;
+    }
+
+    snprintf(vk.info.name, sizeof(vk.info.name), "%s", props.deviceName);
+    vk.info.vendor_id = props.vendorID;
+    vk.info.device_id = props.deviceID;
+    vk.info.api_version = props.apiVersion;
+    vk.info.driver_version = props.driverVersion;
+    vk.info.limits = props.limits;
+    vk.info.features = f2.features;
+    vk.info.f11 = f11;
+    vk.info.f12 = f12;
+    vk.info.f13 = f13;
+    vk.info.f14 = f14;
+    vk.info.f11.pNext = vk.info.f12.pNext = vk.info.f13.pNext = vk.info.f14.pNext = NULL;
+    for (i = 0; i < vk.mem.memoryHeapCount; i++) {
+        if (vk.mem.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+            vk.info.device_bytes += vk.mem.memoryHeaps[i].size;
+        else
+            vk.info.host_bytes += vk.mem.memoryHeaps[i].size;
+    }
+    /* the largest heap a mappable memory type lies in: what one buffer the CPU can see may be at most */
+    for (i = 0; i < vk.mem.memoryTypeCount; i++) {
+        const VkMemoryType *t = &vk.mem.memoryTypes[i];
+
+        if ((t->propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            vk.mem.memoryHeaps[t->heapIndex].size > vk.info.max_buffer_bytes)
+            vk.info.max_buffer_bytes = vk.mem.memoryHeaps[t->heapIndex].size;
+    }
+    return 0;
+}
+
+int axm_vk_up(const char *driver_path, char *err, size_t errlen)
+{
+    int ret = 0;
+
+    pthread_mutex_lock(&g_up_lock);
+    if (!vk.up) {
+        if (vk.lib) {
+            /* It failed before in this process. The driver is not unloaded and not tried again: its state is unknown. */
+            snprintf(err, errlen, "%s", vk.why_not);
+            ret = -1;
+        } else {
+            ret = up_locked(driver_path, err, errlen);
+            if (ret)
+                snprintf(vk.why_not, sizeof(vk.why_not), "%s", err);
+            else
+                vk.up = true;
+            if (!vk.lib)
+                vk.lib = (void *)1;     /* so that a load that failed is not repeated either */
+        }
+    }
+    pthread_mutex_unlock(&g_up_lock);
+    return ret;
+}
+
+bool axm_vk_is_up(void) { return vk.up; }
+bool axm_vk_lost(void) { return atomic_load(&vk.lost); }
+const struct axm_vk_info *axm_vk_info(void) { return &vk.info; }
+uint64_t axm_vk_allocated(void) { return atomic_load(&vk.allocated); }
+
+void axm_vk_format(VkFormat format, VkFormatProperties *p)
+{
+    memset(p, 0, sizeof(*p));
+    if (vk.up && format != VK_FORMAT_UNDEFINED)
+        vk.vkGetPhysicalDeviceFormatProperties(vk.phys, format, p);
+}
+
+bool axm_vk_image_ok(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags, uint32_t samples,
+                     VkImageFormatProperties *p)
+{
+    VkImageFormatProperties local;
+
+    if (!p)
+        p = &local;
+    memset(p, 0, sizeof(*p));
+    if (!vk.up || format == VK_FORMAT_UNDEFINED ||
+        vk.vkGetPhysicalDeviceImageFormatProperties(vk.phys, format, type, VK_IMAGE_TILING_OPTIMAL, usage, flags, p) != VK_SUCCESS)
+        return false;
+    return !samples || (p->sampleCounts & samples);
+}
+
+static uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags want)
+{
+    uint32_t i;
+
+    for (i = 0; i < vk.mem.memoryTypeCount; i++)
+        if ((allowed & (1u << i)) && (vk.mem.memoryTypes[i].propertyFlags & want) == want)
+            return i;
+    return UINT32_MAX;
+}
+
+static VkResult allocate(const VkMemoryRequirements *req, VkMemoryPropertyFlags want, const void *next, VkDeviceMemory *mem)
+{
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = next, .allocationSize = req->size };
+    VkResult r;
+
+    mai.memoryTypeIndex = memory_type(req->memoryTypeBits, want);
+    if (mai.memoryTypeIndex == UINT32_MAX)
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    r = note(vk.vkAllocateMemory(vk.dev, &mai, NULL, mem));
+    if (r == VK_SUCCESS)
+        atomic_fetch_add(&vk.allocated, req->size);
+    return r;
+}
+
+static void release(VkDeviceMemory mem, uint64_t size)
+{
+    if (!mem)
+        return;
+    vk.vkFreeMemory(vk.dev, mem, NULL);
+    atomic_fetch_sub(&vk.allocated, size);
+}
+
+/* --- buffers ------------------------------------------------------------------------------------------------- */
+
+#define BUFFER_USAGE_PLAIN (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | \
+                            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | \
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+/* Every buffer has an address a shader can be handed (Metal's gpuAddress; an argument buffer names its buffers by
+ * it), if the card's driver gives addresses out. Vulkan wants to be told with the buffer and with its memory. */
+#define BUFFER_USAGE (BUFFER_USAGE_PLAIN | (vk.info.f12.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0))
+
+static const VkMemoryAllocateFlagsInfo g_addressable = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+                                                         .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
+/* what a buffer's memory is allocated with, in front of `next` */
+static const void *addressable(VkMemoryAllocateFlagsInfo *flags, const void *next)
+{
+    if (!vk.info.f12.bufferDeviceAddress)
+        return next;
+    *flags = g_addressable;
+    flags->pNext = next;
+    return flags;
+}
+
+int axm_buffer_create(struct axm_buffer *b, uint64_t size)
+{
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = BUFFER_USAGE,
+                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkMemoryAllocateFlagsInfo flags;
+    VkMemoryRequirements req;
+
+    memset(b, 0, sizeof(*b));
+    if (!vk.up || !size || note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf)) != VK_SUCCESS)
+        return -1;
+    vk.vkGetBufferMemoryRequirements(vk.dev, b->buf, &req);
+    if (allocate(&req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, addressable(&flags, NULL),
+                 &b->mem) != VK_SUCCESS) {
+        axm_buffer_destroy(b);
+        return -1;
+    }
+    b->alloc = req.size;
+    b->size = size;
+    if (note(vk.vkBindBufferMemory(vk.dev, b->buf, b->mem, 0)) != VK_SUCCESS ||
+        note(vk.vkMapMemory(vk.dev, b->mem, 0, VK_WHOLE_SIZE, 0, &b->map)) != VK_SUCCESS || !b->map) {
+        axm_buffer_destroy(b);
+        return -1;
+    }
+    return 0;
+}
+
+/* The program's own pages as the buffer's memory: the card reads and writes them where they are. */
+int axm_buffer_wrap(struct axm_buffer *b, void *pointer, uint64_t size)
+{
+    const VkExternalMemoryBufferCreateInfo ext = { .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+                                                   .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT };
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .pNext = &ext, .size = size,
+                                     .usage = BUFFER_USAGE, .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    const VkImportMemoryHostPointerInfoEXT import = { .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
+                                                      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
+                                                      .pHostPointer = pointer };
+    VkMemoryAllocateFlagsInfo flags;
+    VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size };
+    VkMemoryRequirements req;
+    uint32_t i;
+
+    mai.pNext = addressable(&flags, &import);
+    memset(b, 0, sizeof(*b));
+    if (!vk.up || !vk.info.host_pointers || !size || !pointer || ((uintptr_t)pointer | size) & (vk.info.host_pointer_align - 1))
+        return -1;
+    {
+        const VkResult r = note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf));
+        if (r != VK_SUCCESS) {
+            extern void axm_error(const char *, ...);
+            axm_error("no-copy buffer: vkCreateBuffer: %s", axm_vk_result(r));
+            return -1;
+        }
+    }
+    vk.vkGetBufferMemoryRequirements(vk.dev, b->buf, &req);
+    /* (the driver takes a host pointer for any of its memory types that the CPU can see) */
+    mai.memoryTypeIndex = UINT32_MAX;
+    for (i = 0; i < vk.mem.memoryTypeCount; i++)
+        if ((req.memoryTypeBits & (1u << i)) && (vk.mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+            !(vk.mem.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+            mai.memoryTypeIndex = i;
+            break;
+        }
+    if (mai.memoryTypeIndex == UINT32_MAX || req.size > size) {
+        extern void axm_error(const char *, ...);
+        axm_error("no-copy buffer: no host memory type, or %llu bytes required for %llu", (unsigned long long)req.size,
+                  (unsigned long long)size);
+        axm_buffer_destroy(b);
+        return -1;
+    }
+    {
+        extern void axm_error(const char *, ...);
+        const VkResult r = note(vk.vkAllocateMemory(vk.dev, &mai, NULL, &b->mem));
+        if (r != VK_SUCCESS) {
+            axm_error("no-copy buffer: vkAllocateMemory of %llu bytes: %s", (unsigned long long)size, axm_vk_result(r));
+            axm_buffer_destroy(b);
+            return -1;
+        }
+    }
+    b->host = true;
+    b->size = size;
+    b->map = pointer;
+    {
+        extern void axm_error(const char *, ...);
+        const VkResult r = note(vk.vkBindBufferMemory(vk.dev, b->buf, b->mem, 0));
+        if (r != VK_SUCCESS) {
+            axm_error("no-copy buffer: vkBindBufferMemory: %s", axm_vk_result(r));
+            axm_buffer_destroy(b);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+uint64_t axm_buffer_address(const struct axm_buffer *b)
+{
+    const VkBufferDeviceAddressInfo info = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, .buffer = b->buf };
+
+    return vk.up && b->buf && vk.info.f12.bufferDeviceAddress ? vk.vkGetBufferDeviceAddress(vk.dev, &info) : 0;
+}
+
+void axm_buffer_destroy(struct axm_buffer *b)
+{
+    if (b->buf)
+        vk.vkDestroyBuffer(vk.dev, b->buf, NULL);
+    if (b->heap) {
+        /* (the memory is the heap's) */
+    } else if (b->host) {
+        if (b->mem)
+            vk.vkFreeMemory(vk.dev, b->mem, NULL);
+    } else {
+        release(b->mem, b->alloc);      /* (freeing the memory unmaps it) */
+    }
+    memset(b, 0, sizeof(*b));
+}
+
+/* --- a heap's memory ------------------------------------------------------------------------------------------ */
+
+static const VkBufferCreateInfo *buffer_info(VkBufferCreateInfo *bci, uint64_t size)
+{
+    memset(bci, 0, sizeof(*bci));
+    bci->sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bci->size = size;
+    bci->usage = BUFFER_USAGE;
+    bci->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    return bci;
+}
+
+static void buffer_requirements(uint64_t size, VkMemoryRequirements *req)
+{
+    VkBufferCreateInfo bci;
+    const VkDeviceBufferMemoryRequirements info = { .sType = VK_STRUCTURE_TYPE_DEVICE_BUFFER_MEMORY_REQUIREMENTS,
+                                                    .pCreateInfo = buffer_info(&bci, size) };
+    VkMemoryRequirements2 r2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+
+    vk.vkGetDeviceBufferMemoryRequirements(vk.dev, &info, &r2);
+    *req = r2.memoryRequirements;
+}
+
+int axm_buffer_needs(uint64_t size, uint64_t *bytes, uint64_t *align)
+{
+    VkMemoryRequirements req;
+
+    if (!vk.up || !size)
+        return -1;
+    buffer_requirements(size, &req);
+    *bytes = req.size;
+    *align = req.alignment ? req.alignment : 1;
+    return 0;
+}
+
+/* One allocation for a heap. Its memory type is one a buffer may lie in; an image that may not is refused when
+ * it is placed (axm_image_create_in). */
+int axm_memory_create(struct axm_memory *m, uint64_t size, bool cpu_visible)
+{
+    VkMemoryAllocateFlagsInfo flags;
+    VkMemoryRequirements req;
+
+    memset(m, 0, sizeof(*m));
+    if (!vk.up || !size)
+        return -1;
+    buffer_requirements(size, &req);
+    req.size = size;
+    const VkMemoryPropertyFlags want = cpu_visible ? VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT :
+                                                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    m->type = memory_type(req.memoryTypeBits, want);
+    /* (its buffers have addresses like every buffer, so its memory is allocated for that) */
+    if (m->type == UINT32_MAX || allocate(&req, want, addressable(&flags, NULL), &m->mem) != VK_SUCCESS)
+        return -1;
+    m->size = size;
+    if (cpu_visible && (note(vk.vkMapMemory(vk.dev, m->mem, 0, VK_WHOLE_SIZE, 0, &m->map)) != VK_SUCCESS || !m->map)) {
+        axm_memory_destroy(m);
+        return -1;
+    }
+    return 0;
+}
+
+void axm_memory_destroy(struct axm_memory *m)
+{
+    release(m->mem, m->size);
+    memset(m, 0, sizeof(*m));
+}
+
+int axm_buffer_create_in(struct axm_buffer *b, uint64_t size, const struct axm_memory *m, uint64_t offset)
+{
+    VkBufferCreateInfo bci;
+    VkMemoryRequirements req;
+
+    memset(b, 0, sizeof(*b));
+    if (!vk.up || !size || !m->mem || note(vk.vkCreateBuffer(vk.dev, buffer_info(&bci, size), NULL, &b->buf)) != VK_SUCCESS)
+        return -1;
+    b->heap = true;
+    vk.vkGetBufferMemoryRequirements(vk.dev, b->buf, &req);
+    if (!(req.memoryTypeBits & (1u << m->type)) || (req.alignment && offset % req.alignment) || offset > m->size ||
+        req.size > m->size - offset || note(vk.vkBindBufferMemory(vk.dev, b->buf, m->mem, offset)) != VK_SUCCESS) {
+        axm_buffer_destroy(b);
+        return -1;
+    }
+    b->size = size;
+    b->alloc = req.size;
+    b->map = m->map ? (uint8_t *)m->map + offset : NULL;
+    return 0;
+}
+
+/* --- images -------------------------------------------------------------------------------------------------- */
+
+/* One command buffer of the driver's own, run and waited for. */
+static VkResult run_now(void (*record)(struct axm_cmd *c, void *ctx), void *ctx)
+{
+    struct axm_cmd c;
+    VkResult r;
+
+    if (axm_cmd_begin(&c))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    record(&c, ctx);
+    r = axm_cmd_submit(&c);
+    if (r == VK_SUCCESS)
+        r = axm_cmd_wait(&c, UINT64_MAX);
+    if (r == VK_SUCCESS)
+        axm_cmd_free(&c);
+    return r;
+}
+
+/* A new image is cleared to zeroes in the command buffer that sets it up (axm_vk.h says why), unless
+ * ARCXE_METAL_ZERO_TEXTURES=0. */
+static bool zero_new_images(void)
+{
+    static int on = -1;
+
+    if (on < 0) {
+        const char *e = getenv("ARCXE_METAL_ZERO_TEXTURES");
+
+        on = !(e && e[0] == '0');
+    }
+    return on;
+}
+
+static void to_general(struct axm_cmd *c, void *ctx)
+{
+    const struct axm_image *i = ctx;
+    const VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                                     .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i->img,
+                                     .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                     .subresourceRange = { i->d.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
+
+    vk.vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+    if (zero_new_images() && !i->d.placed) {
+        const VkImageSubresourceRange all = { i->d.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+        const bool blocks = i->d.format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && i->d.format <= VK_FORMAT_BC7_SRGB_BLOCK;
+
+        if (i->d.aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+            static const VkClearColorValue nothing;
+
+            if (!blocks)
+                vk.vkCmdClearColorImage(c->cb, i->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
+        } else {
+            static const VkClearDepthStencilValue nothing;
+
+            vk.vkCmdClearDepthStencilImage(c->cb, i->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
+        }
+    }
+}
+
+static const VkImageCreateInfo *image_info(VkImageCreateInfo *ici, const struct axm_image_desc *d)
+{
+    memset(ici, 0, sizeof(*ici));
+    ici->sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ici->flags = d->flags;
+    ici->imageType = d->type;
+    ici->format = d->format;
+    ici->extent = (VkExtent3D){ d->width, d->height, d->depth };
+    ici->mipLevels = d->levels;
+    ici->arrayLayers = d->layers;
+    ici->samples = (VkSampleCountFlagBits)d->samples;
+    ici->tiling = VK_IMAGE_TILING_OPTIMAL;
+    ici->usage = d->usage;
+    ici->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ici->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    return ici;
+}
+
+/* in a heap's memory at `offset` if `m` is given, else in memory of its own on the card */
+static int image_create(struct axm_image *i, const struct axm_image_desc *d, const struct axm_memory *m, uint64_t offset,
+                        char *err, size_t errlen)
+{
+    VkImageCreateInfo ici;
+    VkMemoryRequirements req;
+    VkResult r;
+
+    memset(i, 0, sizeof(*i));
+    if (!vk.up)
+        return fail(err, errlen, "the Vulkan driver is not up", VK_SUCCESS);
+    if (!d->width || !d->height || !d->depth || !d->levels || !d->layers || !d->samples)
+        return fail(err, errlen, "an image of no size", VK_SUCCESS);
+    if ((r = note(vk.vkCreateImage(vk.dev, image_info(&ici, d), NULL, &i->img))) != VK_SUCCESS)
+        return fail(err, errlen, "vkCreateImage", r);
+    i->d = *d;
+    i->heap = m != NULL;
+    vk.vkGetImageMemoryRequirements(vk.dev, i->img, &req);
+    if (m) {
+        if (!(req.memoryTypeBits & (1u << m->type)) || (req.alignment && offset % req.alignment) || offset > m->size ||
+            req.size > m->size - offset) {
+            axm_image_destroy(i);
+            return fail(err, errlen, "the image does not fit the heap's memory at that place (its kind of memory, its alignment or its size)",
+                        VK_SUCCESS);
+        }
+    } else if ((r = allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL, &i->mem)) != VK_SUCCESS) {
+        axm_image_destroy(i);
+        return fail(err, errlen, "no memory on the card for the image", r);
+    }
+    i->alloc = req.size;
+    if ((r = note(vk.vkBindImageMemory(vk.dev, i->img, m ? m->mem : i->mem, m ? offset : 0))) != VK_SUCCESS ||
+        (r = run_now(to_general, i)) != VK_SUCCESS) {
+        axm_image_destroy(i);
+        return fail(err, errlen, "the image could not be set up", r);
+    }
+    return 0;
+}
+
+int axm_image_create(struct axm_image *i, const struct axm_image_desc *d, char *err, size_t errlen)
+{
+    return image_create(i, d, NULL, 0, err, errlen);
+}
+
+int axm_image_create_in(struct axm_image *i, const struct axm_image_desc *d, const struct axm_memory *m, uint64_t offset,
+                        char *err, size_t errlen)
+{
+    if (!m->mem)
+        return fail(err, errlen, "a heap without memory", VK_SUCCESS);
+    return image_create(i, d, m, offset, err, errlen);
+}
+
+int axm_image_needs(const struct axm_image_desc *d, uint64_t *bytes, uint64_t *align)
+{
+    VkImageCreateInfo ici;
+    const VkDeviceImageMemoryRequirements info = { .sType = VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS,
+                                                   .pCreateInfo = image_info(&ici, d) };
+    VkMemoryRequirements2 r2 = { .sType = VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
+
+    if (!vk.up || !d->width || !d->height || !d->depth || !d->levels || !d->layers || !d->samples)
+        return -1;
+    vk.vkGetDeviceImageMemoryRequirements(vk.dev, &info, &r2);
+    *bytes = r2.memoryRequirements.size;
+    *align = r2.memoryRequirements.alignment ? r2.memoryRequirements.alignment : 1;
+    return 0;
+}
+
+void axm_image_destroy(struct axm_image *i)
+{
+    if (i->img)
+        vk.vkDestroyImage(vk.dev, i->img, NULL);
+    if (!i->heap)
+        release(i->mem, i->alloc);
+    memset(i, 0, sizeof(*i));
+}
+
+int axm_view_create(VkImage img, VkImageViewType type, VkFormat format, VkImageAspectFlags aspects, uint32_t base_level,
+                    uint32_t levels, uint32_t base_layer, uint32_t layers, const VkComponentMapping *swizzle, VkImageView *view)
+{
+    VkImageViewCreateInfo vci = { .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = img, .viewType = type,
+                                  .format = format, .subresourceRange = { aspects, base_level, levels, base_layer, layers } };
+
+    *view = VK_NULL_HANDLE;
+    if (swizzle)
+        vci.components = *swizzle;
+    return vk.up && note(vk.vkCreateImageView(vk.dev, &vci, NULL, view)) == VK_SUCCESS ? 0 : -1;
+}
+
+void axm_view_destroy(VkImageView view)
+{
+    if (view)
+        vk.vkDestroyImageView(vk.dev, view, NULL);
+}
+
+int axm_sampler_create(const VkSamplerCreateInfo *ci, VkSampler *sampler)
+{
+    *sampler = VK_NULL_HANDLE;
+    return vk.up && note(vk.vkCreateSampler(vk.dev, ci, NULL, sampler)) == VK_SUCCESS ? 0 : -1;
+}
+
+void axm_sampler_destroy(VkSampler sampler)
+{
+    if (sampler)
+        vk.vkDestroySampler(vk.dev, sampler, NULL);
+}
+
+/* --- layouts ------------------------------------------------------------------------------------------------- */
+
+int axm_set_layout_create(const struct axm_set_binding *b, uint32_t n, VkShaderStageFlags stages, VkDescriptorSetLayout *out)
+{
+    VkDescriptorSetLayoutBinding *bindings = n ? calloc(n, sizeof(*bindings)) : NULL;
+    VkDescriptorSetLayoutCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .bindingCount = n,
+                                           .pBindings = bindings };
+    VkResult r;
+
+    *out = VK_NULL_HANDLE;
+    if (!vk.up || (n && !bindings))
+        return -1;
+    for (uint32_t i = 0; i < n; i++) {
+        bindings[i].binding = b[i].binding;
+        bindings[i].descriptorType = b[i].type;
+        bindings[i].descriptorCount = b[i].count;
+        bindings[i].stageFlags = stages;
+    }
+    r = note(vk.vkCreateDescriptorSetLayout(vk.dev, &ci, NULL, out));
+    free(bindings);
+    return r == VK_SUCCESS ? 0 : -1;
+}
+
+void axm_set_layout_destroy(VkDescriptorSetLayout layout)
+{
+    if (layout)
+        vk.vkDestroyDescriptorSetLayout(vk.dev, layout, NULL);
+}
+
+int axm_pipeline_layout_create(const VkDescriptorSetLayout *sets, uint32_t nsets, uint32_t push_offset, uint32_t push_bytes,
+                               VkShaderStageFlags push_stages, VkPipelineLayout *out)
+{
+    const VkPushConstantRange range = { .stageFlags = push_stages, .offset = push_offset, .size = push_bytes };
+    const VkPipelineLayoutCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = nsets,
+                                            .pSetLayouts = sets, .pushConstantRangeCount = push_bytes ? 1 : 0,
+                                            .pPushConstantRanges = push_bytes ? &range : NULL };
+
+    *out = VK_NULL_HANDLE;
+    return vk.up && note(vk.vkCreatePipelineLayout(vk.dev, &ci, NULL, out)) == VK_SUCCESS ? 0 : -1;
+}
+
+void axm_pipeline_layout_destroy(VkPipelineLayout layout)
+{
+    if (layout)
+        vk.vkDestroyPipelineLayout(vk.dev, layout, NULL);
+}
+
+/* --- the heap of all textures and samplers ------------------------------------------------------------------- */
+
+static struct {
+    pthread_mutex_t lock;               /* a set is written by one thread at a time */
+    VkDescriptorSetLayout layout, empty;
+    VkDescriptorPool pool;
+    VkDescriptorSet set;
+    bool tried;
+} heap = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+bool axm_heap_possible(void)
+{
+    const VkPhysicalDeviceVulkan12Features *f = &vk.info.f12;
+
+    return vk.up && f->bufferDeviceAddress && f->runtimeDescriptorArray && f->descriptorBindingPartiallyBound &&
+           f->descriptorBindingSampledImageUpdateAfterBind && f->descriptorBindingStorageImageUpdateAfterBind &&
+           f->descriptorBindingUpdateUnusedWhilePending && f->shaderSampledImageArrayNonUniformIndexing &&
+           f->shaderStorageImageArrayNonUniformIndexing && vk.info.heap_textures >= AXM_HEAP_TEXTURES &&
+           vk.info.heap_samplers >= AXM_HEAP_SAMPLERS;
+}
+
+static void heap_make(void)
+{
+    static const VkDescriptorBindingFlags each = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                                                 VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT;
+    static const VkDescriptorBindingFlags flags[3] = { each, each, each };
+    static const VkShaderStageFlags stages = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT;
+    static const VkDescriptorSetLayoutBinding bindings[3] = {
+        { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, AXM_HEAP_TEXTURES, stages, NULL },
+        { 1, VK_DESCRIPTOR_TYPE_SAMPLER, AXM_HEAP_SAMPLERS, stages, NULL },
+        { 2, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, AXM_HEAP_TEXTURES, stages, NULL },
+    };
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo bf = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+                                                             .bindingCount = 3, .pBindingFlags = flags };
+    const VkDescriptorSetLayoutCreateInfo lci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, .pNext = &bf,
+                                                  .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+                                                  .bindingCount = 3, .pBindings = bindings };
+    static const VkDescriptorPoolSize sizes[3] = { { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, AXM_HEAP_TEXTURES },
+                                                   { VK_DESCRIPTOR_TYPE_SAMPLER, AXM_HEAP_SAMPLERS },
+                                                   { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, AXM_HEAP_TEXTURES } };
+    const VkDescriptorPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+                                             .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT, .maxSets = 1,
+                                             .poolSizeCount = 3, .pPoolSizes = sizes };
+    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorSetCount = 1 };
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+
+    if (!axm_heap_possible())
+        return;
+    if (note(vk.vkCreateDescriptorSetLayout(vk.dev, &lci, NULL, &layout)) != VK_SUCCESS)
+        return;
+    ai.pSetLayouts = &layout;
+    if (note(vk.vkCreateDescriptorPool(vk.dev, &pci, NULL, &pool)) != VK_SUCCESS ||
+        (ai.descriptorPool = pool, note(vk.vkAllocateDescriptorSets(vk.dev, &ai, &set)) != VK_SUCCESS)) {
+        if (pool)
+            vk.vkDestroyDescriptorPool(vk.dev, pool, NULL);
+        vk.vkDestroyDescriptorSetLayout(vk.dev, layout, NULL);
+        return;
+    }
+    heap.layout = layout;
+    heap.pool = pool;
+    heap.set = set;
+}
+
+VkDescriptorSetLayout axm_heap_layout(void)
+{
+    VkDescriptorSetLayout layout;
+
+    pthread_mutex_lock(&heap.lock);
+    if (!heap.tried) {
+        heap.tried = true;
+        heap_make();
+    }
+    layout = heap.layout;
+    pthread_mutex_unlock(&heap.lock);
+    return layout;
+}
+
+bool axm_heap_made(void)
+{
+    bool made;
+
+    pthread_mutex_lock(&heap.lock);
+    made = heap.set != VK_NULL_HANDLE;
+    pthread_mutex_unlock(&heap.lock);
+    return made;
+}
+
+VkDescriptorSet axm_heap_set(void)
+{
+    return heap.set;                    /* (who binds it has its layout, so it is made) */
+}
+
+void axm_heap_write_texture(uint32_t slot, VkImageView sampled, VkImageView storage)
+{
+    const VkDescriptorImageInfo a = { .imageView = sampled, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    const VkDescriptorImageInfo b = { .imageView = storage, .imageLayout = VK_IMAGE_LAYOUT_GENERAL };
+    VkWriteDescriptorSet w[2];
+    uint32_t n = 0;
+
+    if (slot >= AXM_HEAP_TEXTURES)
+        return;
+    pthread_mutex_lock(&heap.lock);
+    if (heap.set) {
+        memset(w, 0, sizeof(w));
+        if (sampled) {
+            w[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[n].dstSet = heap.set;
+            w[n].dstBinding = 0;
+            w[n].dstArrayElement = slot;
+            w[n].descriptorCount = 1;
+            w[n].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w[n++].pImageInfo = &a;
+        }
+        if (storage) {
+            w[n].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            w[n].dstSet = heap.set;
+            w[n].dstBinding = 2;
+            w[n].dstArrayElement = slot;
+            w[n].descriptorCount = 1;
+            w[n].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            w[n++].pImageInfo = &b;
+        }
+        if (n)
+            vk.vkUpdateDescriptorSets(vk.dev, n, w, 0, NULL);
+    }
+    pthread_mutex_unlock(&heap.lock);
+}
+
+void axm_heap_write_sampler(uint32_t slot, VkSampler sampler)
+{
+    const VkDescriptorImageInfo info = { .sampler = sampler };
+    const VkWriteDescriptorSet w = { .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = 1, .dstArrayElement = slot,
+                                     .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, .pImageInfo = &info };
+    VkWriteDescriptorSet copy = w;
+
+    if (slot >= AXM_HEAP_SAMPLERS || !sampler)
+        return;
+    pthread_mutex_lock(&heap.lock);
+    if (heap.set) {
+        copy.dstSet = heap.set;
+        vk.vkUpdateDescriptorSets(vk.dev, 1, &copy, 0, NULL);
+    }
+    pthread_mutex_unlock(&heap.lock);
+}
+
+VkDescriptorSetLayout axm_empty_layout(void)
+{
+    const VkDescriptorSetLayoutCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    VkDescriptorSetLayout layout;
+
+    pthread_mutex_lock(&heap.lock);
+    if (!heap.empty && vk.up && note(vk.vkCreateDescriptorSetLayout(vk.dev, &ci, NULL, &heap.empty)) != VK_SUCCESS)
+        heap.empty = VK_NULL_HANDLE;
+    layout = heap.empty;
+    pthread_mutex_unlock(&heap.lock);
+    return layout;
+}
+
+/* --- command buffers ----------------------------------------------------------------------------------------- */
+
+int axm_cmd_begin(struct axm_cmd *c)
+{
+    const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = vk.family };
+    VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+                                        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+    const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                          .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+
+    memset(c, 0, sizeof(*c));
+    if (!vk.up || note(vk.vkCreateCommandPool(vk.dev, &pci, NULL, &c->pool)) != VK_SUCCESS)
+        return -1;
+    cai.commandPool = c->pool;
+    if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->cb)) != VK_SUCCESS ||
+        note(vk.vkCreateFence(vk.dev, &fci, NULL, &c->fence)) != VK_SUCCESS ||
+        note(vk.vkBeginCommandBuffer(c->cb, &bi)) != VK_SUCCESS) {
+        axm_cmd_free(c);
+        return -1;
+    }
+    c->recording = true;
+    return 0;
+}
+
+bool axm_cmd_pre_copy_buffer_to_image(struct axm_cmd *c, VkBuffer buf, VkImage img, const VkBufferImageCopy *r)
+{
+    if (!c->recording || c->submitted)
+        return false;
+    if (!c->pre) {
+        const VkCommandBufferAllocateInfo cai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = c->pool,
+                                                  .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1 };
+        const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                              .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        /* (what earlier command buffers wrote, into the pages or into the image, is visible to the copies) */
+        const VkMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                    .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                                                     VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                                    .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                                     VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+
+        if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->pre)) != VK_SUCCESS) {
+            c->pre = VK_NULL_HANDLE;
+            return false;
+        }
+        if (note(vk.vkBeginCommandBuffer(c->pre, &bi)) != VK_SUCCESS)
+            return false;               /* (the pool frees it with the rest) */
+        c->pre_recording = true;
+        vk.vkCmdPipelineBarrier(c->pre, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+    }
+    if (!c->pre_recording)
+        return false;
+    vk.vkCmdCopyBufferToImage(c->pre, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, r);
+    return true;
+}
+
+VkResult axm_cmd_submit(struct axm_cmd *c)
+{
+    VkCommandBuffer both[2] = { c->pre, c->cb };
+    VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c->cb };
+    VkResult r;
+
+    if (!c->recording || c->submitted)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (c->rendering)
+        axm_cmd_end_rendering(c);
+    c->recording = false;
+    if ((r = note(vk.vkEndCommandBuffer(c->cb))) != VK_SUCCESS)
+        return r;
+    /* the prelude first, in the same hand-over: the card runs the two in that order */
+    if (c->pre_recording) {
+        c->pre_recording = false;
+        if ((r = note(vk.vkEndCommandBuffer(c->pre))) != VK_SUCCESS)
+            return r;
+        si.commandBufferCount = 2;
+        si.pCommandBuffers = both;
+    }
+    pthread_mutex_lock(&vk.queue_lock);
+    r = note(vk.vkQueueSubmit(vk.queue, 1, &si, c->fence));
+    pthread_mutex_unlock(&vk.queue_lock);
+    if (r == VK_SUCCESS)
+        c->submitted = true;
+    return r;
+}
+
+VkResult axm_cmd_wait(struct axm_cmd *c, uint64_t timeout_ns)
+{
+    if (!c->submitted)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return note(vk.vkWaitForFences(vk.dev, 1, &c->fence, VK_TRUE, timeout_ns));
+}
+
+/* Not while the card may still be running it: the caller has waited, or never submitted. */
+void axm_cmd_free(struct axm_cmd *c)
+{
+    for (uint32_t i = 0; i < c->npools; i++)
+        vk.vkDestroyDescriptorPool(vk.dev, c->pools[i], NULL);      /* (frees its sets) */
+    free(c->pools);
+    for (uint32_t i = 0; i < c->nqueries; i++)
+        vk.vkDestroyQueryPool(vk.dev, c->queries[i], NULL);
+    free(c->queries);
+    if (c->fence)
+        vk.vkDestroyFence(vk.dev, c->fence, NULL);
+    if (c->pool)
+        vk.vkDestroyCommandPool(vk.dev, c->pool, NULL);             /* (frees its command buffer) */
+    memset(c, 0, sizeof(*c));
+}
+
+/* A pool for the sets of a command buffer: when one is full, the next is made. */
+static VkDescriptorPool new_pool(struct axm_cmd *c)
+{
+    static const VkDescriptorPoolSize sizes[] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 },
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 },
+    };
+    const VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 64,
+                                            .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]), .pPoolSizes = sizes };
+    VkDescriptorPool pool = VK_NULL_HANDLE, *grown;
+
+    if (note(vk.vkCreateDescriptorPool(vk.dev, &ci, NULL, &pool)) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    if (!(grown = realloc(c->pools, (c->npools + 1) * sizeof(*grown)))) {
+        vk.vkDestroyDescriptorPool(vk.dev, pool, NULL);
+        return VK_NULL_HANDLE;
+    }
+    c->pools = grown;
+    c->pools[c->npools++] = pool;
+    return pool;
+}
+
+VkDescriptorSet axm_cmd_alloc_set(struct axm_cmd *c, VkDescriptorSetLayout layout)
+{
+    VkDescriptorSetAllocateInfo ai = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, .descriptorSetCount = 1,
+                                       .pSetLayouts = &layout };
+    VkDescriptorSet set = VK_NULL_HANDLE;
+
+    /* the newest pool first; a pool that is full or fragmented answers so, and a new one is tried once */
+    for (int attempt = 0; attempt < 2; attempt++) {
+        ai.descriptorPool = c->npools && !attempt ? c->pools[c->npools - 1] : new_pool(c);
+        if (!ai.descriptorPool)
+            return VK_NULL_HANDLE;
+        if (note(vk.vkAllocateDescriptorSets(vk.dev, &ai, &set)) == VK_SUCCESS)
+            return set;
+    }
+    return VK_NULL_HANDLE;
+}
+
+void axm_update_sets(uint32_t n, const VkWriteDescriptorSet *writes)
+{
+    vk.vkUpdateDescriptorSets(vk.dev, n, writes, 0, NULL);
+}
+
+void axm_cmd_bind_sets(struct axm_cmd *c, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t n,
+                       const VkDescriptorSet *sets)
+{
+    vk.vkCmdBindDescriptorSets(c->cb, point, layout, first, n, sets, 0, NULL);
+}
+
+void axm_cmd_barrier(struct axm_cmd *c)
+{
+    const VkMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT |
+                         VK_ACCESS_UNIFORM_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT |
+                         VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                         VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_MEMORY_READ_BIT |
+                         VK_ACCESS_MEMORY_WRITE_BIT };
+
+    if (c->rendering)
+        return;                         /* (inside a pass nothing may be said; Metal promises nothing there either) */
+    vk.vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+}
+
+/*
+ * Inside a pass Vulkan takes a barrier only between the stages that work on pixels, without naming an image, and
+ * only from a driver with dynamicRenderingLocalRead (Vulkan 1.4 has it). Every image is in the layout GENERAL here,
+ * which is one of the two an attachment may have for it. What it does on the card: the render target cache is
+ * written out and the samplers' cache forgotten before the next draw, so that a draw which samples the pass's own
+ * attachment reads what the draws before it wrote.
+ */
+bool axm_cmd_barrier_in_pass(struct axm_cmd *c)
+{
+    const VkMemoryBarrier b = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT |
+                         VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT };
+    const VkPipelineStageFlags pixels = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+                                        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+
+    if (!c->rendering) {
+        axm_cmd_barrier(c);
+        return true;
+    }
+    if (!vk.info.f14.dynamicRenderingLocalRead)
+        return false;
+    vk.vkCmdPipelineBarrier(c->cb, pixels, pixels, VK_DEPENDENCY_BY_REGION_BIT, 1, &b, 0, NULL, 0, NULL);
+    return true;
+}
+
+/* --- render passes ------------------------------------------------------------------------------------------- */
+
+static void attachment(VkRenderingAttachmentInfo *out, const struct axm_attachment *a)
+{
+    memset(out, 0, sizeof(*out));
+    out->sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    out->imageView = a->view;
+    out->imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    out->loadOp = a->load;
+    out->storeOp = a->store;
+    out->clearValue = a->clear;
+    if (a->view && a->resolve) {
+        out->resolveMode = a->resolve_mode;
+        out->resolveImageView = a->resolve;
+        out->resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+    }
+}
+
+void axm_cmd_begin_rendering(struct axm_cmd *c, const struct axm_rendering *r)
+{
+    VkRenderingAttachmentInfo color[AXM_MAX_COLOR], depth, stencil;
+    VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { r->width, r->height } },
+                           .layerCount = r->layers ? r->layers : 1, .colorAttachmentCount = r->ncolor,
+                           .pColorAttachments = color };
+
+    for (uint32_t i = 0; i < r->ncolor && i < AXM_MAX_COLOR; i++)
+        attachment(&color[i], &r->color[i]);
+    if (r->depth.view) {
+        attachment(&depth, &r->depth);
+        ri.pDepthAttachment = &depth;
+    }
+    if (r->stencil.view) {
+        attachment(&stencil, &r->stencil);
+        ri.pStencilAttachment = &stencil;
+    }
+    axm_cmd_barrier(c);
+    vk.vkCmdBeginRendering(c->cb, &ri);
+    c->rendering = true;
+}
+
+void axm_cmd_end_rendering(struct axm_cmd *c)
+{
+    if (!c->rendering)
+        return;
+    vk.vkCmdEndRendering(c->cb);
+    c->rendering = false;
+}
+
+/* (the two dynamic states are only in the pipelines of a driver that has them: axm_render_pipeline_create) */
+void axm_cmd_sample_positions(struct axm_cmd *c, uint32_t count, const float (*xy)[2])
+{
+    VkSampleLocationEXT where[16];
+    VkSampleLocationsInfoEXT info = { .sType = VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, .sampleLocationsPerPixel = (VkSampleCountFlagBits)count,
+                                      .sampleLocationGridSize = { 1, 1 }, .sampleLocationsCount = count, .pSampleLocations = where };
+
+    if (!vk.info.sample_locations)
+        return;
+    if (!count || count > 16) {
+        vk.vkCmdSetSampleLocationsEnableEXT(c->cb, VK_FALSE);
+        return;
+    }
+    /* (Metal's and Vulkan's are the same: from the pixel's top left, 0 to 1, in the picture as it is stored) */
+    for (uint32_t i = 0; i < count; i++) {
+        where[i].x = xy[i][0];
+        where[i].y = xy[i][1];
+    }
+    vk.vkCmdSetSampleLocationsEnableEXT(c->cb, VK_TRUE);
+    vk.vkCmdSetSampleLocationsEXT(c->cb, &info);
+}
+
+VkQueryPool axm_cmd_query_pool(struct axm_cmd *c, uint32_t count)
+{
+    const VkQueryPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION,
+                                       .queryCount = count };
+    VkQueryPool pool = VK_NULL_HANDLE, *grown;
+
+    if (c->rendering || note(vk.vkCreateQueryPool(vk.dev, &ci, NULL, &pool)) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    if (!(grown = realloc(c->queries, (c->nqueries + 1) * sizeof(*grown)))) {
+        vk.vkDestroyQueryPool(vk.dev, pool, NULL);
+        return VK_NULL_HANDLE;
+    }
+    c->queries = grown;
+    c->queries[c->nqueries++] = pool;
+    vk.vkCmdResetQueryPool(c->cb, pool, 0, count);
+    return pool;
+}
+
+void axm_cmd_begin_query(struct axm_cmd *c, VkQueryPool pool, uint32_t query, bool counting)
+{
+    vk.vkCmdBeginQuery(c->cb, pool, query, counting && vk.info.features.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0);
+}
+
+void axm_cmd_end_query(struct axm_cmd *c, VkQueryPool pool, uint32_t query)
+{
+    vk.vkCmdEndQuery(c->cb, pool, query);
+}
+
+void axm_cmd_copy_query(struct axm_cmd *c, VkQueryPool pool, uint32_t query, VkBuffer buffer, uint64_t offset)
+{
+    vk.vkCmdCopyQueryPoolResults(c->cb, pool, query, 1, buffer, offset, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+}
+
+/*
+ * Metal's clip space has y up and its picture has the origin at the top left; Vulkan's clip space has y down.
+ * A viewport of negative height, starting at its lower edge, makes the one the other.
+ */
+void axm_cmd_viewport(struct axm_cmd *c, double x, double y, double w, double h, double znear, double zfar)
+{
+    const VkViewport vp = { .x = (float)x, .y = (float)(y + h), .width = (float)w, .height = (float)-h,
+                            .minDepth = (float)znear, .maxDepth = (float)zfar };
+
+    vk.vkCmdSetViewport(c->cb, 0, 1, &vp);
+}
+
+void axm_cmd_scissor(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
+{
+    const VkRect2D sc = { { (int32_t)x, (int32_t)y }, { w, h } };
+
+    vk.vkCmdSetScissor(c->cb, 0, 1, &sc);
+}
+
+void axm_cmd_cull(struct axm_cmd *c, VkCullModeFlags cull, VkFrontFace front)
+{
+    vk.vkCmdSetCullMode(c->cb, cull);
+    vk.vkCmdSetFrontFace(c->cb, front);
+}
+
+void axm_cmd_depth(struct axm_cmd *c, bool test, bool write, VkCompareOp op)
+{
+    vk.vkCmdSetDepthTestEnable(c->cb, test);
+    vk.vkCmdSetDepthWriteEnable(c->cb, write);
+    vk.vkCmdSetDepthCompareOp(c->cb, op);
+}
+
+void axm_cmd_stencil(struct axm_cmd *c, bool enable, const struct axm_stencil_face *front, const struct axm_stencil_face *back)
+{
+    vk.vkCmdSetStencilTestEnable(c->cb, enable);
+    vk.vkCmdSetStencilOp(c->cb, VK_STENCIL_FACE_FRONT_BIT, front->fail, front->pass, front->depth_fail, front->compare);
+    vk.vkCmdSetStencilOp(c->cb, VK_STENCIL_FACE_BACK_BIT, back->fail, back->pass, back->depth_fail, back->compare);
+    vk.vkCmdSetStencilCompareMask(c->cb, VK_STENCIL_FACE_FRONT_BIT, front->read_mask);
+    vk.vkCmdSetStencilCompareMask(c->cb, VK_STENCIL_FACE_BACK_BIT, back->read_mask);
+    vk.vkCmdSetStencilWriteMask(c->cb, VK_STENCIL_FACE_FRONT_BIT, front->write_mask);
+    vk.vkCmdSetStencilWriteMask(c->cb, VK_STENCIL_FACE_BACK_BIT, back->write_mask);
+}
+
+void axm_cmd_stencil_reference(struct axm_cmd *c, uint32_t front, uint32_t back)
+{
+    vk.vkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_FRONT_BIT, front);
+    vk.vkCmdSetStencilReference(c->cb, VK_STENCIL_FACE_BACK_BIT, back);
+}
+
+void axm_cmd_depth_bias(struct axm_cmd *c, bool enable, float constant, float slope, float clamp)
+{
+    vk.vkCmdSetDepthBiasEnable(c->cb, enable);
+    vk.vkCmdSetDepthBias(c->cb, constant, clamp, slope);
+}
+
+void axm_cmd_blend_constants(struct axm_cmd *c, const float rgba[4])
+{
+    vk.vkCmdSetBlendConstants(c->cb, rgba);
+}
+
+void axm_cmd_bind_pipeline(struct axm_cmd *c, VkPipelineBindPoint point, VkPipeline pipeline)
+{
+    vk.vkCmdBindPipeline(c->cb, point, pipeline);
+}
+
+void axm_cmd_bind_vertex_buffer(struct axm_cmd *c, uint32_t binding, VkBuffer buffer, uint64_t offset)
+{
+    const VkDeviceSize off = offset;
+
+    vk.vkCmdBindVertexBuffers(c->cb, binding, 1, &buffer, &off);
+}
+
+void axm_cmd_bind_index_buffer(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, VkIndexType type)
+{
+    vk.vkCmdBindIndexBuffer(c->cb, buffer, offset, type);
+}
+
+void axm_cmd_draw(struct axm_cmd *c, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
+                  uint32_t first_instance)
+{
+    vk.vkCmdDraw(c->cb, vertex_count, instance_count, first_vertex, first_instance);
+}
+
+void axm_cmd_draw_indexed(struct axm_cmd *c, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
+                          int32_t vertex_offset, uint32_t first_instance)
+{
+    vk.vkCmdDrawIndexed(c->cb, index_count, instance_count, first_index, vertex_offset, first_instance);
+}
+
+/* (Metal's two structures of indirect arguments are Vulkan's, field for field) */
+void axm_cmd_draw_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, bool indexed)
+{
+    if (indexed)
+        vk.vkCmdDrawIndexedIndirect(c->cb, buffer, offset, 1, 0);
+    else
+        vk.vkCmdDrawIndirect(c->cb, buffer, offset, 1, 0);
+}
+
+void axm_cmd_push_constants(struct axm_cmd *c, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
+                            uint32_t bytes, const void *data)
+{
+    vk.vkCmdPushConstants(c->cb, layout, stages, offset, bytes, data);
+}
+
+void axm_cmd_dispatch(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t z)
+{
+    vk.vkCmdDispatch(c->cb, x, y, z);
+}
+
+void axm_cmd_dispatch_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset)
+{
+    vk.vkCmdDispatchIndirect(c->cb, buffer, offset);
+}
+
+/* --- copies -------------------------------------------------------------------------------------------------- */
+
+void axm_cmd_copy_buffer(struct axm_cmd *c, VkBuffer src, uint64_t src_offset, VkBuffer dst, uint64_t dst_offset, uint64_t size)
+{
+    const VkBufferCopy r = { .srcOffset = src_offset, .dstOffset = dst_offset, .size = size };
+
+    vk.vkCmdCopyBuffer(c->cb, src, dst, 1, &r);
+}
+
+void axm_cmd_fill_buffer(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, uint64_t size, uint32_t value)
+{
+    vk.vkCmdFillBuffer(c->cb, buffer, offset, size, value);
+}
+
+void axm_cmd_copy_image_to_buffer(struct axm_cmd *c, VkImage img, VkBuffer buf, const VkBufferImageCopy *r)
+{
+    vk.vkCmdCopyImageToBuffer(c->cb, img, VK_IMAGE_LAYOUT_GENERAL, buf, 1, r);
+}
+
+void axm_cmd_copy_buffer_to_image(struct axm_cmd *c, VkBuffer buf, VkImage img, const VkBufferImageCopy *r)
+{
+    vk.vkCmdCopyBufferToImage(c->cb, buf, img, VK_IMAGE_LAYOUT_GENERAL, 1, r);
+}
+
+void axm_cmd_copy_image(struct axm_cmd *c, VkImage src, VkImage dst, const VkImageCopy *r)
+{
+    vk.vkCmdCopyImage(c->cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, r);
+}
+
+void axm_cmd_blit_image(struct axm_cmd *c, VkImage src, VkImage dst, const VkImageBlit *r, VkFilter filter)
+{
+    vk.vkCmdBlitImage(c->cb, src, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_GENERAL, 1, r, filter);
+}
+
+/* --- pipelines ----------------------------------------------------------------------------------------------- */
+
+static VkResult module(const uint32_t *spirv, size_t bytes, VkShaderModule *out)
+{
+    const VkShaderModuleCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, .codeSize = bytes, .pCode = spirv };
+
+    *out = VK_NULL_HANDLE;
+    return note(vk.vkCreateShaderModule(vk.dev, &ci, NULL, out));
+}
+
+int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipeline *out, char *err, size_t errlen)
+{
+    VkPipelineShaderStageCreateInfo stages[2] = {
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main" },
+        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main" },
+    };
+    VkVertexInputBindingDescription bindings[AXM_MAX_VERTEX_BUFFERS];
+    VkVertexInputBindingDivisorDescription divisors[AXM_MAX_VERTEX_BUFFERS];
+    VkVertexInputAttributeDescription attrs[AXM_MAX_VERTEX_ATTRS];
+    VkPipelineVertexInputDivisorStateCreateInfo div = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO,
+                                                        .pVertexBindingDivisors = divisors };
+    VkPipelineVertexInputStateCreateInfo vi = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+                                                .pVertexBindingDescriptions = bindings,
+                                                .pVertexAttributeDescriptions = attrs };
+    /* Metal restarts a strip at the highest index value, always; Vulkan allows that for strips without asking more */
+    const bool strip = d->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || d->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+    const VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+                                                        .topology = d->topology, .primitiveRestartEnable = strip };
+    const VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                                   .viewportCount = 1, .scissorCount = 1 };
+    /* Culling, winding and depth bias are the encoder's (dynamic). With the viewport turned over, what is clockwise
+     * in Metal's picture is clockwise in Vulkan's. */
+    const VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+                                                        .depthClampEnable = d->depth_clamp,
+                                                        .rasterizerDiscardEnable = d->raster_discard,
+                                                        .polygonMode = d->polygon_mode, .cullMode = VK_CULL_MODE_NONE,
+                                                        .frontFace = VK_FRONT_FACE_CLOCKWISE, .lineWidth = 1.0f };
+    const VkPipelineMultisampleStateCreateInfo ms = { .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                      .rasterizationSamples = (VkSampleCountFlagBits)(d->samples ? d->samples : 1),
+                                                      .alphaToCoverageEnable = d->alpha_to_coverage,
+                                                      .alphaToOneEnable = d->alpha_to_one };
+    /* (depth and stencil tests are the encoder's too; what is here is what Metal has without a depth-stencil state) */
+    const VkPipelineDepthStencilStateCreateInfo dss = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+                                                        .depthCompareOp = VK_COMPARE_OP_ALWAYS, .maxDepthBounds = 1.0f };
+    VkPipelineColorBlendAttachmentState att[AXM_MAX_COLOR];
+    const VkPipelineColorBlendStateCreateInfo cb = { .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+                                                     .attachmentCount = d->ncolor, .pAttachments = att };
+    /* (the last two only where the driver has them: where a pixel's samples lie is the pass's in Metal) */
+    static const VkDynamicState dyn[] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
+        VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
+        VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
+        VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT, VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT,
+    };
+    const VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                                  .dynamicStateCount = sizeof(dyn) / sizeof(dyn[0]) - (vk.info.sample_locations ? 0 : 2),
+                                                  .pDynamicStates = dyn };
+    const VkPipelineRenderingCreateInfo rci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+                                                .colorAttachmentCount = d->ncolor, .pColorAttachmentFormats = d->color_formats,
+                                                .depthAttachmentFormat = d->depth_format,
+                                                .stencilAttachmentFormat = d->stencil_format };
+    VkGraphicsPipelineCreateInfo gpi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rci,
+                                         .stageCount = d->fs ? 2 : 1, .pStages = stages, .pVertexInputState = &vi,
+                                         .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs,
+                                         .pMultisampleState = &ms, .pDepthStencilState = &dss, .pColorBlendState = &cb,
+                                         .pDynamicState = &ds, .layout = d->layout };
+    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkResult r;
+    uint32_t i;
+
+    *out = VK_NULL_HANDLE;
+    if (!vk.up)
+        return fail(err, errlen, "the Vulkan driver is not up", VK_SUCCESS);
+    if (d->nattrs > AXM_MAX_VERTEX_ATTRS || d->nbindings > AXM_MAX_VERTEX_BUFFERS || d->ncolor > AXM_MAX_COLOR)
+        return fail(err, errlen, "more vertex attributes, vertex buffers or colour attachments than this driver takes", VK_SUCCESS);
+    for (i = 0; i < d->nbindings; i++) {
+        bindings[i].binding = d->bindings[i].binding;
+        bindings[i].stride = d->bindings[i].stride;
+        bindings[i].inputRate = d->bindings[i].per_instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX;
+        if (d->bindings[i].per_instance && d->bindings[i].divisor != 1) {
+            divisors[div.vertexBindingDivisorCount].binding = d->bindings[i].binding;
+            divisors[div.vertexBindingDivisorCount++].divisor = d->bindings[i].divisor;
+        }
+    }
+    if (div.vertexBindingDivisorCount)
+        vi.pNext = &div;
+    for (i = 0; i < d->nattrs; i++) {
+        attrs[i].location = d->attrs[i].location;
+        attrs[i].binding = d->attrs[i].binding;
+        attrs[i].format = d->attrs[i].format;
+        attrs[i].offset = d->attrs[i].offset;
+    }
+    vi.vertexBindingDescriptionCount = d->nbindings;
+    vi.vertexAttributeDescriptionCount = d->nattrs;
+    for (i = 0; i < d->ncolor; i++) {
+        const struct axm_blend *b = &d->blend[i];
+
+        memset(&att[i], 0, sizeof(att[i]));
+        att[i].blendEnable = b->enable;
+        att[i].srcColorBlendFactor = b->src_rgb;
+        att[i].dstColorBlendFactor = b->dst_rgb;
+        att[i].colorBlendOp = b->op_rgb;
+        att[i].srcAlphaBlendFactor = b->src_alpha;
+        att[i].dstAlphaBlendFactor = b->dst_alpha;
+        att[i].alphaBlendOp = b->op_alpha;
+        att[i].colorWriteMask = b->write_mask;
+    }
+
+    if ((r = module(d->vs, d->vs_bytes, &vs)) != VK_SUCCESS)
+        return fail(err, errlen, "the vertex shader's SPIR-V was not taken", r);
+    stages[0].module = vs;
+    if (d->fs) {
+        if ((r = module(d->fs, d->fs_bytes, &fs)) != VK_SUCCESS) {
+            vk.vkDestroyShaderModule(vk.dev, vs, NULL);
+            return fail(err, errlen, "the fragment shader's SPIR-V was not taken", r);
+        }
+        stages[1].module = fs;
+    }
+    r = note(vk.vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &gpi, NULL, out));
+    vk.vkDestroyShaderModule(vk.dev, vs, NULL);
+    if (fs)
+        vk.vkDestroyShaderModule(vk.dev, fs, NULL);
+    if (r != VK_SUCCESS)
+        return fail(err, errlen, "the shaders did not compile into a pipeline", r);
+    return 0;
+}
+
+int axm_compute_pipeline_create(const uint32_t *spirv, size_t bytes, VkPipelineLayout layout, const uint32_t *spec_ids,
+                                const uint32_t *local_size, bool simd_groups, VkPipeline *out, char *err, size_t errlen)
+{
+    VkSpecializationMapEntry entries[3];
+    const VkSpecializationInfo spec = { .mapEntryCount = 3, .pMapEntries = entries, .dataSize = 3 * sizeof(uint32_t),
+                                        .pData = local_size };
+    VkComputePipelineCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .layout = layout,
+                                       .stage = { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                  .stage = VK_SHADER_STAGE_COMPUTE_BIT, .pName = "main" } };
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkResult r;
+
+    *out = VK_NULL_HANDLE;
+    if (err && errlen)
+        err[0] = 0;
+    if (!vk.up)
+        return fail(err, errlen, "the Vulkan driver is not up", VK_SUCCESS);
+    if (spec_ids && local_size) {
+        for (uint32_t i = 0; i < 3; i++) {
+            entries[i].constantID = spec_ids[i];
+            entries[i].offset = i * (uint32_t)sizeof(uint32_t);
+            entries[i].size = sizeof(uint32_t);
+        }
+        ci.stage.pSpecializationInfo = &spec;
+    }
+    if ((r = module(spirv, bytes, &m)) != VK_SUCCESS)
+        return fail(err, errlen, "the kernel's SPIR-V was not taken", r);
+    ci.stage.module = m;
+    /* The threads of a SIMD group in step: 32 to a hardware thread (ARCXE_METAL_SIMD_GROUPS=0: as the card's
+     * compiler sees fit, for measurement). */
+    const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo simd = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, .requiredSubgroupSize = AXM_SIMD_GROUP_THREADS };
+    {
+        const char *e = getenv("ARCXE_METAL_SIMD_GROUPS");
+
+        if (simd_groups && vk.info.simd_groups && !(e && e[0] == '0'))
+            ci.stage.pNext = &simd;
+    }
+    r = note(vk.vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, out));
+    if (r != VK_SUCCESS && ci.stage.pNext) {
+        /* (it does not compile for 32 in step: better a kernel whose SIMD groups may be split than none; the caller
+         * is told, and says so) */
+        ci.stage.pNext = NULL;
+        r = note(vk.vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, out));
+        if (r == VK_SUCCESS && err && errlen)
+            snprintf(err, errlen, "split");
+    }
+    vk.vkDestroyShaderModule(vk.dev, m, NULL);
+    if (r != VK_SUCCESS)
+        return fail(err, errlen, "the kernel did not compile into a pipeline", r);
+    return 0;
+}
+
+void axm_pipeline_destroy(VkPipeline pipeline)
+{
+    if (pipeline)
+        vk.vkDestroyPipeline(vk.dev, pipeline, NULL);
+}

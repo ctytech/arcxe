@@ -1,0 +1,172 @@
+ArcXe - third-party material and credits
+
+Linux xe and i915 drivers (MIT)
+  Copyright (c) 2021-2024 Intel Corporation.
+  https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git, tag v6.12, drivers/gpu/drm/xe and drivers/gpu/drm/i915.
+  - vendor/linux/ holds 30 of their headers unmodified (register and command definitions, the GuC firmware
+    interface, and the macros and types of the xe driver's rule tables, xe_rtp*.h) and include/uapi/drm/xe_drm.h, the xe driver's interface to user space (MIT, Copyright (c) 2023
+    Intel Corporation), also unmodified; build/sync_linux_headers.sh lists them and vendor/linux/SHA256SUMS
+    records them.
+  - kexts/ArcXe/core/xe_file.c, xe_query.c, xe_exec.c and xe_sync.c and the calls in xe_vm.c are ports of the xe
+    driver's ioctls (xe_device.c, xe_bo.c, xe_query.c, xe_exec_queue.c, xe_exec.c, xe_sync.c, xe_vm.c).
+  - kexts/ArcXe/core/*.c are ports of the bring-up logic of the xe driver; each file names the functions it follows.
+    Register offsets in xe_display_ro.c are those of the i915 display headers, and the three fault registers
+    xe_gt.c reads for its failure report are those of i915's gt/intel_gt_regs.h.
+  - kexts/ArcXe/core/xe_wa.c, xe_tuning.c and xe_reg_whitelist.c hold the entries of the xe driver's tables that a
+    DG2 can match, in Intel's wording; the out-of-band table in xe_wa.c is written out from xe_wa_oob.rules, from
+    which Linux generates it.
+  - The three flags by which kexts/ArcXe/core/xe_guc_ads.c tells the GuC which copy of a replicated register to
+    save and restore are those of i915's gt/uc/intel_guc_fwif.h, used as i915's gt/uc/intel_guc_ads.c uses them
+    (guc_mcr_reg_add).
+  - kexts/ArcXe/core/xe_query.c's engine-cycles query, the bind queues of xe_exec.c and the user pointers and the
+    replacing MAP of xe_vm.c and xe_bo.c are ports of the same driver's xe_query.c, xe_exec_queue.c, xe_vm.c and
+    xe_hmm.c (level 9).
+  The MIT licence text in LICENSE applies to this material as well.
+
+Direct Rendering Manager headers (MIT-style permission notice in each file)
+  vendor/linux/include/uapi/drm/drm.h: Copyright 1999 Precision Insight, Inc.; Copyright 2000 VA Linux Systems, Inc.
+  vendor/linux/include/uapi/drm/drm_mode.h: Copyright (c) 2007 Dave Airlie, Jakob Bornecrantz, Intel Corporation
+  and others, as named in the file. Both unmodified, from Linux v6.12; xe_drm.h includes them, and the sync object
+  and GEM_CLOSE calls use their structures. kexts/ArcXe/core/xe_sync.c follows drivers/gpu/drm/drm_syncobj.c
+  (MIT-style notice, Copyright 2017 Red Hat) for what those calls do, the timeline calls included (level 9), and
+  kexts/ArcXe/core/xe_file.c follows drivers/gpu/drm/drm_ioctl.c (MIT-style notice, Copyright 1999 Precision
+  Insight, Inc.; 2000 VA Linux Systems, Inc.) for DRM_IOCTL_VERSION and DRM_IOCTL_GET_CAP.
+  Not ported, because it is GPL-2.0-only: drivers/dma-buf (dma-fence.c, dma-fence-chain.c, dma-fence-array.c,
+  dma-fence-unwrap.c, sync_file.c). The fences, the points of a timeline and the sets of fences in
+  kexts/ArcXe/core/xe_sync.c are this project's own code.
+
+Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
+  Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
+  commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
+  - anv/anv-macos.patch holds this project's changes to 22 of Mesa's files (the build files, src/util,
+    src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build and
+    src/intel/vulkan), under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel
+    Vulkan driver with those changes.
+  - anv/arcxe/libdrm/xf86drm.h declares the device and version types the way Mesa's src/util/libdrm.h does
+    (MIT, Copyright (c) 2023 Google, Inc., notice kept in the file); the names, arguments and return values of
+    its functions are those of libdrm's xf86drm.h (MIT-style notice; Copyright 1999 Precision Insight, Inc.,
+    2000 VA Linux Systems, Inc.). No code of libdrm is included: anv/arcxe/intel_arcxe_drm.c is this project's.
+  - tools/arcxe-anv.h makes the calls Mesa's driver makes, in its order (level 9); no code of Mesa's is in it.
+  - tools/arcxe-vk.c is compiled against Mesa's copy of the Khronos Vulkan headers (include/vulkan, Apache-2.0
+    or MIT), which stay in the Mesa tree.
+
+Tools the Mesa build uses (build/anv_toolchain.sh fetches them; none is in this repository or in the driver)
+  LLVM and clang 22.1.8 (Apache-2.0 with LLVM exceptions), the project's own macOS binary; SPIRV-LLVM-Translator
+  v22.1.8 (University of Illinois/NCSA); SPIRV-Tools and SPIRV-Headers (Apache-2.0; MIT-style Khronos licence),
+  glslang (BSD-3-Clause and others, see its LICENSE.txt), CMake (BSD-3-Clause), Ninja (Apache-2.0), pkgconf
+  (ISC), meson (Apache-2.0), Mako (MIT), MarkupSafe (BSD-3-Clause), PyYAML (MIT), packaging (Apache-2.0 or
+  BSD-2-Clause). mesa_clc links LLVM, clang, the translator and SPIRV-Tools, and runs only on the build machine.
+  tools/arcxe-vk-spv.h is SPIR-V that glslang produced from this project's own shaders.
+
+nullmoth/nvidia-macos-driver (PolyForm Noncommercial 1.0.0), https://github.com/nullmoth/nvidia-macos-driver
+  The architecture of this project, the mechanics of its kexts (match categories on one PCI device, a start-up
+  thread, named platform functions between kexts, the NVRAM boot guard, the driver-off switch), its kext compiler
+  and linker flags and the order of its install procedure follow that project. No source code under its PolyForm
+  licence is included here, so that licence does not attach to this repository. That goes for the Metal stage too:
+  how Metal finds a driver bundle was read from Metal.framework itself and from that project's kext and plugin,
+  and the accelerator service (kexts/ArcXe/arcxe_metal.h), the Metal driver (metal/) and the test program
+  (tools/arcxe-metal.m, tools/metal/) are this project's own code, MIT. Its plugin subclasses another class of Metal's
+  (MTLIOAccelDevice) on a full IOAcceleratorFamily2 accelerator; this project's does neither.
+  One part of that repository is under another licence and is included: its translator, next entry.
+
+Shader translator: translator/ (LGPL-3.0-or-later)
+  metal2vulkan, Copyright (C) Anees Iqbal, https://github.com/steelbrain/metal2vulkan, with the modifications and
+  the C interface (translator/wrapper) of NullMoth Systems, which they release under the same licence. The
+  directory is a copy, file for file, of translator/ of nullmoth/nvidia-macos-driver at commit
+  7412cdde81447f78da0ebb64216dc258d8beaedb (435 files), taken under the terms of that licence (this project's
+  owner decided on 2026-11-15 to include it), with the changes listed below. translator/LICENSE is the GNU
+  Lesser General Public License version 3 and translator/COPYING the GNU General Public License version 3 it
+  refers to; licenses/translator-LGPL-3.0.txt and licenses/translator-GPL-3.0.txt are copies of the two.
+  - It is built as a library of its own, libnvmtl_translate.dylib (build/build_translator.sh), which the Metal
+    driver loads at run time and calls through five C functions (metal/driver/axm_translate.m). Nothing of it is
+    compiled or linked into this project's other code, which stays under the MIT licence; whoever receives a
+    bundle can replace that library with a build of their own from translator/.
+  - Changed by this project, 2026-11-15, under the same licence (LGPL-3.0-or-later), in one file:
+    translator/translator/src/passes/resources/rewrites/air_struct_remap.rs. remap_air_struct_member_index took
+    every gap in a struct's layout for a padding member of the struct as LLVM has it. That holds for a record
+    Apple's compiler writes as a packed LLVM struct and not for one it writes as an ordinary struct, where a gap
+    that alignment explains has no member: in `struct { int a; long b; ulong c; }` behind a device pointer, a
+    store to c went to b. The function now asks the module whether LLVM's struct has padding members
+    (llvm_struct_has_no_padding_members, new), and the file has a test for it (unpadded_record_tests, new). The
+    change is marked "ArcXe (2026-11-15)" in the source. Found by tools/metal/amt_compute.m on the card;
+    docs/HOW-IT-WORKS.md, section 8, has the account.
+  - Changed by this project, 2026-11-15 (stage 15: argument buffers, and Apple's frameworks run broadly), under
+    the same licence (LGPL-3.0-or-later). Each change is marked "ArcXe (2026-11-15)" in the source, has a test
+    that fails without it, and was found by a test on the card that passes on Apple's own device (tools/metal/
+    amt_argbuf.m, amt_broad.m); docs/HOW-IT-WORKS.md, section 8, has the accounts. The files, under
+    translator/translator/src/:
+    - native/emit_tiers.rs: in the retry that reads an argument buffer's samplers from the sampler heap, the raw
+      construction is given the device-address model when the function needs it (a function that sampled with a
+      sampler of its argument buffer and read through a pointer of the same buffer had the read turned into a null
+      constant). Tests: argument_buffer_sampler_and_pointer_tests, and the tests of the three changes below that
+      are told apart by what a whole translation gives (struct_returned_pointer_tests,
+      stepped_threadgroup_pointer_tests).
+    - passes/stage_input/mod.rs, lib.rs, passes/air_calls/dispatch_texture.rs, meta/embedded.rs, reflect/mod.rs,
+      reflect/tests.rs, and the new passes/stage_input/arcxe_argument_buffer_tests.rs: arrays of textures and
+      written textures of a directly bound argument buffer may be read through the heap of all textures (a new
+      switch, off unless asked for: crate::with_argument_buffer_members_from_heap, or NVMTL_ARGBUF_HEAP_MEMBERS=1
+      in the environment, which this project's driver sets); is_null_texture of such a member is answered when
+      the function runs; a multisampled member is a multisampled image (EmbeddedTexture.multisampled, new).
+    - native/inline.rs, native/vec_scalar_merge.rs: every internal call is inlined, before the first emission, in a
+      module where an internal function hands a pointer to data back inside a struct value
+      (inline_struct_returned_pointers, new). Core Image's stitched kernels do; what such a pointer points into
+      was lost at the call, and a float4 was loaded through a pointer to a word (55 of Core Image's kernels were
+      refused).
+    - native/scalar_byte_step.rs (new), native/mod.rs, native/vec_scalar_merge.rs: a pointer to a scalar that is
+      stepped by bytes and read as the same scalar again has the step rewritten as a step in elements. The emitter
+      took the bytes for elements and read the wrong memory (Metal Performance Shaders' matrix sum gave zeroes).
+    - native/emitter/body/gep_provenance.rs: a GEP whose indices were already composed with the one before it is
+      lowered for threadgroup memory without that one's provenance, which added its index a second time (a pointer
+      into threadgroup memory stepped by a loop went 0, 256, 768 for 0, 256, 512: the green and blue of Metal
+      Performance Shaders' histogram).
+  - Changed by this project, 2026-11-15 (stage 16: what stage 15 left), under the same licence
+    (LGPL-3.0-or-later). The change is marked "ArcXe (2026-11-15, stage 16)" in the source, has tests that fail
+    without it, and was found by tools/metal/amt_broad.m on the card (Metal Performance Shaders' matrix
+    multiplication gave a product with a block of zeroes) and is tested there by tools/metal/amt_gaps.m
+    (row_bytes_product); docs/HOW-IT-WORKS.md, section 8, has the account. A read through a pointer the emitter
+    could not follow was emitted as a zero of the type, and a copy or a coherent store through one was left out,
+    in a module that was valid. Such an emission is refused now, and a kernel that is refused for it is built on
+    device addresses. The files, under translator/translator/src/:
+    - native/emitter/mod.rs, native/emitter/body/core_inst.rs, native/emitter/ops/air_calls.rs: each such access
+      is recorded (Emitter::note_placeholder_access, new) and the emission ends with an error that names them.
+    - native/emit_tiers.rs: the emission of a kernel asks whether the kernel is refused for that without the
+      device-address model and not with it (kernel_needs_forced_device_addresses, module_has_pointer_merges,
+      emit_normalized_air_text, PLACEHOLDER_ACCESS_ERROR: new), and builds it with the model then. Tests:
+      placeholder_read_tests (new).
+    - native/mod.rs: the reflection asks the same question (requires_device_address_model_for_source), because a
+      module built on device addresses reads its buffers' addresses from a table the reflection has to name.
+    - env_vars.rs: METAL2VULKAN_ALLOW_PLACEHOLDER_READS=1 and allowing_placeholder_reads() (new) give the old
+      behaviour, for measurement and for three tests of the suite that look at the shape of a placeholder in a
+      module that reads through one (native/tests/buffers.rs: those three are made with the refusal off, each
+      with a note; nothing else of the suite changed).
+    - testdata/arcxe_product_by_row_bytes4.metal and .ll (new): a kernel of this project's own, MIT in its Metal
+      source, and the LLVM assembly Apple's compiler made of it, which the tests translate.
+  - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
+    Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
+
+Apple's frameworks (not part of this repository, and nothing of them is copied)
+  The Metal driver is loaded by Metal.framework and is a subclass of its class _MTLDevice, which the framework
+  exports and whose behaviour was read from the framework on macOS 26.6.1 (docs/HOW-IT-WORKS.md, section 8). It
+  reads Apple's AIR with the LLVM library macOS ships for its own Metal compiler (GPUCompiler.framework), through
+  LLVM's C interface. The layout of a Metal library file that metal/driver/axm_translate.m reads is the one
+  Apple's compiler writes; the reader is this project's own.
+
+PrimeBridge (MIT), https://github.com/myvoow/PrimeBridge, Copyright (c) 2026 myvoow
+  The idea of adopting the firmware framebuffer after checking it against the card's BARs reached this project
+  through the reference's NMGopFB, which credits PrimeBridge. No code from it is included.
+
+Intel GuC firmware
+  i915/dg2_guc_70.bin is Intel's, distributed in linux-firmware under Intel's firmware redistribution licence
+  (LICENSE.i915 there). It is not part of this repository; package/fw_fetch.sh downloads it unmodified.
+
+Khronos Vulkan conformance tests (VK-GL-CTS, Apache-2.0), https://github.com/KhronosGroup/VK-GL-CTS, tag
+vulkan-cts-1.4.6.2 (commit f6a29701)
+  Copyright (c) The Khronos Group Inc., The Android Open Source Project and others, as named in its files. It is
+  not part of this repository, and neither is anything it is built with (SPIRV-Tools, SPIRV-Headers, glslang,
+  Vulkan-Docs, amber, jsoncpp, libpng, zlib, Vulkan-Video-Samples, Igalia's video_generator, RenderDoc's
+  renderdoc_app.h): build/build_deqp.sh fetches them, each at the commit or with the checksum the suite's own
+  external/fetch_sources.py names, and builds deqp-vk under out/. No result of these tests is a claim of Vulkan
+  conformance: a part of the suite is run, as a measure of the driver (docs/HOW-IT-WORKS.md, section 7).
+  - tests/cts/subset.txt names groups of the suite's test cases by the beginning of their names; tests/cts/*.py
+    and *.sh, which run deqp-vk and read its logs, are this project's.
+  - tools/arcxe-vk-icd-shim.c is this project's; it uses no header of the Vulkan loader's or of the suite's.

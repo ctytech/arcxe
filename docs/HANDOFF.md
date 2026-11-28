@@ -1,0 +1,1140 @@
+# ArcXe development handoff — 2026-11-28: the test machine is now a VM, and WindowServer has composited on the card there
+
+## 0. Latest (2026-11-28): the test machine is a virtual machine. Read this first
+
+The owner moved the system disk and the A750 from the physical PC into a Proxmox VM with the card passed through
+(VFIO), because of the boots that died (section 0b). **[TEST-VM.md](TEST-VM.md) is the environment: addresses, the
+two VMs, how to stop, start, read the serial log and capture the screen, and what must not be changed.** Between
+the last handoff and the migration the owner had unloaded and removed `ArcXe.kext` (11-18 14:12); the Metal bundle,
+`/Library/ArcXe` and `~/arcxe` were left as they were.
+
+**What was found and done on 2026-11-28 (this session; everything below was run, nothing is inferred):**
+
+- **The card had no video-memory window under macOS in the VM, and that is fixed on the host.** The host's
+  firmware gives BAR 2 its full 8 GiB (Resizable BAR on); macOS cannot place a BAR of 4 GiB or more (its PCI
+  configurator took the upper half of the size mask for a 16-byte BAR at register `0x1c`; QEMU showed BAR 2 at
+  `0x8200000000000000`). QEMU hides the Resizable BAR capability from a guest, so it is set on the host with the
+  VMs stopped: `/root/a750-bar2.sh 8` (256 MiB, the physical PC's size). **Not persistent across a host reboot.**
+  After it: BAR 0 `0x81000000`+16 MiB, BAR 2 `0x90000000`+256 MiB in the guest.
+- **Everything below the desktop works in the VM, at the first attempt of each piece** (ArcXe 0.14.3, the build of 11-18,
+  reinstalled; then 0.15.0):
+  - levels 1 to 8 by hand, each ending where it should (`job-timer serving`): GuC 70.53.0 running 7 ms after the
+    upload and writing the hwconfig table into guest memory through the host's IOMMU, both engines, video memory
+    beyond BAR 2, the copy engine, clients, the card's MSI (every wait ended by its interrupt), workarounds, SLPC
+    (600 to 2400 MHz), the job timer (523 ms);
+  - `arcxe-client` 56 checks, `--anv` 72 (three at once 68 each), `arcxe-vk` 126 (200 frames: 2,122), 0 failed;
+  - `tests/metal/run_metal.sh`: all passed (1000 and 20,000 frames, 20 processes in a row, five at once, 24
+    killed in the middle, who gets a device); `tests/metal/run_parts.sh`: all passed (every part 2,614 checks,
+    frameworks 39, layer 252 three ways, the lost device alone and beside a process that draws);
+  - `tests/metal/run_pipe.sh` on 0.15.0: `off`, `agdc 10` and `pipe 60` all passed (155 checks; 300 transactions
+    of 2560 x 1440 at 10.78 ms each);
+  - host tests 101,602 checks, 0 failed, on both machines; WindowServer was process 208 throughout, no new
+    crash or hang report from any of it.
+  - What differs from the physical PC: the driver has 2,240 KiB of video memory in use at rest, not 35,008 (no
+    firmware picture to keep 32 MiB for); "no pipe is running: the firmware did not light a display on this
+    card"; submit-to-fence times are about twice as long (116 to 142 µs against 63 to 86), the interrupt's way
+    through the hypervisor.
+- **The display is not the card's any more, and the two kexts were changed for that.** In the VM no firmware
+  lights the card. The boot console and the desktop are on QEMU's emulated VMware SVGA adapter (2560 x 1600, a
+  plain 32-bit raster in that adapter's BAR 1 at `0x80000000`), which under Apple's `IONDRVFramebuffer` fails
+  CoreDisplay's vendor test (section 5.0) exactly as the physical PC did before ArcXeFB.
+  - **ArcXeFB 0.3.0, boot-arg `arcxefb=2`**: `ArcXeIntelFramebuffer`, still on the card's PCI device, adopts a
+    console that lies wholly inside a memory range of *another* display adapter (plain C:
+    `arcxefb_check_console_on`, 32 new host checks with the VM's own numbers). A second class,
+    `ArcXeConsoleHolder`, takes that adapter's IOFramebuffer match category (score 29,000, above
+    `IONDRVFramebuffer`'s 20,000) so that Apple's framebuffer does not drive the same memory, but only once
+    `ArcXeIntelFramebuffer` has published that very console (it waits 10 s at most and declines otherwise). The
+    registry then has what the physical PC had: one "Intel" framebuffer under the card, beside ArcXe, its AGDC
+    object and its accelerator. `arcxefb=1` is unchanged. The framebuffer says what it adopted in five
+    properties (`arcxe_bridge.h`).
+  - **ArcXe 0.15.0**: the boot session's pipe takes its destination from those properties when the card's
+    framebuffer says the console is another adapter's: no plane is checked, the range is believed only if it is
+    the console's mode and lies inside a memory range of a display adapter other than the card, and it is mapped
+    write-combined (`bootPipeMapForeign`). With no pipe of the card's running, the mode the AGDC object answers
+    with in a run by hand is the boot console's.
+- **With the owner's yes (asked and given in this session), two things were changed outside the driver:**
+  `arcxefb=2 gfxrst=4` were appended to OpenCore's boot arguments (edited on the host with the VM stopped, one
+  line; before: `/root/pve-mac-setup-backup/config.plist.pre-arcxefb-20261128`, after: `config.plist.arcxefb-20261128`),
+  and VM 101 got a Proxmox hook script that sets BAR 2 to 256 MiB before each start
+  (`local:snippets/a750-bar2-hook.sh`; it needed the `snippets` content type on the `local` storage; tried from
+  the 8 GiB state: it resized and the VM started; `qm set 101 --delete hookscript` removes it).
+- **ArcXeFB 0.3.0 ran at its first boot** (09:18): `fb: the boot console is on another display adapter (15ad:0405
+  S08): 2560x1600 rowBytes 10240 at 0x80000000 ... adopted`, `fb: holder: S08 ... is held`; in the registry
+  `ArcXeIntelFramebuffer` under `GFX0` and only `ArcXeConsoleHolder` under `S08`; power state 2, `AppleDisplay` 3 of
+  3, the first vblank; the login window in the host's screen capture
+  (`out/readings/vm-2026-11-28/screen-0920-arcxefb-software.png`); WindowServer's `(IOPresentment) Error: Unable
+  to acquire map`, `Software compositor activated`, `BootSet=S`. **One cost: at a boot WindowServer now waits 60 s
+  before it opens the display** (`GPUWranglerWaitForPublish: timed out`): the GPU wrangler has a record for the
+  emulated adapter, which it publishes only once a framebuffer, an accelerator or an AGDP client appears under
+  it, and the holder is none of those (read in the wrangler: the three callers of its "arm" function). The login
+  window is there about 75 s after the start instead of 15. A WindowServer started later in the same boot does not
+  wait.
+- **The lifecycle rehearsal passes on it** (`tests/metal/run_lifecycle.sh`, all nine scenarios: the AGDC object
+  early on `ArcXeIntelFramebuffer`, `== pipe: the console is on another display adapter (S08) at 0x80000000: mapped
+  there`, withdrawals in 45 to 70 ms). Its two failures in the first run were the script's (it expected the PC's
+  2560 x 1440 and two log lines); it now takes the mode from what the kernel said.
+- **The boot pipe, first attempt (09:30): the PC's death, reproduced, and this time explained.** `level=8 auto=1
+  boot-settle-ms=2000` and the three marks. Service at 11.7 s, AGDC object early at 11.8 s, serving at 17.7 s, pipe
+  ready; WindowServer (208) took the grant at 74.16 s and was gone 1.43 s later, everything withdrawn, the next
+  WindowServer on software. On the PC the same happened at 37.43 s + 0.93 s and the machine died before it could
+  say why. Here there is a crash report (`out/readings/vm-2026-11-28/WindowServer-2026-11-28-093115.ips`):
+  **`Assertion failed: (Failed to create MetalDevice (non-null)), function Display`**, in
+  `CoreDisplay::Display::Display` under `CoreDisplay_CreateDisplayForCGXDisplayDevice`: the assertion section 9
+  had read ("a display with a display pipe whose accelerator gives no Metal device"). Why there was no device
+  *(read in Metal and CoreDisplay of 26.6.1, then run)*: `CoreDisplay::CreateMetalDevice` asks
+  `MTLCopyDeviceForRegistryID(the accelerator's registry ID)`, and Metal does not look that up among its devices
+  by `registryID`: it takes its own object for the service (`acceleratorServicesByRegistryID`), that object's
+  `weakDevice`, and returns `[device _deviceWrapper]`. `_MTLDevice` answers nil there; Apple's own driver class
+  (`MTLIOAccelDevice`) answers the wrapper it was given, or itself. The driver inherited the nil.
+  `tools/arcxe-regid.m` asks the same outside WindowServer: before the fix `MTLCopyDeviceForRegistryID: nil` for a
+  device Metal lists with that very ID.
+- **Fixed in the Metal bundle** (`metal/driver/AXMDevice.m`: `_deviceWrapper` and `_setDeviceWrapper:` as
+  `MTLIOAccelDevice` has them; bundle `out/metal-vm`, `libarcxe_metal.dylib` sha256 `31fe6c13088d8851`, Mesa and
+  the translator unchanged; installed 09:35). `arcxe-regid`: "the same object", 0 not found; `run_metal.sh` all
+  passed.
+- **The boot pipe, second attempt (09:38): WindowServer composited the login window on the A750 and the frames
+  reached the screen.** The same config and marks. WindowServer (208) took the grant at 75.0 s; `Metal compositor
+  activated`, `BootSet=M`; it stayed the same process until it was killed on purpose 158 s later. In that time the
+  pipe's client (WindowServer's, one open at a time) made **6,821 transactions: 6,813 completed, 27,906,048,000
+  pixels (6,813 x 2560 x 1600 exactly), 6,820 messages, 7 failed, 1 dropped; 43 frames a second**; the session
+  counted 4 connections and 136,292 calls, 94 failed (the last an expired wait). The host's screen captures show
+  the login window with the clock advancing 9:40, 9:41, 9:42, drawn as the Metal compositor draws it (the clock's
+  translucent numerals; the software compositor's are flat and dark: `screen-0940-metal-pipe.png`,
+  `screen-0942-metal-pipe.png` against `screen-0920-arcxefb-software.png`). No crash, hang or panic report.
+  The driver said twice that it was asked for something it has not: `-[AXMBuffer
+  newTiledTextureWithDescriptor:offset:bytesPerRow:]` and `-[AXMBuffer setResponsibleProcess:]` (answered nil).
+- **The forced end** (the acceptance criterion): `kill -9` of that WindowServer: the session over and the AGDC
+  object, the mapping and the accelerator withdrawn within 32 ms of each other; the next WindowServer (602):
+  `Unable to acquire map`, `Software compositor activated`, `BootSet=S`, the login window back in the software
+  compositor's drawing (`screen-0943-after-kill-software.png`), no report.
+- **What this is and is not.** It is the first time WindowServer's own compositor drew on the card and the result
+  was on the screen, with the display pipe carrying every frame, on the login window, for two and a half minutes.
+  It is not a desktop anyone has used: nobody logged in (that takes the owner at the console, or automatic login,
+  which is the owner's setting), no window was moved, no video played, nothing ran for hours, sleep and a second
+  display were not tried, and the screen is the VM's emulated one: the card's own outputs are dark (mode setting).
+  The seven failed transactions, the dropped one and the two absent methods are not looked into yet. The pipe's
+  counts are written to the registry only when a client closes or the session ends, so they were read after the
+  kill, not while it ran.
+- **macOS panicked at the end of its own shutdown in 2 of the first 5 stops today (4 of 8 by 10:28)** (09:04 `shutdown -r`, 09:25 `shutdown
+  -h`): after every volume was unmounted and after `PMRD: PowerOff total`, "NMIPI for unresponsive processor: TLB
+  flush timeout" in launchd's thread, the same call chain both times, in the boot collection. Both with ArcXe
+  loaded and the card brought up; so were two stops that went well (09:17, 09:38), and the one without ArcXe
+  (08:50) went well too. Not explained. With the owner's `debug=0x14E` the guest then waits for a debugger for
+  good; since its disks are unmounted by then it is powered off from the host. **`tools/vm-restart.sh` does all of
+  it** (in-guest shutdown, wait, the serial log looked at before anything is forced, start, wait for SSH).
+- **Then (09:50) ArcXe 0.15.1, and the same boot a second time, left running for a login.** 0.15.1 only adds to
+  the report: a read of `sysctl debug.arcxe_agdc` writes `ArcXePipe` and `ArcXeBootSession` anew (so the counts can
+  be read while a session runs), and `ArcXePipe` says why transactions failed (`Failed<Reason>`, one count for each
+  reason of `arcxe_pipe.h`, kept beside the state a client is handed, which is unchanged), with `QueuedNow`,
+  `LastEndedAs` and `ReportedAtMs`. Host tests 101,628 checks, 0 failed, on both machines; the VM's build
+  `8d567b16384c7b8d...`, UUID `FAD8D21B-9869-314F-BCA6-212C3A083932`, backup `/Library/ArcXe/backup/20261128-095042`.
+  The boot with the marks at 09:51: grant at 74.3 s, `Metal compositor activated`, `BootSet=M` again; 20 s later
+  585 transactions begun, 578 completed, `Marked` 1198, and **`FailedUnknownSet` 7: the seven that failed are
+  transactions that set something this pipe has not (a table, a matrix, a scaler), all at the session's start**,
+  as in the boot before; the screen capture shows the Metal compositor's login window
+  (`screen-0953-metal-login-ready.png`).
+- **The first login on it (10:01), and what ended it two minutes later.** The console's keyboard did not work
+  (the VM's only keyboard was QEMU's PS/2 one, for which macOS has no driver): an emulated USB keyboard was
+  hot-plugged into the running VM (`device_add usb-kbd,id=kbd0,bus=ehci.0,port=2` in the QEMU monitor; it is gone
+  when the VM stops and is added again after each start, until the owner wants it in the VM's definition). The
+  owner typed the password and logged in. **The same WindowServer (208) carried the login and the desktop**: Dock,
+  Finder, SystemUIServer and ControlCenter started, the menu bar, widgets, Dock and windows are in the host's
+  capture (`screen-1001-desktop-metal.png`) as the Metal compositor draws them; by then 20,339 transactions,
+  20,329 completed, `FailedUnknownSet` 10 (three more at the login), none dropped, 44,717 marks; the driver had
+  175 MiB of system memory and 181 MiB of video memory in use and `arcxe-client` passed its 56 checks beside it.
+  An idle desktop sends no transactions (the count stood still for 20 s and moved with the clock's minute). Core
+  Animation logged `nil linear texture from buffer` three times (a texture on a buffer with a row length the
+  driver refuses; not fatal). Then this session opened TextEdit, System Settings and Mission Control in the
+  owner's session over SSH, and half a second after Mission Control **WindowServer aborted** (10:03:33; the login
+  session ended with it; the next WindowServer, 1857, was on the software compositor as it should be):
+  `abort_with_payload` from `CA::OGL::MetalContext::get_compute_pipeline` under `update_backdrop_luma`, "Metal
+  failed to build compute pipeline, function=compute_average_luma, (null)"
+  (`WindowServer-2026-11-28-100350.ips`). *(read, then run)* Core Animation builds each of its kernels with
+  `-newComputePipelineStateWithDescriptor:error:`, which is not in the SDK's headers; `_MTLDevice` has the method
+  and answers nil with no error; the driver had only the public forms. `tools/arcxe-kernel.m` makes that call on
+  every kernel of a library: before the fix nil for all 24 of QuartzCore's.
+- **Fixed in the Metal bundle** (`metal/driver/AXMLibrary.m`: that method and its completion-handler form;
+  `libarcxe_metal.dylib` `1481b9bd1b978342`, installed 10:08). `arcxe-kernel` now: `compute_average_luma` and nine
+  more build; **14 of the 24 do not**: thirteen `tile_*` kernels ("the shader's module declares an argument the
+  translator's reflection does not name (set 0, binding 200)") and `variable_blur_copy_base_mip_compute` (not
+  translated: an imageblock coordinate that is not linear in the thread position). If Core Animation asks for one
+  of those on this device, WindowServer ends the same way; whether it does on a device that is not Apple's is not
+  known. `tests/metal/run_metal.sh` with the new bundle: every check of the driver passed; the script counted one
+  new report as a failure, a `.diag` of `com.apple.StreamingUnzipService.privileged`, which is not the driver's.
+  `tools/arcxe-regid.m --inherited` lists the 106 creation methods `_MTLDevice` has and the driver's class does
+  not replace: the place to look before the next one is met in WindowServer.
+- **A hazard found by reading, not met (fixed in 0.15.2, below):** until 0.15.1 `ArcXe::bringUp()` began with
+  `bootWithdraw("a bring-up begins")`, before it looked whether clients had the device open. So `sudo sysctl
+  debug.arcxe_run=1`, and with it `tools/arcxe-bringup.sh` and every `tests/metal/run_*.sh`, would have taken the
+  pipe and the accelerator from a live session's WindowServer and then been refused. (The scripts are still not
+  for a live session: several publish and withdraw the service themselves.)
+- **Then the same boot once more (10:11) with the fixed bundle**, for a second login: grant at 74.4 s,
+  `Metal compositor activated`, `BootSet=M` (WindowServer 211), the keyboard hot-plugged again. The shutdown before
+  it panicked (the third of seven stops today; `tools/vm-restart.sh` powered the VM off after seeing the volumes
+  unmounted). 
+- **The second login (10:14): the desktop held.** The owner logged in again; WindowServer 211, the one that took
+  the grant, carried it. Watched for three and a half minutes without touching the session: the same process
+  throughout, 2,637 transactions completed by 10:16:28, `FailedUnknownSet` 11 (seven at the start, four at the
+  login), none dropped, no wait given up, no new crash, hang or panic report, WindowServer at under 1% of a CPU
+  when nothing moves (`screen-1014-desktop-metal-2.png`). Core Animation's `nil linear texture from buffer` lines
+  (about 70) are the driver's deliberate answer to `newLinearTextureWithDescriptor:offset:bytesPerRow:bytesPerImage:`
+  (`AXMResources.m`: Core Animation then fills a texture of its own, which is cheaper here), not a fault; its
+  `timed out fence` (7) and one `synchronize timed out` came during the login, with the machine's load average
+  over 100, and were not looked into. In the capture the Finder window's list is grey placeholder rows; whether
+  that is Finder still loading or something not drawn is not known.
+- **The owner then used it and said: "It works well"** (their words, 10:18; what they did in it was not asked and
+  is not known to this record, Mission Control included). At 10:18:21: still WindowServer 211, six and a half
+  minutes old; 3,117 transactions begun, 3,106 completed (12,722,176,000 pixels), `FailedUnknownSet` 11, none
+  dropped, no wait given up, 7,388 marks; no new crash, hang or panic report; TextEdit had been opened and the
+  windows closed (`screen-1018-desktop-metal-after-use.png`). Core Animation's errors since the login: the
+  deliberate `nil linear texture` lines, two `failed to send rlfg reply: 10000003` and one `synchronize timed out`
+  (not looked into).
+- **That session lasted until it was stopped on purpose at 10:27**: WindowServer 211 fifteen and a half minutes
+  old, 3,128 transactions begun, 3,117 completed, 11 failed (`FailedUnknownSet`), none dropped, no report.
+- **The two known ways to end such a session, taken up next (ArcXe 0.15.2, the Metal bundle of 10:27):**
+  - **A refused bring-up now changes nothing** (`ArcXe::bringUp`): whether a process has the device open is asked
+    first, before the boot session, the service and the pipe are withdrawn and before the config is read; the
+    refusal says so in the trace (`== off (1 client(s) have the device open: no bring-up while they do; nothing
+    was withdrawn)`) and is counted (`ArcXeBringUpRefused`). New scenario `bringup` in
+    `tests/metal/run_lifecycle.sh`: with the session's holder alive, a bring-up is refused, both objects stay, the
+    pipe stays ready and mapped, the session stays the holder's; its end then withdraws everything and a
+    bring-up is taken again.
+  - **The fourteen kernels that do not build cannot be asked for** *(read in QuartzCore 26.6.1, then run)*. Core
+    Animation's feature bits are the device's answers to `supportsFamily:` for Apple1, 2, 3, 4, 5, 7 and 9 and to
+    a few yes-or-no properties. Every use of a tile kernel (`get_tile_pipeline`: `tile_downsample_surface`,
+    `tile_simd_blur_surface`, the tile branch of `calculate_average_luma`, their part of `warmup_shaders`) is
+    behind `-supportsTileShaders`; the imageblock form of the variable blur, which asks for
+    `variable_blur_copy_base_mip_compute`, is behind Apple4, and without it Core Animation takes its render-pass
+    form. The device says no to both; `supportsTileShaders` is now answered NO outright in `AXMDevice.m` instead
+    of being left to what Metal's base class makes of the families. `tools/arcxe-kernel.m` knows the two gates and
+    fails only for a kernel that does not build and can be asked for: **24 kernels, 0 failed, 14 that do not build
+    and cannot be asked for**; the ten others build by Core Animation's own call.
+  - On the card after a restart (the owner's yes; it ended their session): ArcXe 0.15.2 UUID
+    `051DB5EC-842E-36FD-8ECB-0B2E791E243F` (the VM's build `8fd106eea0f6e995...`, backup
+    `/Library/ArcXe/backup/20261128-102722`), `libarcxe_metal.dylib` `23b8ee7640f28a5e`. `run_lifecycle.sh`: 77
+    passed, 0 failed (all ten scenarios); `run_metal.sh`: all passed; `run_pipe.sh pipe 60`: 155 checks, 0 failed;
+    `arcxe-regid`: 0 not found; host tests 101,628 checks, 0 failed, on both machines; WindowServer (211 of the
+    new boot, software compositor) the same process throughout, no new report but the shutdown's.
+- **The soak (10:47 to 11:40): 57 minutes, no fault.** The same boot with the marks; the owner logged in at once
+  and stayed. `tools/arcxe-soak.sh` on the guest wrote a line a minute (it only reads): the same WindowServer
+  (211) throughout, 399 MiB from the tenth minute on and 0% of a CPU when nothing moves, 1,643 transactions begun,
+  1,633 completed, `FailedUnknownSet` 10, none dropped, no wait given up, no crash, hang or panic report. It was
+  stopped by hand for the next step, not by anything going wrong (`out/readings/vm-2026-11-28/soak-1047.log`).
+- **ArcXe 0.16.0: `desktop=1`, the session at every boot** (the setting stays in the config; the three marks give
+  the same to one boot). With it a brake (`arcxe_guard.h`, 27 host checks): a WindowServer that leaves within
+  20 s of taking the device counts as an early end in `/Library/ArcXe/desktop-guard`, any other end puts the count
+  back to 0, and after two in a row no session is offered until the file is removed (`install.sh` does). And
+  `package/install.sh --desktop`: both kexts, the firmware, the Metal bundle, `level=8 auto=1 desktop=1
+  boot-settle-ms=2000` in the config, and a line that says which boot arguments are missing; `build/make_release.sh`
+  packs the built pieces with the scripts. **Run (the owner's yes; two restarts):** installed with `--desktop`
+  at 11:40; the 11:41 boot: `== desktop: a session for this boot's WindowServer (desktop=1; 0 early end(s) before
+  it)`, `Metal compositor activated`, `BootSet=M`, the config unchanged; at its shutdown `== desktop: the
+  session's WindowServer left 48.318 s after it took the device (early ends in a row: 0 -> 0)`; the 11:49 boot:
+  the same again from the same file. Host tests 101,655 checks, 0 failed, on both machines. The release archive
+  (`out/release/ArcXe-0.16.0-macos-x86_64.tar.gz`, 14 MB) was unpacked into an empty folder on the VM and its
+  `install.sh --desktop --dry` passed there. Not run: the brake tripping on the card (it is tested on the model
+  only), and `package/uninstall.sh`, which has still never run anywhere.
+- **Some boots of this VM take four minutes longer, and it is not the driver's**: the kernel logs `busy
+  timeout[0], (240s): 'C000'` (an ACPI processor node of the VM that stays busy), WindowServer's `IOKitWaitQuiet`
+  runs into it, and only then come the wrangler's 60 s and the display. It was there in two of the four boots
+  before ArcXeFB was installed (one of them before any kext of this project's), in none of the five boots from
+  09:18 to 10:11, and in all four since 10:29. With it the login window is there 309 s after the start, without
+  it 74 s. What decides it is not known.
+- **For publication (2026-11-28):** the README became a short one for somebody who wants to install the driver,
+  and what it was is `docs/DEVELOPMENT.md`; the addresses, names and the old PC's password that these documents
+  held are gone from them (the real ones are in `docs/LOCAL.md` and `tools/vm.local` on the development Mac,
+  both untracked); `out/` (builds, records, captures, crash reports) is not in the repository.
+- **State of the VM when this was written (12:00)**: up since 11:49 in a `desktop=1` session, WindowServer 211 on
+  the Metal compositor, the owner logged in. Loaded: ArcXe **0.16.0** (the VM's build `14de8a4119e3ab24...`,
+  backup `/Library/ArcXe/backup/20261128-114026`) and ArcXeFB **0.3.0**; Metal bundle `out/metal-vm`
+  (`libarcxe_metal.dylib` `23b8ee7640f28a5e`). `/Library/ArcXe/config`: `level=8 auto=1 desktop=1
+  boot-settle-ms=2000`: **every boot now offers WindowServer the device**; `desktop=0`, or `install.sh` without
+  `--desktop` and `level=8 auto=0`, goes back to a driver that waits. The USB keyboard is hot-plugged (gone at
+  the next stop; TEST-VM.md has the line). Nothing of this session's runs in the background.
+
+**Next (section 6.G):** a look at the creation methods Metal's base class still answers in the driver's place
+(`arcxe-regid --inherited`: 106, two of which have already ended a WindowServer), before the next one is met;
+hours of real use with its reports read; what `FailedUnknownSet` sets; a session that is there at
+every boot instead of by a mark for one (the owner's decision); the 60 s the wrangler costs at boot; the shutdown
+panic; and then, separately, what the copying pipe costs and the card's own outputs.
+
+## 0b. The physical PC (2026-11-18, about 10:15 AEDT): the record up to the migration
+
+- **Between 09:08 and 09:47 the PC was booted 19 times for the boot pipe (section 5.8). Not one boot that ran
+  ArcXe's bring-up survived (7 of 7), and 7 of the 12 boots on which ArcXe stayed off (boot guard) did not
+  survive either.** Before ArcXeFB was installed (11-17 19:17 to 11-18 08:33) 2 of 12 boots did not survive; since
+  it was installed (08:34) 20 of 30. The earlier conclusion "the PC's own instability" no longer fits by itself:
+  the deaths follow ArcXeFB (or the boot arguments `arcxefb=1 gfxrst=4` added with it).
+- **One boot got further than ever (09:26):** the AGDC object was made early on `ArcXeIntelFramebuffer`, the
+  bring-up reached `serving`, the boot display pipe was `ready`, WindowServer (pid 208) took the grant at 37.43 s
+  of uptime and was gone 0.93 s later; everything was withdrawn cleanly, then the machine died. Nothing says why
+  WindowServer went: the unified log on disk ends at 09:26:58 (about 25 s of uptime), there is no crash report.
+- **A defect found in ArcXeFB 0.2.0:** it registers no power driver, so its framebuffer sits in power state 0 for
+  the whole boot (`IOPowerManagement = {CurrentPowerState=0, CapabilityFlags=0}`; its `AppleDisplay` 0 of 3),
+  where Apple's `IONDRVFramebuffer` on the same card went 0 -> 2 within 0.6–3.6 s of every settle in the trace.
+  Apple's driver registers three states in `enableController` (`initForPM`: `registerPowerDriver`,
+  `temporaryPowerClampOn`, `changePowerStateTo(doze)`); the reference project's GOP framebuffer registers two.
+  **Not proven to cause the deaths**; it is the clearest difference from both. Fixed in **ArcXeFB 0.2.1**.
+- **ArcXe 0.14.1 adds diagnostics only** (section 4c): a boot heartbeat in the trace (config
+  `boot-heartbeat-s=<s>`, root port only), the card's and its ports' configuration space when the card reads all
+  ones, and, when the session's WindowServer has gone, what it had done with the device and whether the card was
+  still on the bus.
+- Both are **built, host tests pass (101,570 checks, 0 failed, here and on the PC), the PC's dry run passed**
+  (`install.sh --with-fb --no-firmware --dry`: the collection holds both). The PC's own build, the one to
+  install, is in `~/arcxe/out/kexts`: ArcXe sha256 `722e7e8a18d0e763...`, ArcXeFB `82164ea9d3507893...`.
+  **Not installed**: that and every reboot wait for the owner's yes. The plan is section 6.E.
+- **Installed at 10:17 (the owner's yes, step 6.E.1), loaded and verified** (`kmutil showloaded`): ArcXe 0.14.1
+  UUID `94549224-BD57-3055-B9D5-DCB3D273E63D`, ArcXeFB 0.2.1 UUID `6B5D49AE-6A5B-3CF7-955B-D65C33BC6805`; config
+  `level=8 auto=0 boot-heartbeat-s=120`; backup `/Library/ArcXe/backup/20261118-101704`. What followed:
+  - The 09:47 boot (ArcXe off, ArcXeFB 0.2.0, idle desktop) ended at 10:18:02, a minute after the install, with no
+    shutdown in its log (`last`: "crash"); whether the owner restarted it after allowing the extensions is to be
+    asked. The 10:18 boot (0.14.1) was alive at 33 s when this session rebooted it (10:19:11, the approved reboot).
+  - **The next two boots died, and in both the heartbeat's first line (20.4 s, 20.6 s) shows the root port PEG0's
+    Device Status `0004`: Fatal Error Detected**, a PCIe fatal error on the processor's link to the card within the
+    first 20 s, with ArcXe idle; each died within 5 s of it. The boot after (10:21:54, now up) shows `0000`, as did
+    the 10:18 one. No new panic report. The root port does not expose AER here, so the error's kind is not read.
+  - ArcXeFB 0.2.1's power driver works as designed in part: `power driver registered`, IOFramebuffer asked state 2
+    (the clamp) and then 1 (doze) at once; it stays at doze (`CurrentPowerState` 1, `ChildrenPowerState` 0), and
+    its `AppleDisplay` child is at 0 while it wants 3 (`DesiredPowerState` 3). So the display does not get power
+    from it; the states' output power character (0 in all three) is the first suspect. Whether the desktop still
+    updates in doze is for the owner to say.
+- **The comparison (step 6.E.4, the owner's yes; 10:26–10:33): ArcXeFB removed, Apple's `IONDRVFramebuffer` back
+  (`.Display_boot` on GFX0), ArcXe 0.14.1 idle, five reboots over SSH.** All five were alive when recorded; **one
+  of them (10:28:47) had the same root-port Device Status `0004` (fatal error) at its first heartbeat (14.5 s) and
+  was still alive at 44.6 s**, when the series rebooted it cleanly. A defect in the series script (it misread
+  `kern.boottime`) recorded and rebooted each boot at about 35–45 s of uptime instead of after 130 s; only the last
+  ran its full two minutes (all `0000`, up now). So:
+  - **The fatal PCIe error on the processor's link to the card early in boot is the machine's**: it happens with
+    Apple's framebuffer too, before WindowServer and with ArcXe reading only the root port.
+  - With ArcXeFB both boots that had it died within 5 s of 20 s; with Apple's framebuffer the one that had it
+    lived at least 30 s more. Small numbers, but it fits "the error is the machine's, not surviving it is
+    ArcXeFB's".
+  - Not known: what the card looks like after the error (reset, BARs lost, or gone). ArcXe 0.14.2 dumps it.
+- **Built, dry-run on the PC, not installed:** ArcXe **0.14.2** (the heartbeat takes one PCI snapshot of the card and
+  every port above it, and a full `link:` line, the first time the root port's Device Status shows an error;
+  configuration space only) and ArcXeFB **0.2.2** (its "on" state gives `kIOPMPowerOn` to its power children, as
+  the display below it needs; Apple's driver's "on" does). PC build: ArcXe `7e8333ebcc4c169c...`, ArcXeFB
+  `5c019bb1d3a04be9...`; host tests 101,570 / 0 failed on both machines.
+- **Installed at 10:36 (the owner's yes): ArcXe 0.14.2 (UUID `DCFB16EC-BFAA-320E-83DC-CE9A4FD9C158`) with ArcXeFB
+  0.2.2 (`A902FC8C-756C-3238-9761-14FAF2AE86E9`)**, config unchanged; backup `/Library/ArcXe/backup/20261118-103629`.
+  The series' first reboot (10:37:02) never came back by itself; the owner reset it at about 10:46. The trace:
+  - **10:37 boot: the root port showed the fatal error at 20.6 s and the card was gone from the bus**: GFX0, the
+    card's own downstream port (`pci-bridge`) and its upstream port (`PEGP`) all read `ffff` (each line of the
+    snapshot took about 0.63 s: config reads timing out), while PEG0's link status still said up at 8 GT/s x16
+    (`d103`). Last trace line at 23.0 s; the machine then stayed frozen (no reset by itself) for 9 minutes.
+  - **10:46 boot (after the reset): the same at 16.1 s, but the card's upstream switch port answered**
+    (`8086:4fa0`, link up `1103`), only the port below it and the GPU were gone. Last line at 17.7 s; this one
+    reset itself.
+  - 10:46:5x boot: no error, up. **0.2.2's power fix works here**: `ArcXeIntelFramebuffer` at power state 2 with
+    `kIOPMDeviceUsable`, `ChildrenPowerState` 2, its `AppleDisplay` at 3 of 3, as with Apple's framebuffer.
+  - **Conclusion:** early in some boots (about one in three in the last half hour, before ArcXe does anything and
+    with either framebuffer) the GPU drops off the bus **behind the card's own PCIe switch**, sometimes the whole
+    card. That is the card or its power, slot, riser or firmware settings, not something this driver can cause:
+    ArcXe reads only the root port then, and the 10:28 boot showed the same error on Apple's framebuffer. With
+    ArcXeFB on the display the machine dies when it happens; with Apple's framebuffer the one such boot lived
+    on. No further boot experiments are useful until the hardware side is looked at.
+- **Built, dry-run on the PC, not installed: ArcXeFB 0.2.3**, hardened for a card that drops out (each point read
+  in Apple's IOGraphics / IOPCIFamily source): `start()` declines when the card does not answer (vendor not Intel,
+  or the command register reads all ones), and Apple's framebuffer then takes the display; memory decoding is set
+  only by a 16-bit write of an answered command register (Apple's `setMemoryEnable` is a 32-bit read-modify-write
+  with no all-ones guard: on a gone card it writes `0xFFFFFFFF` over command and status); a vblank is delivered
+  only when IOFramebuffer has the interrupt enabled, at least 250 ms after the registration (`IOFramebuffer::open`
+  registers the handler before it makes the two event sources `handleVBL` dereferences without a check when
+  throttled, the default: a vblank in that window would have been a NULL dereference), with `haveVBLService` and
+  `pagingState` set and the framebuffer in its "on" power state. The interrupt still starts enabled, as
+  IOFramebuffer's throttle (one vblank, disabled, re-enabled 5 s later) expects. PC build: ArcXeFB
+  `209a6b240b892fa7...` (ArcXe unchanged, 0.14.2 `7e8333ebcc4c169c...`). Not run on the card.
+- **Installed at 10:58 (the owner's yes): ArcXeFB 0.2.3 (UUID `137E4249-0129-311D-BC4B-D9088AA8483F`) with ArcXe
+  0.14.2**; rebooted at 10:59:06. **Four boots in a row then died with the whole card gone by 18.8–19.2 s** (GFX0,
+  `pci-bridge` and `PEGP` all `ffff`, root port `devsta 0004`); the fifth (11:03) came up clean and is up:
+  ArcXeFB 0.2.3 loaded, power state 2 usable, `AppleDisplay` 3 of 3, `BootSet=S`, no PCIe error in the whole
+  heartbeat. Whether 0.2.3 declined the card in the four (it would if the card was already gone at its start)
+  is not known: its log is in the unified log, which a dead boot loses.
+- **Tally of the root port's fatal error since 10:17**, by framebuffer: ArcXeFB 8 of 12 boots (all 8 died),
+  Apple's 1 of 5 (it lived). The rate with ArcXeFB is higher, though the card is gone before or around
+  ArcXeFB's start and the boots were not interleaved; not settled.
+- **A caution about 0.14.2's own diagnostic:** every one of its six error boots died within a second of its PCI
+  snapshot, which reads dozens of registers of a card that is gone (each line about 0.63 s of completion
+  timeouts). 0.14.1's error boots with ArcXeFB died too, without such reads, so the snapshot is not needed for
+  a death, but it may hasten one, and it now tells nothing new (the card reads all ones). The next build should
+  read nothing of the card once the root port reports an error.
+- **Built, dry-run on the PC, not installed: the diagnostic pair, ArcXe 0.14.3 and ArcXeFB 0.2.4** (PC build: ArcXe
+  `c50a77083d7b7946...`, ArcXeFB `5c0398671ee7db76...`; host tests 101,570 / 0 failed on both machines; nothing of it
+  has run on the card). To find out exactly what fails (section 6.F):
+  - **ArcXe reads nothing of the card once the root port reports an error**: the heartbeat says so once
+    (`heartbeat: the root port reports a PCIe error (Device Status ...): nothing of the card is read`), and the
+    `link:` lines (the card not usable, WindowServer gone) leave the card out then.
+  - **`boot-aer=1|2`** (config, default 0): at boot, one trace line per device from the root port down to the card
+    with its AER status, decoded (`aer PEGP 8086:4fa0: uncorrectable ... [surprise-down,...] severity ... |
+    correctable ... [receiver,bad-TLP,...] | first .. header ... | devsta .. lnksta ..`). Those registers are
+    sticky across a warm reset, so the boot after one that died (and reset by itself or by the reset button)
+    shows what went wrong on the link before it; `2` clears them after reading, so each boot shows only what is
+    new. Skipped when the root port reports an error in that boot; stops at a device that does not answer.
+  - **ArcXeFB writes each step into the same trace, forced to disk** (`  fb: ...`): its start with the one read of
+    the card's vendor ID (`the card answers: 8086:56a1 command ....`, or that it declined), the adoption, the
+    publish, `enableController` (WindowServer's open), power changes, the first vblank delivered, stop. At its
+    start /Library may not be mounted yet; lines wait in memory (32) and are retried every 250 ms for 30 s. So
+    a boot that dies now says whether the card was there when ArcXeFB started and how far it got.
+  - Config for it: `level=8 auto=0 boot-heartbeat-s=120 boot-aer=2`.
+- **Installed at 11:17 (the owner's yes): ArcXe 0.14.3 (UUID `3CD9092F-24C0-3767-9CC5-BA91A9E61274`) and ArcXeFB
+  0.2.4 (`AC9279E2-12BD-348E-8243-47C98EBE004D`), config `level=8 auto=0 boot-heartbeat-s=120 boot-aer=2`; backup
+  `/Library/ArcXe/backup/20261118-111659`. Rebooted at 11:17 (the shutdown itself stalled about two minutes).
+  **Result, decisive for ArcXeFB:**
+  - Boots 1 and 2 died. In both, **the card was already gone when ArcXeFB started** (19.0 s, 19.2 s: `fb: the card
+    does not answer (vendor ffff) - leaving the firmware framebuffer`), so ArcXeFB made one configuration read
+    and declined, and Apple's framebuffer had the display; the root port showed the fatal error; ArcXe read
+    nothing of the card. **The boots died anyway.** So ArcXeFB neither causes the dropout (it had not touched the
+    card) nor is what kills a boot after one.
+  - In those boots ArcXeFB started about 4.5 s later than in a good boot (19 s against 14.5 s), as if the PCI
+    configuration before it had waited on the missing card: the card was likely gone from the start of macOS's
+    PCI configuration, or before (firmware, OpenCore).
+  - Boot 3 (11:20:22) is up: `fb: the card answers: 8086:56a1 command 0007` at 14.5 s, published, power state 2,
+    first vblank delivered at 16.8 s. AER: the root port PEG0 has none; the card's upstream port PEGP (8086:4fa0)
+    and downstream port (8086:4fa4) show **no uncorrectable error** and only `advisory-non-fatal` among the
+    correctable ones (no receiver, bad-TLP or replay errors, which signal trouble would leave), now cleared; the
+    GPU (GFX0) has no AER, Device Status `0008` (an unsupported request in this boot, also seen in old runs).
+    Surprise-down would be logged by the root port, which has no AER here, so the kind of drop is not read; but
+    the card's side saw no link errors since its last power-up.
+  - The tally since 10:17: the card gone in 10 of 15 boots with ArcXeFB installed and 1 of 5 without; all 10 died
+    (2 of them with Apple's framebuffer on the display because ArcXeFB declined); the 1 without lived.
+
+## 1. The goal and the current truth
+
+The goal is a fully usable Intel DG2 driver for an OpenCore macOS 26 machine with an Intel Arc A750, ending in
+WindowServer desktop graphics acceleration. The kernel, Vulkan and Metal foundations exist.
+
+**As of 2026-11-28 (section 0): WindowServer has composited on the card, and the display pipe has carried its
+frames to the screen** — once, in the test VM, on the login window, for 158 s (6,813 frames), by the one-shot boot
+session, with the screen being the VM's emulated adapter. That is the first frame of the goal, not the goal: no
+login, no use, no persistence across boots, no picture on the card's own outputs.
+
+What follows in this section is the state of 2026-11-18 on the physical PC, kept as the record of how it got
+there. **Desktop acceleration did not work then**, and that session found why the display pipe could not work on
+that machine as it was:
+
+- **CoreDisplay's vendor test (new, read; section 5.0).** CoreDisplay uses IOPresentment, and so IOSurface display
+  surfaces, display pipes and the Metal compositor for the display, only if the class name of some registered
+  `IOFramebuffer` contains "Intel", "AMD", "NVDA" or "AppleParavirt". Both framebuffers on this machine are Apple's
+  `IONDRVFramebuffer`, which counts as none, so `UseIOPresentment()` clears its switch for the life of WindowServer
+  at its first call. With them, no frame can reach a pipe whatever the AGDC object and the accelerator do.
+- **The 0.13.1 lifecycle defects are fixed in 0.14.0 and rehearsed on the A750** without WindowServer
+  (section 4): no withdrawal from a client's own call, no lock held across a termination, a close is no longer
+  WindowServer's exit, the real exit of the session's process withdraws everything within 50 ms, the boot service
+  has no timer, the registry says what is there.
+- **The AGDC object can now exist before IOPresentment's one map attempt**: at a boot with `pipe-at-boot=1` it is
+  made from the boot console's mode before the card is touched, and the display engine's plane is checked against
+  that mode after the bring-up. Rehearsed on the A750 (2560 x 1440, 10240 a row, framebuffer `.Display_boot`).
+- AGDC client type 1000 was PerfPowerServices, refused by Apple's own entitlement check; the base class ignores
+  the type. Nothing to allow.
+
+**Done since (2026-11-18, ArcXeFB 0.2.0, verified on the A750):** the project's own framebuffer, class
+`ArcXeIntelFramebuffer`, now owns the A750's display. On a real boot the GPU wrangler lists the card's framebuffer
+as `/ArcXeIntelFramebuffer` (it replaced `IONDRVFramebuffer`), the desktop is up and stable on the software
+compositor, and WindowServer this time **entered the IOPresentment path** (`(IOPresentment) Error: Unable to
+acquire map`), which it never did with Apple's framebuffer: the "Intel" class name turns IOPresentment on. With no
+pipe present it fell back to software with no assert, no crash, no panic. The blocker of section 5.0 is cleared.
+The display pipe on this framebuffer (section 6.C) was then attempted: with the framebuffer-size race fixed, the
+AGDC object is made early on `ArcXeIntelFramebuffer`, but on the one real attempt ArcXe's bring-up aborted because
+the card was not in D0 after the settle (the machine's own instability), so WindowServer never got a working pipe
+to try. No panic, no driver crash; the machine is back on the ArcXeFB software desktop. The pipe still needs a
+boot where the card comes up.
+
+## 2. Machines, paths and access
+
+**Since 2026-11-28 the test machine is the VM of [TEST-VM.md](TEST-VM.md)** (`ssh user@<macos-guest>`, key-based;
+the host `ssh root@<pve-host>`; the real addresses are in the untracked `docs/LOCAL.md`). The remote-shell
+notes below still hold there. What follows describes the physical PC as it was and is kept as the record: its
+address, password and state are no longer current.
+
+Development host:
+
+- Apple Silicon Mac used for cross-building x86_64 kexts, ANV and Metal bundles.
+- Project: the checkout of this repository.
+- Do not modify files outside this workspace unless the owner explicitly asks. Copy an outside input into the
+  workspace before using it.
+
+A750 test machine:
+
+- SSH: `user@<test-pc>` (by key).
+- Remote checkout: `~/arcxe`.
+- x86_64 macOS 26.6.1, build 25G76, Darwin 25.6.0.
+- A750 PCI ID `8086:56a1`, PCI revision 8, DG2 G10 C0.
+- OpenCore 1.0.7.
+- `sudo -n` works without another password.
+- The owner is needed at the physical screen for experiments that touch WindowServer. A WindowServer failure ends
+  the login session.
+
+Remote-shell details that caused avoidable failures:
+
+- Remote commands run under zsh. Use `/usr/bin/log`, not bare `log` (zsh has a builtin named `log`).
+- Use `sw_vers`, not `swvers`.
+- For SSH/SCP automation, `/usr/bin/expect` on the development host worked with `expect "*assword:"` followed by the
+  password. A more complicated case-insensitive `expect { ... }` block once failed to match; use the simple form.
+- Do not leave background monitoring or build processes running at handoff.
+
+Access used in this session: the SSH key `~/.ssh/arcxe_test` (`-o IdentitiesOnly=yes -o BatchMode=yes`), which the
+owner set up so that no password is typed by an agent; `sudo -n` works there.
+
+Current machine state (2026-11-18, about 10:15, after the 09:47 boot; read over SSH, nothing changed by this
+session on the PC except `~/arcxe` (sources synchronised, kexts rebuilt there, dry run)):
+
+- Up since 09:47 (a clean shutdown at 09:46 before it), the console logged in, WindowServer pid 208 on the
+  software compositor, no new panic report.
+- Loaded: **ArcXe 0.14.0** UUID `CD827ACF-77C4-3FAA-96B0-2BD0C76D9340` (the 09:08 install: `bootPipeEarly()`
+  accepts `ArcXeIntelFramebuffer`, the `IOFBMemorySize` check rejects only a nonzero mismatch) and **ArcXeFB
+  0.2.0** UUID `46FFEF81-7C86-3265-8BE1-66B819CB86C0`, which owns the card's display.
+- `/Library/ArcXe/config`: `level=8`, `auto=1` (left by the last retry), but the boot guard is tripped (the
+  09:40 attempt never ended), so every boot stays off ("off: boot guard"). An install closes the open attempt;
+  set `auto=0` before or with it unless a bring-up at boot is wanted.
+- Boot arguments (the owner's, never changed by this project): `alcid=1 -amfipassbeta agdpmod=pikera -v arcxefb=1
+  gfxrst=4 -keepsyms=1 debug=0x100 amfi=0x80 amfi_get_out_of_my_way=0x1`.
+- `~/arcxe` on the PC has this session's sources and its own build of ArcXe 0.14.1 / ArcXeFB 0.2.1 in
+  `out/kexts` (not installed).
+
+Machine state at the previous handoff (2026-11-18, after the 08:13 boot):
+
+- Installed and loaded kext: **ArcXe 0.14.0**, UUID `FBB62DF4-F306-38C3-97CA-AC89B9DA4F3D` (installed 08:12,
+  backup of 0.14.0's first build in `/Library/ArcXe/backup/20261118-081226`, of 0.13.1 in `.../20261118-080237`).
+  Two boots this session (08:03, 08:13), both up at the first attempt in about 33 s; no new panic report (6).
+- The source has one change more than the installed kext: `bootReport()` (the `ArcXeBootSession` property is
+  written whenever the session changes; on the installed build it is only written with `ArcXePipe`, so it can lag)
+  and an early return of a pipe wait whose client is being terminated. Both are built (`out/kexts`), not on the card.
+- Installed Metal bundle: `out/metal-next` of this session (`ArcXeMTLDriver` `79c7302c114b296c`; Mesa
+  `c57105d9ab3959d3`, the build with the read-only host-memory fix; translator `1f733715aa85b0b0`).
+- `/Library/ArcXe/config`: `level=2`, `auto=0`. No accelerator, no AGDC object. WindowServer is pid 205, on the
+  ordinary software path. Nothing runs in the background.
+- The boot guard: the interrupted record of the 0.13.1 boot that hung (in the 20 s settle, before any access to
+  the card; the machine's known boot hang) was reviewed, and `install.sh` closed it ("reset by install").
+
+## 3. Existing foundations that were already working
+
+Read `docs/DEVELOPMENT.md` and `docs/HOW-IT-WORKS.md` for the full historical record. In summary:
+
+- Kernel bring-up levels 1–8: DG2 identity, BAR/GGTT, GuC firmware, render and copy engines, contexts, four-level page
+  tables, VRAM management, client interface, MSI interrupts, workarounds, whitelists, MOCS, SLPC and job timer.
+- Level 9 / 0.8.x: the Linux `xe` calls needed by ANV, including timeline sync objects, bind queues and user pointers.
+- Mesa ANV at commit `90a959eb` (`mesa-26.3.0-rc3`) builds for x86_64 macOS and renders/computes on the A750.
+- A documented subset of Khronos Vulkan CTS has run; see DEVELOPMENT.md for exact pass/not-supported/failure counts.
+- The Metal bundle supports a broad set of ordinary Metal functionality and has extensive offscreen/framework/window
+  tests.
+- Core Animation's renderer, SkyLight/CoreDisplay shader paths and compositor events have been exercised in the
+  project's own processes.
+- The 0.10.0 manual display pipe copies an IOSurface to a test-selected destination, tracks GPU writes with marks and
+  sends completion messages. It was not originally exposed to WindowServer.
+
+These are the foundations to preserve. Do not rewrite them merely to avoid understanding the remaining integration
+bugs.
+
+## 4. Changes in ArcXe 0.14.0 (this session)
+
+### 4.1 The boot session (`kexts/ArcXe/arcxe_boot.h`, host tests `tests/host/test_boot.h`)
+
+The marks `metal-at-boot=1`, `windowserver-at-boot=1`, `pipe-at-boot=1` are still consumed from the config before
+anything is published. What they allow is now one session in kernel memory, bound to **one process**: the first
+process named WindowServer that reaches any part of it (the AGDC object's client, the display pipe's client or the
+Metal grant), by task and pid together. Once bound, only that process is admitted to each part (the grant once);
+once it has gone, nobody is, and the session's objects are withdrawn. A session is started only if this boot's
+bring-up will run (level > 0, `auto=1`, the guard open), and a pipe only with the grant (a pipe without a device is
+an assertion in CoreDisplay).
+
+- **Process exit is not a close.** `ArcXeUserClient::closeClient` no longer calls anything like `windowServerGone`.
+  Only the connection that took the grant counts (the bundle keeps it for WindowServer's life), and only when IOKit
+  calls `clientDied` (its last send right gone) **and** `proc_find`/`proc_exiting` say the process is gone or
+  exiting. A close while it lives, ANV's reconnects, a sandbox-refused open, a withdrawal's stop: none ends the
+  session. The pipe client's close does not either.
+- **WindowServer needs no `client-any-user=1` any more**: through the accelerator, the session's WindowServer (or
+  one the session would still give its grant to) may open the device; nobody else who is not root.
+- **What WindowServer met in 0.13.1 and why it lost its device**: the Metal driver's marks connection
+  (`metal/driver/axm_pipe.c`) opened `ArcXeUserClient` on the bare ArcXe service; WindowServer's sandbox refused it
+  *after* the kernel had made the client (`deny(1) iokit-open-user-client ArcXeUserClient`), IOKit closed it, and
+  the close was taken for WindowServer's exit. The marks now go through the accelerator in WindowServer, as ANV's
+  connections do, and the door accepts marks for the session's pipe (`MarksAllowed` in `ArcXePipe`).
+
+### 4.2 Withdrawal (`kexts/ArcXe/ArcXe.cpp`)
+
+- The withdraw ops only take the object out of `fAccel`/`fAgdc` under the lock (into `fAccelGoing`/`fAgdcGoing`);
+  `reapWithdrawn()` terminates it synchronously **after every lock is let go**. It is called from the sysctls,
+  the timers, the pipe's worker, a bring-up and the driver's stop, never from a client's own call. The 0.13.1
+  `debug.arcxe_metal=0` hang was this: the withdrawer held `fMetalLock` across a synchronous termination whose
+  client `stop()` (through `windowServerGone`) wanted `fMetalLock`.
+- `bootWithdraw()`: the session over, then the AGDC object, the framebuffer's mapping and the pipe's permission
+  (the next WindowServer must find no map), then the accelerator. `debug.arcxe_metal=0` on the boot service does
+  all of it; `debug.arcxe_agdc=0` on the session's pipe takes the object, the mapping and the permission and leaves
+  WindowServer's device. The worker does it for a dead WindowServer, after the close has returned.
+- The boot service and the session's AGDC object are **persistent** (`arcxe_metal_boot_keep`: no timer); only a
+  withdrawal ends them. `debug.arcxe_metal` reads 2147483647 for it.
+- The grant's trace line is written by the worker, not on WindowServer's thread (its sandbox refused the file).
+- Registry: `ArcXeMetal` has `Object`, `Terminating`, `Persistent`; `ArcXePipe` has `AGDCObject`,
+  `AGDCTerminating`, `AGDCPersistent`, `MarksAllowed`; new `ArcXeBootSession` (bound, pid, over, admitted and
+  refused counts, holder closes and exits, pipe ready, framebuffer mapped, why not); `ArcXePipeState`
+  (`none`, `expected`, `ready`, `failed`, `withdrawn`); `ArcXeBringUpEnded` (set last, after `ArcXeServing`). Tests
+  count the objects themselves (`ioreg -r -c ArcXeAccelerator`, `-c ArcXeGraphicsDeviceControl`).
+
+### 4.3 The AGDC object before IOPresentment's map
+
+At a boot with the session's pipe, `bootPipeEarly()` makes the object right after the service, before the 20 s
+settle, with nothing read from the card: the mode is the boot console's (`IOPlatformExpert::getConsoleInfo`), taken
+only if the card's one framebuffer is IONDRVFramebuffer's boot display (`.Display_boot`) holding exactly the
+console's rows (`IOFBMemorySize` = 10240 x 1440 here). The console's address is not used: on this machine it is the
+kernel's mapping (`0xffffffee86000000`), which the first rehearsal showed. After the bring-up,
+`bootPipeAfterBringUp()` checks the display engine's plane (enabled, linear XRGB8888, the console's size and
+stride), maps it from the plane's offset in BAR 2, and only then is the pipe ready. Any failure says
+`ArcXePipeState = failed`, and the bundle's gate then stops waiting and gives WindowServer no device
+(`metal/ArcXeMTLDriver.m`; it also stops when `ArcXeBringUpEnded` and the card does not serve). The AGDC object
+opens only to the session's WindowServer, then Apple's entitlement check.
+
+### 4.4 The rehearsal (`boot-rehearsal=1`, `tools/arcxe-rehearse.c`, `tests/metal/run_lifecycle.sh`)
+
+After a bring-up by hand with `metal=1 pipe=1 boot-rehearsal=1`, the kernel makes the same session (early AGDC
+object, plane check, mapping, persistent service), bound to a process named `arcxe-rehearse` and never to
+WindowServer. The program plays WindowServer's part (grant, reconnects, pipe client, an empty-plane transaction:
+no pixel is copied), and the script runs nine scenarios. On the A750, 0.14.0 (results in section 5):
+
+| Scenario | Seen |
+|---|---|
+| early | the object made from the console (2560 x 1440, 10240 a row, `.Display_boot`), the plane agreed, mapped; answers 2560 x 1440; an AGDC open by the program refused by Apple's entitlement check, binding nothing |
+| reconnect | the grant; asked again: "given"; two reconnects; the pipe client (index, capabilities, port); an empty-plane transaction answered (11 words, token, type 1); both objects still there |
+| others | another `arcxe-rehearse` (the same user): refused the device; as root: the device but no grant (another process); no pipe client; `nobody`: refused |
+| kill | SIGKILL of the holder: both objects gone within 38–45 ms, session over by the exit, trace line by the worker, the next one finds nothing |
+| metal0 | `debug.arcxe_metal=0` while the holder spins calls on the grant connection: returned in 40 ms, both objects gone, holder alive, its calls fail from then on |
+| agdc0 | `debug.arcxe_agdc=0` with the pipe open: object gone, accelerator stays, framebuffer unmapped, the pipe still answers a transaction; the holder's death then takes the accelerator |
+| close | the holder closes its connections and lives, then exits: nothing withdrawn, the session stays bound (another gets no grant) |
+| exit | exit without closing: both objects gone, by the exit |
+| term | SIGTERM in a long pipe wait: both objects gone, by the exit |
+
+WindowServer stayed process 205 throughout, no crash, hang or panic report.
+
+## 4c. ArcXe 0.14.1 and ArcXeFB 0.2.1 (built, not installed)
+
+**ArcXeFB 0.2.1** (`kexts/ArcXeFB/ArcXeFB.cpp`): a power driver with Apple's `IONDRVFramebuffer`'s three states
+(off; doze; on, the only one with `kIOPMDeviceUsable`; on and doze need `kIOPMPowerOn` from the PCI device),
+registered in `enableController()` (called once by `IOFramebuffer::open()`, with IOGraphics' gates held, as
+Apple's driver does it), then `temporaryPowerClampOn()` and `changePowerStateTo(doze)`. `setPowerState` is
+IOFramebuffer's own (logged, then passed on); its controller sets `kIODriverPowerAttribute` on the framebuffer,
+which is now accepted (as is `kIOPowerStateAttribute`); nothing is switched in any state. New property
+`ArcXeFBPowerDriver`. Expected on the next boot: `ArcXeFB: power driver registered`, `power state 2 asked`, and
+`ioreg -r -c ArcXeIntelFramebuffer` with `CurrentPowerState` 2 (it was 0). Possible side effect to watch: if the
+state settles at doze (1) instead of on (2), IOGraphics treats the display as not usable (dimmed); that would
+show at once as a desktop that stops updating. Also the header comment now says what 0.2.0 really does (it takes
+the address from the boot console and does not wait for ArcXe).
+
+**ArcXe 0.14.1** (`kexts/ArcXe/ArcXe.cpp`, `os-xnu.cpp`), diagnostics only, nothing about the card's use changes:
+
+- `boot-heartbeat-s=<seconds>` (config, default 0 = off, at most 600): from the driver's start at boot until that
+  much uptime, also when it then stays off (guard, `auto=0`, level 0), a trace line about the link above the card
+  when it changes and every 5 s: `heartbeat: root PEG0 lnksta .... devsta .... aer ue ........ root ........`.
+  Only the root port (the processor's PCIe port) is read, nothing of the card. The trace is forced to disk line
+  by line, so a boot that freezes shows how long the kernel lived and whether the link was up until then.
+- When the card reads all ones (`the card is not usable right now`): a PCI snapshot of the card and every port
+  above it and a `link:` line, which tell a link that is down from a card that answers but is off.
+- When the session's WindowServer has gone: the trace line says how many connections and calls it had, how many
+  failed, the last call's and the last failure's selector and error, and the link and the card's vendor ID and
+  command register at that moment.
+- `stop()` cancels each thread call again on every free attempt (a call that re-armed itself is freed too).
+
+## 4b. The earlier work this rests on (0.11.0–0.13.1)
+
+### 4b.1 One-shot accelerator publication at boot (0.11.0)
+
+Implemented in:
+
+- `kexts/ArcXe/ArcXe.cpp`
+- `kexts/ArcXe/arcxe_guard.h`
+- `kexts/ArcXe/arcxe_metal.h`
+- `kexts/ArcXe/arcxe_xnu.h`
+- `kexts/ArcXe/os-xnu.cpp`
+- `tests/host/test_metal.h`
+
+Behavior:
+
+- `metal-at-boot=1` is a one-shot config mark.
+- `arcxe_config_without` removes config lines in place.
+- `arcxe_replace_small` replaces the root-owned config durably. It truncates before writing so an interrupted consume
+  cannot leave the one-shot switch active.
+- The parent ArcXe service and sysctls are registered before the bring-up thread can publish the accelerator child.
+- `arcxe_metal_boot_request` publishes the bare service without falsely claiming the card is serving.
+- The Metal bundle waits for `ArcXeServing` on the parent before granting a device.
+
+Observed result:
+
+- The mark was removed from `/Library/ArcXe/config` before publication.
+- The service existed when WindowServer started.
+- WindowServer loaded the bundle, was refused by the gate and logged `Software compositor activated`, `BootSet=S`.
+- No AGDC object or pipe was created in that experiment.
+
+### 4b.2 One-shot WindowServer device grant and accelerator connection (0.11.1–0.12.x)
+
+Implemented in:
+
+- `kexts/ArcXe/ArcXe.cpp`
+- `kexts/ArcXe/arcxe_metal.h`
+- `metal/ArcXeMTLDriver.m`
+- `metal/arcxe_mtl_gate.h`
+- `metal/arcxe_mtl_gate_file.h`
+- `anv/arcxe/intel_arcxe.c`
+- `build/build_anv.sh`
+- `build/build_metal.sh`
+
+Behavior:
+
+- `windowserver-at-boot=1` is durably removed with the boot-service mark and becomes the in-kernel
+  `fWindowServerOnce` grant.
+- The bundle calls selector `ARCXE_DOOR_WS_ONCE` (`0x41580012`) through the accelerator to consume the grant.
+- Accelerator client type `ARCXE_ACCEL_CLIENT_TYPE` (`0x41584532`, "AXE2") creates the same `ArcXeUserClient` used
+  by the direct ArcXe path. There is no second rendering/core implementation.
+- WindowServer's sandbox admits this accelerator path; opening the bare ArcXe service directly was refused.
+- Only after a successful claim does the bundle set `ARCXE_METAL_HEADLESS=0` inside WindowServer, making that device
+  non-headless.
+- The grant connection is retained for WindowServer's life in `g_windowserver_grant`; do not accidentally close it
+  during successful initialization.
+
+Important failed designs, do not repeat them:
+
+- A WindowServer-owned file that WindowServer had to truncate was rejected by its sandbox.
+- A root-owned mark read through the ordinary vnode context failed with `EACCES`.
+- `vfs_context_kernel()` was not available in the SDK and must not be used as an undeclared private workaround.
+- The final design keeps the grant in kernel memory; no state-file access occurs in WindowServer.
+
+Observed result:
+
+- `ArcXeMTL gate: WindowServer ... a device: WindowServer one-shot mark consumed (claim error 0, card ready 1 ...)`.
+- `Metal compositor activated` and `BootSet=M` were observed.
+- One mixed-mode run stayed up for about 11 minutes with no Metal errors or device loss, but it was still at the login
+  window, not a completed desktop session.
+
+### 4b.3 Read-only no-copy host memory fix
+
+Implemented in:
+
+- `anv/arcxe/intel_arcxe.c`
+- `metal/driver/AXMDevice.m` (diagnostics)
+- `metal/driver/axm_vk.c` (diagnostics)
+- `tools/metal/amt_blit.m` (regressions)
+- `kexts/ArcXe/os-xnu.cpp` (failure diagnostics)
+
+Actual evidence:
+
+- Core Animation/WindowServer called no-copy buffer creation for a 33,177,600-byte (3840 x 2160 BGRA) allocation.
+- The VM regions reported `protection 0x1/0x1`: `VM_PROT_READ`, not read/write.
+- `IOMemoryDescriptor::prepare` returned `0x2`, `KERN_PROTECTION_FAILURE`.
+- ANV's `VM_BIND` then returned `EFAULT`, which became `VK_ERROR_DEVICE_LOST`; WindowServer later aborted while
+  preparing Metal IOSurface backing.
+
+Fix:
+
+- Before `DRM_IOCTL_XE_VM_BIND`, the ArcXe ANV layer checks every VM region of each `MAP_USERPTR` operation.
+- Only if the entire range is readable and not writable does it add `DRM_XE_VM_BIND_FLAG_READONLY`.
+- Ordinary writable allocations keep the old path.
+- Arrays of bind operations are copied before modification; overflow and allocation failure return `ENOMEM`.
+
+Regressions added and passed on the A750:
+
+- `blit.buf.nocopy_large`
+- `blit.buf.nocopy_untouched`
+- `blit.buf.nocopy_readonly`
+
+The read-only case copies and verifies every byte of a read-only host allocation through the GPU.
+
+### 4b.4 Boot-time fixed-framebuffer pipe (0.13.0–0.13.1)
+
+Implemented in:
+
+- `kexts/ArcXe/ArcXe.cpp`
+- `kexts/ArcXe/arcxe_pipe.h`
+- `kexts/ArcXe/arcxe_metal.h`
+- `metal/ArcXeMTLDriver.m`
+
+Behavior:
+
+- `pipe-at-boot=1` is another one-shot config mark, consumed with the other marks.
+- `ArcXePipeExpected` tells the Metal gate that it must wait for `ArcXePipeReady` as well as `ArcXeServing`.
+- The first valid firmware plane is checked for enabled, linear, XRGB8888 and mode/stride consistency.
+- `xe_os_vram_map` maps the plane through BAR2 and keeps the mapping until reset.
+- The A750's observed plane: 2560 x 1440, stride 10240, BAR2 offset 0, physical address `0x2000000000`.
+- `ARCXE_PIPE_DESTINATION_FB` (`0xffffffff`) is an internal destination ID, not an IOSurface ID.
+- The fixed destination is offered only to the task that consumed the WindowServer grant.
+- AGDC is published before `ArcXePipeReady` is set.
+- `ArcXeBootPipe` on the AGDC object enables Apple's entitled AGDC user-client path only for this experiment.
+- The framebuffer mapping is released by `pipeReset`.
+
+Manual regression results on 0.13.0:
+
+- `run_pipe.sh ... off`: passed.
+- `run_pipe.sh ... agdc 10`: passed.
+- `run_pipe.sh ... pipe 60`: 154 checks, zero failures.
+- 300 full-screen transactions completed at 7.87 ms each.
+- Busy-surface synchronization and killed-client/surface-lifetime cases passed.
+- No new crash, panic or hang report occurred in these manual tests.
+
+This proves the old manual path still works; it does not prove WindowServer can use the boot pipe.
+
+
+## 5. Where the blockers stand
+
+### 5.0 New: CoreDisplay's vendor test (the blocker now)
+
+Read in CoreDisplay of macOS 26.6.1 (notes in the session's scratch `re/iopresentment-notes.md`,
+`re/vendor-notes.md`; to be redone if needed from `~/arcxe/out/ws-re/ws/full-coredisplay.dis` on the PC):
+
+- `CoreDisplay::UseIOPresentment()` = `useIOP` and `gpuVendors != 0` and `gpuVendors` within the mask of the
+  `useIOP_onIG/onAMD/onNVIDIA/onAPV` preferences; otherwise it sets `useIOP = 0`, and nothing sets it again.
+- `gpuVendors` (`GetSystemGPUVendors`, once per process): over `IOServiceMatching("IOFramebuffer")`, each class
+  name (`IOObjectCopyClass`, case-insensitive): "Intel" 2, "AMD" 4, "AppleParavirt" 0x10, "NVDA" 8, else 1; then
+  bit 0 is cleared. So `IONDRVFramebuffer` neither helps nor blocks; alone it gives 0.
+- First called in `Framebuffer::Framebuffer` (`EnableWSAA`), before that constructor makes the display pipe, i.e.
+  during `CGXMappedDisplayStart`.
+- Preferences: domain `com.apple.CoreDisplay`; every `useIOP*` default is `VorpalBlade()`, which returns 1; the PC
+  has none set. So an "Intel" framebuffer would pass.
+- With `UseIOPresentment()` true and no pipe: "System set to use IOP but no display pipes are present", `useIOP =
+  0`, legacy surfaces, software compositor. No assert found on that path.
+- With vendor 2 CoreDisplay also enables WSAA (`IOFBSetAttributeForFramebuffer(fb, 0, 'wsrv', ...)`, errors only
+  logged) and IOP gamma once a pipe exists. No check of `AppleIntelFramebuffer` beyond a diagnostic dump; no
+  Intel-only framebuffer selector found.
+
+So 5.1 below was necessary and is done, but on this machine it cannot be sufficient.
+
+### 5.1 IOPresentment's first map — done (0.14.0), not yet met by a real WindowServer
+
+The map is built once, in `CoreDisplay::Framebuffer::Framebuffer` within `CGXMappedDisplayStart`, about 1.3 s after
+ArcXe starts at boot (06:33:04.7 ArcXe, 06:33:06.0 the map). IOPresentment keeps no map and nothing retries it;
+the GPU wrangler's AGDC events are not delivered to CoreDisplay's client (type 0), and its event block makes GPUs
+only once. It finds AGDC objects by class, opens each with type 2, asks attribute 1 (selector = attribute), keys
+them by the first parent with a display class code, and opens the accelerator's type 4 inside
+`IOPresentmentCreateForRegistryID` (`IOAccelDisplayPipeCreate`: selectors 0 and 2, then a kept client with 3).
+"agdc open error: 0 0x10000003" was no object at all (an open of port 0). 0.14.0 makes the object early (4.3).
+
+### 5.2 AGDC type 1000 — resolved
+
+Kernel `AppleGraphicsDeviceControl::newUserClient` never looks at the type; `authorizeTask` admits a task with
+`com.apple.private.applegraphicsdevicecontrol` or `com.apple.private.gpuwrangler` (or boot-arg `agdc_entitle`) and
+otherwise logs "AGDCC: Unauthorized client '<process>' blocked". Type 1000 came from PerfPowerServices, which has
+neither. WindowServer's type 2 is admitted. Nothing to change.
+
+### 5.3–5.7 — done in 0.14.0 and rehearsed (section 4)
+
+Close is not exit (5.3); withdrawal is lock-free and never from a client's call, `debug.arcxe_metal=0` and
+`debug.arcxe_agdc=0` are safe with live clients (5.4); no trace write on WindowServer's thread (5.5); the registry
+reports objects and the session (5.6; the installed build can lag in `ArcXeBootSession`, fixed in source); no
+timer on the boot service (5.7). Not yet seen with a real WindowServer: its exit, its forced kill, and the next
+WindowServer's start, which by the rules above is admitted to nothing and takes the software path.
+
+### 5.8 New: the boots of 09:08–09:47, and what they say about the boot deaths
+
+Put together after the fact from `/Library/ArcXe/trace.log` (lines 213635–214064 on the PC), the empty files in
+`/var/db/diagnostics/Persist` (an empty file is a boot that died before macOS wrote its first log to disk) and
+`last`. Config `level=8 auto=1`; "marks" = `metal-at-boot=1 windowserver-at-boot=1 pipe-at-boot=1`; each retry
+was preceded by a line closing the open attempt by hand ("reset by operator").
+
+| Boot | ArcXe | End |
+|---|---|---|
+| 09:09 | marks; AGDC object early on `ArcXeIntelFramebuffer`; settle; at 40.7 s the card reads all ones (`vendor ffff, command ffff`): bring-up refused, pipe not made | died later (no shutdown) |
+| 09:12 | bring-up (no marks) | froze in the settle |
+| 09:13 | off (guard) | died early |
+| 09:13–09:19 | off (guard) | up, shut down |
+| 09:20 | marks; AGDC early; settle | froze in the settle |
+| 09:21, 09:22 | off (guard) | both died early |
+| 09:23–09:26 | off (guard) | up, shut down |
+| **09:26** | marks; AGDC early; settle; **bring-up `serving` at 37.4 s, pipe ready, WindowServer 208 took the grant at 37.43 s, "has gone" at 38.36 s, everything withdrawn** | died soon after |
+| 09:27 | bring-up | froze in the settle |
+| 09:29 | off (guard) | died early |
+| 09:29–09:36 | off (guard) | up, shut down |
+| 09:37 | marks; AGDC early; settle; card reads all ones at 40.9 s | died later |
+| 09:40 | bring-up | froze in the settle |
+| 09:41, 09:42, 09:43 | off (guard) | all died early |
+| 09:44–09:46 | off (guard) | up, shut down |
+| 09:47– | off (guard) | up (now) |
+
+- With a bring-up: 7 of 7 did not survive (2 with the card gone from the bus at ~40 s, 4 frozen in the settle,
+  where ArcXe touches nothing, 1 after WindowServer had the device for under a second). Off by the guard, ArcXe
+  only writes its `== off` line, and 7 of 12 still did not survive. Earlier: 2 of 12 from 11-17 19:17 to 11-18
+  08:33 (Apple's framebuffer), 6 of 11 from 08:34 to 09:08 (ArcXeFB's first builds and 0.2.0).
+- The card reading all ones at the end of the settle also happened twice before ArcXeFB, on 11-17 with 0.12.0
+  and 0.12.2 (both boots with the service at boot), so it is not ArcXeFB's alone.
+- A dead boot leaves no log: in each, what macOS wrote to disk ends 20–30 s into the boot (the 09:26 boot's log,
+  09:26:40–09:28:30, is in `out/readings/pipe-boot-2026-11-18-0926/all.log`; the kernel's lines of the 09:09 and
+  09:37 boots beside it). Only ArcXe's own trace, which is forced to disk line by line, says anything, hence the
+  heartbeat of 0.14.1.
+- Not known: whether a "dead" boot froze or reset by itself, and whether the network still answered. The owner
+  reset some of them; the 09:40–09:43 boots came a minute apart.
+
+## 6. Next steps
+
+Do not repeat the boot-pipe experiment on `IONDRVFramebuffer`: by the reading above it would at best give the
+mixed state (Metal compositor, display in software) with a pipe that carries nothing.
+
+A. **Done (verified on the A750): the project's own framebuffer, class `ArcXeIntelFramebuffer` (ArcXeFB 0.2.0).**
+   An `IOFramebuffer` on the card above `IONDRVFramebuffer`, whose class name says Intel so CoreDisplay enables
+   IOPresentment, adopting the firmware's picture as one mode with no register access. It takes the framebuffer's
+   physical address from the boot console itself, which at ArcXeFB's early probe is marked physical
+   (`0x2000000001`: XNU's bit-0 flag, BAR 2 + 0), validated inside a BAR (`arcxefb_check_console`); it does not use
+   the virtual address ArcXe's later boot-pipe read sees, and it does not wait on ArcXe (a long wait would delay
+   ArcXe's own `start()` on the same PCI device — the first build's 45 s wait did exactly that and timed out). If
+   ArcXe is already up its engine read is a confirmation (`arcxefb_check_engine`), not a prerequisite. Needs two
+   boot arguments the owner adds (this project changes none): `arcxefb=1`, and `gfxrst=4` (WhateverGreen is loaded
+   and otherwise copies the boot screen from the old framebuffer's mapping and panics). A framebuffer that fails
+   takes the picture; the fallbacks are that `start()` returns false and IONDRVFramebuffer keeps the screen, and
+   `-arcxeoff` or dropping the boot args undoes it. *Result:* the owner added the boot args; on boot the GPU
+   wrangler lists the card's framebuffer as `/ArcXeIntelFramebuffer`, the desktop came up at once, no panic.
+B. **Done (verified): ArcXeFB alone, ArcXe idle (`level=8 auto=0`, no service).** The desktop is up and stable on
+   the software compositor (WindowServer stable, `BootSet=S`), and CoreDisplay **entered the IOPresentment path**
+   this time (`(IOPresentment) Error: Unable to acquire map`), which it never did on `IONDRVFramebuffer` — the
+   vendor test, seen live: the "Intel" class name turns IOPresentment on. With no pipe it fell back to software,
+   no assert, no crash. Not yet exercised: login/logout, display sleep and wake, a second head. The machine is
+   left in this state (ArcXeFB owning the screen, ArcXe idle at `level=8 auto=0`).
+C. **ArcXe's display pipe on ArcXeFB — attempted, not yet tried end to end (the card's power state blocked it).**
+   `bootPipeEarly()` now accepts `ArcXeIntelFramebuffer` as the card's framebuffer; its `IOFBMemorySize` cross-check
+   rejects only a *nonzero* mismatch, because at boot it races the framebuffer's own `start()` (where that property
+   is set) and a not-yet-started framebuffer reads 0 — the AGDC object names the framebuffer by registry ID and
+   takes its mode from the boot console, so size is a sanity check, not the source of truth. Verified: the pipe
+   rehearsal (`run_lifecycle.sh`, all scenarios) makes the AGDC object on `ArcXeIntelFramebuffer` and the pipe works.
+   Two real boot attempts (owner at the screen, config `level=8 auto=1` + the three boot marks):
+   - First: `bootPipeEarly` rejected the framebuffer (`holds 0 bytes` — the race above). Fixed by the nonzero-only
+     check. Software fallback held (`BootSet=S`), desktop fine.
+   - Second (with the fix): the AGDC object **was** made early on `ArcXeIntelFramebuffer` (`AGDCPublished=Yes`,
+     `ArcXePipeState=expected`), but ArcXe's bring-up then aborted — `== end (the card is not in a state to be
+     touched)` / `boot display pipe not made: the card is not in D0`. The card was not powered/decoding after the
+     20 s settle (the machine's own PCIe/power instability; it then had a hung boot and tripped the boot guard).
+     ArcXe did the safe thing — it did not touch a card that was not there. No kernel panic, no WindowServer crash.
+   So the pipe's real trial still needs a boot where the card comes up in D0. To retry: clear the boot guard (a
+   fresh `install.sh` writes `== end (reset by install...)`, or remove `/Library/ArcXe/trace.log`), set `auto=1`
+   and the three marks again, and reboot with the owner at the screen. Acceptance criteria unchanged: `BootSet=M`,
+   a pipe client (selectors 0, 2, 3), `Begun`/`Completed`/`Messages`/`Pixels` rising, frames on the screen, no
+   stall/crash/panic, and a forced WindowServer exit recovering to software next start.
+   **Then (09:20–09:47) three retries**, each with the guard closed by hand: one froze in the settle, one (09:26)
+   reached a ready pipe and a WindowServer that took the grant and was gone within a second, one had the card
+   gone from the bus again; every boot in between died at a high rate (section 5.8). Stopped there.
+D. Then the real desktop (login/logout, windows, video, Core Image/SceneKit/SpriteKit, sustained load), presentation
+   timing, keeping the source mappings, display sleep. IOAcceleratorFamily2 and mode setting remain later.
+E. **Next, before any further pipe attempt: make boots survive, and find out what kills them.** Each step needs the
+   owner's yes (install, the extension's approval if macOS asks, each reboot):
+   1. Install the built pair: `sudo -n package/install.sh --with-fb --no-firmware` (from `~/arcxe`, which has the
+      PC's own build), with `/Library/ArcXe/config` set to `level=8`, `auto=0`, `boot-heartbeat-s=120` (ArcXe idle,
+      the heartbeat on). Reboot.
+   2. On that boot: `ArcXeFB: power driver registered` in the kernel log, `CurrentPowerState` 2 on
+      `ArcXeIntelFramebuffer`, the heartbeat lines in the trace, the desktop updating.
+   3. About five more reboots like it, counting the ones that do not survive (`sudo ls -lT
+      /var/db/diagnostics/Persist | awk '$5 == 0'`, `last`), and reading the last heartbeat of each. When one
+      freezes, `ping <test-pc>` and SSH from this Mac before it is reset: a kernel that answers is a display
+      problem, not a hang.
+   4. If they still die often: the same with Apple's framebuffer back, `install.sh --no-firmware` without
+      `--with-fb` (it removes ArcXeFB; the boot arguments stay as they are), same config, about five reboots. That
+      tells ArcXeFB from the machine and from `gfxrst=4`.
+   **Done 10:17–10:47 (steps 1–4, section 0): the cause is below the driver: the GPU drops off the bus behind the
+   card's own switch early in some boots.** So first: the owner checks the hardware (a full power-off with the
+   power supply switched off, the card's seating and power cables, a riser if there is one, firmware settings:
+   Above 4G decoding on, CSM off, the PCIe slot's speed); and, while that is open, the machine may be kept on
+   Apple's framebuffer (`install.sh --no-firmware` without `--with-fb`), which survived it once. Then the series
+   again (`reboot_series.sh`-style: reboot, wait for 130 s of uptime, record) with the heartbeat on.
+   5. Only when boots survive: the pipe again (`auto=1` and the three marks).
+F. **Finding exactly what makes ArcXeFB boots die (with the 0.14.3 / 0.2.4 pair).** Cheapest first: (1) when a boot
+   freezes, a photo of the screen (`-v` shows kernel lines until WindowServer, and the card drops out at 15–19 s)
+   and whether the monitor says "no signal" (the card lost power or reset) or keeps a frozen picture (only the
+   link failed); (2) the next good boot's `aer` lines (surprise-down = the card dropped the link: power or reset;
+   receiver / bad-TLP = signal: slot, riser; completion-timeout = something read a card that was gone); (3) the
+   `fb:` lines of a dead boot: was the card there at ArcXeFB's start, which step came last; (4) an interleaved
+   comparison, 8–10 boots each, ArcXeFB and Apple's framebuffer alternating, for whether ArcXeFB raises the rate;
+   (5) only if it does: variants each with one thing off (loaded but never taking the card, no vblank timer, not
+   the console, no "Intel" in the class name). A card losing power is only ever seen as "gone" by software. The heartbeat and 0.14.1's line at
+      WindowServer's end then say whether the card was still there and what WindowServer had done.
+
+G. **In the VM (2026-11-28): ArcXeFB on the emulated adapter's console, then the pipe.** Every step is a stop and a
+   start of VM 101 (`tools/vm-restart.sh`), with the serial log and a screen capture taken from the host.
+   1. **Done:** ArcXeFB 0.3.0 alone (`install.sh --with-fb --no-firmware`, `level=8 auto=0`, `arcxefb=2 gfxrst=4`):
+      the login window on `ArcXeIntelFramebuffer`, software compositor, IOPresentment entered (section 0).
+   2. **Done:** the rehearsal on it (`tests/metal/run_lifecycle.sh out/arcxe-rehearse`, all scenarios).
+   3. **Done:** the boot pipe (`level=8 auto=1 boot-settle-ms=2000` and the three marks, one start): after the
+      `_deviceWrapper` fix in the Metal bundle, `BootSet=M`, 6,813 frames through the pipe onto the screen in 158 s,
+      and a forced end that fell back to software (section 0). To repeat it:
+      ```bash
+      printf 'level=8\nauto=1\nboot-settle-ms=2000\nmetal-at-boot=1\nwindowserver-at-boot=1\npipe-at-boot=1\n' | sudo -n tee /Library/ArcXe/config
+      ```
+      on the guest, then `tools/vm-restart.sh` here; WindowServer takes the device about 75 s after the start (the
+      wrangler's 60 s). `sudo sysctl debug.arcxe_metal=0` on the guest, or WindowServer's end, takes it all away;
+      the marks are gone from the config after that one boot.
+   0. **Since 0.16.0 the marks are not needed for this**: `desktop=1` in the config (`install.sh --desktop`) gives
+      every boot the session. The marks remain for a single boot's experiment.
+   4. **Begun (section 0): the real desktop on it.** Two logins by the owner on 2026-11-28; the first ended by a
+      method Core Animation calls and the driver lacked (fixed), the second used for some minutes and called
+      working. Still to do, with the session left running for hours: the same boot, and then a login at the VM's
+      console (the owner's: this project does not type passwords; the console needs the USB keyboard of
+      TEST-VM.md). Then what section 6.D lists:
+      windows, video, the frameworks' programs, sustained load, logout and login again, presentation timing.
+      Watch `/Library/Logs/DiagnosticReports`, WindowServer's process ID and the driver's `ArcXeMTL:` lines ("is
+      not in this driver yet": two were seen at the login window, `newTiledTextureWithDescriptor:offset:bytesPerRow:`
+      and `setResponsibleProcess:` on a buffer).
+   5. **Done (0.15.1):** the pipe's counts while it runs (`sysctl -n debug.arcxe_agdc > /dev/null; ioreg -r -c
+      ArcXe -d 1 | grep ArcXePipe`), and why transactions fail: the seven at each session's start are
+      `FailedUnknownSet`. Open: which set bit it is (gamma table, colour matrix, scaler: the block's mask is not
+      logged) and whether CoreDisplay then does that work itself, as the reading of section 9 expects, or the
+      picture lacks it; and the one dropped message of the first session.
+   6. The 60 s at boot (section 0): give the wrangler what it publishes the emulated adapter's record on, or keep
+      the record from being made. Read first; candidates: the holder as an `IOAccelerator` without Metal's
+      properties, or the wrangler's `gpuw`/`ngpuw` boot arguments, whose bits are not decoded.
+   7. The shutdown panic (section 0): whether it comes with the card brought up, with ArcXe loaded at all, or
+      without either; `kdp=1` is configured and a debugger could look at the CPU that does not answer.
+   8. Not part of this: a picture on the card's own outputs. In the VM nothing lights them; that is mode setting
+      (DEVELOPMENT.md, "What is left", item 7), for which the Linux VM (100) on the same card is now a reference at hand.
+
+## 7. Build and test commands
+
+From the local project root:
+
+```bash
+cd <project>
+./tests/run.sh
+./build/build_kexts.sh
+```
+
+Build ANV after changing `anv/arcxe/`:
+
+```bash
+./build/build_anv.sh out/mesa-src/mesa out/mesa-toolchain out/anv-release
+```
+
+Build a Metal bundle:
+
+```bash
+TRANSLATOR=out/translator/libnvmtl_translate.dylib \
+  ./build/build_metal.sh out/anv-release/libvulkan_intel.dylib out/metal-next out/mesa-src/mesa
+```
+
+Build Metal tests:
+
+```bash
+./build/build_metal_tests.sh out/metal-next-tests
+```
+
+On the test machine, before installation:
+
+```bash
+cd ~/arcxe
+./build/build_kexts.sh
+./tests/run.sh
+sudo -n package/install.sh --dry
+```
+
+Install only after the dry run succeeds:
+
+```bash
+sudo -n package/install.sh
+sudo -n package/install_metal.sh --bundle out/metal-next/ArcXeMTLDriver.bundle
+```
+
+Manual pipe regression:
+
+```bash
+tests/metal/run_pipe.sh out/metal/arcxe-metal out/arcxe-client off
+tests/metal/run_pipe.sh out/metal/arcxe-metal out/arcxe-client agdc 10
+tests/metal/run_pipe.sh out/metal/arcxe-metal out/arcxe-client pipe 60
+```
+
+No-copy regression (small, large, untouched, read-only; 22 checks in `blit`):
+
+```bash
+tests/metal/publish_desktop.sh 60 out/arcxe-client \
+  out/metal-next-tests/arcxe-metal --only blit --sub buf.nocopy
+```
+
+The boot session's lifecycle, rehearsed without WindowServer (as the user on the PC; about 3 minutes; puts the config
+back to `level=2 auto=0`):
+
+```bash
+cc -O1 -Wall tools/arcxe-rehearse.c -framework IOKit -framework CoreFoundation -o out/arcxe-rehearse
+tests/metal/run_lifecycle.sh out/arcxe-rehearse            # or: ... early reconnect others kill close
+```
+
+Results of this session on 0.14.0, on the A750: host model 101,563 checks here and 101,799 there (real
+firmware), 0 failed; kext and kernel-collection dry run; `arcxe-client` 56, `--anv` 72 (three at once 68 each),
+`arcxe-vk` 126; `run_pipe.sh` off, agdc 10, pipe 60 (154 checks, 300 transactions at 8.27 ms) all passed; the
+no-copy tests 22 checks, 0 failed; `run_lifecycle.sh` all scenarios passed (the first run's five failures were
+the script's own checks, the sixth was the `ArcXeBootSession` report lagging, fixed in source). WindowServer was
+the same process throughout.
+
+Useful state/log queries (note `/usr/bin/log`):
+
+```bash
+ioreg -r -c ArcXe -d 1
+ioreg -r -c ArcXeAccelerator -d 1
+ioreg -r -c ArcXeGraphicsDeviceControl -d 1
+/usr/bin/log show --last 5m --style compact \
+  --predicate 'eventMessage CONTAINS "ArcXeMTL"'
+/usr/bin/log show --last 5m --style compact \
+  --predicate 'process == "WindowServer"'
+```
+
+## 8. Recovery and safety
+
+The machine has had boot hangs unrelated to a proven driver stage, so check `/Library/ArcXe/trace.log` before assuming
+an ArcXe regression. A `== begin` without a following end shows the interrupted step.
+
+Safe boot choices:
+
+- `-arcxeoff` in OpenCore boot arguments prevents ArcXe attaching.
+- Safe mode (`-x`) prevents third-party kexts from starting.
+- `level=0` disables the driver; `level=2`, `auto=0` leaves it idle and does not publish the experimental service.
+
+The config's one-shot marks are consumed before publication:
+
+- `metal-at-boot`
+- `windowserver-at-boot`
+- `pipe-at-boot`
+
+Do not set them as persistent defaults. Do not change OpenCore, SIP, AMFI, sandbox profiles or library-validation
+settings without the owner's explicit decision. The existing AMFI-related boot arguments were chosen by the owner;
+they are not something this project should silently modify.
+
+`package/install.sh` creates backups under `/Library/ArcXe/backup/<timestamp>/` and test-builds the kernel collection
+before replacement.
+
+Withdrawal works on 0.14.0 with live clients (rehearsed): `sudo sysctl debug.arcxe_metal=0` ends a boot session
+and takes the AGDC object and the accelerator away; `debug.arcxe_agdc=0` takes the session's pipe only. A dead
+session WindowServer withdraws everything by itself, and the next WindowServer is admitted to nothing. A reboot is
+no longer the only way back, but it remains the last one: the marks are consumed before anything is published.
+
+## 9. Diagnostic artifacts in the workspace
+
+Useful files under `out/` of the development Mac's checkout (`out/` is not in the repository):
+
+- `WindowServer-stage3.ips`: early WindowServer failure after read-only host-memory imports were still missing.
+- `WindowServer-stage4.spin`: userspace watchdog stackshot containing the ArcXe client-close/metalReset path.
+- `Kernel-stage4.panic`: watchdog panic from the same failed lifecycle experiment.
+- `ArcXe-0.13.0`: the kext used to symbolicate those offsets.
+- `ArcXe-0.13.0.symbols`: symbol table used for that resolution.
+- `SystemKernelExtensions.kc`, `agdc-kc-info.txt`, `kc-symbols.txt`: inputs for the remaining AGDC analysis.
+- `anv-proxy-build.log`: an earlier successful ANV proxy build record.
+- `readings/coredisplay-iopresentment-2026-11-18/`: this session's readings of IOPresentment, CoreDisplay and
+  the kernel's AGDC client (`iopresentment-notes.md`, `vendor-notes.md`, and the extracted listings they cite).
+- `readings/ws-boot-0631.txt`: WindowServer's and the kernel's lines of the 0.13.1 boot experiment (06:33), the
+  evidence for 5.1 and for the sandbox-refused marks connection.
+- `readings/lifecycle1.out`: the first full `run_lifecycle.sh` run on 0.14.0.
+- `readings/pipe-boot-2026-11-18-0926/`: the unified log of the 09:26 boot (the pipe ready, WindowServer gone
+  within a second) and the kernel's lines of the 09:09 and 09:37 boots (the card gone from the bus); its README
+  says what they do and do not show.
+
+- `readings/vm-2026-11-28/`: the first session in the VM: the scripts' outputs as they were written there
+  (`run_metal.out`, `run_parts.out`, `run_pipe_pipe.out`, `run_lifecycle*.out`, `run_metal_2.out` with the fixed
+  bundle); the two shutdown panics from the serial log; `WindowServer-2026-11-28-093115.ips` and
+  `pipe-boot-0930-ws208.log` (the first boot-pipe attempt: the assertion); `pipe-boot-0938-ws208.log` (the second:
+  the Metal compositor's start); and four captures of the VM's screen taken on the host (`screen-*.png`, half
+  size).
+
+Intermediate tar archives and build directories from the experiments are also present. They are not final deliverables
+and should not be treated as a clean release.
+
+## 10. Final caution
+
+The most important qualitative distinction is:
+
+- The Metal renderer and the manual display pipe are separately well tested.
+- WindowServer has really entered Metal mode.
+- The boot session's lifecycle is fixed and rehearsed on the card, and since 2026-11-28 a real WindowServer has
+  been through it: taken the grant, composited, been killed, and been followed by one on the software path.
+- The integrated boot-time path has carried frames once (2026-11-28, in the VM: 6,813 of the login window). It
+  could not with Apple's `IONDRVFramebuffer` on the display (CoreDisplay's vendor test), and it could not while
+  the driver's device gave Metal no wrapper (`MTLCopyDeviceForRegistryID` nil: CoreDisplay's assertion).
+- **A login window composited for two and a half minutes is not an accelerated desktop.** Nobody has logged in on
+  it. Say what was seen, with its numbers, and nothing beyond.
+
+Work from the observed call sequence and reports. Do not claim completion from object publication alone, and do not
+start the larger IOAcceleratorFamily2/display-mode-setting projects before a simple copying-pipe desktop is stable.
+The framebuffer of step 6.A is one fixed mode adopted from the firmware, not mode setting.

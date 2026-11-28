@@ -1,0 +1,15 @@
+#version 450
+// arcxe-vk --hang: a shader that never ends. It waits for a word of its buffer that nobody writes, so the
+// render engine stays in it until the driver takes the context away (tools/arcxe-vk.c).
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0, std430) buffer Out {
+    uint v[];
+} o;
+
+void main()
+{
+    uint n = 0;
+    while (o.v[0] != 0x600df00du)
+        n++;
+    o.v[1] = n;
+}
