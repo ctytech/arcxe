@@ -68,6 +68,12 @@ section 3a, "On a PC". The records are in `out/readings/modeset-pc-2026-11-29/` 
   beside it; copy it back and restart to have the firmware's picture adopted as before). Running since 18:11
   with the desktop composited on the card on the driver's own picture. `~/arcxe-modes` and `~/ArcXe-0.18.0` are
   in the owner's home folder. OpenCore and the boot arguments: untouched.
+- **Published the same evening, on the owner's word ("Yes, publish"):** `mode-setting` fast-forwarded into `main`
+  and both pushed; release `v0.18.0` (pre-release) with `ArcXe-0.18.0-macos-x86_64.tar.gz`, sha256
+  `422cf969...7d5a30`: the kexts that run on the PC (same checksums; rebuilt from the committed source to the
+  same bytes), packed on the development Mac with 0.16.0's Metal bundle, kept in `out/release/`. Its notes say
+  that both settings are off unless asked for and what a failed take-over means. Releases 0.16.0 and 0.16.3 are
+  as they were.
 - **Open, in the order they matter**: nothing ran for more than minutes; a first mode set of a take-over that
   fails twice leaves the screen dark until a restart (the firmware's configuration cannot be put back), which
   has not happened and has no remedy yet; nothing was tried with another monitor, another firmware resolution,
