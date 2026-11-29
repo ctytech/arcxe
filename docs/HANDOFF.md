@@ -154,8 +154,8 @@ itself and why is "What the device says of itself" there.
   browser); WindowServer itself with the bundle as it is now (it has run the test program's compositor and
   server parts, not a login); other programs, each to be
   tried before it is put on the list; Safari cannot load the bundle at all. **Merged into `main` the same night at
-  the owner's word ("Merge into main"; a fast-forward, the branch's commits as they are). Not pushed and not
-  released**: 0.18.0 does not have it, and both are the owner's to ask for.
+  the owner's word ("Merge into main"; a fast-forward, the branch's commits as they are), and pushed to GitHub
+  at the next ("Push main"). Not released**: 0.18.0 does not have it, and a release is the owner's to ask for.
 
 ## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (ArcXe 0.18.0, ArcXeFB 0.5.0; developed on branch `mode-setting`, merged into `main` and released the same evening)
 
