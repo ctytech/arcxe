@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: hot-plug (0.20.0, on branch `mode-setting`, not released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0g. 2026-11-30, later: hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; on branch `mode-setting`, committed and pushed; not merged into `main`, not released)
+## 0g. 2026-11-30, later: hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; developed on branch `mode-setting`, merged into `main` and released the same day)
 
 The owner asked for display hot-plug on branch `mode-setting`, with the two monitors of section 0f connected.
 Nothing of it existed (it was the first open item of 0f). What follows was run on the second physical PC

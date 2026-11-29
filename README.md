@@ -43,14 +43,14 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
   the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. A third
   monitor and HDMI are not there.
-- **Hot-plug is not in a release yet** (ArcXe 0.20.0 with ArcXeFB 0.7.0, on branch `mode-setting`). With
-  `display-hotplug=1` beside those settings, a monitor may be unplugged and plugged in while macOS runs, the
+- **Hot-plug is the newest** (ArcXe 0.20.0 with ArcXeFB 0.7.0, since release 0.20.0). With `display-hotplug=1` in
+  `/Library/ArcXe/config` beside those settings, a monitor may be unplugged and plugged in while macOS runs, the
   same one or another, into the same port or another, and a second monitor may be plugged in after a boot with
   one: run on that PC for some minutes, cables pulled one at a time and both at once. The driver looks at the
-  card's hot-plug pins four times a second; it takes no display interrupt. One thing it does on purpose: the
-  last display macOS has is not taken away when its monitor goes (its output goes dark, macOS keeps the
-  display), because WindowServer aborted when it was left with none. Without the setting a monitor must be
-  there at boot and stays "connected" for good.
+  card's hot-plug pins four times a second; it takes no display interrupt. One thing it does on purpose: the last
+  display macOS has is not taken away when its monitor goes (its output goes dark, macOS keeps the display),
+  because WindowServer aborted when it was left with none. Without the setting a monitor must be there at boot and
+  stays "connected" for good.
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.
