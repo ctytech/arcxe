@@ -83,15 +83,20 @@ The design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a, "Hot-plug". The re
   as committed; what they replaced: `/Library/ArcXe/backup/20261130-103705` holds 0.19.0's), the Metal bundle
   untouched, `/Library/ArcXe/config` = the nine lines it had plus `display-hotplug=1` (before:
   `config.pre-hotplug-20261130` beside it). Running since 10:51, both monitors on their original ports,
-  WindowServer the boot session's. `~/arcxe-dev/hp` holds the kexts and the installer that were used;
-  `out/kexts-hp` on the development Mac has the same kexts. Way back to 0.19.0: `sudo
+  WindowServer the boot session's. `~/arcxe-dev/hp` holds the kexts and the installer that were used,
+  `~/ArcXe-0.20.0` the release; `out/kexts-hp` on the development Mac has the same kexts. Way back to 0.19.0: `sudo
   ~/ArcXe-0.19.0/package/install.sh --with-fb` from the release unpacked there (its kexts are in its
   `out/kexts`), the config copied back, restart. OpenCore and the boot arguments: untouched.
-- **Committed and pushed the same morning, on the owner's word** ("commit it and push the branch"): one commit
-  on `mode-setting`, pushed to `origin/mode-setting`. `main` is as 0.19.0 left it; nothing was merged, tagged
-  or released.
-- **Open, in the order they matter**: the merge into `main` and a release (neither asked for); the cases
-  under "did not run"; why SkyLight aborts with no display (a Mac without a monitor runs: something of this
+- **Committed, merged and published the same morning, each on the owner's word** ("commit it and push the
+  branch"; then "merge it into main and publish a release"): `mode-setting` fast-forwarded into `main` and both
+  pushed; release `v0.20.0` (pre-release) with `ArcXe-0.20.0-macos-x86_64.tar.gz`, sha256 `2241a982...759a99`,
+  kept in `out/release/` and, unpacked, in the owner's home folder on the PC. Its kexts were built from `main`
+  (`out/kexts-0.20.0`) and are the bytes that ran on the PC and are installed there; its Metal bundle is
+  0.19.0's (`out/chrome-gpu/metal-final2`: nothing under `metal/`, `anv/` or `translator/` has changed since),
+  also the installed one (`cmp`, file by file). `install.sh --desktop --apps --dry` passed on the PC from the
+  unpacked archive. The release's notes say that hot-plug is off unless asked for, that the two kexts go
+  together, what ran and what did not. Releases 0.16.0 to 0.19.0 are as they were.
+- **Open, in the order they matter**: the cases under "did not run"; why SkyLight aborts with no display (a Mac without a monitor runs: something of this
   machine's displays differs); hot-plug as an interrupt (a quarter of a second sooner, and the handler would
   own the display's interrupt registers); the sanitizer's four findings in old tests; and 0f's list (5K on the
   second head, three monitors, HDMI, `system_profiler`, sleep, the VM).
