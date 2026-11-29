@@ -3983,7 +3983,7 @@ apart. `SKView` and `SCNView` ran for their time; there is no record of their fr
 
 ### A browser's GPU process on the card
 
-*2026-11-29, branch `chrome-gpu`, on the second physical PC (macOS 26.7.3, Google Chrome 158.0.8127.89), the desktop
+*2026-11-29 (the branch `chrome-gpu`, since merged), on the second physical PC (macOS 26.7.3, Google Chrome 158.0.8127.89), the desktop
 composited on the card as in [section 9](#9-windowserver-on-the-card-what-it-would-take).* The owner's report was
 that `chrome://gpu` listed every feature as disabled and that WebGL was not available. What stood in the way,
 in the order it was met, each found by running the browser and reading what it and the system said:

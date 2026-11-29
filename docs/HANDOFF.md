@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-29: a browser draws on the card (branch `chrome-gpu`); on `main`, mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-29: a browser draws on the card (on `main`, not in a release); mode setting under the desktop (0.18.0, released)
 
-## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, not merged, not released)
+## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, merged into `main` the same night; not released)
 
 The owner asked: "Complete the gpu features support for this driver project, the physical PC has the latest build
 installed but in its Chrome browser's chrome://gpu/ page it displays it has every features disabled and cannot use
@@ -17,7 +17,7 @@ itself and why is "What the device says of itself" there.
   refused four things the driver did (the list of processes in `/Library/ArcXe`, a user client on the `ArcXe`
   service instead of on the accelerator, `/dev/null` opened for writing, a temporary file behind Mesa's state
   tables).
-- **What exists now** (all in the Metal bundle, the installer and the report; `git log main..chrome-gpu`):
+- **What exists now** (all in the Metal bundle, the installer and the report; `git log f5e1d90..chrome-gpu`):
   - the list of processes beside the bundle, `/Library/GPUBundles/ArcXeMTLDriver.allow`, with prefix lines
     (`Google Chrome Helper*`); `install_metal.sh` carries a list at the old place over; `install.sh --desktop
     --apps [--allow <name>]` writes the list and `client-any-user=1`; `tools/arcxe-report.sh` has "programs on
@@ -153,8 +153,9 @@ itself and why is "What the device says of itself" there.
   pointer loaded from a `device` argument buffer (both met while writing `argbuf.wrapped`, neither by the
   browser); WindowServer itself with the bundle as it is now (it has run the test program's compositor and
   server parts, not a login); other programs, each to be
-  tried before it is put on the list; Safari cannot load the bundle at all. **Nothing of this is merged into
-  `main` or released**: both are the owner's to ask for.
+  tried before it is put on the list; Safari cannot load the bundle at all. **Merged into `main` the same night at
+  the owner's word ("Merge into main"; a fast-forward, the branch's commits as they are). Not pushed and not
+  released**: 0.18.0 does not have it, and both are the owner's to ask for.
 
 ## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (ArcXe 0.18.0, ArcXeFB 0.5.0; developed on branch `mode-setting`, merged into `main` and released the same evening)
 
