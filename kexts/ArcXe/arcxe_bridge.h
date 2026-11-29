@@ -263,6 +263,31 @@ int  arcxe_core_display_boot_port(const void *core);
 int  arcxe_core_display_place(void *core, uint32_t head, uint64_t bytes, uint64_t *vramOffset);
 
 /*
+ * Hot-plug (ArcXe 0.20.0; core/xe_display.h, xe_display_hpd_look). The driver takes no display interrupt: the
+ * IOKit side looks at the pins a few times a second (arcxe_hotplug.h decides what a look means). A bit per port.
+ */
+struct ArcXeHotplugPins {
+    uint32_t ready;                 /* the display engine is up: the rest means something */
+    uint32_t live;                  /* the pin says something is plugged in now */
+    uint32_t longPulse, shortPulse; /* pulses the card latched since the last look */
+    uint32_t controlDdi, controlTc; /* the two hot-plug control registers as read */
+};
+void arcxe_core_display_hotplug_look(void *core, struct ArcXeHotplugPins *out);
+/* One port's monitor read anew, the other ports left alone. 1: a monitor that can be lit; 0: none; -ARCXE_EAGAIN:
+ * a lit port's monitor is plugged in and did not answer (what was known is kept; ask again at the next look).
+ * *changes: how often that port has been found with another monitor than before, or with none where one was. */
+int  arcxe_core_display_detect_port(void *core, uint32_t port, uint32_t *changes);
+/* A number that is the same for the same monitor (from its EDID); 0: none known on that port. */
+uint64_t arcxe_core_display_monitor_key(const void *core, uint32_t port);
+/* The monitor on a port, in the state's monitor fields (monitorPort, monitor, nmodes, modes, ...). 0 or negative. */
+int  arcxe_core_display_monitor(const void *core, uint32_t port, struct ArcXeDisplayState *out);
+/* Does the link a head trained still stand, by the receiver's own registers? 0; -EIO: lost (set the mode again);
+ * -ENODEV: nothing lit there, or no answer. */
+int  arcxe_core_display_link_check(void *core, uint32_t head);
+/* A bit per head that is lit. */
+uint32_t arcxe_core_display_heads_lit(const void *core);
+
+/*
  * A firmware's framebuffer as a place for this driver's own (ArcXe 0.18.0): where in video memory the plane the
  * firmware lit scans out from, and how many bytes from there were kept out of the allocator with it. 0, or a
  * negative error when no firmware lit a plain 32-bit plane the CPU reaches.
@@ -283,7 +308,8 @@ int arcxe_core_display_boot_place(const void *core, uint64_t *vramOffset, uint64
  */
 #define ARCXEFB_FN_DISPLAY              "ArcXeFBDisplay"
 #define ARCXE_FN_DISPLAY_SET_MODE       "ArcXeDisplaySetMode"
-#define ARCXE_DISPLAY_LINK_VERSION      2u      /* 2: both structures name their head (ArcXe 0.19.0) */
+#define ARCXE_DISPLAY_LINK_VERSION      3u      /* 2: both structures name their head (ArcXe 0.19.0); 3: and which
+                                                   of the head's monitors they speak of (0.20.0, hot-plug) */
 #define ARCXE_EDID_MAX                  512u
 
 /*
@@ -323,13 +349,17 @@ struct ArcXeFBDisplay {
     struct ArcXeDisplayMode modes[ARCXE_DISPLAY_MAX_MODES];     /* the monitor's list, in its order */
     uint32_t edidBytes;             /* whole 128-byte blocks, 0: none */
     uint8_t edid[ARCXE_EDID_MAX];
+    /* Which word about this head this is, from 1: one more each time a monitor is plugged in again. A mode is
+     * asked for by its place in a monitor's list; the framebuffer says with this number whose list it means. */
+    uint32_t sequence;
 };
 
 struct ArcXeDisplaySetMode {
     uint32_t version;               /* in: ARCXE_DISPLAY_LINK_VERSION */
     uint32_t head;                  /* in: the asking framebuffer's head */
     uint32_t modeIndex;             /* in: the mode wanted, from 1 */
-    struct ArcXeScreen screen;      /* out */
+    struct ArcXeScreen screen;      /* out (all zero: nothing was touched and the screen is as it was) */
+    uint32_t sequence;              /* in: the ArcXeFBDisplay.sequence of the list modeIndex is a place in */
 };
 
 /*
@@ -365,6 +395,36 @@ struct ArcXeFBSecondHead {
     void *framebuffer;              /* out: the second framebuffer (an IOService), not retained */
 };
 #define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0, or 1 on the second */
+
+/*
+ * Hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; config display-hotplug=1).
+ *
+ * A framebuffer that has a monitor's modes (ARCXEFB_FN_DISPLAY) is told when that monitor is unplugged, and when a
+ * monitor is on its head again. Both are calls on the framebuffer, as that one is:
+ *
+ *   callPlatformFunction(ARCXEFB_FN_UNPLUGGED, false, &ArcXeFBUnplugged, 0, 0, 0): the head's monitor is gone and
+ *   ArcXe is switching the head off. The framebuffer answers "nothing connected" from then on and tells IOGraphics
+ *   that the connection changed: macOS takes the display away. It keeps its lists and its memory: a WindowServer
+ *   that still asks about a mode gets an answer.
+ *
+ *   callPlatformFunction(ARCXEFB_FN_REPLUGGED, false, &ArcXeFBDisplay, 0, 0, 0): ArcXe has lit a monitor on that
+ *   head again, in the same memory (the screen's address and capacity are the ones the framebuffer has had since
+ *   its first word; the check is arcxefb_display_check_place). The same monitor or another: the structure carries
+ *   its modes and EDID as the first word did. The framebuffer takes them in place of what it had, answers
+ *   "connected", and tells IOGraphics: to macOS a monitor was plugged in. Where a WindowServer opened its
+ *   connection less than five seconds ago the change waits until then, as the first one does.
+ *
+ * A framebuffer that can do this says so with the property ARCXEFB_PROP_HOTPLUG; ArcXe does nothing about a pin
+ * for a framebuffer that does not (an older ArcXeFB keeps its monitor "connected" for good, as 0.19.0 had it).
+ */
+#define ARCXEFB_FN_UNPLUGGED            "ArcXeFBUnplugged"
+#define ARCXEFB_FN_REPLUGGED            "ArcXeFBReplugged"
+#define ARCXEFB_HOTPLUG_VERSION         1u
+#define ARCXEFB_PROP_HOTPLUG            "ArcXeFBHotplug"            /* boolean */
+struct ArcXeFBUnplugged {
+    uint32_t version;               /* in: ARCXEFB_HOTPLUG_VERSION */
+    uint32_t head;                  /* in: the framebuffer's own head */
+};
 
 /*
  * What ArcXeFB says of the picture it adopted, as properties of its framebuffer (ArcXeIntelFramebuffer), set before

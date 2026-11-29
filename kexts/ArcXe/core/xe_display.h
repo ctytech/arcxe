@@ -100,8 +100,12 @@ struct xe_device;
 #define   XD_SDE_TC_HOTPLUG_DG2(tc)     (1u << (25 + (tc)))
 #define XD_SHOTPLUG_CTL_DDI             0xc4030
 #define   XD_SHOTPLUG_CTL_DDI_HPD_ENABLE(pin) (0x8u << ((pin) * 4))
+#define   XD_SHOTPLUG_CTL_DDI_HPD_LONG_DETECT(pin) (0x2u << ((pin) * 4))    /* sticky; written back to clear */
+#define   XD_SHOTPLUG_CTL_DDI_HPD_SHORT_DETECT(pin) (0x1u << ((pin) * 4))
 #define XD_SHOTPLUG_CTL_TC              0xc4034
 #define   XD_ICP_TC_HPD_ENABLE(tc)      (0x8u << ((tc) * 4))
+#define   XD_ICP_TC_HPD_LONG_DETECT(tc) (0x2u << ((tc) * 4))
+#define   XD_ICP_TC_HPD_SHORT_DETECT(tc) (0x1u << ((tc) * 4))
 #define XD_SHPD_FILTER_CNT              0xc4038
 #define   XD_SHPD_FILTER_CNT_250        0x000f8
 /* port */
@@ -369,6 +373,18 @@ struct xe_display_port {
     u8   edid[XE_EDID_BLOCK * XE_EDID_MAX_BLOCKS];
     u32  edid_len;
     struct xe_edid_info info;
+    u32  changes;               /* looks that found another monitor here than the look before, or none where one was */
+    u8   silent;                /* looks in a row at which a lit port's monitor did not answer (xe_display_detect_port) */
+};
+
+/*
+ * What the hot-plug pins say, a bit per enum xe_port_id (xe_display_hpd_look). `live` is the pin now. The two
+ * pulses are what the card latched since the last look: a long one is a monitor that came, went, or took its pin
+ * away for a moment to be read anew; a short one is a monitor asking to be looked at (its link is in trouble).
+ */
+struct xe_display_hpd {
+    u32 live, pulse_long, pulse_short;
+    u32 ctl_ddi, ctl_tc;        /* the two control registers as they were read, for the report */
 };
 
 struct xe_display_fb {
@@ -455,6 +471,9 @@ struct xe_display_request {
 /* xe_display.c */
 int  xe_display_init(struct xe_device *xe);
 int  xe_display_detect(struct xe_device *xe);
+int  xe_display_detect_port(struct xe_device *xe, unsigned int port);
+u64  xe_display_monitor_key(const struct xe_device *xe, unsigned int port);
+int  xe_display_link_check(struct xe_device *xe, unsigned int head);
 int  xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_display_request *req);
 void xe_display_head_off(struct xe_device *xe, unsigned int head);
 void xe_display_disable(struct xe_device *xe);
@@ -479,6 +498,7 @@ int  xe_display_power_well(struct xe_device *xe, u32 reg, unsigned int idx, bool
 int  xe_display_set_cdclk(struct xe_device *xe, u32 cdclk);
 int  xe_display_dbuf_slices(struct xe_device *xe, u32 mask);
 u32  xe_display_hpd_live(struct xe_device *xe);
+bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out);
 int  xe_display_read_vbt(struct xe_device *xe);
 
 /* xe_dp.c: the AUX channel, the receiver's capabilities, EDID, link training, the PHY */

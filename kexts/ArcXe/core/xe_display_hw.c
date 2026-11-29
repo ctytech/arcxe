@@ -257,6 +257,57 @@ u32 xe_display_hpd_live(struct xe_device *xe)
     return live;
 }
 
+/*
+ * One look at the hot-plug pins, for a driver that takes no display interrupt: where each pin is now, and the
+ * pulses the card latched on each since the last look (icp_irq_handler reads them the same way: the detect bits of
+ * the two control registers are sticky and are cleared by writing them back). Only the ports the board has count.
+ * A few register reads, and a write only when a pulse was latched; nothing here waits. False when there was
+ * nothing to look at: the display engine is not up, or the card does not answer.
+ */
+bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out)
+{
+    const struct xe_display *d = &xe->display;
+    u32 ddi, tc, live, ddi_seen = 0, tc_seen = 0;
+    unsigned int p;
+
+    memset(out, 0, sizeof(*out));
+    if (!d->hw_ready)
+        return false;
+    ddi = rd(xe, XD_SHOTPLUG_CTL_DDI);
+    tc = rd(xe, XD_SHOTPLUG_CTL_TC);
+    /* A card that is not on the bus reads all ones: that is no look, least of all "every pin is low". */
+    if (ddi == ~0u || tc == ~0u || rd(xe, XD_SDEISR) == ~0u)
+        return false;
+    live = xe_display_hpd_live(xe);
+    out->ctl_ddi = ddi;
+    out->ctl_tc = tc;
+    for (p = 0; p < XE_PORT_COUNT; p++) {
+        const struct xe_port_desc *pd = &xe_port_descs[p];
+        const bool tc_pin = pd->hpd_ddi == 0xff;
+        const u32 reg = tc_pin ? tc : ddi;
+        const u32 long_bit = tc_pin ? XD_ICP_TC_HPD_LONG_DETECT(0) : XD_SHOTPLUG_CTL_DDI_HPD_LONG_DETECT(pd->hpd_ddi);
+        const u32 short_bit = tc_pin ? XD_ICP_TC_HPD_SHORT_DETECT(0) : XD_SHOTPLUG_CTL_DDI_HPD_SHORT_DETECT(pd->hpd_ddi);
+
+        if (tc_pin)
+            tc_seen |= reg & (long_bit | short_bit);
+        else
+            ddi_seen |= reg & (long_bit | short_bit);
+        if (!d->ports[p].vbt.present)       /* (a pin of a port the board does not have floats) */
+            continue;
+        if ((live >> p) & 1)
+            out->live |= 1u << p;
+        if (reg & long_bit)
+            out->pulse_long |= 1u << p;
+        if (reg & short_bit)
+            out->pulse_short |= 1u << p;
+    }
+    if (ddi_seen)
+        wr(xe, XD_SHOTPLUG_CTL_DDI, ddi);
+    if (tc_seen)
+        wr(xe, XD_SHOTPLUG_CTL_TC, tc);
+    return true;
+}
+
 static u32 spi_read(struct xe_device *xe, u32 offset)
 {
     wr(xe, XD_PRIMARY_SPI_ADDRESS, offset);

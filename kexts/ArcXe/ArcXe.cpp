@@ -101,6 +101,16 @@
 //                      its modes through this driver. Without a second monitor the second framebuffer stays
 //                      offline for the boot. The sysctl's words are "head=1" (or "second"): "on head=1",
 //                      "1920x1080@60 head=1", "check head=1", "off head=1", "modes head=1"
+//   display-hotplug=1  with display-modes=1 (0.20.0; arcxe_hotplug.h): once the framebuffer driver has the
+//                      monitor's modes, the hot-plug pins are looked at four times a second. A monitor that is
+//                      unplugged: its head goes dark and macOS is told that the display is disconnected (ArcXeFB
+//                      0.7.0, ARCXEFB_FN_UNPLUGGED). A monitor that is plugged in, the same or another, into the
+//                      same port or another: a head that shows nothing lights it, in the memory that head's
+//                      framebuffer has always had, and macOS is told that a display is connected. With
+//                      display-heads=2 that is also a second monitor plugged in after a boot with one. A monitor
+//                      that pulses its pin has its link checked and trained anew if it lost it. No display
+//                      interrupt is taken. The sysctl's words are "hotplug" (one look now), "unplug head=1" (that
+//                      head's monitor is treated as unplugged until "replug") and "replug"
 //   `sudo sysctl debug.arcxe_display=<words>` does the same by hand at any time after such a bring-up:
 //                      "on" (the preferred mode), "2560x1440" or "2560x1440@144", "off", "detect", "check"; and with
 //                      a mode: "port=B", "bpc=10", "fb=2560x1600" (a framebuffer of that size, scaled by the pipe),
@@ -155,10 +165,11 @@
 #include "arcxe_metal.h"
 #include "arcxe_pipe.h"
 #include "arcxe_boot.h"
+#include "arcxe_hotplug.h"
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.19.0"
+#define ARCXE_VERSION "0.20.0"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -538,6 +549,16 @@ private:
     // video memory of that head's own (arcxe_core_display_place), large enough for its monitor's largest mode.
     struct DisplayHead {
         bool inPlace = false, joined = false;
+        // Hot-plug (0.20.0): the port the head's monitor is on and a number for that monitor (from its EDID), as
+        // its framebuffer driver was last told; gone: that monitor was unplugged, the head is dark, macOS was told.
+        bool gone = false;
+        // ... and ghost: gone, but macOS was not told, because it was the last display it had (it does not
+        // survive having none: arcxe_hotplug.h). The framebuffer still answers "connected"; told as soon as
+        // another head shows a monitor, or never, if this head's monitor comes back first.
+        bool ghost = false;
+        uint32_t port = 0;
+        uint64_t monitorKey = 0;
+        uint32_t sequence = 0;      // how many monitors its framebuffer was told of (ArcXeFBDisplay.sequence)
         uint64_t placeOffset = 0, placeCapacity = 0;    // that memory: where in video memory, how much of it
         uint32_t placeWidth = 0, placeHeight = 0, placeRowBytes = 0;    // the desktop's framebuffer there now
         ArcXeDisplayRequest last {};                    // the request that lit what is lit, to light it again
@@ -557,6 +578,35 @@ private:
     static void joinEntry(thread_call_param_t p0, thread_call_param_t p1);
     void joinLater(uint32_t seconds);
     IOReturn displaySetModeForFb(ArcXeDisplaySetMode *io);
+    // Hot-plug (0.20.0; arcxe_hotplug.h, config display-hotplug=1). A thread call looks at the pins every
+    // ARCXE_HOTPLUG_LOOK_MS once the framebuffer driver has a monitor's modes; what a look means is decided in
+    // arcxe_hotplug.h and done by the four functions below. Everything of it is under fDisplayLock.
+    thread_call_t fHotplugCall = nullptr;
+    bool fHotplugCfg = false;                       // config: display-hotplug=1
+    bool fHotplugOn = false;                        // the pins are looked at
+    arcxe_hotplug fHotplug {};
+    ArcXeHotplugPins fHotplugPins {};               // the last look
+    uint32_t fHotplugLongLooks = 0, fHotplugShortLooks = 0;     // looks that found a pulse latched
+    uint32_t fHotplugUnplugs = 0, fHotplugPlugs = 0, fHotplugReads = 0, fHotplugLinkChecks = 0, fHotplugRelights = 0;
+    uint32_t fHotplugFailures = 0;
+    uint32_t fHotplugSaid = 0;                      // ports whose monitor could not be lit, and the log has it
+    uint32_t fHotplugGoneRefused = 0;               // heads whose framebuffer did not take "unplugged", and the log has it
+    volatile SInt32 fHotplugBusy = 0;               // looks that are running (the thread call's): stop() waits for them
+    char fHotplugLast[200] {};
+    static void hotplugEntry(thread_call_param_t p0, thread_call_param_t p1);
+    bool hotplugCapable();
+    void hotplugStart(const char *who);
+    void hotplugLook(bool byHand);
+    void hotplugHeads(arcxe_hotplug_head *heads);
+    void hotplugGhosts();
+    int  hotplugByHand(int what, uint32_t head);
+    bool hotplugGone(uint32_t head, const char *why);
+    void hotplugCome(uint32_t head, uint32_t port);
+    void hotplugRead(uint32_t head);
+    void hotplugLink(uint32_t head);
+    void hotplugRelight(uint32_t head, const char *why);
+    void hotplugReport();
+    void fillFbDisplay(uint32_t head, const ArcXeDisplayState &st, ArcXeFBDisplay *d);
     bool screenRemap(uint32_t head, uint64_t capacity);
     void screenGeometry(uint32_t head, uint32_t width, uint32_t height, uint32_t rowBytes);
     void placeClear(uint32_t head, uint64_t bytes, bool testPicture = false, uint32_t w = 0, uint32_t h = 0, uint32_t row = 0);
@@ -843,6 +893,7 @@ bool ArcXe::start(IOService *provider)
     fDisplayLock = IOLockAlloc();
     fMirrorCall = thread_call_allocate(&ArcXe::mirrorEntry, (thread_call_param_t)this);
     fJoinCall = thread_call_allocate(&ArcXe::joinEntry, (thread_call_param_t)this);
+    fHotplugCall = thread_call_allocate(&ArcXe::hotplugEntry, (thread_call_param_t)this);
     if (!fCoreMem || !fLogMem || !fOS.logLock || !fOS.coreLock || !fMetalLock || !fPipeLock || !fBootLock ||
         !fDisplayLock) {
         stop(provider);
@@ -982,6 +1033,7 @@ void ArcXe::bringUp()
     int autoRun = 1, busMaster = 0, watchMs = 0, watchStepMs = 50, watchMmio = 0, bootSettleMs = 20000, metal = 0, pipe = 0;
     int metalAtBoot = -1, windowServerAtBoot = -1, pipeAtBoot = -1, rehearsal = 0, heartbeatS = 0, bootAer = 0;
     int desktop = 0, displayCfg = 0, displayMirror = 0, displayTakeover = 0, displayModes = 0, displayHeads = 1;
+    int displayHotplug = 0;
     ArcXeDisplayRequest displayReq = {};
     displayReq.port = -1;
     bool bootMetal = false;
@@ -1063,6 +1115,7 @@ void ArcXe::bringUp()
             displayTakeover = arcxe_config_int(text, len, "display-takeover=", 0);
             displayModes = arcxe_config_int(text, len, "display-modes=", 0);
             displayHeads = arcxe_config_int(text, len, "display-heads=", 1);
+            displayHotplug = arcxe_config_int(text, len, "display-hotplug=", 0);
             if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
                 len = arcxe_config_without(text, len, "metal-at-boot=");
                 len = arcxe_config_without(text, len, "windowserver-at-boot=");
@@ -1140,6 +1193,7 @@ void ArcXe::bringUp()
     // (nothing of the card is touched). It is offline until this boot's bring-up has lit a second monitor; it is
     // asked for only where that can happen and macOS can then be told (a take-over with the framebuffer's modes).
     fDisplayHeadsCfg = displayHeads;
+    fHotplugCfg = !manual ? displayHotplug == 1 : fHotplugCfg;
     if (!manual && displayHeads >= 2) {
         const bool willRun = fLevel >= 4 && autoRun && (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
         const char *whyNot = displayHeads > ARCXE_DISPLAY_HEADS ? "this driver has two heads" :
@@ -1729,6 +1783,8 @@ void ArcXe::displayReport(uint32_t head, const ArcXeDisplayState &st, const char
     // (head 0: its place is the firmware's framebuffer. Head 1: video memory of the head's own)
     d->setObject(head ? "InAPlaceOfItsOwn" : "InTheFirmwareFramebuffer", H.inPlace ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("FramebufferSetsModes", H.joined ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("Unplugged", H.gone ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("UnpluggedAndMacOSNotTold", H.ghost ? kOSBooleanTrue : kOSBooleanFalse);
     num("Head", head);
     num("HeadsLit", st.heads);
     num("CoreClockRaisedUnderARunningPipe", st.cdclkLiveChanges);
@@ -2043,6 +2099,8 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
         fHead[0].placeHeight = st.fbHeight;
         fHead[0].placeRowBytes = st.fbRowBytes;
         fHead[0].last = req;
+        fHead[0].last.port = (int32_t)st.port;      // (the port it was lit on: what is lit again is that monitor)
+        fHead[0].port = st.port;
         if (check) strlcpy(note, "lit, and the check afterwards found a fault: see the log", sizeof(note));
     } else if (!err && st.active) {
         // The framebuffer as IOFramebuffer maps a screen: write-combining, from a descriptor of its own.
@@ -2197,6 +2255,8 @@ int ArcXe::displayLightSecond(const ArcXeDisplayRequest &reqIn, const char *who)
         H.placeRowBytes = st.fbRowBytes;
         H.last = req;
         H.last.planeOff = 0;
+        H.last.port = (int32_t)st.port;
+        H.port = st.port;
         // Black where a framebuffer driver will have macOS draw, the test picture where nobody will.
         placeClear(1, (uint64_t)st.fbRowBytes * st.fbHeight, fSecondFb == nullptr, st.fbWidth, st.fbHeight, st.fbRowBytes);
         coreEnter();
@@ -2261,11 +2321,15 @@ int ArcXe::displayJoin(uint32_t head, const char *who)
         strlcpy(note, head ? "the second monitor is not lit yet (\"on head=1\" first)" :
                 "nothing is lit in the firmware's framebuffer yet (\"on takeover\" first)", sizeof(note));
     } else {
+        uint64_t key = 0;
         bzero(d, sizeof(*d));
         coreEnter();
         if (fCoreUsed) {
             arcxe_core_display_state(fCore, head, &st);
-            if (st.active) d->edidBytes = arcxe_core_display_edid(fCore, st.port, d->edid, sizeof(d->edid));
+            if (st.active) {
+                d->edidBytes = arcxe_core_display_edid(fCore, st.port, d->edid, sizeof(d->edid));
+                key = arcxe_core_display_monitor_key(fCore, st.port);
+            }
         }
         coreLeave();
         if (!st.active || !st.fbFixed) {
@@ -2275,23 +2339,7 @@ int ArcXe::displayJoin(uint32_t head, const char *who)
             err = ENOMEM;
             strlcpy(note, "the display pipe's screen could not be mapped for every mode", sizeof(note));
         } else {
-            d->version = ARCXE_DISPLAY_LINK_VERSION;
-            d->head = head;
-            d->port = st.port;
-            d->screen.physical = fOS.barStart[2] + H.placeOffset;
-            d->screen.capacity = H.placeCapacity;
-            d->screen.width = H.placeWidth;
-            d->screen.height = H.placeHeight;
-            d->screen.rowBytes = H.placeRowBytes;
-            d->screen.modeIndex = st.modeIndex;
-            d->screen.refreshMilliHz = st.mode.refreshMilliHz;
-            d->screen.scaled = st.scaled;
-            d->widthMm = st.widthMm;
-            d->heightMm = st.heightMm;
-            strlcpy(d->monitor, st.monitor, sizeof(d->monitor));
-            d->nmodes = st.nmodes;
-            for (uint32_t i = 0; i < st.nmodes; i++) d->modes[i] = st.modes[i];
-            d->edidBytes -= d->edidBytes % 128;
+            fillFbDisplay(head, st, d);
             const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_DISPLAY);
             const IOReturn r = fn ? fb->callPlatformFunction(fn, false, d, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
             OSSafeReleaseNULL(fn);
@@ -2302,6 +2350,11 @@ int ArcXe::displayJoin(uint32_t head, const char *who)
                          ": an ArcXeFB of another version" : "");
             } else {
                 H.joined = true;
+                H.gone = false;
+                H.port = st.port;
+                H.monitorKey = key;
+                H.sequence = d->sequence;
+                arcxe_hotplug_lit(&fHotplug, head, st.port);
                 snprintf(note, sizeof(note), "the %sframebuffer has the monitor's %u modes and %u bytes of EDID; modes are set "
                          "through it", head ? "second " : "", st.nmodes, d->edidBytes);
             }
@@ -2346,6 +2399,8 @@ void ArcXe::joinEntry(thread_call_param_t p0, thread_call_param_t)
         arcxe_trace_write(&me->fOS, "== display: display-heads=2: %s (error %d)", serr ? "the second framebuffer stays offline" :
                           "the second framebuffer has its monitor's modes and goes online", serr);
     }
+    // display-hotplug=1: from here on a monitor may go and come.
+    if (!jerr && me->fHotplugCfg) me->hotplugStart("display-hotplug=1");
 }
 
 // ArcXeFB's setDisplayMode, once it has the monitor's modes: the mode of that number, its framebuffer of the
@@ -2375,6 +2430,22 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
     if (!H.joined || !H.inPlace) {
         IOLockUnlock(fDisplayLock);
         return kIOReturnNotPermitted;
+    }
+    if (io->sequence != H.sequence) {
+        // (a place in the list of a monitor that has gone since: the framebuffer has not taken the one that is
+        // there now yet. Nothing is touched, and nothing is said of the screen.)
+        IOLockUnlock(fDisplayLock);
+        return kIOReturnOffline;
+    }
+    if (H.gone) {
+        // (its monitor was unplugged and the head is dark: no mode is set on nothing. The screen is as it was.)
+        io->screen.physical = fOS.barStart[2] + H.placeOffset;
+        io->screen.capacity = H.placeCapacity;
+        io->screen.width = H.placeWidth;
+        io->screen.height = H.placeHeight;
+        io->screen.rowBytes = H.placeRowBytes;
+        IOLockUnlock(fDisplayLock);
+        return kIOReturnOffline;
     }
     coreEnter();
     if (!fCoreUsed) {
@@ -2468,9 +2539,721 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
     return result;
 }
 
+// What a head's framebuffer driver is told of the monitor that is lit there (arcxe_bridge.h, struct ArcXeFBDisplay):
+// the screen in the head's place, the monitor's modes. The EDID is the caller's to put in (it is read in the core).
+// Called with fDisplayLock held.
+void ArcXe::fillFbDisplay(uint32_t head, const ArcXeDisplayState &st, ArcXeFBDisplay *d)
+{
+    const DisplayHead &H = fHead[head];
+    d->version = ARCXE_DISPLAY_LINK_VERSION;
+    d->head = head;
+    d->sequence = H.sequence + 1;           // (H.sequence itself once the framebuffer has taken it)
+    d->port = st.port;
+    d->screen.physical = fOS.barStart[2] + H.placeOffset;
+    d->screen.capacity = H.placeCapacity;
+    d->screen.width = H.placeWidth;
+    d->screen.height = H.placeHeight;
+    d->screen.rowBytes = H.placeRowBytes;
+    d->screen.modeIndex = st.modeIndex;
+    d->screen.refreshMilliHz = st.mode.refreshMilliHz;
+    d->screen.scaled = st.scaled;
+    d->widthMm = st.widthMm;
+    d->heightMm = st.heightMm;
+    strlcpy(d->monitor, st.monitor, sizeof(d->monitor));
+    d->nmodes = st.nmodes;
+    for (uint32_t i = 0; i < st.nmodes; i++) d->modes[i] = st.modes[i];
+    d->edidBytes -= d->edidBytes % 128;
+}
+
+// --- hot-plug (arcxe_hotplug.h) -------------------------------------------------------------------------------------
+
+// Can the framebuffer driver be told that a monitor went or came (ArcXeFB 0.7.0 says so with a property)?
+bool ArcXe::hotplugCapable()
+{
+    IOService *fb = copyFramebufferOfHead(0);
+    const bool can = fb && fb->getProperty(ARCXEFB_PROP_HOTPLUG) == kOSBooleanTrue;
+    OSSafeReleaseNULL(fb);
+    return can;
+}
+
+void ArcXe::hotplugEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    // (counted before anything of the driver's is touched: stop() waits for this count before it frees a lock)
+    OSIncrementAtomic(&me->fHotplugBusy);
+    if (!me->fOS.stopping && me->fDisplayLock) {
+        me->hotplugLook(false);
+        thread_call_t call = me->fHotplugCall;
+        if (call && !me->fOS.stopping) {
+            IOLockLock(me->fDisplayLock);
+            const bool on = me->fHotplugOn;
+            IOLockUnlock(me->fDisplayLock);
+            if (on && !me->fOS.stopping) {
+                AbsoluteTime deadline;
+                clock_interval_to_deadline(ARCXE_HOTPLUG_LOOK_MS, kMillisecondScale, &deadline);
+                thread_call_enter_delayed(call, deadline);
+            }
+        }
+    }
+    OSDecrementAtomic(&me->fHotplugBusy);
+}
+
+// The pins are looked at from here on (config display-hotplug=1, once the framebuffer driver has the first
+// monitor's modes).
+void ArcXe::hotplugStart(const char *who)
+{
+    thread_call_t call = fHotplugCall;
+    if (!fDisplayLock || !call || fOS.stopping) return;
+    const bool can = hotplugCapable();
+    IOLockLock(fDisplayLock);
+    const bool was = fHotplugOn;
+    if (can) fHotplugOn = true;
+    snprintf(fHotplugLast, sizeof(fHotplugLast), "%s", can ? "the pins are looked at from here" :
+             "not looked at: the framebuffer driver cannot be told (an ArcXeFB older than 0.7.0)");
+    IOLockUnlock(fDisplayLock);
+    if (can && !was && !fOS.stopping) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(ARCXE_HOTPLUG_LOOK_MS, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(call, deadline);
+    }
+    IOLog("ArcXe: hot-plug (%s): %s\n", who, can ? "the pins are looked at every 250 ms" :
+          "off: ArcXeFB is older than 0.7.0 and cannot be told that a monitor went or came");
+    arcxe_trace_write(&fOS, "== display: hot-plug (%s): %s", who, can ? "the hot-plug pins are looked at every 250 ms" :
+                      "off: the framebuffer driver cannot be told (an ArcXeFB older than 0.7.0)");
+    hotplugReport();
+}
+
+// One look at the pins, and what follows from it (arcxe_hotplug.h). From the thread call, or by hand (one look is
+// then enough to take a pin's word). Never while a bring-up runs.
+void ArcXe::hotplugLook(bool byHand)
+{
+    if (!fDisplayLock || fOS.stopping || fThread == 1) return;
+    arcxe_hotplug_head heads[ARCXE_HOTPLUG_HEADS] = {};
+    arcxe_hotplug_step step = {};
+    ArcXeHotplugPins pins = {};
+    IOLockLock(fDisplayLock);
+    hotplugHeads(heads);
+    if (heads[0].usable || heads[1].usable) {
+        coreEnter();
+        if (fCoreUsed) arcxe_core_display_hotplug_look(fCore, &pins);
+        coreLeave();
+    }
+    if (pins.ready) {
+        arcxe_hotplug_decide(&fHotplug, pins.live, pins.longPulse, pins.shortPulse, heads, byHand ? 1 : 0, &step);
+        fHotplugPins = pins;
+        fHotplugSaid &= pins.live;          // (what was said of a port holds until its pin has been down)
+        if (pins.longPulse) fHotplugLongLooks++;
+        if (pins.shortPulse) fHotplugShortLooks++;
+    }
+    IOLockUnlock(fDisplayLock);
+    if (!pins.ready) return;
+
+    bool did = false;
+    for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) {
+        switch (step.todo[h]) {
+        case ARCXE_HOTPLUG_GONE: hotplugGone(h, "its hot-plug pin is low"); did = true; break;
+        case ARCXE_HOTPLUG_READ: hotplugRead(h); did = true; break;
+        case ARCXE_HOTPLUG_LINK: hotplugLink(h); did = true; break;
+        default: break;
+        }
+    }
+    for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) {
+        if (step.todo[h] != ARCXE_HOTPLUG_COME) continue;
+        hotplugCome(h, step.port[h]);
+        did = true;
+    }
+    hotplugGhosts();
+    if (did || byHand) hotplugReport();
+}
+
+// The heads as arcxe_hotplug.h wants them. Called with fDisplayLock held.
+// A head takes part once its framebuffer driver has had a monitor's modes; the second also when it never had a
+// monitor (a boot with one: its framebuffer is offline and waits for exactly this), but not before the boot's own
+// word to the framebuffers has been said, nor while a second monitor lit by hand has no framebuffer.
+void ArcXe::hotplugHeads(arcxe_hotplug_head *heads)
+{
+    bzero(heads, sizeof(arcxe_hotplug_head) * ARCXE_HOTPLUG_HEADS);
+    heads[0].usable = fHead[0].inPlace && fHead[0].joined;
+    heads[0].lit = heads[0].usable && !fHead[0].gone;
+    heads[0].port = fHead[0].port;
+    heads[1].usable = fSecondFb != nullptr && fHead[0].inPlace && fHead[0].joined && (!fHead[1].inPlace || fHead[1].joined);
+    // (lit whether usable or not: a second monitor lit by hand keeps its port from the first head)
+    heads[1].lit = fHead[1].inPlace && !fHead[1].gone;
+    heads[1].port = fHead[1].port;
+}
+
+// A head whose monitor went while it was macOS's last display (a ghost: dark, and its framebuffer still says
+// "connected"), and another head that shows a monitor now: macOS is told that the ghost's display is disconnected.
+// At every look, so that a framebuffer that does not take the word yet is asked again.
+void ArcXe::hotplugGhosts()
+{
+    if (!fDisplayLock || fOS.stopping) return;
+    for (uint32_t head = 0; head < ARCXE_DISPLAY_HEADS; head++) {
+        arcxe_hotplug_head heads[ARCXE_HOTPLUG_HEADS];
+        IOLockLock(fDisplayLock);
+        hotplugHeads(heads);
+        const bool tell = fHead[head].ghost && fHead[head].gone && !arcxe_hotplug_is_last(heads, head);
+        IOLockUnlock(fDisplayLock);
+        if (!tell) continue;
+        IOService *fb = copyFramebufferOfHead(head);
+        char note[200] = "";
+        IOLockLock(fDisplayLock);
+        DisplayHead &H = fHead[head];
+        if (fb && H.ghost && H.gone) {
+            ArcXeFBUnplugged u = {};
+            u.version = ARCXEFB_HOTPLUG_VERSION;
+            u.head = head;
+            const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_UNPLUGGED);
+            const IOReturn r = fn ? fb->callPlatformFunction(fn, false, &u, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(fn);
+            if (r == kIOReturnSuccess) {
+                H.ghost = false;
+                snprintf(note, sizeof(note), "the %s monitor went while it was the last display macOS had; another is there "
+                         "now, and macOS is told that this one is disconnected", head ? "second" : "first");
+                snprintf(head ? fDisplayStatus2 : fDisplayStatus, sizeof(fDisplayStatus), "%sunplugged: dark", head ? "second: " : "");
+                strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+            }
+        }
+        IOLockUnlock(fDisplayLock);
+        OSSafeReleaseNULL(fb);
+        if (note[0]) {
+            IOLog("ArcXe: hot-plug: %s\n", note);
+            arcxe_trace_write(&fOS, "== display: hot-plug: %s", note);
+        }
+    }
+}
+
+// The sysctl's words: 0 "hotplug" (one look now), 1 "unplug" (the head's monitor is treated as unplugged: its
+// port's pin is taken for low until "replug"), 2 "replug". The answer is an errno value.
+int ArcXe::hotplugByHand(int what, uint32_t head)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return ENXIO;
+    if (!hotplugCapable()) return ENOTSUP;
+    IOLockLock(fDisplayLock);
+    int err = 0;
+    if (what == 1) {
+        const DisplayHead &H = fHead[head];
+        if (!H.inPlace || !H.joined || H.gone) err = ENXIO;        // (no monitor macOS has on that head)
+        else arcxe_hotplug_hold(&fHotplug, H.port);
+    } else if (what == 2) {
+        arcxe_hotplug_release(&fHotplug);
+    }
+    IOLockUnlock(fDisplayLock);
+    if (err) return err;
+    IOLog("ArcXe: hot-plug (sysctl): %s\n", what == 1 ? (head ? "the second head's monitor is treated as unplugged" :
+          "the first head's monitor is treated as unplugged") : what == 2 ? "no pin is held low any more" : "a look");
+    hotplugLook(true);
+    return 0;
+}
+
+// A head's monitor is gone (unplugged; or another one is on its port; or its link cannot be trained again): macOS
+// is told through the head's framebuffer driver, and the head goes dark. The head's place in video memory, the
+// display pipe's screen there and the framebuffer's hold on both stay as they are: the next monitor on this head
+// is lit in the same memory. True when it was done.
+bool ArcXe::hotplugGone(uint32_t head, const char *why)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return false;
+    IOService *fb = copyFramebufferOfHead(head);
+    ArcXeDisplayState *st = (ArcXeDisplayState *)IOMalloc(sizeof(ArcXeDisplayState));
+    char note[200] = "";
+    bool done = false;
+    if (st) bzero(st, sizeof(*st));
+    IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[head];
+    if (fb && st && H.inPlace && H.joined && !H.gone) {
+        // The last display macOS has is not taken from it (arcxe_hotplug.h): the head goes dark all the same,
+        // and its framebuffer is told later, or never (hotplugGhosts, hotplugCome).
+        arcxe_hotplug_head heads[ARCXE_HOTPLUG_HEADS];
+        hotplugHeads(heads);
+        const bool last = arcxe_hotplug_is_last(heads, head);
+        IOReturn r = kIOReturnSuccess;
+        if (!last) {
+            ArcXeFBUnplugged u = {};
+            u.version = ARCXEFB_HOTPLUG_VERSION;
+            u.head = head;
+            const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_UNPLUGGED);
+            r = fn ? fb->callPlatformFunction(fn, false, &u, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+            OSSafeReleaseNULL(fn);
+        }
+        if (r == kIOReturnSuccess) {
+            H.gone = true;
+            H.ghost = last;
+            coreEnter();
+            if (fCoreUsed) {
+                // (what the port has now: nothing, where the pin is low)
+                arcxe_core_display_detect_port(fCore, H.port, nullptr);
+                arcxe_core_display_head_off(fCore, head);
+                arcxe_core_display_state(fCore, head, st);
+            }
+            coreLeave();
+            fHotplugUnplugs++;
+            done = true;
+            snprintf(note, sizeof(note), "the %s monitor, on port %s, is gone (%s): its head is dark and %s",
+                     head ? "second" : "first", arcxe_core_display_port_name(H.port), why, last ?
+                     "macOS is not told: it is the last display it has" : "macOS is told that the display is disconnected");
+            fHotplugGoneRefused &= ~(1u << head);
+        } else {
+            // Not taken (the framebuffer has the monitor's modes from ArcXe and has not made them macOS's yet:
+            // up to five seconds after a WindowServer's start). Asked again at the next look, said once.
+            arcxe_hotplug_read_again(&fHotplug, head);
+            if (!(fHotplugGoneRefused & (1u << head))) {
+                fHotplugGoneRefused |= 1u << head;
+                fHotplugFailures++;
+                snprintf(note, sizeof(note), "the %s monitor, on port %s, is gone (%s) and its framebuffer driver does not "
+                         "take the word yet (%#x): said again at every look until it does", head ? "second" : "first",
+                         arcxe_core_display_port_name(H.port), why, r);
+            }
+        }
+        if (note[0]) {
+            snprintf(head ? fDisplayStatus2 : fDisplayStatus, sizeof(fDisplayStatus), "%s%s", head ? "second: " : "",
+                     done ? (H.ghost ? "unplugged: dark (macOS keeps the display: its last)" : "unplugged: dark") :
+                     "its monitor is gone and macOS could not be told yet");
+            strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+            displayReport(head, *st, note);
+        }
+    }
+    IOLockUnlock(fDisplayLock);
+    OSSafeReleaseNULL(fb);
+    if (st) IOFree(st, sizeof(ArcXeDisplayState));
+    if (note[0]) {
+        IOLog("ArcXe: hot-plug: %s\n", note);
+        arcxe_trace_write(&fOS, "== display: hot-plug: %s", note);
+    }
+    return done;
+}
+
+// A monitor on `port`, which no head shows, and a head that shows nothing: that head lights it and macOS is told.
+// The second head when it never had a monitor (a boot with one monitor): as at boot (displayLightSecond, then
+// displayJoin, which puts its framebuffer online). A head that had one: in the place it has, at the mode that
+// monitor had if it is the same monitor, else at the new one's preferred mode (the first of its list that fits
+// the place if that one does not); black; then its framebuffer driver is given the monitor's modes and EDID in
+// place of the ones it had (ARCXEFB_FN_REPLUGGED).
+void ArcXe::hotplugCome(uint32_t head, uint32_t port)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS || port >= ARCXE_DISPLAY_PORTS) return;
+    struct Work { ArcXeDisplayState mon, st; ArcXeFBDisplay d; };
+    Work *w = (Work *)IOMalloc(sizeof(Work));
+    if (!w) return;
+    bzero(w, sizeof(*w));
+    IOService *fb = copyFramebufferOfHead(head);
+    char note[200] = "";
+    int found = -ENXIO, check = 0;
+    uint64_t key = 0;
+    bool first = false, lit = false;
+
+    // What is on the port.
+    IOLockLock(fDisplayLock);
+    {
+        DisplayHead &H = fHead[head];
+        const bool wanted = fb && (head == 1 && !H.inPlace ? true : H.inPlace && H.joined && H.gone);
+        if (!wanted) {
+            IOLockUnlock(fDisplayLock);
+            OSSafeReleaseNULL(fb);
+            IOFree(w, sizeof(Work));
+            return;
+        }
+        first = head == 1 && !H.inPlace;
+        coreEnter();
+        if (fCoreUsed) {
+            found = arcxe_core_display_detect_port(fCore, port, nullptr);
+            if (found == 1) {
+                key = arcxe_core_display_monitor_key(fCore, port);
+                arcxe_core_display_monitor(fCore, port, &w->mon);
+            }
+        }
+        coreLeave();
+        if (found != 1) {
+            arcxe_hotplug_failed(&fHotplug, port);
+            fHotplugFailures++;
+            // (said once for as long as it stays plugged in: it is tried again every so often, for good)
+            if (!(fHotplugSaid & (1u << port))) {
+                fHotplugSaid |= 1u << port;
+                snprintf(note, sizeof(note), "port %s: something is plugged in, and %s: not lit (tried again every so often)",
+                         arcxe_core_display_port_name(port), found == 0 ? "it is no DisplayPort monitor with a readable EDID" :
+                         "it does not answer yet");
+                strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+            }
+        }
+    }
+    IOLockUnlock(fDisplayLock);
+
+    if (found == 1 && first) {
+        ArcXeDisplayRequest req = {};
+        req.port = (int32_t)port;
+        int err = displayLightSecond(req, "hot-plug");
+        // Its preferred mode does not fit the second screen's memory, or is more than a link carries: the first
+        // modes of its list that can be lit and fit, a few of them.
+        unsigned tries = 0;
+        for (uint32_t i = 0; (err == ENOSPC || err == EINVAL) && i < w->mon.nmodes && tries < 4; i++) {
+            const ArcXeDisplayMode &m = w->mon.modes[i];
+            if (!(m.flags & ARCXE_MODE_POSSIBLE) ||
+                arcxe_core_display_fb_bytes(m.width, m.height, nullptr) > ARCXE_SECOND_PLACE_BYTES) continue;
+            req.modeIndex = i + 1;
+            tries++;
+            err = displayLightSecond(req, "hot-plug");
+        }
+        // (lit and the check afterwards found a fault: its framebuffer is told all the same, as at boot)
+        IOLockLock(fDisplayLock);
+        const bool wasLit = fHead[1].inPlace;
+        IOLockUnlock(fDisplayLock);
+        if (wasLit) err = displayJoin(1, "hot-plug");
+        IOLockLock(fDisplayLock);
+        if (!err) {
+            fHotplugPlugs++;
+            lit = true;
+            snprintf(note, sizeof(note), "a second monitor, \"%s\" on port %s, was plugged in: lit on the second head, and "
+                     "its framebuffer goes online", w->mon.monitor, arcxe_core_display_port_name(port));
+        } else {
+            // Lit and nobody to draw on it: dark again, so that the next try starts where this one did.
+            if (wasLit && !fHead[1].joined) {
+                coreEnter();
+                if (fCoreUsed) arcxe_core_display_head_off(fCore, 1);
+                coreLeave();
+                fHead[1].inPlace = false;
+                snprintf(fDisplayStatus2, sizeof(fDisplayStatus2), "second: dark: its framebuffer did not take the monitor");
+            }
+            arcxe_hotplug_failed(&fHotplug, port);
+            fHotplugFailures++;
+            if (!(fHotplugSaid & (1u << port))) {
+                fHotplugSaid |= 1u << port;
+                snprintf(note, sizeof(note), "a second monitor, \"%s\" on port %s, was plugged in and is not shown (error %d): "
+                         "tried again every so often", w->mon.monitor, arcxe_core_display_port_name(port), err);
+            }
+        }
+        if (note[0]) strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+        const bool detach = !lit && wasLit && !fHead[1].inPlace;
+        IOLockUnlock(fDisplayLock);
+        if (detach) screenDetachSecond();
+    } else if (found == 1) {
+        IOLockLock(fDisplayLock);
+        DisplayHead &H = fHead[head];
+        if (H.inPlace && H.joined && H.gone && H.ghost && key && key == H.monitorKey) {
+            // macOS never lost this display (it was its last) and its monitor is back: the mode it had is set
+            // again, in the same memory with the desktop in it, and macOS is told nothing.
+            ArcXeDisplayRequest req = H.last;
+            req.port = (int32_t)port;
+            req.planeOff = 0;
+            int r = -ENXIO;
+            coreEnter();
+            if (fCoreUsed) {
+                r = arcxe_core_display_modeset(fCore, head, &req);
+                if (r) r = arcxe_core_display_modeset(fCore, head, &req);
+                if (!r) check = arcxe_core_display_check(fCore, head, 100);
+                arcxe_core_display_state(fCore, head, &w->st);
+            }
+            coreLeave();
+            if (!r && w->st.active) {
+                H.gone = H.ghost = false;
+                H.last = req;
+                H.last.port = (int32_t)w->st.port;
+                H.port = w->st.port;
+                arcxe_hotplug_lit(&fHotplug, head, w->st.port);
+                fHotplugSaid &= ~(1u << w->st.port);
+                fHotplugPlugs++;
+                lit = true;
+                snprintf(note, sizeof(note), "the %s monitor, \"%s\", is back on port %s: lit again at %ux%u@%u.%03u; macOS "
+                         "kept the display meanwhile and is told nothing%s", head ? "second" : "first", w->st.monitor,
+                         arcxe_core_display_port_name(w->st.port), w->st.mode.width, w->st.mode.height,
+                         w->st.mode.refreshMilliHz / 1000, w->st.mode.refreshMilliHz % 1000,
+                         check ? " (the check afterwards found a fault)" : "");
+                snprintf(head ? fDisplayStatus2 : fDisplayStatus, sizeof(fDisplayStatus), "%slit: port %s \"%s\" %ux%u@%u.%03u, "
+                         "link %u kHz x %u, frame %u, back%s", head ? "second: " : "", arcxe_core_display_port_name(w->st.port),
+                         w->st.monitor, w->st.mode.width, w->st.mode.height, w->st.mode.refreshMilliHz / 1000,
+                         w->st.mode.refreshMilliHz % 1000, w->st.linkRate, w->st.lanes, w->st.frameCount,
+                         check ? " (check failed)" : "");
+            } else {
+                arcxe_hotplug_failed(&fHotplug, port);
+                fHotplugFailures++;
+                if (!(fHotplugSaid & (1u << port)))
+                    snprintf(note, sizeof(note), "\"%s\" is back on port %s and could not be lit on the %s head (error %d): "
+                             "tried again every so often", w->mon.monitor, arcxe_core_display_port_name(port),
+                             head ? "second" : "first", -r);
+                fHotplugSaid |= 1u << port;
+            }
+            if (note[0]) {
+                strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+                displayReport(head, w->st, note);
+            }
+        } else if (H.inPlace && H.joined && H.gone) {
+            const bool same = key && key == H.monitorKey;
+            ArcXeDisplayRequest req = {};
+            if (same) req = H.last;                         // (the mode macOS had on it)
+            req.port = (int32_t)port;
+            req.fbFixed = 1;
+            req.fbVramOffset = H.placeOffset;
+            req.fbCapacity = H.placeCapacity;
+            req.planeOff = 1;
+            int r = -ENXIO;
+            coreEnter();
+            if (fCoreUsed) {
+                r = arcxe_core_display_modeset(fCore, head, &req);
+                // Not lit (another monitor's preferred mode may not fit the place, or be more than a link
+                // carries): the first modes of its list that can be lit and fit, a few of them.
+                unsigned tries = 0;
+                for (uint32_t i = 0; r && i < w->mon.nmodes && tries < 4; i++) {
+                    const ArcXeDisplayMode &m = w->mon.modes[i];
+                    if (!(m.flags & ARCXE_MODE_POSSIBLE) ||
+                        arcxe_core_display_fb_bytes(m.width, m.height, nullptr) > H.placeCapacity) continue;
+                    ArcXeDisplayRequest alt = {};
+                    alt.port = (int32_t)port;
+                    alt.modeIndex = i + 1;
+                    alt.fbFixed = 1;
+                    alt.fbVramOffset = H.placeOffset;
+                    alt.fbCapacity = H.placeCapacity;
+                    alt.planeOff = 1;
+                    tries++;
+                    r = arcxe_core_display_modeset(fCore, head, &alt);
+                    if (!r) req = alt;
+                }
+                arcxe_core_display_state(fCore, head, &w->st);
+            }
+            coreLeave();
+            if (!r && w->st.active && !w->st.scaled && w->st.fbFixed) {
+                const DisplayHead before = H;               // (as the framebuffer driver knows it, if it does not take this)
+                H.placeWidth = w->st.fbWidth;
+                H.placeHeight = w->st.fbHeight;
+                H.placeRowBytes = w->st.fbRowBytes;
+                H.last = req;
+                H.last.port = (int32_t)w->st.port;
+                H.last.planeOff = 0;
+                H.port = w->st.port;
+                // The pipe's screen and the AGDC object's answer for this framebuffer; black where the last
+                // monitor's picture was; then the plane.
+                screenGeometry(head, w->st.fbWidth, w->st.fbHeight, w->st.fbRowBytes);
+                placeClear(head, (uint64_t)w->st.fbRowBytes * w->st.fbHeight);
+                coreEnter();
+                if (fCoreUsed) {
+                    arcxe_core_display_plane_on(fCore, head);
+                    check = arcxe_core_display_check(fCore, head, 100);
+                    arcxe_core_display_state(fCore, head, &w->st);
+                    w->d.edidBytes = arcxe_core_display_edid(fCore, w->st.port, w->d.edid, sizeof(w->d.edid));
+                }
+                coreLeave();
+                fillFbDisplay(head, w->st, &w->d);
+                const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_REPLUGGED);
+                const IOReturn fr = fn ? fb->callPlatformFunction(fn, false, &w->d, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+                OSSafeReleaseNULL(fn);
+                if (fr == kIOReturnSuccess) {
+                    // (a ghost: its framebuffer was "connected" all along and takes the new monitor in place of
+                    // the old as it took its first one: macOS reads the display anew)
+                    H.gone = H.ghost = false;
+                    H.monitorKey = key;
+                    H.sequence = w->d.sequence;
+                    fHotplugSaid &= ~(1u << w->st.port);
+                    arcxe_hotplug_lit(&fHotplug, head, w->st.port);
+                    fHotplugPlugs++;
+                    lit = true;
+                    snprintf(note, sizeof(note), "%s monitor, \"%s\" on port %s, was plugged in: lit on the %s head at %ux%u@"
+                             "%u.%03u and macOS is told that a display is connected%s", same ? "the same" : "another",
+                             w->st.monitor, arcxe_core_display_port_name(w->st.port), head ? "second" : "first",
+                             w->st.mode.width, w->st.mode.height, w->st.mode.refreshMilliHz / 1000,
+                             w->st.mode.refreshMilliHz % 1000, check ? " (the check afterwards found a fault)" : "");
+                    snprintf(head ? fDisplayStatus2 : fDisplayStatus, sizeof(fDisplayStatus), "%slit: port %s \"%s\" %ux%u@%u.%03u, "
+                             "link %u kHz x %u, frame %u, plugged in%s", head ? "second: " : "",
+                             arcxe_core_display_port_name(w->st.port), w->st.monitor, w->st.mode.width, w->st.mode.height,
+                             w->st.mode.refreshMilliHz / 1000, w->st.mode.refreshMilliHz % 1000, w->st.linkRate, w->st.lanes,
+                             w->st.frameCount, check ? " (check failed)" : "");
+                } else {
+                    coreEnter();
+                    if (fCoreUsed) {
+                        arcxe_core_display_head_off(fCore, head);
+                        arcxe_core_display_state(fCore, head, &w->st);
+                    }
+                    coreLeave();
+                    // (the head, the pipe's screen and the AGDC object's answer as they were: what the framebuffer
+                    // driver still has)
+                    H = before;
+                    screenGeometry(head, before.placeWidth, before.placeHeight, before.placeRowBytes);
+                    if (!(fHotplugSaid & (1u << port)))
+                        snprintf(note, sizeof(note), "a monitor on port %s was lit on the %s head and its framebuffer driver "
+                                 "did not take it (%#x): dark again", arcxe_core_display_port_name(port),
+                                 head ? "second" : "first", fr);
+                }
+            } else {
+                if (!r) {                                   // (lit, and not as a framebuffer can have it)
+                    coreEnter();
+                    if (fCoreUsed) {
+                        arcxe_core_display_head_off(fCore, head);
+                        arcxe_core_display_state(fCore, head, &w->st);
+                    }
+                    coreLeave();
+                }
+                if (!(fHotplugSaid & (1u << port)))
+                    snprintf(note, sizeof(note), "\"%s\" on port %s was plugged in and could not be lit on the %s head (error "
+                             "%d): tried again every so often", w->mon.monitor, arcxe_core_display_port_name(port),
+                             head ? "second" : "first", -r);
+            }
+            if (!lit) {
+                arcxe_hotplug_failed(&fHotplug, port);
+                fHotplugFailures++;
+                fHotplugSaid |= 1u << port;
+            }
+            if (note[0]) {
+                strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+                displayReport(head, w->st, note);
+            }
+        }
+        IOLockUnlock(fDisplayLock);
+    }
+    OSSafeReleaseNULL(fb);
+    IOFree(w, sizeof(Work));
+    if (note[0]) {
+        IOLog("ArcXe: hot-plug: %s\n", note);
+        arcxe_trace_write(&fOS, "== display: hot-plug: %s", note);
+    }
+}
+
+// The pin of a head's monitor was away for a moment and is back: the port is read anew. The same monitor: its link
+// is checked, and trained anew if the monitor says it lost it. Another monitor, or one that has stopped answering:
+// the head's monitor is gone (what is there now comes at a later look). One that does not answer yet is read
+// again at the next look.
+void ArcXe::hotplugRead(uint32_t head)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return;
+    int found = -ENXIO, link = 0;
+    uint64_t key = 0, had = 0;
+    bool valid = false, dark = false;
+    IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[head];
+    if (H.inPlace && H.joined && !H.gone) {
+        valid = true;
+        had = H.monitorKey;
+        coreEnter();
+        if (fCoreUsed) {
+            // (dark in the core while macOS has the display: a link that did not train again, and a framebuffer
+            // that would not hear of it then)
+            dark = !(arcxe_core_display_heads_lit(fCore) & (1u << head));
+            if (!dark) {
+                found = arcxe_core_display_detect_port(fCore, H.port, nullptr);
+                key = arcxe_core_display_monitor_key(fCore, H.port);
+                if (found == 1 && key == had) link = arcxe_core_display_link_check(fCore, head);
+            }
+        }
+        coreLeave();
+        fHotplugReads++;
+        // (not answering yet, or the look itself failed: once more at the next look)
+        if (!dark && found < 0 && found != -ENXIO) arcxe_hotplug_read_again(&fHotplug, head);
+    }
+    IOLockUnlock(fDisplayLock);
+    if (!valid) return;
+    if (dark) hotplugGone(head, "its head is dark");
+    else if (found < 0) return;
+    else if (found != 1) hotplugGone(head, "its monitor does not answer any more");
+    else if (key != had) hotplugGone(head, "another monitor is on its port");
+    else if (link == -EIO) hotplugRelight(head, "its pin was away for a moment and the monitor reports the link lost");
+}
+
+// A short pulse: the monitor asks to be looked at. Its link is trained anew if it says it lost it.
+void ArcXe::hotplugLink(uint32_t head)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return;
+    int link = 0;
+    IOLockLock(fDisplayLock);
+    const DisplayHead &H = fHead[head];
+    if (H.inPlace && H.joined && !H.gone) {
+        coreEnter();
+        if (fCoreUsed) link = arcxe_core_display_link_check(fCore, head);
+        coreLeave();
+        fHotplugLinkChecks++;
+    }
+    IOLockUnlock(fDisplayLock);
+    if (link == -EIO) hotplugRelight(head, "the monitor asked to be looked at and reports the link lost");
+}
+
+// The mode a head has, set again: what trains its link anew. The framebuffer is the same memory with the same
+// picture in it, and macOS is told nothing: to it the display never went. A head whose link does not train again is
+// gone. Not more often than arcxe_hotplug_may_relight allows.
+void ArcXe::hotplugRelight(uint32_t head, const char *why)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return;
+    char note[200] = "";
+    int r = 0, check = 0;
+    bool tried = false;
+    IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[head];
+    if (H.inPlace && H.joined && !H.gone) {
+        const bool refusedBefore = fHotplug.refused[head] != 0;
+        if (!arcxe_hotplug_may_relight(&fHotplug, head)) {
+            if (!refusedBefore)             // (said once; looked at again when half a minute has passed)
+                snprintf(note, sizeof(note), "the %s monitor: %s; its link was trained anew %u times lately: left as it is "
+                         "for half a minute", head ? "second" : "first", why, ARCXE_HOTPLUG_RELIGHT_BURST);
+        } else {
+            tried = true;
+            coreEnter();
+            if (fCoreUsed) {
+                r = arcxe_core_display_modeset(fCore, head, &H.last);
+                if (r) r = arcxe_core_display_modeset(fCore, head, &H.last);
+                if (!r) check = arcxe_core_display_check(fCore, head, 100);
+            } else {
+                r = -ENXIO;
+            }
+            coreLeave();
+            if (!r) {
+                fHotplugRelights++;
+                snprintf(note, sizeof(note), "the %s monitor: %s; its mode was set again and the link trained anew%s",
+                         head ? "second" : "first", why, check ? " (the check afterwards found a fault)" : "");
+            }
+        }
+        if (note[0]) strlcpy(fHotplugLast, note, sizeof(fHotplugLast));
+    }
+    IOLockUnlock(fDisplayLock);
+    if (note[0]) {
+        IOLog("ArcXe: hot-plug: %s\n", note);
+        arcxe_trace_write(&fOS, "== display: hot-plug: %s", note);
+    }
+    if (tried && r) hotplugGone(head, "its link could not be trained again");
+}
+
+// `ioreg -r -c ArcXe -d 1`: ArcXeHotplug says whether the pins are looked at, what they said last and what was done.
+void ArcXe::hotplugReport()
+{
+    if (!fDisplayLock) return;
+    IOLockLock(fDisplayLock);
+    const arcxe_hotplug hp = fHotplug;
+    const ArcXeHotplugPins pins = fHotplugPins;
+    const bool on = fHotplugOn, cfg = fHotplugCfg;
+    const uint32_t longLooks = fHotplugLongLooks, shortLooks = fHotplugShortLooks, unplugs = fHotplugUnplugs;
+    const uint32_t plugs = fHotplugPlugs, reads = fHotplugReads, links = fHotplugLinkChecks, relights = fHotplugRelights;
+    const uint32_t failures = fHotplugFailures;
+    char last[sizeof(fHotplugLast)];
+    strlcpy(last, fHotplugLast, sizeof(last));
+    IOLockUnlock(fDisplayLock);
+    OSDictionary *d = OSDictionary::withCapacity(20);
+    if (!d) return;
+    auto ports = [&](const char *key, uint32_t mask) {
+        char words[32] = "";
+        for (uint32_t p = 0; p < ARCXE_DISPLAY_PORTS; p++) {
+            if (!(mask & (1u << p))) continue;
+            if (words[0]) strlcat(words, " ", sizeof(words));
+            strlcat(words, arcxe_core_display_port_name(p), sizeof(words));
+        }
+        setString(d, key, words[0] ? words : "none");
+    };
+    d->setObject("Config", cfg ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("Watching", on ? kOSBooleanTrue : kOSBooleanFalse);
+    setNumber(d, "LookMilliseconds", ARCXE_HOTPLUG_LOOK_MS, 32);
+    setNumber(d, "Looks", hp.looks, 32);
+    ports("PinsUp", pins.live);
+    ports("HeldLowByHand", hp.held);
+    setNumber(d, "ControlDDI", pins.controlDdi, 32);
+    setNumber(d, "ControlTC", pins.controlTc, 32);
+    setNumber(d, "LooksWithALongPulse", longLooks, 32);
+    setNumber(d, "LooksWithAShortPulse", shortLooks, 32);
+    setNumber(d, "Unplugged", unplugs, 32);
+    setNumber(d, "PluggedIn", plugs, 32);
+    setNumber(d, "ReadAnew", reads, 32);
+    setNumber(d, "LinkChecks", links, 32);
+    setNumber(d, "LinksTrainedAnew", relights, 32);
+    setNumber(d, "Failures", failures, 32);
+    if (last[0]) setString(d, "Last", last);
+    setProperty("ArcXeHotplug", d);
+    d->release();
+}
+
 void ArcXe::displayStatus(char *out, size_t cap)
 {
     if (!fDisplayLock || !cap) return;
+    hotplugReport();                        // (the looks are counted in memory: the registry has them when asked)
     IOLockLock(fDisplayLock);
     strlcpy(out, fDisplayStatus[0] ? fDisplayStatus : "off", cap);
     if (fDisplayStatus2[0]) {
@@ -2512,7 +3295,8 @@ int ArcXe::displayRequest(const char *text)
     ArcXeDisplayRequest req = {};
     req.port = -1;
     bool on = false, off = false, detect = false, checkOnly = false, takeover = false, mirror = false, modes = false;
-    uint32_t head = 0;
+    int hotplugWord = -1;                   // 0: one look now; 1: "unplug"; 2: "replug"
+    uint32_t head = 0, hotplugWords = 0;
     char buf[160];
     strlcpy(buf, text ? text : "", sizeof(buf));
     for (char *word = buf; *word; ) {
@@ -2531,6 +3315,9 @@ int ArcXe::displayRequest(const char *text)
         else if (!strcmp(word, "takeover")) takeover = true;
         else if (!strcmp(word, "mirror")) { mirror = true; on = true; }
         else if (!strcmp(word, "modes")) modes = true;
+        else if (!strcmp(word, "hotplug")) { hotplugWord = 0; hotplugWords++; }
+        else if (!strcmp(word, "unplug")) { hotplugWord = 1; hotplugWords++; }
+        else if (!strcmp(word, "replug")) { hotplugWord = 2; hotplugWords++; }
         else if (!strcmp(word, "second")) head = 1;
         else if (!strncmp(word, "head=", 5)) { value = word + 5; if (!arcxe_parse_uint(&value, &a) || *value || a >= ARCXE_DISPLAY_HEADS) return EINVAL; head = a; }
         else if (!strncmp(word, "port=", 5)) {
@@ -2548,6 +3335,11 @@ int ArcXe::displayRequest(const char *text)
         else return EINVAL;
         if (last) break;
         word = end + 1;
+    }
+    // hot-plug by hand: a look now, or a head's monitor treated as unplugged until "replug"
+    if (hotplugWords) {
+        if (hotplugWords != 1 || on || off || detect || checkOnly || takeover || mirror || modes) return EINVAL;
+        return hotplugByHand(hotplugWord, head);
     }
     // "modes" alone: what is lit in a head's place already is given to that head's framebuffer driver
     if (modes && !on && !off && !detect && !checkOnly && !mirror) return displayJoin(head, "sysctl");
@@ -5027,6 +5819,19 @@ void ArcXe::stop(IOService *provider)
         thread_call_t call = fJoinCall;
         fJoinCall = nullptr;
         thread_call_cancel(call);
+        for (int tries = 0; tries < 1000 && !thread_call_free(call); tries++) {
+            thread_call_cancel(call);
+            IOSleep(1);
+        }
+    }
+    if (fHotplugCall) {
+        // A look that is running ends first: it may be in the middle of a mode set, and it takes fDisplayLock
+        // again and again. (thread_call_free succeeds on a call that is still executing, so that alone is no
+        // wait; fHotplugBusy is.) fOS.stopping keeps a look from arming the call again.
+        thread_call_t call = fHotplugCall;
+        fHotplugCall = nullptr;
+        thread_call_cancel(call);
+        for (int tries = 0; tries < 30000 && fHotplugBusy > 0; tries++) IOSleep(1);
         for (int tries = 0; tries < 1000 && !thread_call_free(call); tries++) {
             thread_call_cancel(call);
             IOSleep(1);

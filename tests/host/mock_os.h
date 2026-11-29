@@ -119,6 +119,8 @@ struct mock_sink {
     u32  fail_rate;                 /* a link rate (kHz) at which nothing ever locks */
     bool trained;
     u32  cr_reached, pattern_writes;
+    bool deaf;                      /* plugged in, its pin up, and not answering on the AUX channel (a monitor waking) */
+    bool lose_link;                 /* the receiver has lost the link the port trained (it says so until trained anew) */
 };
 
 struct mock_pipe {
@@ -137,6 +139,9 @@ struct mock_display {
     /* the flash */
     const u8 *vbt;
     u32  vbt_len, vbt_flash_at, orom_offset, spi_addr, spi_reads;
+    /* hot-plug: pulses the card has latched on its pins and not been asked about (bits of SHOTPLUG_CTL_DDI, _TC) */
+    u32  hpd_latch_ddi, hpd_latch_tc, hpd_clears;
+    bool off_the_bus;               /* the card does not answer: its hot-plug registers read all ones */
     /* the pipes */
     bool model_pipe;                /* the pipes are modelled (off: their registers only store, as a firmware's picture) */
     u32  cdclk_changes_live;        /* the core clock changed while a pipe ran (allowed upwards: counted) */
@@ -526,6 +531,9 @@ void  mock_display_reset(struct xe_os *os);
 void  mock_display_plug(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
 void  mock_display_plug_second(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
 void  mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len);
+void  mock_display_unplug(struct xe_os *os, unsigned int sink);
+void  mock_display_replug(struct xe_os *os, unsigned int sink, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
+void  mock_display_pulse(struct xe_os *os, unsigned int sink, bool long_pulse);
 void  mock_destroy(struct xe_os *os);
 bool  mock_user_view_live(const struct xe_os *os, const void *task, u64 addr);
 void  mock_set_firmware(struct xe_os *os, const void *data, size_t size);

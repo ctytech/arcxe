@@ -1,4 +1,107 @@
-# ArcXe development handoff — 2026-11-30: a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: hot-plug (0.20.0, on branch `mode-setting`, not released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0g. 2026-11-30, later: hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; on branch `mode-setting`, committed and pushed; not merged into `main`, not released)
+
+The owner asked for display hot-plug on branch `mode-setting`, with the two monitors of section 0f connected.
+Nothing of it existed (it was the first open item of 0f). What follows was run on the second physical PC
+(`<physical-pc>`, macOS 26.7.3) the same morning, 10:37 to 10:54; the owner said yes, in question dialogs, to
+each install and restart (three), to both monitors being treated as unplugged over SSH, and pulled the cables.
+The design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a, "Hot-plug". The records are in
+`out/readings/hotplug-2026-11-30/` (not in the repository).
+
+- **What exists now.** In the core: `xe_display_hpd_look` (the pins, and the pulses the card latches for each),
+  `xe_display_detect_port` (one port read anew, the others left alone), `xe_display_monitor_key` (a monitor by
+  its EDID), `xe_display_link_check`. `kexts/ArcXe/arcxe_hotplug.h`: what a look means for the heads, plain C.
+  In ArcXe 0.20.0: `display-hotplug=1`, a thread call that looks every 250 ms once the first framebuffer has
+  its monitor's modes, and what it does (`hotplugGone`, `hotplugCome`, `hotplugRead`, `hotplugLink`,
+  `hotplugRelight`, `hotplugGhosts`); the sysctl's words `hotplug`, `unplug head=N`, `replug`; `ArcXeHotplug`
+  in the registry. In ArcXeFB 0.7.0: `ARCXEFB_FN_UNPLUGGED`, `ARCXEFB_FN_REPLUGGED`, lists that can be replaced.
+  The interface between the kexts is version 3 (a count of the monitors a framebuffer was told of): **the two
+  kexts go together; 0.20.0 with ArcXeFB 0.6.0 leaves the framebuffer with its one adopted mode.** No display
+  interrupt is taken. **Without `display-hotplug=1` no pin is looked at** and a monitor is "connected" for good,
+  as in 0.19.0.
+- **The model first.** `tests/run.sh`: 102,840 checks, 0 failed (it was 102,486). The model's monitors can be
+  unplugged, plugged in (another EDID, another port), pulse their pins, be deaf, lose a link; `SHOTPLUG_CTL`
+  latches. With the address sanitizer the new code is clean; it reports four faults in older test code
+  (`test_level4_failures` reads a model it has freed, `tests/host/test_core.c` lines 2475 and 2492, and
+  `gpu_rw` in `mock_os.c` twice), which is why a plain `ARCXE_ASAN=1 tests/run.sh` aborts there. Not fixed.
+- **An independent review of the diff before it ran** found no lock or memory fault in the new paths and ten
+  edge paths, all changed before the card saw the code: the driver's stop did not wait for a look in progress
+  (`thread_call_free` succeeds on a running call); a card off the bus read as "every pin low"; a link left
+  lost after the limit on training it anew was never looked at again; a head lit by hand did not keep its port
+  from the other head; an "unplugged" the framebuffer did not take yet repeated in the log; a failed "replug"
+  by hand waited twenty looks nobody makes; a monitor the framebuffer did not take left the head's state
+  changed; a mode asked for by its place in the old monitor's list could be set on the new one (hence the
+  count in the interface); the second head's first monitor had no fallback mode; an error of the look counted
+  as "gone". It also judged two looks (half a second) too short for "gone": it is four now, a second.
+- **First boot with it (10:38)**: both monitors as in 0.19.0, then "the hot-plug pins are looked at every
+  250 ms"; `ControlDDI` 0x8888, `PinsUp` "B D".
+- **By sysctl, no cable touched**: `unplug head=1`, `replug`, `unplug head=0`, `replug`. Each time macOS had
+  one display less within the second (`arcxe-modes`), the other head's check passed, and the display came back
+  under its old id with its modes; with the first monitor gone the second was the main display. A mode set and
+  set back on the display that had come back. WindowServer the same process throughout, no crash report.
+- **Real cables, one at a time** (the second monitor's, then the first's; pulled, five seconds, back): gone and
+  back as the same display each time. **The owner's word for both: "Done, looked right."** And the card does
+  latch pulses with every display interrupt masked: each pull and each plugging was a look with a long pulse.
+- **A boot with one monitor** (`display-heads=2`, the second cable out; the case 0f left untried): the second
+  framebuffer stayed offline, macOS had one display. Then the cable in, 103 s after boot: port D lit on pipe C,
+  the pipe's second screen attached, the second framebuffer online with 11 modes 15 ms later; frames to both
+  screens; a mode set and back. **The owner: "Yes, came up right."**
+- **Found on the card: macOS does not survive having no display.** The owner swapped the two cables; the first
+  monitor's cable left a second after the second one's. Told that both displays were disconnected, CoreDisplay
+  put a virtual display in their place ("Setting offline display 0x41dc9d0x main in CGXVFBSelectOnlineState"),
+  SkyLight logged "Incoherent display update!" and aborted WindowServer (`abort_for_bad_display_update` under
+  `PKGDisplay_display_config_changed`; `WindowServer-2026-11-30-104528.ips` in the records). The login session
+  ended, the boot session's objects were withdrawn, and the next WindowServer composited in software; the
+  monitors, each on the other's port, were lit and given to that WindowServer correctly ("another monitor",
+  both lists replaced). Why SkyLight finds the update incoherent was not followed. **Since then the last
+  display macOS has is never taken away**: its head goes dark, its framebuffer is told nothing until another
+  head shows a monitor or the monitor is back.
+- **With that (third boot, 10:51, the cables still swapped: the firmware's picture on the MAG on port B)**: by
+  sysctl, both heads unplugged for 14 s with nothing lit, WindowServer alive and one display listed throughout;
+  `replug`: the first monitor "is back ... macOS kept the display meanwhile and is told nothing", the second
+  plugged in. Then **the owner pulled both cables and put them back the original way round**: the second gone
+  (told), the first gone half a second later (not told); the G25H4 into port B, which the MAG had been on:
+  "another monitor", the first framebuffer's lists replaced with the display connected throughout (15 modes
+  where 11 were), and macOS has it as its own display again (id 0x58c94840); four seconds later that monitor
+  took its pin away for a moment and reported its link lost, and the mode was set again once
+  (`LinksTrainedAnew` 1); the MAG into port D: "another monitor" on the second head. Both checks passed, a
+  mode of another size set and set back on each display, frames to both screens, the same WindowServer (pid
+  202) as at boot. **The owner: "Both back, looks right."**
+- **What ran on the card, and what did not.** Ran: gone and come on each head by pin and by hand; the second
+  head's first monitor after boot; the last display kept; another monitor on a head, on both heads, lists
+  replaced; a monitor read anew after a long pulse (twice, once at boot after macOS's own mode set); a link
+  trained anew once. Not run: a monitor of another size or with fewer modes than the place and lists of the
+  one before (both monitors are 2560 x 1440); a port other than B and D; a short pulse with a head on that
+  port (one short pulse was latched, on a port no head showed just then); a monitor that does not answer; a
+  monitor that cannot be lit and its waits; a monitor's power button; anything longer than minutes; sleep;
+  one head only (`display-heads=1`); the VM.
+- **Found and not followed.** At every boot macOS sets 240 Hz on the first display and, when the second
+  display comes online a second later, sets 60 Hz again (so did 0.19.0's boots: the trace has both lines);
+  the owner had 240 Hz later by hand. Not this driver's choice; where macOS keeps it was not read.
+- **What the PC is left as.** ArcXe 0.20.0 and ArcXeFB 0.7.0 (the build of the third boot, which is the source
+  as committed; what they replaced: `/Library/ArcXe/backup/20261130-103705` holds 0.19.0's), the Metal bundle
+  untouched, `/Library/ArcXe/config` = the nine lines it had plus `display-hotplug=1` (before:
+  `config.pre-hotplug-20261130` beside it). Running since 10:51, both monitors on their original ports,
+  WindowServer the boot session's. `~/arcxe-dev/hp` holds the kexts and the installer that were used;
+  `out/kexts-hp` on the development Mac has the same kexts. Way back to 0.19.0: `sudo
+  ~/ArcXe-0.19.0/package/install.sh --with-fb` from the release unpacked there (its kexts are in its
+  `out/kexts`), the config copied back, restart. OpenCore and the boot arguments: untouched.
+- **Committed and pushed the same morning, on the owner's word** ("commit it and push the branch"): one commit
+  on `mode-setting`, pushed to `origin/mode-setting`. `main` is as 0.19.0 left it; nothing was merged, tagged
+  or released.
+- **Open, in the order they matter**: the merge into `main` and a release (neither asked for); the cases
+  under "did not run"; why SkyLight aborts with no display (a Mac without a monitor runs: something of this
+  machine's displays differs); hot-plug as an interrupt (a quarter of a second sooner, and the handler would
+  own the display's interrupt registers); the sanitizer's four findings in old tests; and 0f's list (5K on the
+  second head, three monitors, HDMI, `system_profiler`, sleep, the VM).
+- **The checks to repeat after any change here:** `tests/run.sh` (102,840 checks); on the PC, after a boot:
+  "the hot-plug pins are looked at" in the trace and `ArcXeHotplug` in `ioreg -r -c ArcXe -d 1`; then `sudo
+  sysctl debug.arcxe_display="unplug head=1"`, `="unplug head=0"`, ten seconds, `=replug`, with
+  `~/arcxe-modes` and `pgrep -x WindowServer` after each (one display listed while both are dark, the same
+  process to the end, two displays after), `=check` and `="check head=1"`, and a mode set on each display.
+  And a hand on the cables: one, the other, both.
+
 
 ## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; developed on branch `mode-setting`, merged into `main` and released the same day)
 

@@ -147,20 +147,23 @@ static inline const char *arcxefb_display_check(const struct ArcXeFBDisplay *d, 
 }
 
 /*
- * The same question for the second framebuffer (ArcXeFB 0.6.0), which adopted no picture but was told at its
- * making where its screen would be (`physical`, `capacity`: arcxe_bridge.h, struct ArcXeFBSecondHead) and has
- * given that memory to macOS since. What ArcXe says it lit on its head 1 is taken if it is that very memory,
- * with rows of the length both kexts compute and one of the monitor's modes of that very size lit on it. NULL
- * when it is, else why not.
+ * The same question for a framebuffer whose screen is a place it already knows: `capacity` bytes at `physical`
+ * that it has given to macOS. That is the second framebuffer at its first word (ArcXeFB 0.6.0: it adopted no
+ * picture, but was told at its making where its screen would be: arcxe_bridge.h, struct ArcXeFBSecondHead), and
+ * either framebuffer when a monitor is plugged in again (0.7.0: ARCXEFB_FN_REPLUGGED), which may be another
+ * monitor with another size lit. What ArcXe says it lit on `head` is taken if it is that very memory, with rows
+ * of the length both kexts compute and one of the monitor's modes of that very size lit on it. NULL when it is,
+ * else why not.
  */
-static inline const char *arcxefb_display_check_second(const struct ArcXeFBDisplay *d, uint64_t physical, uint64_t capacity)
+static inline const char *arcxefb_display_check_place(const struct ArcXeFBDisplay *d, uint32_t head, uint64_t physical,
+                                                      uint64_t capacity)
 {
     const struct ArcXeDisplayMode *m;
 
     if (d->version != ARCXE_DISPLAY_LINK_VERSION)
         return "another version of the interface";
-    if (d->head != 1)
-        return "not the second head's monitor";
+    if (d->head != head)
+        return head ? "not the second head's monitor" : "not the first head's monitor";
     if (!physical || d->screen.physical != physical || d->screen.capacity != capacity)
         return "the screen is not the memory this framebuffer was made with";
     if (d->screen.width < 640 || d->screen.height < 480 || d->screen.width > 16384 || d->screen.height > 16384)
@@ -181,6 +184,21 @@ static inline const char *arcxefb_display_check_second(const struct ArcXeFBDispl
     if (m->width != d->screen.width || m->height != d->screen.height)
         return "the mode that is lit has another size than the screen";
     return NULL;
+}
+
+static inline const char *arcxefb_display_check_second(const struct ArcXeFBDisplay *d, uint64_t physical, uint64_t capacity)
+{
+    return arcxefb_display_check_place(d, 1, physical, capacity);
+}
+
+/*
+ * A display mode number that the list does not have, asked about after the monitor changed (0.7.0): is it one the
+ * monitor before this one may have had? Such a number answers as the mode that was lit when the lists changed, as
+ * the adopted mode's number does: CoreDisplay asserts when a number it still holds is unknown to the framebuffer.
+ */
+static inline int arcxefb_mode_id_stale(const struct ArcXeFBDisplay *d, uint32_t id)
+{
+    return id > ARCXEFB_MODE_BASE && id - ARCXEFB_MODE_BASE <= ARCXE_DISPLAY_MAX_MODES && !arcxefb_mode_by_id(d, id, NULL);
 }
 
 /* Block `number` (from 1) of the EDID, 128 bytes to out: 1, or 0 when there is no such block. */

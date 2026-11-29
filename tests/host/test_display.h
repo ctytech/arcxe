@@ -1182,6 +1182,36 @@ static void test_fb_modes(void)
     bad = disp; bad.head = 1; bad.version = 1;
     CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
 
+    /* a monitor plugged in again (ArcXeFB 0.7.0): either framebuffer takes what is lit in the memory it has had,
+     * of another size than the picture before too, which the first word's check would not */
+    bad = disp;
+    CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity) == NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
+    for (i = 0; i < disp.nmodes; i++) {
+        if (disp.modes[i].width == 1920 && disp.modes[i].height == 1080 && arcxefb_mode_offered(&disp, i)) {
+            bad.screen.modeIndex = i + 1; bad.screen.width = 1920; bad.screen.height = 1080; bad.screen.rowBytes = 7680;
+            CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity) == NULL);
+            CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+            bad.screen.rowBytes = 7744;
+            CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity) != NULL);
+            bad.screen.rowBytes = 7680; bad.screen.height = 1440;
+            CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity) != NULL);
+            break;
+        }
+    }
+    CHECK(i < disp.nmodes);
+    bad = disp;
+    CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical + 0x1000, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity - 0x10000) != NULL);
+    bad.nmodes = 0;
+    CHECK(arcxefb_display_check_place(&bad, 0, disp.screen.physical, disp.screen.capacity) != NULL);
+    /* a number the list has not, which the monitor before may have had: only those */
+    CHECK(!arcxefb_mode_id_stale(&disp, ids[0]) && !arcxefb_mode_id_stale(&disp, ARCXEFB_MODE_ADOPTED));
+    CHECK(!arcxefb_mode_id_stale(&disp, ARCXEFB_MODE_BASE) && !arcxefb_mode_id_stale(&disp, 0xffffffffu));
+    CHECK(st.nmodes < ARCXE_DISPLAY_MAX_MODES && arcxefb_mode_id_stale(&disp, ARCXEFB_MODE_BASE + ARCXE_DISPLAY_MAX_MODES));
+    CHECK(arcxefb_mode_id_stale(&disp, ARCXEFB_MODE_BASE + st.nmodes + 1));
+    CHECK(!arcxefb_mode_id_stale(&disp, ARCXEFB_MODE_BASE + ARCXE_DISPLAY_MAX_MODES + 1));
+
     /* the EDID, a block at a time from 1, as IODisplay asks for it */
     CHECK(disp.edidBytes == 384 && arcxefb_edid_block(&disp, 1, block) && !memcmp(block, disp_edid, 128));
     CHECK(block[126] == 2 && arcxefb_edid_block(&disp, 3, block) && !memcmp(block, disp_edid + 256, 128));
@@ -1191,6 +1221,407 @@ static void test_fb_modes(void)
     CHECK(arcxefb_frame_ns(60000) == 16666666 && arcxefb_frame_ns(144000) == 6944444 && arcxefb_frame_ns(0) == 16666667);
     CHECK(arcxefb_frame_ns(249999) == 4000016 && arcxefb_frame_ns(5000000) == 16666667);
     disp_down(&xe, os);
+}
+
+/* The last byte of an EDID block makes its bytes sum to zero. */
+static void disp_edid_sum(u8 *block)
+{
+    unsigned int i, sum = 0;
+
+    for (i = 0; i < 127; i++)
+        sum += block[i];
+    block[127] = (u8)(0x100 - (sum & 0xff));
+}
+
+/*
+ * Hot-plug in the core (ArcXe 0.20.0): the pins and the pulses the card latches, one port read anew with the
+ * others and their running pictures left alone, the same monitor told from another, a monitor that is slow to
+ * answer, a link the receiver lost, and a monitor that goes, comes back as another, or moves to another port.
+ */
+static void test_display_hotplug(void)
+{
+    const u32 A = 1u << XE_PORT_A, B = 1u << XE_PORT_B, D = 1u << XE_PORT_D;
+    struct xe_display_request req = { .port = -1 }, req1 = { .port = -1 };
+    static u8 other[384], small[128];
+    struct xe_display_hpd hpd;
+    struct ArcXeHotplugPins pins;
+    struct ArcXeDisplayState st;
+    struct xe_device xe;
+    u8 vbt[DISP_VBT_MAX];
+    struct xe_os *os = disp_up(&xe, vbt, true, true);
+    struct xe_display *d = &xe.display;
+    u64 place = 0, key_b, key_d;
+    u32 changes = 77, live0, i, n_full, timeouts, c_off;
+
+    if (!os)
+        return;
+    /* two other monitors: one that differs in its product number alone, one with a base block and nothing more */
+    memcpy(other, disp_edid, sizeof(other));
+    other[10] ^= 0x01;
+    disp_edid_sum(other);
+    memcpy(small, disp_edid, sizeof(small));
+    small[11] ^= 0x10;
+    small[126] = 0;
+    disp_edid_sum(small);
+
+    /* before the engine is up there is nothing to look at */
+    CHECK(!xe_display_hpd_look(&xe, &hpd));
+    arcxe_core_display_hotplug_look(&xe, &pins);
+    CHECK(!hpd.live && !hpd.ctl_ddi && !pins.ready && !pins.live);
+    CHECK(xe_display_detect_port(&xe, XE_PORT_B) == -XE_ENODEV && xe_display_link_check(&xe, 0) == -XE_ENODEV);
+    CHECK(arcxe_core_display_monitor(&xe, XE_PORT_B, &st) == -XE_ENODEV && !xe_display_monitor_key(&xe, XE_PORT_B));
+
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
+    live0 = xe.vram_mgr.live;
+    /* one look: port B's pin, no pulse, the two control registers with their enables */
+    CHECK(xe_display_hpd_look(&xe, &hpd));
+    CHECK(hpd.live == B && !hpd.pulse_long && !hpd.pulse_short && hpd.ctl_ddi == 0x8888 && hpd.ctl_tc == 0x8);
+    arcxe_core_display_hotplug_look(&xe, &pins);
+    CHECK(pins.ready && pins.live == B && !pins.longPulse && !pins.shortPulse && pins.controlDdi == 0x8888);
+    CHECK(os->disp.hpd_clears == 0);
+    key_b = xe_display_monitor_key(&xe, XE_PORT_B);
+    CHECK(key_b && !xe_display_monitor_key(&xe, XE_PORT_D) && !xe_display_monitor_key(&xe, XE_PORT_COUNT));
+    CHECK(arcxe_core_display_monitor_key(&xe, XE_PORT_B) == key_b && !arcxe_core_display_heads_lit(&xe));
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && xe_display_check(&xe, 0, 50) == 0);
+    CHECK(arcxe_core_display_heads_lit(&xe) == 1);
+    /* a card that has dropped off the bus reads all ones: that is no look, and no pin is called low for it */
+    os->disp.off_the_bus = true;
+    CHECK(!xe_display_hpd_look(&xe, &hpd) && !hpd.live && !hpd.pulse_long);
+    arcxe_core_display_hotplug_look(&xe, &pins);
+    CHECK(!pins.ready && !pins.live && os->disp.hpd_clears == 0);
+    os->disp.off_the_bus = false;
+    arcxe_core_display_hotplug_look(&xe, &pins);
+    CHECK(pins.ready && pins.live == B);
+
+    /* a second monitor is plugged in while the first shows its picture: its pin comes up, a long pulse is latched */
+    os->disp.sink[1].need_vswing = 1;
+    mock_display_replug(os, 1, 7, 7, other, sizeof(other));
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.live == (B | D) && hpd.pulse_long == D && !hpd.pulse_short && os->disp.hpd_clears == 1);
+    CHECK(mock_peek32(os, 0xc4030) == 0x8888);                  /* (the enables are as they were) */
+    xe_display_hpd_look(&xe, &hpd);                             /* (the pulse was the last look's) */
+    CHECK(hpd.live == (B | D) && !hpd.pulse_long && os->disp.hpd_clears == 1);
+    /* that port alone is read; port B, what is known of it and its running picture are as they were */
+    CHECK(!d->ports[XE_PORT_D].dp_sink && arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 1);
+    CHECK(d->ports[XE_PORT_D].dp_sink && d->ports[XE_PORT_D].connected && d->ports[XE_PORT_D].edid_len == 384);
+    CHECK(!(mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)) && d->ports[XE_PORT_B].changes == 0);
+    CHECK(os->disp.pipe[0].pipe_disables == 0 && xe_display_check(&xe, 0, 50) == 0);
+    key_d = xe_display_monitor_key(&xe, XE_PORT_D);
+    CHECK(key_d && key_d != key_b);
+    CHECK(arcxe_core_display_monitor(&xe, XE_PORT_D, &st) == 0 && st.monitorPort == XE_PORT_D && st.nmodes >= 8);
+    CHECK(!st.active && !st.modeIndex && !strcmp(st.monitor, "G25H4") && (st.modes[0].flags & ARCXE_MODE_POSSIBLE));
+    n_full = st.nmodes;
+    /* read again: the same monitor is no change. A port that is none, and one with nothing on it */
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 1);
+    CHECK(xe_display_detect_port(&xe, XE_PORT_COUNT) == -XE_ENODEV);
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_A, &changes) == 0 && changes == 0 && !d->ports[XE_PORT_A].connected);
+
+    /* head 1 lights it, in a place of its own as the kexts have it */
+    CHECK(xe_display_place(&xe, 1, 32 * (u64)SZ_1M, &place) == 0);
+    req1 = (struct xe_display_request){ .port = XE_PORT_D, .fb_fixed = true, .fb_vram_offset = place,
+                                        .fb_capacity = 32 * (u64)SZ_1M };
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && xe_display_check(&xe, 1, 50) == 0 && xe_display_check(&xe, 0, 50) == 0);
+
+    /* a short pulse: the monitor asks to be looked at. Its link stands, and its interrupt vector is acknowledged */
+    mock_display_pulse(os, 1, false);
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.pulse_short == D && !hpd.pulse_long && hpd.live == (B | D));
+    CHECK(os->disp.sink[1].dpcd[0x201] && xe_display_link_check(&xe, 1) == 0 && !os->disp.sink[1].dpcd[0x201]);
+    CHECK(arcxe_core_display_link_check(&xe, 0) == 0 && xe_display_link_check(&xe, 2) == -XE_ENODEV);
+    /* the receiver has lost the link: it says so, and the mode set again trains it anew, pipe A running throughout */
+    os->disp.sink[1].lose_link = true;
+    mock_display_pulse(os, 1, false);
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.pulse_short == D && xe_display_link_check(&xe, 1) == -XE_EIO && xe_display_check(&xe, 1, 20) == -XE_EIO);
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && xe_display_link_check(&xe, 1) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    CHECK(d->head[1].fb.vram_offset == place && os->disp.pipe[0].pipe_disables == 0 && xe_display_check(&xe, 0, 50) == 0);
+
+    /* a long pulse with the pin still up (the monitor wants to be read anew): the same monitor, no change, and the
+     * lit port's AUX channel keeps its power over the reading */
+    mock_display_pulse(os, 1, true);
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.pulse_long == D && hpd.live == (B | D));
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 1);
+    CHECK(xe_display_monitor_key(&xe, XE_PORT_D) == key_d && (mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)));
+    CHECK(xe_display_check(&xe, 1, 50) == 0 && os->disp.pipe[1].pipe_disables == 1);
+
+    /* a monitor that is plugged in and does not answer (it is waking): what was known is kept, three looks long */
+    os->disp.sink[1].deaf = true;
+    for (i = 0; i < 3; i++)
+        CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == -XE_EAGAIN && changes == 1);
+    CHECK(d->ports[XE_PORT_D].dp_sink && d->ports[XE_PORT_D].info.nmodes && xe_display_monitor_key(&xe, XE_PORT_D) == key_d);
+    /* ... it answers in time: nothing has happened */
+    os->disp.sink[1].deaf = false;
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 1 && !d->ports[XE_PORT_D].silent);
+    /* ... or it never does: at the fourth look it is taken for gone, though its pin is up and its head still lit */
+    os->disp.sink[1].deaf = true;
+    for (i = 0; i < 3; i++)
+        CHECK(xe_display_detect_port(&xe, XE_PORT_D) == -XE_EAGAIN);
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 0 && changes == 2 && !d->ports[XE_PORT_D].dp_sink);
+    CHECK(!xe_display_monitor_key(&xe, XE_PORT_D) && d->ports[XE_PORT_D].connected && d->head[1].active);
+    os->disp.sink[1].deaf = false;
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 3);
+    CHECK(xe_display_monitor_key(&xe, XE_PORT_D) == key_d && xe_display_check(&xe, 1, 50) == 0);
+
+    /* the second monitor's cable is pulled */
+    mock_display_unplug(os, 1);
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.live == B && hpd.pulse_long == D);
+    CHECK(xe_display_link_check(&xe, 1) == -XE_ENODEV);         /* (nobody answers) */
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 0 && changes == 4 && !d->ports[XE_PORT_D].connected);
+    CHECK(!xe_display_monitor_key(&xe, XE_PORT_D) && d->head[1].active);
+    /* its head goes dark: nothing is asked of a monitor that is not there, and pipe A runs on */
+    timeouts = os->disp.aux_timeouts;
+    xe_display_head_off(&xe, 1);
+    CHECK(os->disp.aux_timeouts == timeouts && !d->head[1].active && !(mock_peek32(os, 0x72008) >> 31));
+    CHECK(!(mock_peek32(os, 0x64700) >> 31) && !(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)));
+    CHECK(!(xe_os_read32(os, 0x44300) & (1u << 30)) && !(mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)));
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && os->disp.pipe[0].pipe_disables == 0);
+    CHECK(d->head[1].place_offset == place && xe.vram_mgr.live == live0 + 2);
+
+    /* another monitor into the same port: read, another number, fewer modes; lit in the same place */
+    os->disp.sink[1].need_vswing = 1;
+    mock_display_replug(os, 1, 7, 7, small, sizeof(small));
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.live == (B | D) && hpd.pulse_long == D);
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_D, &changes) == 1 && changes == 5 && d->ports[XE_PORT_D].edid_len == 128);
+    CHECK(xe_display_monitor_key(&xe, XE_PORT_D) && xe_display_monitor_key(&xe, XE_PORT_D) != key_d);
+    CHECK(xe_display_monitor_key(&xe, XE_PORT_D) != key_b);
+    CHECK(arcxe_core_display_monitor(&xe, XE_PORT_D, &st) == 0 && st.nmodes >= 1 && st.nmodes < n_full);
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].fb.vram_offset == place && xe_display_check(&xe, 1, 50) == 0);
+    CHECK(os->disp.pipe[0].pipe_disables == 0 && xe.vram_mgr.live == live0 + 2);
+
+    /* the first monitor's cable is pulled while the second shows its picture, and goes into port A */
+    c_off = os->disp.pipe[1].pipe_disables;
+    mock_display_unplug(os, 0);
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.live == D && hpd.pulse_long == B);
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_B, &changes) == 0 && changes == 1 && !xe_display_monitor_key(&xe, XE_PORT_B));
+    xe_display_head_off(&xe, 0);
+    CHECK(!d->head[0].active && d->head[1].active && xe_display_check(&xe, 1, 50) == 0 && os->disp.pipe[1].plane_on);
+    os->disp.sink[0].need_vswing = 1;
+    mock_display_replug(os, 0, 0, 0, disp_edid, sizeof(disp_edid));        /* port A: DDI 0, AUX channel 0 */
+    xe_display_hpd_look(&xe, &hpd);
+    CHECK(hpd.live == (A | D) && hpd.pulse_long == A);
+    CHECK(arcxe_core_display_detect_port(&xe, XE_PORT_A, &changes) == 1 && changes == 1);
+    CHECK(xe_display_monitor_key(&xe, XE_PORT_A) == key_b);     /* (the same monitor, wherever it is plugged in) */
+    req.port = XE_PORT_A;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].port == XE_PORT_A && xe_display_check(&xe, 0, 50) == 0);
+    CHECK(xe_display_check(&xe, 1, 50) == 0 && os->disp.pipe[1].pipe_disables == c_off && (mock_peek32(os, 0x64000) >> 31));
+    CHECK(arcxe_core_display_heads_lit(&xe) == 3);
+    disp_down(&xe, os);
+}
+
+/* What a look at the pins means for the heads (arcxe_hotplug.h), with no card at all. */
+static void test_hotplug_decide(void)
+{
+    const u32 A = 1u << 0, B = 1u << 1, D = 1u << 3;
+    struct arcxe_hotplug_head heads[ARCXE_HOTPLUG_HEADS];
+    struct arcxe_hotplug_step step;
+    struct arcxe_hotplug s;
+    unsigned int i;
+
+    memset(&s, 0, sizeof(s));
+    /* two heads that show the monitors on B and D, both pins up: nothing, look after look */
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 1 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 3 };
+    arcxe_hotplug_lit(&s, 0, 1);
+    arcxe_hotplug_lit(&s, 1, 3);
+    for (i = 0; i < 10; i++) {
+        arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    CHECK(s.looks == 10 && !s.gone && !s.come && !s.read && !s.link);
+    /* D's pin low for less than a second of looks: not yet. Then: gone, and only the head that showed it */
+    for (i = 1; i < ARCXE_HOTPLUG_GONE_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, B, i == 1 ? D : 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    arcxe_hotplug_decide(&s, B, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && step.todo[1] == ARCXE_HOTPLUG_GONE && s.gone == 1);
+    heads[1].lit = 0;
+    for (i = 0; i < 5; i++) {
+        arcxe_hotplug_decide(&s, B, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    /* plugged in again: after two looks with the pin up the head that shows nothing lights it */
+    arcxe_hotplug_decide(&s, B | D, D, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && !step.todo[1]);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 3 && s.come == 1);
+    heads[1].lit = 1;
+    arcxe_hotplug_lit(&s, 1, 3);
+    /* the pin away for a look, or for three, and back: read anew, not gone */
+    arcxe_hotplug_decide(&s, B, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[1]);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ && !step.todo[0] && s.gone == 1);
+    for (i = 1; i < ARCXE_HOTPLUG_GONE_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, B, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[1]);
+    }
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ && s.gone == 1);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[1]);
+    /* a long pulse latched with the pin up: read. A short one: the link. Both: read */
+    arcxe_hotplug_decide(&s, B | D, D, 0, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ && !step.todo[0]);
+    arcxe_hotplug_decide(&s, B | D, 0, D, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_LINK && !step.todo[0]);
+    arcxe_hotplug_decide(&s, B | D, B | D, B | D, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ && step.todo[0] == ARCXE_HOTPLUG_READ);
+    /* a pulse on a port no head shows is nobody's */
+    arcxe_hotplug_decide(&s, B | D, A, A, heads, 0, &step);
+    CHECK(!step.todo[0] && !step.todo[1]);
+    /* a monitor that did not answer is read again at the next look, once */
+    arcxe_hotplug_read_again(&s, 1);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[1]);
+    /* a head that is not usable is never touched, whatever its port's pin does */
+    heads[1].usable = 0;
+    for (i = 0; i < 2 * ARCXE_HOTPLUG_GONE_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, i < ARCXE_HOTPLUG_GONE_LOOKS ? B : B | D, D, D, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    /* ... and its port is not another head's to take: the first head, dark, is not sent to the monitor it shows */
+    heads[0].lit = 0;
+    for (i = 0; i < 3; i++) {
+        arcxe_hotplug_decide(&s, D, 0, 0, heads, 1, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    heads[0].lit = 1;
+    heads[1].usable = 1;
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && !step.todo[1]);
+    /* a look by hand: one is enough, for going and for coming */
+    arcxe_hotplug_decide(&s, B, 0, 0, heads, 1, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_GONE);
+    heads[1].lit = 0;
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 1, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 3);
+    heads[1].lit = 1;
+    arcxe_hotplug_lit(&s, 1, 3);
+    /* a pin held low by hand: gone though it is up, and not back before it is let go */
+    arcxe_hotplug_hold(&s, 3);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 1, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_GONE && s.held == D);
+    heads[1].lit = 0;
+    for (i = 0; i < 4; i++) {
+        arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    arcxe_hotplug_release(&s);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 1, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 3 && !s.held);
+    heads[1].lit = 1;
+    arcxe_hotplug_lit(&s, 1, 3);
+
+    /* both unplugged; the second head's monitor comes back first: to the second head (the display it was) */
+    for (i = 0; i < ARCXE_HOTPLUG_GONE_LOOKS; i++)
+        arcxe_hotplug_decide(&s, 0, i ? 0 : B | D, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_GONE && step.todo[1] == ARCXE_HOTPLUG_GONE);
+    heads[0].lit = heads[1].lit = 0;
+    arcxe_hotplug_decide(&s, D, D, 0, heads, 0, &step);
+    arcxe_hotplug_decide(&s, D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 3);
+    heads[1].lit = 1;
+    arcxe_hotplug_lit(&s, 1, 3);
+    /* a monitor on a port that was nobody's: the head that shows nothing takes it */
+    arcxe_hotplug_decide(&s, D | A, A, 0, heads, 0, &step);
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0 && !step.todo[1]);
+    /* it could not be lit: not tried again for a while, then again; twice as long after the next failure */
+    arcxe_hotplug_failed(&s, 0);
+    for (i = 1; i < ARCXE_HOTPLUG_RETRY_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0);
+    arcxe_hotplug_failed(&s, 0);
+    for (i = 1; i < 2 * ARCXE_HOTPLUG_RETRY_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0]);
+    }
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME);
+    for (i = 0; i < 12; i++)
+        arcxe_hotplug_failed(&s, 0);
+    CHECK(s.wait[0] == ARCXE_HOTPLUG_RETRY_MOST * ARCXE_HOTPLUG_RETRY_LOOKS);
+    /* a look by hand does not wait that out (nobody counts looks for it); the timer's looks do */
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0]);
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 1, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0);
+    arcxe_hotplug_failed(&s, 0);
+    /* its pin down in between: what comes then is tried at once */
+    arcxe_hotplug_decide(&s, D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && !s.wait[0]);
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    arcxe_hotplug_decide(&s, D | A, 0, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0);
+
+    /* two heads that show nothing and never did, two monitors: the lower port to the first head */
+    memset(&s, 0, sizeof(s));
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 1 };
+    arcxe_hotplug_decide(&s, A | B, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[0] && !step.todo[1]);
+    arcxe_hotplug_decide(&s, A | B, 0, 0, heads, 0, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0 && step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 1);
+    /* ... and each to the port it showed last, when both of those have a monitor again */
+    memset(&s, 0, sizeof(s));
+    arcxe_hotplug_lit(&s, 0, 3);
+    arcxe_hotplug_lit(&s, 1, 1);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 1, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 3 && step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 1);
+    /* one monitor for two heads: one head has it */
+    arcxe_hotplug_decide(&s, A, 0, 0, heads, 1, &step);
+    CHECK(step.todo[0] == ARCXE_HOTPLUG_COME && step.port[0] == 0 && !step.todo[1]);
+
+    /* the last display macOS has: the one head that shows a monitor it knows, whichever that is */
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 1 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 3 };
+    CHECK(!arcxe_hotplug_is_last(heads, 0) && !arcxe_hotplug_is_last(heads, 1));
+    heads[1].lit = 0;
+    CHECK(arcxe_hotplug_is_last(heads, 0) && !arcxe_hotplug_is_last(heads, 1));
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 0, .lit = 1, .port = 3 };     /* (lit by hand: not macOS's) */
+    CHECK(arcxe_hotplug_is_last(heads, 0));
+    heads[0].lit = 0;
+    CHECK(arcxe_hotplug_is_last(heads, 0) && arcxe_hotplug_is_last(heads, 1));
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 1 };
+
+    /* a link is trained anew three times, then left alone until the monitor has been quiet for a while */
+    memset(&s, 0, sizeof(s));
+    CHECK(arcxe_hotplug_may_relight(&s, 1) && arcxe_hotplug_may_relight(&s, 1) && arcxe_hotplug_may_relight(&s, 1));
+    CHECK(!s.refused[1] && !arcxe_hotplug_may_relight(&s, 1) && s.refused[1] && arcxe_hotplug_may_relight(&s, 0));
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 1 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 3 };
+    for (i = 1; i < ARCXE_HOTPLUG_RELIGHT_LOOKS; i++) {
+        arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+        CHECK(!step.todo[0] && !step.todo[1]);
+    }
+    CHECK(!arcxe_hotplug_may_relight(&s, 1));
+    /* ... and when that is forgotten, the head whose link was left lost is read again by itself, once */
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(step.todo[1] == ARCXE_HOTPLUG_READ && !step.todo[0] && !s.refused[1] && !s.burst[1]);
+    arcxe_hotplug_decide(&s, B | D, 0, 0, heads, 0, &step);
+    CHECK(!step.todo[1] && arcxe_hotplug_may_relight(&s, 1));
+    /* what is no head and no port is nobody's */
+    arcxe_hotplug_lit(&s, 5, 0);
+    arcxe_hotplug_lit(&s, 0, 9);
+    arcxe_hotplug_failed(&s, 9);
+    arcxe_hotplug_hold(&s, 9);
+    arcxe_hotplug_read_again(&s, 7);
+    CHECK(!arcxe_hotplug_may_relight(&s, 9) && !s.held);
+    heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 9 };
+    heads[1] = (struct arcxe_hotplug_head){ .usable = 0, .lit = 1, .port = 9 };
+    arcxe_hotplug_decide(&s, 0, ~0u, ~0u, heads, 1, &step);
+    CHECK(!step.todo[0] && !step.todo[1]);
 }
 
 #endif

@@ -84,6 +84,19 @@
 // (no IOFBDependentID): IOGraphics gives each a controller of its own, so a change of the second monitor's
 // connection is processed for that framebuffer alone and the first display is not built anew with it.
 //
+// Hot-plug (0.7.0). A framebuffer that has a monitor's modes is told by ArcXe when that monitor is unplugged
+// (arcxe_bridge.h, ARCXEFB_FN_UNPLUGGED) and when a monitor is on its head again (ARCXEFB_FN_REPLUGGED: the same
+// one or another, lit by ArcXe in the same memory, with its modes and EDID). For the first it answers "nothing
+// connected" from then on and calls the connection-change interrupt: IOGraphics takes it offline and macOS has one
+// display less. It keeps its lists and its memory meanwhile, so that whoever still asks about a mode is answered.
+// For the second it takes the new lists in place of the old, the size that is lit, answers "connected" and calls
+// the interrupt again: what worked for the second framebuffer's first monitor. (The second can come without the
+// first: ArcXe never says "unplugged" of the last display macOS has, because WindowServer aborts when it has
+// none. The lists are then replaced with the display connected throughout, as at the first word.) A mode number the new list has not
+// (the monitor before had it) answers as the mode that is lit, like the adopted mode's number, for the reason
+// given above. The change of lists keeps the five seconds' distance from a WindowServer's start that the first
+// one keeps. The screen's address and the memory behind it never change.
+//
 // The approach (adopt the firmware framebuffer after checking it; a 60 Hz timer for vblank; never fail once
 // started) is that of nullmoth/nvidia-macos-driver's NMGopFB, which credits PrimeBridge
 // (https://github.com/myvoow/PrimeBridge, MIT) for the idea. No code is taken from either.
@@ -111,7 +124,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.6.0"
+#define ARCXEFB_VERSION "0.7.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -352,6 +365,14 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     uint32_t fModeSets = 0, fModeSetFailures = 0;
     uint8_t *fCursorBase = nullptr;         // the pointer's mapping of the screen (fCursorScreen.base while it draws)
     IOReturn displayJoined(const ArcXeFBDisplay *in);
+    // Hot-plug (0.7.0), under fModeLock: the monitor that is to take the place of the one in fDisp (told by
+    // ArcXe; taken at the next joinWork that is far enough from a WindowServer's start), that IOGraphics is to be
+    // told of a connection change, and how often the lists were replaced.
+    ArcXeFBDisplay *fNext = nullptr;
+    bool fTellPending = false;
+    uint32_t fReplaced = 0, fUnplugs = 0, fReplugs = 0;
+    IOReturn displayUnplugged(const ArcXeFBUnplugged *in);
+    IOReturn displayReplugged(const ArcXeFBDisplay *in);
     IOReturn setMonitorMode(IODisplayModeID mode);
     void cursorSuspend();
     void cursorResume(uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -644,6 +665,7 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     // What was adopted, for ArcXe's display pipe (arcxe_bridge.h), before the framebuffer is registered.
     setProperty("ArcXeFBVersion", ARCXEFB_VERSION);
     setProperty(ARCXEFB_PROP_HEAD, (unsigned long long)fHead, 32);
+    setProperty(ARCXEFB_PROP_HOTPLUG, kOSBooleanTrue);
     setProperty(ARCXEFB_PROP_FOREIGN, fGeom.foreign ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty(ARCXEFB_PROP_PHYSICAL, (unsigned long long)fGeom.phys, 64);
     setProperty(ARCXEFB_PROP_WIDTH, (unsigned long long)fGeom.width, 32);
@@ -919,6 +941,7 @@ void ArcXeIntelFramebuffer::free()
         fJoinCall = nullptr;
     }
     if (fDisp) { IOFree(fDisp, sizeof(ArcXeFBDisplay)); fDisp = nullptr; }
+    if (fNext) { IOFree(fNext, sizeof(ArcXeFBDisplay)); fNext = nullptr; }
     if (fModeLock) { IOLockFree(fModeLock); fModeLock = nullptr; }
     OSSafeReleaseNULL(fSecond);
     IOFramebuffer::free();
@@ -1061,6 +1084,8 @@ IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionNam
     }
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_DISPLAY)) return displayJoined((const ArcXeFBDisplay *)p1);
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_SECOND_HEAD)) return makeSecondHead((ArcXeFBSecondHead *)p1);
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_UNPLUGGED)) return displayUnplugged((const ArcXeFBUnplugged *)p1);
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_REPLUGGED)) return displayReplugged((const ArcXeFBDisplay *)p1);
     return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -1203,48 +1228,182 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
     return kIOReturnSuccess;
 }
 
-// The change is due five seconds after a WindowServer opened its connection: now, if that is past.
+// The change is due five seconds after a WindowServer opened its connection: now, if that is past. That is the
+// first one (the adopted mode's list becomes the monitor's), and every later one that replaces the lists (a
+// monitor plugged in again: fNext).
 void ArcXeIntelFramebuffer::joinSchedule()
 {
     const uint64_t at = fServerAt;
-    if (!at || !fJoinCall || fStopping || fJoined) return;
+    if (!at || !fJoinCall || fStopping) return;
+    if (fJoined && !fNext) return;
     uint64_t wait;
     nanoseconds_to_absolutetime(5ull * 1000 * 1000 * 1000, &wait);
     thread_call_enter_delayed(fJoinCall, at + wait);            // (a deadline that is past runs at once)
 }
 
-// The lists become the monitor's and IOGraphics is told that the connection changed.
+// The lists become the monitor's and IOGraphics is told that the connection changed. And, once they are (0.7.0):
+// the lists become those of a monitor that was plugged in again, or IOGraphics is told that the monitor went.
 void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t)
 {
     ArcXeIntelFramebuffer *me = (ArcXeIntelFramebuffer *)p0;
     if (me->fStopping || !me->fModeLock) return;
+    uint64_t wait;
+    nanoseconds_to_absolutetime(5ull * 1000 * 1000 * 1000, &wait);
+    // (the pointer comes off the screen before its rows may get another length; nothing draws it while offline)
+    IOLockLock(me->fModeLock);
+    const bool replaceDue = me->fJoined && me->fNext && me->fServerAt && mach_absolute_time() >= me->fServerAt + wait;
+    IOLockUnlock(me->fModeLock);
+    if (replaceDue) me->cursorSuspend();
+
     IOLockLock(me->fModeLock);
     const ArcXeFBDisplay *d = me->fDisp;
     const bool now = d && !me->fJoined;
-    uint32_t offered = 0, current = 0;
+    ArcXeFBDisplay *old = nullptr;
+    bool replaced = false, tell = false, later = false;
+    uint32_t offered = 0, current = 0, nmodes = 0, width = 0, height = 0, rowBytes = 0;
+    char monitor[sizeof(d->monitor)] = "";
     if (now) {
         offered = arcxefb_mode_ids(d, nullptr, 0);
         current = arcxefb_mode_id_of(d, me->fCurIndex);
         me->fFrameNs = arcxefb_frame_ns(d->screen.refreshMilliHz);
         me->fJoined = true;
         me->fOnline = true;                 // (the second monitor's framebuffer: something is connected from here)
+        tell = true;
+    } else if (me->fJoined && me->fNext) {
+        if (replaceDue) {
+            old = me->fDisp;
+            me->fDisp = me->fNext;
+            me->fNext = nullptr;
+            d = me->fDisp;
+            me->fGeom.width = d->screen.width;
+            me->fGeom.height = d->screen.height;
+            me->fGeom.rowBytes = d->screen.rowBytes;
+            me->fGeom.bytes = (uint64_t)d->screen.rowBytes * d->screen.height;
+            me->fCurIndex = d->screen.modeIndex;
+            me->fAliasIndex = d->screen.modeIndex;
+            me->fFrameNs = arcxefb_frame_ns(d->screen.refreshMilliHz);
+            me->fReplaced++;
+            me->fReplugs++;
+            me->fOnline = true;
+            offered = arcxefb_mode_ids(d, nullptr, 0);
+            current = arcxefb_mode_id_of(d, me->fCurIndex);
+            replaced = tell = true;
+        } else {
+            later = true;                   // (a WindowServer is starting: once it has been there five seconds)
+        }
     }
+    if (me->fTellPending) tell = true;
+    me->fTellPending = false;
+    const bool online = me->fOnline;
+    if (d) {
+        nmodes = d->nmodes;
+        strlcpy(monitor, d->monitor, sizeof(monitor));
+    }
+    width = me->fGeom.width;
+    height = me->fGeom.height;
+    rowBytes = me->fGeom.rowBytes;
     IOLockUnlock(me->fModeLock);
-    if (!now) return;
-    me->setProperty("ArcXeFBMonitorModes", kOSBooleanTrue);
-    me->setProperty("ArcXeFBMonitor", d->monitor);
-    me->setProperty("ArcXeFBModesOffered", (unsigned long long)offered, 32);
-    me->setProperty("ArcXeFBCurrentMode", (unsigned long long)current, 32);
+    if (old) IOFree(old, sizeof(ArcXeFBDisplay));
+    if (replaceDue) me->cursorResume(width, height, rowBytes);
+    if (later) me->joinSchedule();
+    if (!tell) return;
+    if (now || replaced) {
+        me->setProperty("ArcXeFBMonitorModes", kOSBooleanTrue);
+        me->setProperty("ArcXeFBMonitor", monitor);
+        me->setProperty("ArcXeFBModesOffered", (unsigned long long)offered, 32);
+        me->setProperty("ArcXeFBCurrentMode", (unsigned long long)current, 32);
+    }
+    if (replaced) me->publishScreen();
+    me->setProperty("ArcXeFBConnected", online ? kOSBooleanTrue : kOSBooleanFalse);
     // (each read once: unregisterInterrupt may clear them meanwhile)
     const IOFBInterruptProc proc = me->fConnect.proc;
     OSObject *const target = me->fConnect.target;
     void *const ref = me->fConnect.ref;
-    const bool tell = proc && me->fConnect.on;
-    FBLOG("%s: %u of %u offered, mode %#x lit, the %s mode's number stands for it; %s",
-          me->fHead ? "the second monitor is online with its modes" : "the modes are the monitor's from here", offered,
-          d->nmodes, current, me->fHead ? "placeholder" : "adopted",
-          tell ? "telling IOGraphics that the connection changed" : "no connection interrupt is registered, so nobody is told");
-    if (tell) proc(target, ref);
+    const bool can = proc && me->fConnect.on;
+    const char *what = can ? "telling IOGraphics that the connection changed" :
+                       "no connection interrupt is registered, so nobody is told";
+    if (now)
+        FBLOG("%s: %u of %u offered, mode %#x lit, the %s mode's number stands for it; %s",
+              me->fHead ? "the second monitor is online with its modes" : "the modes are the monitor's from here", offered,
+              nmodes, current, me->fHead ? "placeholder" : "adopted", what);
+    else if (replaced)
+        FBLOG("a monitor is plugged in again: \"%s\", %u of %u modes offered, mode %#x lit at %ux%u; connected; %s",
+              monitor, offered, nmodes, current, width, height, what);
+    else
+        FBLOG("the monitor is %s; %s", online ? "connected" : "unplugged: nothing connected from here", what);
+    if (can) proc(target, ref);
+}
+
+// ArcXe: the monitor on this framebuffer's head is gone (arcxe_bridge.h, ARCXEFB_FN_UNPLUGGED). Nothing connected
+// from here; the lists and the memory stay as they are. Called on a thread of ArcXe's.
+IOReturn ArcXeIntelFramebuffer::displayUnplugged(const ArcXeFBUnplugged *in)
+{
+    if (!in || in->version != ARCXEFB_HOTPLUG_VERSION || in->head != fHead) return kIOReturnBadArgument;
+    if (fStopping || !fModeLock || !fJoinCall) return kIOReturnNotReady;
+    IOLockLock(fModeLock);
+    const bool joined = fJoined;
+    ArcXeFBDisplay *dropped = nullptr;
+    bool was = false;
+    if (joined) {
+        was = fOnline;
+        fOnline = false;
+        dropped = fNext;                    // (a monitor that came and went again before macOS heard of it)
+        fNext = nullptr;
+        if (was) {
+            fTellPending = true;
+            fUnplugs++;
+        }
+    }
+    const uint32_t unplugs = fUnplugs;
+    IOLockUnlock(fModeLock);
+    if (dropped) IOFree(dropped, sizeof(ArcXeFBDisplay));
+    // (before the first word's change was made there is nothing to take back: the monitor's modes were never
+    // macOS's. ArcXe does not ask then.)
+    if (!joined) return kIOReturnNotReady;
+    setProperty("ArcXeFBUnplugs", (unsigned long long)unplugs, 32);
+    if (was) thread_call_enter(fJoinCall);
+    return kIOReturnSuccess;
+}
+
+// ArcXe: a monitor is lit on this framebuffer's head again, in the same memory (ARCXEFB_FN_REPLUGGED). Checked
+// (arcxefb_display_check_place); then its modes and EDID take the place of the ones there were and IOGraphics is
+// told that the connection changed, five seconds after a WindowServer's start at the earliest. Called on a thread
+// of ArcXe's.
+IOReturn ArcXeIntelFramebuffer::displayReplugged(const ArcXeFBDisplay *in)
+{
+    if (!in || in->version != ARCXE_DISPLAY_LINK_VERSION || in->head != fHead) return kIOReturnBadArgument;
+    if (fStopping || !fModeLock || !fJoinCall) return kIOReturnNotReady;
+    ArcXeFBDisplay *copy = (ArcXeFBDisplay *)IOMalloc(sizeof(ArcXeFBDisplay));
+    if (!copy) return kIOReturnNoMemory;
+    memcpy(copy, in, sizeof(*copy));
+    copy->monitor[sizeof(copy->monitor) - 1] = 0;
+    char monitor[sizeof(copy->monitor)];
+    strlcpy(monitor, copy->monitor, sizeof(monitor));
+    const char *why = nullptr;
+    ArcXeFBDisplay *dropped = nullptr;
+    IOLockLock(fModeLock);
+    // (Connected or not. ArcXe does not say "unplugged" of the last display macOS has, which macOS does not
+    // survive losing: the monitor that comes then takes the place of the one before with the display connected
+    // throughout, as the first monitor took the adopted picture's.)
+    if (!fJoined || !fDisp) why = "this framebuffer never had a monitor's modes";
+    else why = arcxefb_display_check_place(copy, fHead, fGeom.phys, fDisp->screen.capacity);
+    if (!why) {
+        dropped = fNext;
+        fNext = copy;
+    }
+    IOLockUnlock(fModeLock);
+    if (dropped) IOFree(dropped, sizeof(ArcXeFBDisplay));
+    if (why) {
+        IOFree(copy, sizeof(ArcXeFBDisplay));
+        FBLOG("a monitor plugged in again is not taken from ArcXe: %s", why);
+        return kIOReturnNotPermitted;
+    }
+    FBLOG("ArcXe has lit a monitor on this framebuffer again: \"%s\", %u modes, %u bytes of EDID, %ux%u at %u.%03u Hz",
+          monitor, in->nmodes, in->edidBytes, in->screen.width, in->screen.height,
+          in->screen.refreshMilliHz / 1000, in->screen.refreshMilliHz % 1000);
+    if (fServerAt) joinSchedule();
+    else thread_call_enter(fJoinCall);      // (no WindowServer has connected: joinWork waits for one)
+    return kIOReturnSuccess;
 }
 
 // A WindowServer opening its connection (CoreDisplay does at its start, and builds its list of modes then).
@@ -1254,7 +1413,8 @@ IOReturn ArcXeIntelFramebuffer::newUserClient(task_t owningTask, void *security_
     if (r == kIOReturnSuccess && type == kIOFBServerConnectType && !fStopping) {
         fServerAt = mach_absolute_time();
         FBLOG("a WindowServer opened its connection%s%s", fHead ? " to the second monitor's framebuffer" : "",
-              fJoined ? "" : fDisp ? ": the monitor's modes follow in five seconds" : "");
+              fJoined ? (fNext ? ": the monitor that was plugged in follows in five seconds" : "") :
+              fDisp ? ": the monitor's modes follow in five seconds" : "");
         joinSchedule();
     }
     return r;
@@ -1265,7 +1425,8 @@ IOReturn ArcXeIntelFramebuffer::newUserClient(task_t owningTask, void *security_
 const ArcXeDisplayMode *ArcXeIntelFramebuffer::monitorMode(IODisplayModeID mode, uint32_t *index)
 {
     if (!fJoined || !fDisp) return nullptr;
-    if (mode == kModeID) {
+    // (... and so does, once the lists were replaced, a number the monitor before had and this one has not)
+    if (mode == kModeID || (fReplaced && arcxefb_mode_id_stale(fDisp, (uint32_t)mode))) {
         if (!arcxefb_mode_id_of(fDisp, fAliasIndex)) return nullptr;
         if (index) *index = fAliasIndex;
         return &fDisp->modes[fAliasIndex - 1];
@@ -1369,16 +1530,21 @@ IOReturn ArcXeIntelFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex dep
 // pixel information and the aperture and maps the screen anew.
 IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
 {
-    uint32_t index = 0, current = 0, wanted = 0;
+    uint32_t index = 0, current = 0, wanted = 0, sequence = 0;
     IOLockLock(fModeLock);
     const bool known = monitorMode(mode, &index) != nullptr;
+    // (0.7.0) Nothing connected, or a monitor that was plugged in is still to take the place of these lists: no
+    // mode of a monitor that has gone is set.
+    const bool away = !fOnline || fNext != nullptr;
     if (known) {                                                // (by the numbers of the list: the adopted mode's
         wanted = arcxefb_mode_id_of(fDisp, index);              // number and a second copy of a timing have one there)
         current = arcxefb_mode_id_of(fDisp, fCurIndex);
+        sequence = fDisp->sequence;                             // (whose list the index is a place in)
     }
     IOLockUnlock(fModeLock);
     if (!known) return kIOReturnUnsupportedMode;
-    if (wanted == current) return kIOReturnSuccess;             // (what is lit already)
+    if (wanted == current) return kIOReturnSuccess;             // (what is lit already, or was when the monitor went)
+    if (away) return kIOReturnOffline;
     IOService *arcxe = copyArcXe();
     const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_DISPLAY_SET_MODE);
     if (!arcxe || !fn) {
@@ -1392,6 +1558,7 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
     io.version = ARCXE_DISPLAY_LINK_VERSION;
     io.head = fHead;
     io.modeIndex = index;
+    io.sequence = sequence;
     cursorSuspend();
     const IOReturn r = arcxe->callPlatformFunction(fn, false, &io, nullptr, nullptr, nullptr);
     fn->release();

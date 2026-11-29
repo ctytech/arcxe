@@ -979,8 +979,8 @@ monitor.
 No DMC firmware, so no DC power states; only watermark level 0 (the deeper levels serve those states). The
 core clock is changed only with every pipe off. Every mode set is a full one: dark, then lit (about 0.1 s of
 register work; the monitor takes its own time to show a picture again). No interrupts: the vertical blank is not
-taken, hot-plug is looked at when somebody asks. No gamma or colour matrix. 8 bits a colour unless 10 is asked
-for.
+taken, and the hot-plug pins are looked at (when somebody asks; four times a second with `display-hotplug=1`,
+below). No gamma or colour matrix. 8 bits a colour unless 10 is asked for.
 
 **The kext's side** (`ArcXe.cpp`, "mode setting"). `display=1` in `/Library/ArcXe/config` lights the first
 DisplayPort monitor at its preferred mode after a bring-up that reached level 4 (a framebuffer needs the video
@@ -1108,10 +1108,99 @@ and the display pipe (a second screen to copy frames to).
   0x711 are asked with it. Pipe 1 copies its frames into head 1's place (`screenAttachSecond`), with the second
   framebuffer's pointer on them. Until the second monitor is lit, pipe 1 has no destination and its end point
   answers with the first one's size (an end point must have one).
-- *What it is not.* Hot-plug is still not an event: the second monitor must be plugged in at boot, and one that
-  is unplugged stays "connected" to macOS. Without `display-heads=2` nothing of this exists and the driver is
+- *What it is not.* Without `display-hotplug=1` (below) the second monitor must be plugged in at boot, and one
+  that is unplugged stays "connected" to macOS. Without `display-heads=2` nothing of this exists and the driver is
   0.18.0's. In a virtual machine (the console on an emulated adapter) there is no second framebuffer: only the
   sysctl's `on head=1`, which shows the test picture.
+
+**Hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; config `display-hotplug=1`).** A monitor may go and come while macOS
+runs: the head that showed it goes dark and macOS loses that display; a monitor that is plugged in, the same or
+another, into the same port or another, is lit by a head that shows nothing and macOS gains a display. With
+`display-heads=2` that includes the case 0.19.0 could not do: a boot with one monitor and a second one plugged in
+later.
+
+- *No interrupt is taken.* The card latches what its hot-plug pins do, for a driver that asks: where each pin is
+  now (`SDEISR`), and for each pin whether it saw a long or a short pulse since it was last asked (two sticky
+  bits a pin in `SHOTPLUG_CTL_DDI` and `SHOTPLUG_CTL_TC`, cleared by writing them back, which is how Linux's
+  `icp_irq_handler` reads them inside its interrupt). `xe_display_hpd_look` is that: a few register reads, and a
+  write only when something was latched. A card that has dropped off the bus reads all ones, which is no look
+  at all: nothing is concluded from it, least of all that every monitor was unplugged. A thread call makes one look every 250 ms once the first framebuffer has
+  its monitor's modes. Taking the display engine's interrupt instead would mean the driver's interrupt handler
+  owning the display's interrupt registers, which it deliberately leaves alone (level 7, "A guard Linux does not
+  have"); a quarter of a second is nothing against the time a monitor takes to show a picture.
+- *What a look means* is decided in `arcxe_hotplug.h`, plain C that the host tests run without a card. For a head
+  that shows a monitor: its pin low at four looks in a row, a second, is **gone** (less is not enough: a monitor
+  that wants to be read anew, or one that is waking, takes its pin away for a moment); its pin low for less and
+  back, or a long pulse latched with the pin up, is **read anew**; a short pulse is the monitor asking to be looked at, and its **link**
+  is checked. For a head that shows nothing: a port no head shows whose pin was up at two looks in a row
+  **comes** to it. A head takes the port it showed last when that one has a monitor again, so that a monitor
+  that is plugged back in is the macOS display it was; otherwise the lowest free port. A monitor that could not
+  be lit (HDMI, no EDID, a link that does not train) is tried again after five seconds, then ten, doubling up to
+  ten minutes, and at once after its pin has been down; the log says it once. A head that is lit and has no
+  framebuffer to tell (a second monitor lit by hand) is left alone, and so is its port.
+- *One port is read, not all of them* (`xe_display_detect_port`). A look at every port would read every list of
+  modes anew under a framebuffer driver that knows its monitor's modes by their place in the list. What a port is
+  known to have is replaced only by what was found there, with one exception: a port a head has lit whose monitor
+  is plugged in and does not answer (it is waking, or its AUX channel is busy) keeps what was known, for three
+  looks; then it counts as gone. Whether what is there is the monitor that was there is its EDID, every byte of
+  it, as one number (`xe_display_monitor_key`).
+- *Gone.* ArcXe tells the head's framebuffer driver (`ARCXEFB_FN_UNPLUGGED`), which answers "nothing connected"
+  from then on (`kConnectionCheckEnable` 0) and calls the connection-change interrupt IOGraphics registered: the
+  very path that takes the second framebuffer online, the other way. Then the head is switched off in order (its
+  pipe, port, PLL, pipe power, its slices of the data buffer; the monitor is not asked to sleep when its pin says
+  it is not there). Three things stay as they are: the head's place in video memory, the display pipe's mapping
+  of it, and the framebuffer's lists and memory, so that a WindowServer that still asks about a mode of a display
+  it is taking away gets an answer. A mode set on a framebuffer whose monitor is gone is answered "offline"
+  without touching the card.
+- *The last display is not taken away.* macOS does not survive having no display. When the first monitor's
+  cable was pulled a second after the second one's, CoreDisplay put a virtual display in their place, SkyLight
+  logged "Incoherent display update!" and aborted WindowServer (`abort_for_bad_display_update`, macOS 26.7.3),
+  which ended the login session; with one display left, the same unplugging is a reconfiguration like any
+  other. So a head whose monitor goes while it shows the only display macOS has goes dark like any other, and its
+  framebuffer driver is told nothing (`arcxe_hotplug_is_last`; the head's report says "unplugged, and macOS not
+  told"). macOS keeps a display it draws on and nobody sees, as 0.19.0 kept every display. It ends one of two
+  ways. The monitor comes back: the mode it had is set again in the same memory, which has the desktop in it,
+  and macOS never hears of any of it. Or another head shows a monitor first: then macOS has that display, and at
+  the next look it is told that the first one is disconnected. If it is another monitor that comes to the dark
+  head itself, the framebuffer driver takes its modes in place of the old ones with the display connected
+  throughout, which is how its first monitor replaced the adopted picture.
+- *Come.* The port is read. The same monitor (by its EDID) is lit at the mode it had, another at its preferred
+  mode, or at the first of its list that can be lit and fits the head's place when that one does not; always in
+  the head's place, so the address of the screen never changes for anybody. The place is made black, the display
+  pipe and the AGDC object are told the size, the plane is switched on, and the framebuffer driver is handed the
+  monitor as at its first word (`ARCXEFB_FN_REPLUGGED`: modes, EDID, the screen). It checks that the screen is
+  the memory it has had all along (`arcxefb_display_check_place`), takes the new lists in place of the old,
+  answers "connected" and calls the interrupt. Where the lists change, the rule of 0.18.0 holds: not within five
+  seconds of a WindowServer opening its connection. And a display mode number that the new list does not have,
+  which the monitor before may have had, answers as the mode that is lit, as the adopted mode's number has since
+  0.18.0: CoreDisplay asserts on a number it still holds and the framebuffer no longer knows. A mode is asked
+  for by its place in a monitor's list, so both kexts count the monitors a framebuffer was told of
+  (`ArcXeFBDisplay.sequence`, interface version 3) and a request names the count of the list it means: one
+  that was made of the monitor before, and waited behind the plugging, is answered "offline" and sets nothing.
+  If the framebuffer driver does not take the monitor, the head goes dark again and everything ArcXe keeps of
+  the head is put back to what that driver still has.
+- *The second head's first monitor* (a boot with one monitor, `display-heads=2`) comes the way it does at boot:
+  `displayLightSecond` on the port whose pin came up, then the first word to the second framebuffer, which has
+  been offline and mapped since WindowServer started.
+- *A link that is lost.* A monitor that pulses its pin has DPCD 0x200 to 0x205 read (`xe_display_link_check`:
+  the interrupt vector, acknowledged; lane status; alignment). If it says a lane lost its lock, the head's mode
+  is set again, which trains the link anew: a full mode set, dark for its length, in the same memory with the
+  same picture, and macOS is told nothing. Linux retrains without a mode set; this driver has one proven way to
+  train a link and uses it. Three times within half a minute at most, so that a monitor that reports loss again
+  and again is not lit again and again (it is looked at once more when the half minute is over); a link that
+  will not train is a monitor that is gone, and since its pin is up it comes again at once, as a monitor plugged
+  in.
+- *The driver's end.* The thread call that looks can be in the middle of a mode set when the driver is told to
+  stop. `thread_call_free` succeeds on a call that is still running, so the stop waits for a count of running
+  looks to reach zero before it frees the lock they take.
+- *What it is not.* Not for the virtual machine's mirror, nor for a head whose framebuffer has no monitor's
+  modes (`display-modes=1` is where it starts). A boot with no monitor at all is not helped: the first
+  framebuffer adopts the firmware's picture, and a firmware that lit nothing leaves none. A monitor whose
+  preferred mode does not fit the head's place (5K on the second head's 32 MiB) gets the first of its modes
+  that does. No HDMI, as before. `sudo sysctl debug.arcxe_display=hotplug` makes one look by hand;
+  `="unplug head=1"` treats that head's monitor as unplugged (its pin is taken for low) until `=replug`, which
+  is how the whole path is run without a hand on a cable. `ioreg -r -c ArcXe -d 1` has `ArcXeHotplug`: whether
+  the pins are looked at, which are up, the two control registers, and counts of what was done.
 
 By hand (`sudo sysctl debug.arcxe_display=...`), on any machine whose first head is this driver's: `on head=1`
 lights the next free monitor on pipe C with the test picture (black, if ArcXeFB's second framebuffer is there
@@ -1136,7 +1225,17 @@ running pipe needs, and a slice of the data buffer taken from the pipe that uses
 lights a second monitor beside the first, changes each one's mode with the other running (the core clock raised
 under a running pipe, and not taken down), fails a link on one, switches each off alone, and takes a firmware's
 picture over with the second head beside it; the AGDC answers and the pipe's index are tested with two
-framebuffers.
+framebuffers. With 0.20.0 the model's monitors can be
+unplugged, plugged in again (another EDID, another port) and made to pulse their pins, and its two hot-plug
+control registers latch pulses until they are written back; a monitor can be deaf for a while, and a receiver
+can lose the link it was trained to. `test_display_hotplug` runs the core's side against that (a second monitor
+plugged in beside a running picture and read without the first being touched; a short pulse with the link
+standing and with it lost; a monitor that does not answer for three looks and then does, or never does; a cable
+pulled under a lit head, which is switched off without one AUX transaction to nobody; another monitor into the
+same port, lit in the same place; the first monitor moved to port A with the second running), and
+`test_hotplug_decide` runs `arcxe_hotplug.h` with no card at all: the two looks before a monitor is gone or
+come, the pin that is away for one look, pulses, a look by hand, a pin held low by hand, which head takes which
+port, the doubling wait after a failure, and the limit on training a link anew.
 
 ## 4. Testing without a card
 

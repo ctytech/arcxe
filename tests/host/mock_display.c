@@ -233,7 +233,7 @@ static void sink_status(struct xe_os *os, struct mock_sink *d, u8 st[6])
 
         if (l < lanes) {
             if (pattern == 0) {
-                if (d->trained && phys)
+                if (d->trained && phys && !d->lose_link)
                     lane = 0x7;
             } else if (phys && levels && wire == pattern) {
                 if (vs >= d->need_vswing)
@@ -283,9 +283,13 @@ static void dpcd_write(struct mock_sink *d, u32 addr, u8 v)
         d->dpcd[addr] = v;
     if (addr == 0x102) {
         d->pattern_writes++;
-        if ((v & 0x0f) == 1)
+        if ((v & 0x0f) == 1) {
             d->trained = false;
+            d->lose_link = false;           /* trained anew from here */
+        }
     }
+    if (addr == 0x201)                      /* the interrupt vector: written back to acknowledge */
+        d->dpcd[0x201] = 0;
 }
 
 static u32 pack(const u8 *b, int n)
@@ -314,7 +318,7 @@ static void aux_transaction(struct xe_os *os, unsigned int ch, unsigned int n)
         tx[i] = (u8)(mock_peek32(os, XD_DP_AUX_CH_DATA(ch, i >> 2)) >> ((3 - (i & 3)) * 8));
     if (!aux_well(os, ch))
         violation(os, "an AUX transaction on a channel whose power well is off");
-    if (!d || !aux_well(os, ch) || n < 3) {
+    if (!d || d->deaf || !aux_well(os, ch) || n < 3) {
         g->aux_timeouts++;
         mock_poke32(os, ctl, XD_AUX_DONE | XD_AUX_TIME_OUT_ERROR);
         return;
@@ -475,6 +479,10 @@ bool mock_display_read(struct xe_os *os, u32 off, u32 *v)
     int phy, m;
 
     d->reads++;
+    if (d->off_the_bus && (off == 0xc4000 || off == 0xc4030 || off == 0xc4034)) {
+        *v = ~0u;
+        return true;
+    }
     switch (off) {
     case 0x42000:
         *v = XD_FUSE_DOWNLOAD_STATUS | XD_FUSE_PG_DIST_STATUS(0);
@@ -494,6 +502,12 @@ bool mock_display_read(struct xe_os *os, u32 off, u32 *v)
     }
     case 0x1020c0:
         *v = d->orom_offset;
+        return true;
+    case 0xc4030:
+        *v = raw | d->hpd_latch_ddi;
+        return true;
+    case 0xc4034:
+        *v = raw | d->hpd_latch_tc;
         return true;
     case 0xc4000:
         *v = 0;
@@ -583,6 +597,17 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
     case 0x102080:
         d->spi_addr = value;
         return false;
+    case 0xc4030:
+    case 0xc4034: {
+        /* the enables are kept; a detect bit written as 1 is cleared (0x3 of each pin's four bits) */
+        u32 *latch = off == 0xc4030 ? &d->hpd_latch_ddi : &d->hpd_latch_tc;
+
+        if (*latch & value & 0x33333333u)
+            d->hpd_clears++;
+        *latch &= ~(value & 0x33333333u);
+        mock_poke32(os, off, value & 0x88888888u);
+        return true;
+    }
     default:
         break;
     }
@@ -719,4 +744,57 @@ void mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len)
 {
     D(os)->vbt = vbt;
     D(os)->vbt_len = len;
+}
+
+/* The latch of the pin of the port with that DDI index: a pulse is latched only where detection is enabled. */
+static void hpd_latch(struct xe_os *os, int ddi, bool long_pulse)
+{
+    struct mock_display *d = D(os);
+    const struct xe_port_desc *pd = desc_by_ddi(ddi);
+
+    if (!pd)
+        return;
+    if (pd->hpd_ddi == 0xff) {
+        if (mock_peek32(os, 0xc4034) & XD_ICP_TC_HPD_ENABLE(0))
+            d->hpd_latch_tc |= long_pulse ? XD_ICP_TC_HPD_LONG_DETECT(0) : XD_ICP_TC_HPD_SHORT_DETECT(0);
+    } else if (mock_peek32(os, 0xc4030) & XD_SHOTPLUG_CTL_DDI_HPD_ENABLE(pd->hpd_ddi)) {
+        d->hpd_latch_ddi |= long_pulse ? XD_SHOTPLUG_CTL_DDI_HPD_LONG_DETECT(pd->hpd_ddi) :
+                                         XD_SHOTPLUG_CTL_DDI_HPD_SHORT_DETECT(pd->hpd_ddi);
+    }
+}
+
+/* The cable of monitor `sink` pulled: its pin goes down (a long pulse is latched), and the monitor forgets what
+ * it was told (a monitor that is plugged in again knows nothing of a link). The port goes on sending to nobody. */
+void mock_display_unplug(struct xe_os *os, unsigned int sink)
+{
+    struct mock_sink *k = &D(os)->sink[sink < MOCK_SINKS ? sink : 0];
+
+    if (sink >= MOCK_SINKS || k->sink_ddi < 0)
+        return;
+    hpd_latch(os, k->sink_ddi, true);
+    k->sink_ddi = k->sink_aux = -1;
+    k->trained = false;
+    k->lose_link = false;
+    memset(k->dpcd + 0x100, 0, sizeof(k->dpcd) - 0x100);
+}
+
+/* ... and a monitor plugged in while the driver runs: into that port, with that EDID. */
+void mock_display_replug(struct xe_os *os, unsigned int sink, int ddi, int aux_ch, const u8 *edid, u32 edid_len)
+{
+    if (sink >= MOCK_SINKS)
+        return;
+    plug(os, sink, ddi, aux_ch, edid, edid_len);
+    hpd_latch(os, ddi, true);
+}
+
+/* A monitor pulses its pin without going away: short ("look at me": the interrupt vector says why) or long. */
+void mock_display_pulse(struct xe_os *os, unsigned int sink, bool long_pulse)
+{
+    struct mock_sink *k = &D(os)->sink[sink < MOCK_SINKS ? sink : 0];
+
+    if (sink >= MOCK_SINKS || k->sink_ddi < 0)
+        return;
+    hpd_latch(os, k->sink_ddi, long_pulse);
+    if (!long_pulse)
+        k->dpcd[0x201] |= 0x04;             /* (CP_IRQ stands in for any reason) */
 }

@@ -332,6 +332,73 @@ static void aux_power(struct xe_device *xe, enum xe_port_id port, bool on)
 }
 
 /*
+ * What is plugged into one DisplayPort output, read over its AUX channel into `port` (whose vbt is the port's):
+ * the receiver's capabilities and the monitor's EDID. 1 when there is a monitor this driver can light, else 0,
+ * with the log saying what was found instead. The caller has seen the port's pin live.
+ */
+static int port_read(struct xe_device *xe, unsigned int p, struct xe_display_port *port)
+{
+    struct xe_display *d = &xe->display;
+    const struct xe_port_desc *pd = &xe_port_descs[p];
+    bool keep_aux = head_on_port(d, p) != NULL;
+    int ret, usable = 0;
+
+    port->dp_sink = false;
+    port->edid_len = 0;
+    memset(&port->info, 0, sizeof(port->info));
+    if (!port->vbt.dp) {
+        xe_info(xe, "display: port %s: something is plugged in, and the port is HDMI only: not driven by this "
+                "driver", pd->name);
+        return 0;
+    }
+    if (d->phy_failed & (1u << pd->phy))
+        return 0;
+
+    /*
+     * A port whose AUX channel has power already keeps it: on this display engine a DisplayPort output's main
+     * link holds that power for as long as it is lit (Linux: intel_ddi_main_link_aux_domain, display versions
+     * below 14), so on a port a firmware lit, switching it off after the look could take the picture with it.
+     */
+    if (rd(xe, XD_ICL_PWR_WELL_CTL_AUX2) & XD_PWR_WELL_REQ(port->vbt.aux_ch))
+        keep_aux = true;
+    if (!keep_aux)
+        aux_power(xe, (enum xe_port_id)p, true);
+    ret = xe_dp_read_sink(xe, port->vbt.aux_ch, &port->sink);
+    if (ret) {
+        xe_info(xe, "display: port %s: plugged in, and no DisplayPort receiver answers on AUX channel %u "
+                "(error %d)%s", pd->name, port->vbt.aux_ch, -ret,
+                port->vbt.hdmi ? ": an HDMI or DVI monitor, which this driver does not drive" : "");
+    } else {
+        port->dp_sink = true;
+        ret = xe_dp_read_edid(xe, port->vbt.aux_ch, port->edid, sizeof(port->edid), &port->edid_len);
+        if (ret || xe_edid_parse(port->edid, port->edid_len, &port->info) || !port->info.nmodes) {
+            xe_info(xe, "display: port %s: DisplayPort %u.%u receiver, %u kHz x %u, and no usable EDID "
+                    "(error %d, %u bytes)", pd->name, port->sink.dpcd[0] >> 4, port->sink.dpcd[0] & 0xf,
+                    port->sink.max_rate, port->sink.max_lanes, -ret, port->edid_len);
+            port->info.nmodes = 0;
+        } else {
+            const struct xe_mode *m = xe_display_pick_mode(&port->info, 0, 0, 0);
+
+            usable = 1;
+            xe_info(xe, "display: port %s: \"%s\", DisplayPort %u.%u, up to %u kHz x %u lanes%s; %u modes, "
+                    "preferred %ux%u at %u.%03u Hz (%u kHz)", pd->name, port->info.name,
+                    port->sink.dpcd[0] >> 4, port->sink.dpcd[0] & 0xf, port->sink.max_rate,
+                    port->sink.max_lanes, port->sink.tps4 ? ", TPS4" : port->sink.tps3 ? ", TPS3" : "",
+                    port->info.nmodes, m->hdisplay, m->vdisplay, xe_mode_refresh_mhz(m) / 1000,
+                    xe_mode_refresh_mhz(m) % 1000, m->clock);
+        }
+    }
+    if (!keep_aux)
+        aux_power(xe, (enum xe_port_id)p, false);
+    return usable;
+}
+
+static bool port_usable(const struct xe_display_port *port)
+{
+    return port->dp_sink && port->info.nmodes;
+}
+
+/*
  * Looks at every port: its hot-plug pin, and where something is plugged into a DisplayPort output, the receiver's
  * capabilities and the monitor's EDID. Returns how many outputs could be lit, or a negative error.
  */
@@ -348,65 +415,141 @@ int xe_display_detect(struct xe_device *xe)
     live = xe_display_hpd_live(xe);
     for (p = 0; p < XE_PORT_COUNT; p++) {
         struct xe_display_port *port = &d->ports[p];
-        const struct xe_port_desc *pd = &xe_port_descs[p];
-        bool keep_aux = head_on_port(d, p) != NULL;
-        int ret;
 
         /* (a pin of a port the board does not have floats: only the table's ports count) */
         port->connected = port->vbt.present && ((live >> p) & 1);
         port->dp_sink = false;
         port->edid_len = 0;
+        port->silent = 0;
         memset(&port->info, 0, sizeof(port->info));
         if (!port->vbt.present || !port->connected)
             continue;
-        if (!port->vbt.dp) {
-            xe_info(xe, "display: port %s: something is plugged in, and the port is HDMI only: not driven by this "
-                    "driver", pd->name);
-            continue;
-        }
-        if (d->phy_failed & (1u << pd->phy))
-            continue;
-
-        /*
-         * A port whose AUX channel has power already keeps it: on this display engine a DisplayPort output's main
-         * link holds that power for as long as it is lit (Linux: intel_ddi_main_link_aux_domain, display versions
-         * below 14), so on a port a firmware lit, switching it off after the look could take the picture with it.
-         */
-        if (rd(xe, XD_ICL_PWR_WELL_CTL_AUX2) & XD_PWR_WELL_REQ(port->vbt.aux_ch))
-            keep_aux = true;
-        if (!keep_aux)
-            aux_power(xe, (enum xe_port_id)p, true);
-        ret = xe_dp_read_sink(xe, port->vbt.aux_ch, &port->sink);
-        if (ret) {
-            xe_info(xe, "display: port %s: plugged in, and no DisplayPort receiver answers on AUX channel %u "
-                    "(error %d)%s", pd->name, port->vbt.aux_ch, -ret,
-                    port->vbt.hdmi ? ": an HDMI or DVI monitor, which this driver does not drive" : "");
-        } else {
-            port->dp_sink = true;
-            ret = xe_dp_read_edid(xe, port->vbt.aux_ch, port->edid, sizeof(port->edid), &port->edid_len);
-            if (ret || xe_edid_parse(port->edid, port->edid_len, &port->info) || !port->info.nmodes) {
-                xe_info(xe, "display: port %s: DisplayPort %u.%u receiver, %u kHz x %u, and no usable EDID "
-                        "(error %d, %u bytes)", pd->name, port->sink.dpcd[0] >> 4, port->sink.dpcd[0] & 0xf,
-                        port->sink.max_rate, port->sink.max_lanes, -ret, port->edid_len);
-                port->info.nmodes = 0;
-            } else {
-                const struct xe_mode *m = xe_display_pick_mode(&port->info, 0, 0, 0);
-
-                usable++;
-                xe_info(xe, "display: port %s: \"%s\", DisplayPort %u.%u, up to %u kHz x %u lanes%s; %u modes, "
-                        "preferred %ux%u at %u.%03u Hz (%u kHz)", pd->name, port->info.name,
-                        port->sink.dpcd[0] >> 4, port->sink.dpcd[0] & 0xf, port->sink.max_rate,
-                        port->sink.max_lanes, port->sink.tps4 ? ", TPS4" : port->sink.tps3 ? ", TPS3" : "",
-                        port->info.nmodes, m->hdisplay, m->vdisplay, xe_mode_refresh_mhz(m) / 1000,
-                        xe_mode_refresh_mhz(m) % 1000, m->clock);
-            }
-        }
-        if (!keep_aux)
-            aux_power(xe, (enum xe_port_id)p, false);
+        usable += port_read(xe, p, port);
     }
     if (!usable)
         xe_info(xe, "display: nothing this driver can light is plugged in (hot-plug pins %#x)", live);
     return usable;
+}
+
+/*
+ * One port looked at anew, the others left as they are: what hot-plug needs, where a look at every port would
+ * read a list of modes anew under a framebuffer driver that knows another monitor's modes by their numbers.
+ *
+ * 1: a monitor this driver can light is there; 0: nothing is, or nothing it can light. What the port is known to
+ * have is replaced by what was found, and port->changes counts when that is another monitor than before (another
+ * EDID), or none where one was. One case keeps what was known: a port a head has lit whose monitor is plugged in
+ * and does not answer (a monitor that is waking, or one whose AUX channel is busy for an instant). Then the
+ * answer is -XE_EAGAIN, at most XE_DETECT_SILENT_LOOKS times in a row; after that the monitor counts as gone.
+ */
+#define XE_DETECT_SILENT_LOOKS  3
+
+int xe_display_detect_port(struct xe_device *xe, unsigned int p)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_port *port, *seen;
+    bool had, same;
+    int usable;
+
+    if (!d->hw_ready || p >= XE_PORT_COUNT)
+        return -XE_ENODEV;
+    port = &d->ports[p];
+    had = port_usable(port);
+    if (!port->vbt.present || !((xe_display_hpd_live(xe) >> p) & 1)) {
+        if (had) {
+            port->changes++;
+            xe_info(xe, "display: port %s: \"%s\" is unplugged", xe_port_descs[p].name, port->info.name);
+        }
+        port->connected = port->dp_sink = false;
+        port->edid_len = 0;
+        port->silent = 0;
+        memset(&port->info, 0, sizeof(port->info));
+        return 0;
+    }
+    seen = xe_os_alloc(xe->os, sizeof(*seen));
+    if (!seen) {
+        xe->heap_fail++;
+        return -XE_ENOMEM;
+    }
+    memset(seen, 0, sizeof(*seen));
+    seen->vbt = port->vbt;
+    usable = port_read(xe, p, seen);
+    if (!usable && had && head_on_port(d, p) && port->silent < XE_DETECT_SILENT_LOOKS) {
+        port->silent++;
+        xe_os_free(xe->os, seen, sizeof(*seen));
+        return -XE_EAGAIN;
+    }
+    same = usable && had && seen->edid_len == port->edid_len && !memcmp(seen->edid, port->edid, port->edid_len);
+    if (!same && (had || usable))
+        port->changes++;
+    port->connected = true;
+    port->dp_sink = seen->dp_sink;
+    port->sink = seen->sink;
+    memcpy(port->edid, seen->edid, sizeof(port->edid));
+    port->edid_len = seen->edid_len;
+    port->info = seen->info;
+    port->silent = 0;
+    xe_os_free(xe->os, seen, sizeof(*seen));
+    return usable;
+}
+
+/*
+ * A number for the monitor on a port, from the EDID it gave at the last look (FNV-1a over all of it): the same
+ * number is the same monitor to whoever remembers one. 0: no monitor this driver can light is known there.
+ */
+u64 xe_display_monitor_key(const struct xe_device *xe, unsigned int p)
+{
+    const struct xe_display_port *port;
+    u64 key = 0xcbf29ce484222325ull;
+    u32 i;
+
+    if (p >= XE_PORT_COUNT)
+        return 0;
+    port = &xe->display.ports[p];
+    if (!port_usable(port) || !port->edid_len || port->edid_len > sizeof(port->edid))
+        return 0;
+    for (i = 0; i < port->edid_len; i++)
+        key = (key ^ port->edid[i]) * 0x100000001b3ull;
+    return key ? key : 1;
+}
+
+/* What DPCD 0x202..0x205 say of a link of `lanes`: every lane locked, the lanes aligned. */
+static bool link_status_ok(const u8 *st, unsigned int lanes)
+{
+    const u8 lane_mask = lanes >= 2 ? 0x77 : 0x07;
+
+    return (st[0] & lane_mask) == lane_mask && (lanes < 4 || (st[1] & 0x77) == 0x77) && (st[2] & 0x01);
+}
+
+/*
+ * A monitor pulsed its hot-plug pin (a short pulse: "look at me"), or took it away for a moment: is the link a
+ * head lit still what it was trained to be? Reads the receiver's interrupt vector and link status (intel_dp.c,
+ * intel_dp_short_pulse: intel_dp_check_device_service_irq, intel_dp_check_link_state) and acknowledges the vector.
+ * 0: the link stands. -XE_EIO: the receiver lost it (the caller sets the mode again, which trains it anew).
+ * -XE_ENODEV: nothing lit on that head, or the receiver does not answer.
+ */
+int xe_display_link_check(struct xe_device *xe, unsigned int head)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    unsigned int aux;
+    u8 st[6];
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !d->head[head].active)
+        return -XE_ENODEV;
+    h = &d->head[head];
+    aux = d->ports[h->port].vbt.aux_ch;
+    /* 0x200 sink count, 0x201 the interrupt vector, 0x202.. lane status, alignment, sink status */
+    if (xe_dp_aux_native_read(xe, aux, 0x200, st, sizeof(st)) < 0)
+        return -XE_ENODEV;
+    if (st[1])
+        (void)xe_dp_aux_native_write(xe, aux, 0x201, &st[1], 1);
+    memcpy(h->link.status, st + 2, 4);
+    if (!link_status_ok(st + 2, h->link.lanes)) {
+        xe_info(xe, "display: the receiver on port %s reports the link lost (lane status %02x %02x, align %02x, "
+                "interrupt vector %02x)", xe_port_descs[h->port].name, st[2], st[3], st[4], st[1]);
+        return -XE_EIO;
+    }
+    return 0;
 }
 
 /* --- the framebuffer ---------------------------------------------------------------------------------------------- */
@@ -553,7 +696,8 @@ static void pipe_off(struct xe_device *xe, unsigned int pipe)
     if (pd) {
         u8 d3 = 0x02;
 
-        if (ours && h->link.trained)        /* the receiver may sleep (DPCD SET_POWER D3) */
+        /* the receiver may sleep (DPCD SET_POWER D3), if there is one: a monitor that was unplugged is not asked */
+        if (ours && h->link.trained && ((xe_display_hpd_live(xe) >> port_id) & 1))
             (void)xe_dp_aux_native_write(xe, d->ports[port_id].vbt.aux_ch, 0x600, &d3, 1);
         v = rd(xe, XD_DDI_BUF_CTL(pd->ddi));
         if (v & XD_DDI_BUF_CTL_ENABLE)
@@ -1066,10 +1210,7 @@ int xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms)
     }
     memcpy(h->link.status, st, sizeof(st));
     {
-        const u8 lane_mask = h->link.lanes == 4 ? 0x77 : h->link.lanes == 2 ? 0x77 : 0x07;
-        const bool lanes_ok = (st[0] & lane_mask) == lane_mask && (h->link.lanes < 4 || (st[1] & 0x77) == 0x77);
-
-        if (!lanes_ok || !(st[2] & 0x01)) {
+        if (!link_status_ok(st, h->link.lanes)) {
             xe_err(xe, "display: the receiver on port %s reports the link lost (lane status %02x %02x, align %02x, "
                    "sink %02x)", xe_port_descs[h->port].name, st[0], st[1], st[2], st[3]);
             ret = -XE_EIO;

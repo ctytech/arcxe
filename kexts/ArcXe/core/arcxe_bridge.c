@@ -704,6 +704,33 @@ uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *
     return xe_display_fb_bytes(width, height, rowBytes);
 }
 
+/* The monitor's part of a state: what `mon` is, its modes, and which of them head `h` has lit there (if it has). */
+static void fill_monitor(const struct xe_device *xe, const struct xe_display_head *h, const struct xe_display_port *mon,
+                         struct ArcXeDisplayState *out)
+{
+    unsigned int i;
+
+    out->sinkMaxRate = mon->sink.max_rate;
+    out->sinkMaxLanes = mon->sink.max_lanes;
+    out->dpcdRev = mon->sink.dpcd[0];
+    out->nmodes = mon->info.nmodes < ARCXE_DISPLAY_MAX_MODES ? mon->info.nmodes : ARCXE_DISPLAY_MAX_MODES;
+    for (i = 0; i < sizeof(out->monitor) - 1 && mon->info.name[i]; i++)
+        out->monitor[i] = mon->info.name[i];
+    out->widthMm = mon->info.width_cm * 10u;
+    out->heightMm = mon->info.height_cm * 10u;
+    for (i = 0; i < out->nmodes; i++) {
+        const struct xe_mode *m = &mon->info.modes[i];
+
+        fill_mode(m, &out->modes[i]);
+        if (xe_display_mode_possible(xe, out->monitorPort, m))
+            out->modes[i].flags |= ARCXE_MODE_POSSIBLE;
+        if (h->active && h->port == out->monitorPort && !out->modeIndex && m->clock == h->mode.clock &&
+            m->hdisplay == h->mode.hdisplay && m->vdisplay == h->mode.vdisplay && m->htotal == h->mode.htotal &&
+            m->vtotal == h->mode.vtotal)
+            out->modeIndex = i + 1;
+    }
+}
+
 void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDisplayState *out)
 {
     const struct xe_device *xe = core;
@@ -773,25 +800,86 @@ void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDispl
     out->auxFailures = d->aux_failures;
     out->frameCount = h->last_frame_count;
     out->lastError = d->last_error;
-    if (mon) {
-        out->sinkMaxRate = mon->sink.max_rate;
-        out->sinkMaxLanes = mon->sink.max_lanes;
-        out->dpcdRev = mon->sink.dpcd[0];
-        out->nmodes = mon->info.nmodes < ARCXE_DISPLAY_MAX_MODES ? mon->info.nmodes : ARCXE_DISPLAY_MAX_MODES;
-        for (i = 0; i < sizeof(out->monitor) - 1 && mon->info.name[i]; i++)
-            out->monitor[i] = mon->info.name[i];
-        out->widthMm = mon->info.width_cm * 10u;
-        out->heightMm = mon->info.height_cm * 10u;
-        for (i = 0; i < out->nmodes; i++) {
-            const struct xe_mode *m = &mon->info.modes[i];
+    if (mon)
+        fill_monitor(xe, h, mon, out);
+}
 
-            fill_mode(m, &out->modes[i]);
-            if (xe_display_mode_possible(xe, out->monitorPort, m))
-                out->modes[i].flags |= ARCXE_MODE_POSSIBLE;
-            if (h->active && h->port == out->monitorPort && !out->modeIndex && m->clock == h->mode.clock &&
-                m->hdisplay == h->mode.hdisplay && m->vdisplay == h->mode.vdisplay && m->htotal == h->mode.htotal &&
-                m->vtotal == h->mode.vtotal)
-                out->modeIndex = i + 1;
-        }
-    }
+/*
+ * The monitor on one port, whichever head has it or none: its name, link limits and modes, in the fields of the
+ * state that describe "the monitor" (the rest of *out is zero). 0, or -XE_ENODEV when no monitor this driver can
+ * light is known there. For hot-plug, which must choose a mode for a monitor before any head has lit it.
+ */
+int arcxe_core_display_monitor(const void *core, uint32_t port, struct ArcXeDisplayState *out)
+{
+    const struct xe_device *xe = core;
+    const struct xe_display_port *mon;
+    static const struct xe_display_head none;
+
+    memset(out, 0, sizeof(*out));
+    if (port >= XE_PORT_COUNT)
+        return -XE_ENODEV;
+    mon = &xe->display.ports[port];
+    if (!mon->dp_sink || !mon->info.nmodes)
+        return -XE_ENODEV;
+    out->ready = xe->display.hw_ready;
+    out->monitorPort = port;
+    fill_monitor(xe, &none, mon, out);
+    return 0;
+}
+
+void arcxe_core_display_hotplug_look(void *core, struct ArcXeHotplugPins *out)
+{
+    struct xe_device *xe = core;
+    struct xe_display_hpd hpd;
+
+    memset(out, 0, sizeof(*out));
+    if (!display_possible(xe) || !xe->display.hw_ready)
+        return;
+    if (!xe_display_hpd_look(xe, &hpd))
+        return;
+    out->ready = 1;
+    out->live = hpd.live;
+    out->longPulse = hpd.pulse_long;
+    out->shortPulse = hpd.pulse_short;
+    out->controlDdi = hpd.ctl_ddi;
+    out->controlTc = hpd.ctl_tc;
+}
+
+int arcxe_core_display_detect_port(void *core, uint32_t port, uint32_t *changes)
+{
+    struct xe_device *xe = core;
+    int ret;
+
+    if (!display_possible(xe) || port >= XE_PORT_COUNT)
+        return -XE_ENODEV;
+    ret = xe_display_detect_port(xe, port);
+    if (changes)
+        *changes = xe->display.ports[port].changes;
+    return ret;
+}
+
+uint64_t arcxe_core_display_monitor_key(const void *core, uint32_t port)
+{
+    return xe_display_monitor_key(core, port);
+}
+
+uint32_t arcxe_core_display_heads_lit(const void *core)
+{
+    const struct xe_device *xe = core;
+    uint32_t lit = 0;
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (xe->display.head[i].active)
+            lit |= 1u << i;
+    return lit;
+}
+
+int arcxe_core_display_link_check(void *core, uint32_t head)
+{
+    struct xe_device *xe = core;
+
+    if (!display_possible(xe))
+        return -XE_ENODEV;
+    return xe_display_link_check(xe, head);
 }
