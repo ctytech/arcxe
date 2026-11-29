@@ -123,6 +123,8 @@ struct ArcXeOptions {
     uint32_t irqOff, irqNoGuc, irqNoEngine;                                                 /* level 7 */
     uint32_t waNoGt, waNoWhitelist, waNoLrc, noMocs, pcNoStart, pcGucRc, noJobTimer, gucRegsetLinux;   /* level 8 */
     uint32_t stateGoOn, pcWaitMs;
+    /* mode setting: video memory kept out of use for the second head's framebuffers from the start (0: none) */
+    uint64_t displayPlaceOffset, displayPlaceBytes;
 };
 
 size_t arcxe_core_size(void);
@@ -212,6 +214,9 @@ struct ArcXeDisplayState {
     uint32_t ready, vbtValid, tookOver, cdclk;
     uint32_t connected, sinks;      /* a bit per port: something plugged in; a DisplayPort monitor with an EDID */
     uint32_t reversed;              /* a bit per port whose lanes the configuration table says are reversed */
+    uint32_t heads;                 /* a bit per head that is lit */
+    uint32_t cdclkLiveChanges;      /* the core clock raised under the other head's running pipe */
+    /* from here: of the head asked about */
     uint32_t active, port, bpc, scaled;
     struct ArcXeDisplayMode mode;
     uint32_t htotal, vtotal;
@@ -223,23 +228,39 @@ struct ArcXeDisplayState {
     uint32_t widthMm, heightMm;     /* the monitor's picture, as its EDID says (0: it does not) */
     uint32_t modesets, failures, trainFailures, auxTransfers, auxRetries, auxFailures, frameCount;
     int32_t  lastError;
-    /* the monitor on `port` when active, else on the first port with one */
+    /* the monitor on `port` when active, else on the first port with one that no other head has lit */
     uint32_t monitorPort, sinkMaxRate, sinkMaxLanes, dpcdRev, nmodes;
     char monitor[16];
     struct ArcXeDisplayMode modes[ARCXE_DISPLAY_MAX_MODES];
 };
 
+/* How many outputs this driver lights at once (core/xe_display.h): head 0 is the one a firmware's picture is on,
+ * head 1 a second monitor. Every call below that lights, checks or describes something names its head. */
+#define ARCXE_DISPLAY_HEADS     2
+
 int  arcxe_core_display_up(void *core);                 /* the engine, then a look at every port: monitors found */
-int  arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req);
-int  arcxe_core_display_plane_on(void *core);
-int  arcxe_core_display_check(void *core, uint32_t waitMs);
-void arcxe_core_display_off(void *core);
-void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out);
+int  arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req);
+int  arcxe_core_display_plane_on(void *core, uint32_t head);
+int  arcxe_core_display_check(void *core, uint32_t head, uint32_t waitMs);
+void arcxe_core_display_off(void *core);                /* every head, and any pipe somebody else lit */
+void arcxe_core_display_head_off(void *core, uint32_t head);
+void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDisplayState *out);
 const char *arcxe_core_display_port_name(uint32_t port);
 /* The EDID of the monitor on a port as it was read at the last detection: how many bytes were copied (0: none). */
 uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, uint32_t cap);
 /* What a framebuffer of this size takes in video memory, and its row length (core/xe_display.c). */
 uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *rowBytes);
+/* The place kept for the second head since the bring-up (ArcXeOptions.displayPlaceOffset): 0 and where it is and
+ * how large, or a negative error when none was asked for or it could not be kept. */
+int  arcxe_core_display_kept_place(const void *core, uint64_t *vramOffset, uint64_t *bytes);
+/* The port the firmware's picture goes out of, 0..4, or -1 when no firmware lit one. */
+int  arcxe_core_display_boot_port(const void *core);
+/*
+ * Video memory of a head's own for its framebuffers (core/xe_display.c, xe_display_place): `bytes` where the CPU
+ * reaches them, kept until the display engine is given up. For a head no firmware lit, whose framebuffer driver
+ * needs one address that stays good over every mode set. 0, or a negative error.
+ */
+int  arcxe_core_display_place(void *core, uint32_t head, uint64_t bytes, uint64_t *vramOffset);
 
 /*
  * A firmware's framebuffer as a place for this driver's own (ArcXe 0.18.0): where in video memory the plane the
@@ -262,8 +283,21 @@ int arcxe_core_display_boot_place(const void *core, uint64_t *vramOffset, uint64
  */
 #define ARCXEFB_FN_DISPLAY              "ArcXeFBDisplay"
 #define ARCXE_FN_DISPLAY_SET_MODE       "ArcXeDisplaySetMode"
-#define ARCXE_DISPLAY_LINK_VERSION      1u
+#define ARCXE_DISPLAY_LINK_VERSION      2u      /* 2: both structures name their head (ArcXe 0.19.0) */
 #define ARCXE_EDID_MAX                  512u
+
+/*
+ * How much video memory is kept out of use from a firmware's framebuffer's first byte: its rows rounded up to
+ * 2 MiB, and 16 MiB more. One formula for the core's memory manager (xe_ttm_vram_mgr_boot_fb_end) and for ArcXe,
+ * which puts the second monitor's screen right behind it before the card has been asked anything.
+ */
+static inline uint64_t arcxe_display_boot_fb_keep(uint64_t bytes)
+{
+    return ((bytes + 0x1fffffull) & ~0x1fffffull) + (16ull << 20);
+}
+
+/* The second monitor's screen: this much video memory, for every mode's framebuffer (3840 x 2160 fits). */
+#define ARCXE_SECOND_PLACE_BYTES        (32ull << 20)
 
 /* A framebuffer's row length for a width: a multiple of 64 bytes, the plane's unit. Both kexts and the core
  * (xe_display_fb_bytes) must say the same; the host tests hold them to it. */
@@ -280,6 +314,7 @@ struct ArcXeScreen {
 
 struct ArcXeFBDisplay {
     uint32_t version;               /* in: ARCXE_DISPLAY_LINK_VERSION */
+    uint32_t head;                  /* which of ArcXe's heads this monitor is on: the framebuffer's own (ARCXEFB_PROP_HEAD) */
     uint32_t port;
     struct ArcXeScreen screen;
     uint32_t widthMm, heightMm;
@@ -292,9 +327,44 @@ struct ArcXeFBDisplay {
 
 struct ArcXeDisplaySetMode {
     uint32_t version;               /* in: ARCXE_DISPLAY_LINK_VERSION */
+    uint32_t head;                  /* in: the asking framebuffer's head */
     uint32_t modeIndex;             /* in: the mode wanted, from 1 */
     struct ArcXeScreen screen;      /* out */
 };
+
+/*
+ * A second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; config display-heads=2).
+ *
+ * macOS has one IOFramebuffer for each display, so a second monitor needs a second framebuffer object, and
+ * WindowServer has to find it when it starts: CoreDisplay makes its displays, and IOPresentment its display pipes,
+ * from the framebuffers there are then. ArcXe therefore asks for it early at boot, before it makes the AGDC object
+ * that names the card's framebuffers: callPlatformFunction(ARCXEFB_FN_SECOND_HEAD, false, &ArcXeFBSecondHead, 0, 0,
+ * 0) on the card's framebuffer, which makes a second object of its class on the same PCI device and answers with it
+ * (not retained for the caller; it lives as long as the first). That one adopts no picture and says "nothing
+ * connected" (an offline framebuffer, as every port of a card without a monitor on it is). But it must have
+ * memory from the start: CoreDisplay maps every framebuffer's video memory when WindowServer starts, connected or
+ * not, and drops one it cannot map for good ("Failed to create FB 2 of 2 (Failed to map VRAM)", seen on the first
+ * try). So the request says where the second monitor's screen will be: `capacity` bytes at `physical` in the
+ * card's BAR 2, which ArcXe chooses before the card is touched (right behind what is kept for the firmware's
+ * framebuffer: arcxe_display_boot_fb_keep) and has the core keep out of use at every bring-up
+ * (ArcXeOptions.displayPlaceOffset). When ArcXe has lit the second monitor (its head 1: pipe C, its framebuffers
+ * in that memory, at one address for every mode) it tells that framebuffer what it tells the first
+ * (ARCXEFB_FN_DISPLAY, with head 1 and that memory as the screen), and the framebuffer goes online with the
+ * monitor's modes: to IOGraphics and WindowServer a monitor has been plugged in. Its modes are set through
+ * ARCXE_FN_DISPLAY_SET_MODE with head 1.
+ * The two framebuffers do not say they depend on each other (no IOFBDependentID): each has a controller of its
+ * own in IOGraphics, so a change of one's connection is not a change of the other's.
+ */
+#define ARCXEFB_FN_SECOND_HEAD          "ArcXeFBSecondHead"
+#define ARCXEFB_SECOND_HEAD_VERSION     1u
+struct ArcXeFBSecondHead {
+    uint32_t version;               /* in: ARCXEFB_SECOND_HEAD_VERSION */
+    uint32_t reserved;
+    uint64_t physical;              /* in: the second monitor's screen, a CPU physical address in the card's BAR 2 */
+    uint64_t capacity;              /* in: bytes there for any mode's framebuffer */
+    void *framebuffer;              /* out: the second framebuffer (an IOService), not retained */
+};
+#define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0, or 1 on the second */
 
 /*
  * What ArcXeFB says of the picture it adopted, as properties of its framebuffer (ArcXeIntelFramebuffer), set before

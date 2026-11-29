@@ -140,6 +140,13 @@ report() {
     ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplay"' | sed -e 's/^ *"ArcXeDisplay" = {//' -e 's/}$//' -e 's/,"/\
   "/g' -e 's/^"/  "/'
     echo
+    # (a second monitor, on the driver's second head: ArcXe 0.19.0, config display-heads=2)
+    if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeDisplaySecond"'; then
+        echo "== mode setting, the second monitor (ArcXeDisplaySecond)"
+        ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplaySecond"' | sed -e 's/^ *"ArcXeDisplaySecond" = {//' -e 's/}$//' -e 's/,"/\
+  "/g' -e 's/^"/  "/'
+        echo
+    fi
     echo "== ArcXe log"
     ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXeLog" = ' \
         | sed -e 's/^.*"ArcXeLog" = (//' -e 's/)$//' -e 's/^"//' -e 's/"$//' | awk '{ gsub(/","/, "\n"); print }' || true

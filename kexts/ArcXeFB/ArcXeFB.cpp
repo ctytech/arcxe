@@ -69,6 +69,21 @@
 // change itself waits until a WindowServer has had its connection open for five seconds, so that it comes to a
 // running WindowServer as a monitor plugged in does, which is the case that was seen to work.
 //
+// A second monitor (0.6.0). macOS has one IOFramebuffer for each display. When ArcXe's config asks for a second
+// head (display-heads=2) it asks this framebuffer, early at boot, for a second object of this class on the same
+// PCI device (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD), so that WindowServer finds two framebuffers when it starts.
+// The second one adopts no picture, is not the console, and answers "nothing connected" (IOGraphics then keeps it
+// offline and asks it little: one placeholder mode that is never set). It does have video memory from its making,
+// which ArcXe names in the request: where its screen will be, in the card's BAR 2, at one address for every mode.
+// It must: CoreDisplay maps every framebuffer's video memory while WindowServer starts, connected or not, and
+// drops one it cannot map (seen: "Failed to create FB 2 of 2 (Failed to map VRAM)"). When ArcXe has lit the
+// second monitor on its head 1, in that memory, it hands that framebuffer what it hands the first (the monitor's
+// modes, its EDID, the screen). From the connection-change interrupt on, that framebuffer is online and
+// is to macOS what the first is after its own change: a named monitor whose modes ArcXe sets. Everything else in
+// this file is the same code for both; fHead says which one an object is. The two do not declare a dependency
+// (no IOFBDependentID): IOGraphics gives each a controller of its own, so a change of the second monitor's
+// connection is processed for that framebuffer alone and the first display is not built anew with it.
+//
 // The approach (adopt the firmware framebuffer after checking it; a 60 Hz timer for vblank; never fail once
 // started) is that of nullmoth/nvidia-macos-driver's NMGopFB, which credits PrimeBridge
 // (https://github.com/myvoow/PrimeBridge, MIT) for the idea. No code is taken from either.
@@ -96,7 +111,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.5.0"
+#define ARCXEFB_VERSION "0.6.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -284,6 +299,16 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     bool fVblFirstLogged = false;
     volatile bool fStopping = false;
     arcxefb_geom fGeom {};
+    // Which of ArcXe's heads this framebuffer shows: 0, the one on the picture a firmware lit (matched by IOKit),
+    // or 1, the second monitor's (made by the first: makeSecondHead). The second is offline until ArcXe has lit
+    // its monitor and said so; fOnline is what IOGraphics is told of the connection.
+    uint32_t fHead = 0;
+    volatile bool fOnline = true;
+    volatile bool fStarted = false;             // start() has ended well
+    ArcXeIntelFramebuffer *fSecond = nullptr;   // on the first: the second, once it was asked for (retained)
+    bool fSecondMaking = false;                 // ... and that somebody is making it now (both under fModeLock)
+    IOReturn makeSecondHead(ArcXeFBSecondHead *req);
+    uint64_t fPlaceCapacity = 0;                // on the second: how much memory its screen has for any mode
     bool fEngineConfirmed = false;      // ArcXe's display read agreed (a confirmation, not a prerequisite)
     IOPCIDevice *fConsoleAdapter = nullptr;     // the other adapter the console is on (arcxefb=2), retained
     bool fPowerRegistered = false;      // the power driver is registered (enableController)
@@ -352,9 +377,9 @@ public:
     // for good and WindowServer aborts on it.
     IOReturn enableController() override;
     IOReturn setPowerState(unsigned long ordinal, IOService *device) override;
-    bool isConsoleDevice() override { return true; }
+    bool isConsoleDevice() override { return fHead == 0; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
-    IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
+    IODeviceMemory *getVRAMRange() override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
     IOItemCount getDisplayModeCount() override;
     IOReturn getDisplayModes(IODisplayModeID *modes) override;
@@ -559,9 +584,10 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     if (!pci) return false;
     // (whatever comes of this start, the holder of another adapter must not wait for it in vain)
     struct Decided {
-        bool ok = false;
-        ~Decided() { if (!ok) gFbState = kFbDeclined; }
+        bool ok = false, mine = true;
+        ~Decided() { if (!ok && mine) gFbState = kFbDeclined; }
     } decided;
+    decided.mine = fHead == 0;              // (the second monitor's framebuffer decides nothing about the console)
 
     // WhateverGreen copies the boot screen out of the old framebuffer's mapping when a new framebuffer opens; with
     // the firmware framebuffer gone that mapping is too, and the Mac panics, unless gfxrst=4 tells it not to
@@ -596,9 +622,28 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     // (not setMemoryEnable, which rewrites command and status from a 32-bit read and would also clear the status
     // register's error bits).
     if (!(command & kIOPCICommandMemorySpace)) pci->configWrite16(kIOPCIConfigCommand, command | kIOPCICommandMemorySpace);
-    if (!adoptFirmwareFramebuffer(pci)) return false;
+    if (fHead == 0) {
+        if (!adoptFirmwareFramebuffer(pci)) return false;
+    } else {
+        // The second monitor's: no picture yet, but the memory its screen will be in (makeSecondHead set where:
+        // CoreDisplay maps a framebuffer's video memory when WindowServer starts, connected or not). A size for
+        // the one placeholder mode it has until ArcXe lights its monitor; nothing is ever shown at it.
+        const uint64_t phys = fGeom.phys;
+        bzero(&fGeom, sizeof(fGeom));
+        fGeom.phys = phys;
+        fGeom.width = 1024;
+        fGeom.height = 768;
+        fGeom.rowBytes = arcxe_display_row_bytes(fGeom.width);
+        fGeom.bytes = (uint64_t)fGeom.rowBytes * fGeom.height;
+        fGeom.resolved = 1;
+        fOnline = false;
+        if (!phys || (phys & PAGE_MASK) || fPlaceCapacity < fGeom.bytes || fPlaceCapacity > (1ull << 30)) return false;
+        FBLOG("the second monitor's framebuffer: no picture adopted, %llu KiB at %#llx for its screen, offline until "
+              "ArcXe lights its monitor", (unsigned long long)(fPlaceCapacity >> 10), (unsigned long long)phys);
+    }
     // What was adopted, for ArcXe's display pipe (arcxe_bridge.h), before the framebuffer is registered.
     setProperty("ArcXeFBVersion", ARCXEFB_VERSION);
+    setProperty(ARCXEFB_PROP_HEAD, (unsigned long long)fHead, 32);
     setProperty(ARCXEFB_PROP_FOREIGN, fGeom.foreign ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty(ARCXEFB_PROP_PHYSICAL, (unsigned long long)fGeom.phys, 64);
     setProperty(ARCXEFB_PROP_WIDTH, (unsigned long long)fGeom.width, 32);
@@ -620,8 +665,10 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     FBLOG("the pointer: %s", pointer ? "drawn by this driver (it answers as a hardware cursor)" :
           "IOFramebuffer's software cursor (arcxefbcursor=0, or no memory for it)");
     decided.ok = true;
-    gForeignPhys = fGeom.foreign ? fGeom.phys : 0;
-    gFbState = fGeom.foreign ? kFbForeign : kFbOnCard;
+    if (fHead == 0) {
+        gForeignPhys = fGeom.foreign ? fGeom.phys : 0;
+        gFbState = fGeom.foreign ? kFbForeign : kFbOnCard;
+    }
 
     setProperty("ArcXeFBEngineConfirmed", fEngineConfirmed ? kOSBooleanTrue : kOSBooleanFalse);
 
@@ -635,9 +682,97 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
         thread_call_enter_delayed(fVblCall, fVblNext);
     }
     setProperty("ArcXeFBMonitorModes", kOSBooleanFalse);
-    FBLOG("%s: %ux%u published, vblank %s", ARCXEFB_VERSION, fGeom.width, fGeom.height,
-          fVblCall ? "timer at 60 Hz" : "NOT available");
+    fStarted = true;
+    if (fHead == 0)
+        FBLOG("%s: %ux%u published, vblank %s", ARCXEFB_VERSION, fGeom.width, fGeom.height,
+              fVblCall ? "timer at 60 Hz" : "NOT available");
+    else
+        FBLOG("%s: the second monitor's framebuffer published, offline, vblank %s", ARCXEFB_VERSION,
+              fVblCall ? "timer at 60 Hz" : "NOT available");
     return true;
+}
+
+// ArcXe asks for the second monitor's framebuffer (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD): a second object of this
+// class on the same PCI device, started and registered here as IOKit starts and registers the first. Asked again,
+// the one there is answered. Only the first framebuffer makes one, and only where its picture is the card's own.
+IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
+{
+    if (!req || req->version != ARCXEFB_SECOND_HEAD_VERSION) return kIOReturnBadArgument;
+    IOService **out = (IOService **)&req->framebuffer;
+    *out = nullptr;
+    if (fHead != 0 || fStopping || !fModeLock || !fStarted) return kIOReturnNotReady;
+    // The second screen's memory: whole pages inside the BAR this framebuffer's own picture is in, and no part
+    // of that picture.
+    {
+        IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider());
+        const uint64_t at = req->physical, n = req->capacity;
+        uint64_t barAt = 0, barLen = 0;
+        bool bar = false;
+        // (the card's memory range this framebuffer's own picture begins in, as IOPCIFamily recorded it)
+        for (UInt32 i = 0; pci && !fGeom.foreign && !bar && i < pci->getDeviceMemoryCount(); i++) {
+            if (IODeviceMemory *m = pci->getDeviceMemoryWithIndex(i)) {
+                barAt = m->getPhysicalAddress();
+                barLen = m->getLength();
+                bar = fGeom.phys >= barAt && fGeom.phys - barAt < barLen;
+            }
+        }
+        if (!bar || !n || (at & PAGE_MASK) || (n & PAGE_MASK) || n > (1ull << 30) || at < barAt || at - barAt > barLen ||
+            n > barLen - (at - barAt) || fGeom.phys < barAt || (at < fGeom.phys + fGeom.bytes && fGeom.phys < at + n)) {
+            FBLOG("no second framebuffer: %llu KiB at %#llx is not memory of the card's beside this picture",
+                  (unsigned long long)(n >> 10), (unsigned long long)at);
+            return kIOReturnBadArgument;
+        }
+    }
+    if (fGeom.foreign) return kIOReturnUnsupported;         // (a console on another adapter: no display engine in it)
+    IOService *provider = getProvider();
+    if (!provider) return kIOReturnNotReady;
+    // One maker at a time: a framebuffer that IOFramebuffer's start has registered cannot be taken back (its stop
+    // needs the controller that only its first open makes), so a second caller waits for the first one's result
+    // ("not ready": ask again) instead of making one of its own to throw away.
+    IOLockLock(fModeLock);
+    ArcXeIntelFramebuffer *second = fSecond;
+    const bool busy = !second && fSecondMaking;
+    if (!second && !busy) fSecondMaking = true;
+    IOLockUnlock(fModeLock);
+    if (busy) return kIOReturnNotReady;
+    if (!second) {
+        IOReturn why = kIOReturnSuccess;
+        ArcXeIntelFramebuffer *fb = OSTypeAlloc(ArcXeIntelFramebuffer);
+        if (!fb) {
+            why = kIOReturnNoMemory;
+        } else if (!fb->init(nullptr)) {
+            why = kIOReturnNoMemory;
+            OSSafeReleaseNULL(fb);
+        } else {
+            fb->fHead = 1;
+            fb->fOnline = false;
+            fb->fGeom.phys = req->physical;
+            fb->fPlaceCapacity = req->capacity;
+            fb->setLocation("1");                           // (a path of its own beside the first one's)
+            if (!fb->attach(provider)) {
+                why = kIOReturnError;
+                OSSafeReleaseNULL(fb);
+            } else if (!fb->start(provider)) {
+                FBLOG("the second monitor's framebuffer did not start");
+                fb->detach(provider);
+                why = kIOReturnError;
+                OSSafeReleaseNULL(fb);
+            }
+        }
+        IOLockLock(fModeLock);
+        fSecond = fb;
+        fSecondMaking = false;
+        IOLockUnlock(fModeLock);
+        if (!fb) return why;
+        second = fb;
+        // (IOFramebuffer's start has registered it, as it registers the first)
+        setProperty("ArcXeFBSecondHead", kOSBooleanTrue);
+        FBLOG("a second framebuffer for a second monitor is made and registered (ArcXe asked: display-heads=2)");
+    }
+    // (asked again: the one there, if it is the one asked for)
+    if (second->fGeom.phys != req->physical || second->fPlaceCapacity != req->capacity) return kIOReturnBusy;
+    *out = second;
+    return kIOReturnSuccess;
 }
 
 // Called once, by IOFramebuffer::open(), with IOGraphics' gates held, when the framebuffer is first opened. As in
@@ -726,22 +861,28 @@ bool ArcXeIntelFramebuffer::cursorSetUp()
     fCursor = (arcxe_cursor *)IOMallocAligned(sizeof(arcxe_cursor), PAGE_SIZE);
     fCursorConv = (uint32_t *)IOMallocAligned(2 * pixels, PAGE_SIZE);      // (twice what the descriptor allows)
     fCursorStage = (uint32_t *)IOMallocAligned(pixels, PAGE_SIZE);
-    if (IODeviceMemory *mem = getApertureRange(kIOFBSystemAperture)) {
-        fCursorMap = mem->map(kIOMapWriteCombineCache);
-        mem->release();
+    // (the second monitor's framebuffer has no picture yet: its pointer gets a screen when ArcXe hands one over)
+    const bool screen = fHead == 0 && fGeom.phys != 0 && fGeom.bytes != 0;
+    if (screen) {
+        if (IODeviceMemory *mem = getApertureRange(kIOFBSystemAperture)) {
+            fCursorMap = mem->map(kIOMapWriteCombineCache);
+            mem->release();
+        }
     }
     fCursorCall = thread_call_allocate(&ArcXeIntelFramebuffer::cursorWork, this);
-    if (!fCursorLock || !fCursorPend || !fCursor || !fCursorConv || !fCursorStage || !fCursorCall || !fCursorMap ||
-        !fCursorMap->getVirtualAddress() || fCursorMap->getLength() < fGeom.bytes) {
+    if (!fCursorLock || !fCursorPend || !fCursor || !fCursorConv || !fCursorStage || !fCursorCall ||
+        (screen && (!fCursorMap || !fCursorMap->getVirtualAddress() || fCursorMap->getLength() < fGeom.bytes))) {
         cursorTearDown();
         return false;
     }
     bzero(fCursor, sizeof(arcxe_cursor));
-    fCursorBase = (uint8_t *)fCursorMap->getVirtualAddress();
-    fCursorScreen.base = fCursorBase;
-    fCursorScreen.width = fGeom.width;
-    fCursorScreen.height = fGeom.height;
-    fCursorScreen.bytes_per_row = fGeom.rowBytes;
+    if (screen) {
+        fCursorBase = (uint8_t *)fCursorMap->getVirtualAddress();
+        fCursorScreen.base = fCursorBase;
+        fCursorScreen.width = fGeom.width;
+        fCursorScreen.height = fGeom.height;
+        fCursorScreen.bytes_per_row = fGeom.rowBytes;
+    }
     return true;
 }
 
@@ -779,6 +920,7 @@ void ArcXeIntelFramebuffer::free()
     }
     if (fDisp) { IOFree(fDisp, sizeof(ArcXeFBDisplay)); fDisp = nullptr; }
     if (fModeLock) { IOLockFree(fModeLock); fModeLock = nullptr; }
+    OSSafeReleaseNULL(fSecond);
     IOFramebuffer::free();
 }
 
@@ -918,6 +1060,7 @@ IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionNam
         return kIOReturnSuccess;
     }
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_DISPLAY)) return displayJoined((const ArcXeFBDisplay *)p1);
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_SECOND_HEAD)) return makeSecondHead((ArcXeFBSecondHead *)p1);
     return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -976,8 +1119,16 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
 {
     if (!in || in->version != ARCXE_DISPLAY_LINK_VERSION) return kIOReturnBadArgument;
     if (fStopping || !fModeLock) return kIOReturnNotReady;
-    if (fJoined) return kIOReturnSuccess;
-    const char *why = arcxefb_display_check(in, &fGeom);
+    if (in->head != fHead) return kIOReturnBadArgument;
+    // Told again: the first word stands, and it is the same word only if it speaks of the same screen. (An ArcXe
+    // that started anew may have its second head's framebuffers elsewhere; macOS has this one's address mapped.)
+    if (fJoined) {
+        if (in->screen.physical == fGeom.phys) return kIOReturnSuccess;
+        FBLOG("the monitor's modes from ArcXe are not taken: this framebuffer has a monitor already, on another screen");
+        return kIOReturnNotPermitted;
+    }
+    // The first framebuffer: is it the picture adopted here? The second: it has none, and takes what is whole.
+    const char *why = fHead == 0 ? arcxefb_display_check(in, &fGeom) : arcxefb_display_check_second(in, fGeom.phys, fPlaceCapacity);
     if (why) {
         FBLOG("the monitor's modes from ArcXe are not taken: %s", why);
         return kIOReturnNotPermitted;
@@ -986,8 +1137,24 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
     if (!copy) return kIOReturnNoMemory;
     memcpy(copy, in, sizeof(*copy));
     copy->monitor[sizeof(copy->monitor) - 1] = 0;
+    if (fHead != 0) {
+        // The second monitor's screen: the memory this framebuffer was made with (checked), with the size that
+        // is lit. (IOFramebuffer has not asked for the aperture yet: the framebuffer is offline until joinWork
+        // says otherwise.)
+        IOLockLock(fModeLock);
+        const bool fresh = !fDisp;
+        if (fresh) {
+            fGeom.width = copy->screen.width;
+            fGeom.height = copy->screen.height;
+            fGeom.rowBytes = copy->screen.rowBytes;
+            fGeom.bytes = (uint64_t)copy->screen.rowBytes * copy->screen.height;
+            fGeom.resolved = 1;
+        }
+        IOLockUnlock(fModeLock);
+        if (fresh) publishScreen();
+    }
     // The pointer's own mapping of the screen must hold any mode's framebuffer.
-    if (fCursor && fCursorMap && fCursorMap->getLength() < copy->screen.capacity) {
+    if (fCursor && (!fCursorMap || fCursorMap->getLength() < copy->screen.capacity)) {
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)copy->screen.physical,
                                                                          (IOByteCount)copy->screen.capacity, kIODirectionInOut);
         IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
@@ -999,14 +1166,19 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
             return kIOReturnNoMemory;
         }
         IOLockLock(fCursorLock);
-        arcxe_cursor_erase(fCursor, &fCursorScreen);
-        fbSfence();
         IOMemoryMap *old = fCursorMap;
+        if (old) {
+            arcxe_cursor_erase(fCursor, &fCursorScreen);
+            fbSfence();
+        }
         fCursorMap = map;
         fCursorBase = (uint8_t *)map->getVirtualAddress();
         fCursorScreen.base = fCursorBase;
+        fCursorScreen.width = copy->screen.width;           // (the first framebuffer's: as they were)
+        fCursorScreen.height = copy->screen.height;
+        fCursorScreen.bytes_per_row = copy->screen.rowBytes;
         IOLockUnlock(fCursorLock);
-        old->release();
+        OSSafeReleaseNULL(old);
         if (fCursorCall && !fStopping) thread_call_enter(fCursorCall);
     }
     IOLockLock(fModeLock);
@@ -1021,8 +1193,9 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
         IOFree(copy, sizeof(ArcXeFBDisplay));
         return kIOReturnSuccess;
     }
-    FBLOG("the monitor is ArcXe's now: \"%s\", %u modes, %u bytes of EDID, %llu KiB for a framebuffer; lit %ux%u at "
-          "%u.%03u Hz. macOS is told %s", copy->monitor, copy->nmodes, copy->edidBytes,
+    FBLOG("%s \"%s\", %u modes, %u bytes of EDID, %llu KiB for a framebuffer; lit %ux%u at "
+          "%u.%03u Hz. macOS is told %s", fHead ? "the second monitor is lit by ArcXe:" : "the monitor is ArcXe's now:",
+          copy->monitor, copy->nmodes, copy->edidBytes,
           (unsigned long long)(copy->screen.capacity >> 10), copy->screen.width, copy->screen.height,
           copy->screen.refreshMilliHz / 1000, copy->screen.refreshMilliHz % 1000,
           fServerAt ? "once WindowServer has been connected for five seconds" : "once a WindowServer has connected");
@@ -1054,6 +1227,7 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
         current = arcxefb_mode_id_of(d, me->fCurIndex);
         me->fFrameNs = arcxefb_frame_ns(d->screen.refreshMilliHz);
         me->fJoined = true;
+        me->fOnline = true;                 // (the second monitor's framebuffer: something is connected from here)
     }
     IOLockUnlock(me->fModeLock);
     if (!now) return;
@@ -1066,9 +1240,10 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
     OSObject *const target = me->fConnect.target;
     void *const ref = me->fConnect.ref;
     const bool tell = proc && me->fConnect.on;
-    FBLOG("the modes are the monitor's from here: %u of %u offered, mode %#x lit, the adopted mode's number stands for "
-          "it; %s", offered, d->nmodes, current, tell ? "telling IOGraphics that the connection changed" :
-          "no connection interrupt is registered, so nobody is told");
+    FBLOG("%s: %u of %u offered, mode %#x lit, the %s mode's number stands for it; %s",
+          me->fHead ? "the second monitor is online with its modes" : "the modes are the monitor's from here", offered,
+          d->nmodes, current, me->fHead ? "placeholder" : "adopted",
+          tell ? "telling IOGraphics that the connection changed" : "no connection interrupt is registered, so nobody is told");
     if (tell) proc(target, ref);
 }
 
@@ -1078,7 +1253,8 @@ IOReturn ArcXeIntelFramebuffer::newUserClient(task_t owningTask, void *security_
     const IOReturn r = IOFramebuffer::newUserClient(owningTask, security_id, type, handler);
     if (r == kIOReturnSuccess && type == kIOFBServerConnectType && !fStopping) {
         fServerAt = mach_absolute_time();
-        FBLOG("a WindowServer opened its connection%s", fJoined ? "" : fDisp ? ": the monitor's modes follow in five seconds" : "");
+        FBLOG("a WindowServer opened its connection%s%s", fHead ? " to the second monitor's framebuffer" : "",
+              fJoined ? "" : fDisp ? ": the monitor's modes follow in five seconds" : "");
         joinSchedule();
     }
     return r;
@@ -1214,6 +1390,7 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
     ArcXeDisplaySetMode io;
     bzero(&io, sizeof(io));
     io.version = ARCXE_DISPLAY_LINK_VERSION;
+    io.head = fHead;
     io.modeIndex = index;
     cursorSuspend();
     const IOReturn r = arcxe->callPlatformFunction(fn, false, &io, nullptr, nullptr, nullptr);
@@ -1350,7 +1527,18 @@ void ArcXeIntelFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
 IODeviceMemory *ArcXeIntelFramebuffer::getApertureRange(IOPixelAperture aperture)
 {
     if (aperture != kIOFBSystemAperture) return nullptr;
+    if (!fGeom.phys || !fGeom.bytes) return nullptr;
     return IODeviceMemory::withRange((IOPhysicalAddress)fGeom.phys, (IOPhysicalLength)fGeom.bytes);
+}
+
+// The framebuffer's video memory, which CoreDisplay maps once when WindowServer starts, whether a monitor is
+// connected or not, and keeps. The first framebuffer's: the picture it adopted (as before 0.6.0). The second's:
+// all of the memory its screen has for any mode, from its making.
+IODeviceMemory *ArcXeIntelFramebuffer::getVRAMRange()
+{
+    if (fHead == 0) return getApertureRange(kIOFBSystemAperture);
+    if (!fGeom.phys || !fPlaceCapacity) return nullptr;
+    return IODeviceMemory::withRange((IOPhysicalAddress)fGeom.phys, (IOPhysicalLength)fPlaceCapacity);
 }
 
 IOReturn ArcXeIntelFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
@@ -1543,7 +1731,8 @@ IOReturn ArcXeIntelFramebuffer::getAttributeForConnection(IOIndex index, IOSelec
     switch (attribute) {
     case kConnectionEnable:
     case kConnectionCheckEnable:
-        if (value) *value = 1;
+        // (the second monitor's framebuffer: nothing connected until ArcXe has lit its monitor)
+        if (value) *value = fOnline ? 1 : 0;
         return kIOReturnSuccess;
     case kConnectionFlags:
         if (value) *value = 0;

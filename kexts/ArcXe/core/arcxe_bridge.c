@@ -64,6 +64,8 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .guc_regset_linux = opt->gucRegsetLinux,
         .state_go_on = opt->stateGoOn,
         .pc_wait_ms = opt->pcWaitMs,
+        .display_place_offset = opt->displayPlaceOffset,
+        .display_place_bytes = opt->displayPlaceBytes,
     };
 
     xe_device_set_options(core, &o);
@@ -553,6 +555,8 @@ uint32_t arcxe_core_client_call_size(uint32_t nr)
 }
 
 /* --- mode setting ------------------------------------------------------------------------------------------- */
+_Static_assert(ARCXE_DISPLAY_HEADS == XE_DISPLAY_HEADS, "the bridge and the core count the same heads");
+
 /* A framebuffer is video memory: nothing can be lit before the manager of it is up (level 4). */
 static bool display_possible(const struct xe_device *xe)
 {
@@ -594,7 +598,7 @@ int arcxe_core_display_up(void *core)
     return xe_display_detect(xe);
 }
 
-int arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req)
+int arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req)
 {
     struct xe_device *xe = core;
     const struct xe_display_request r = {
@@ -606,22 +610,57 @@ int arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req
 
     if (!display_possible(xe) || !xe->display.hw_ready)
         return -XE_ENODEV;
-    return xe_display_modeset(xe, &r);
+    return xe_display_modeset(xe, head, &r);
 }
 
-int arcxe_core_display_plane_on(void *core)
+int arcxe_core_display_plane_on(void *core, uint32_t head)
 {
-    return xe_display_plane_on(core);
+    return xe_display_plane_on(core, head);
 }
 
-int arcxe_core_display_check(void *core, uint32_t waitMs)
+int arcxe_core_display_check(void *core, uint32_t head, uint32_t waitMs)
 {
-    return xe_display_check(core, waitMs);
+    return xe_display_check(core, head, waitMs);
 }
 
 void arcxe_core_display_off(void *core)
 {
     xe_display_disable(core);
+}
+
+void arcxe_core_display_head_off(void *core, uint32_t head)
+{
+    xe_display_head_off(core, head);
+}
+
+int arcxe_core_display_kept_place(const void *core, uint64_t *vramOffset, uint64_t *bytes)
+{
+    const struct xe_device *xe = core;
+
+    if (!display_possible(xe) || !xe->vram_mgr.place_size)
+        return -XE_ENODEV;
+    *vramOffset = xe->vram_mgr.place_start;
+    *bytes = xe->vram_mgr.place_size;
+    return 0;
+}
+
+int arcxe_core_display_boot_port(const void *core)
+{
+    return xe_display_boot_port(core);
+}
+
+int arcxe_core_display_place(void *core, uint32_t head, uint64_t bytes, uint64_t *vramOffset)
+{
+    struct xe_device *xe = core;
+    u64 at = 0;
+    int ret;
+
+    if (!display_possible(xe) || !vramOffset)
+        return -XE_ENODEV;
+    ret = xe_display_place(xe, head, bytes, &at);
+    if (!ret)
+        *vramOffset = at;
+    return ret;
 }
 
 const char *arcxe_core_display_port_name(uint32_t port)
@@ -665,24 +704,37 @@ uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *
     return xe_display_fb_bytes(width, height, rowBytes);
 }
 
-void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
+void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDisplayState *out)
 {
     const struct xe_device *xe = core;
     const struct xe_display *d = &xe->display;
+    const struct xe_display_head *h = &d->head[head < XE_DISPLAY_HEADS ? head : 0];
     const struct xe_display_port *mon = NULL;
     unsigned int p, i;
 
     memset(out, 0, sizeof(*out));
+    if (head >= XE_DISPLAY_HEADS)
+        return;
     out->ready = d->hw_ready;
     out->vbtValid = d->vbt_valid;
     out->tookOver = d->took_over;
     out->cdclk = d->cdclk;
+    out->cdclkLiveChanges = d->cdclk_live_changes;
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active)
+            out->heads |= 1u << i;
     for (p = 0; p < XE_PORT_COUNT; p++) {
+        bool others = false;
+
         if (d->ports[p].connected)
             out->connected |= 1u << p;
+        for (i = 0; i < XE_DISPLAY_HEADS; i++)
+            if (&d->head[i] != h && d->head[i].active && d->head[i].port == p)
+                others = true;
         if (d->ports[p].dp_sink && d->ports[p].info.nmodes) {
             out->sinks |= 1u << p;
-            if (!mon || (d->active && d->port == p)) {
+            /* this head's monitor: the one it has lit, else the first that the other head has not */
+            if ((h->active && h->port == p) || (!h->active && !mon && !others)) {
                 mon = &d->ports[p];
                 out->monitorPort = p;
             }
@@ -690,36 +742,36 @@ void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
         if (d->ports[p].vbt.present && d->ports[p].vbt.lane_reversal)
             out->reversed |= 1u << p;
     }
-    out->active = d->active;
-    out->port = d->port;
-    out->bpc = d->bpc;
-    out->scaled = d->scaled;
-    if (d->active) {
-        fill_mode(&d->mode, &out->mode);
-        out->htotal = d->mode.htotal;
-        out->vtotal = d->mode.vtotal;
+    out->active = h->active;
+    out->port = h->port;
+    out->bpc = h->bpc;
+    out->scaled = h->scaled;
+    if (h->active) {
+        fill_mode(&h->mode, &out->mode);
+        out->htotal = h->mode.htotal;
+        out->vtotal = h->mode.vtotal;
     }
-    out->linkRate = d->link.rate;
-    out->lanes = d->link.lanes;
-    out->pattern = d->link.pattern;
-    out->vswing = d->link.vswing[0];
-    out->preemph = d->link.preemph[0];
-    out->crTries = d->link.cr_tries;
-    out->eqTries = d->link.eq_tries;
-    out->fbWidth = d->fb.width;
-    out->fbHeight = d->fb.height;
-    out->fbRowBytes = d->fb.stride;
-    out->fbGgtt = d->fb.ggtt;
-    out->fbVramOffset = d->fb.vram_offset;
-    out->fbBytes = d->fb.bytes;
-    out->fbFixed = d->fb.fixed;
+    out->linkRate = h->link.rate;
+    out->lanes = h->link.lanes;
+    out->pattern = h->link.pattern;
+    out->vswing = h->link.vswing[0];
+    out->preemph = h->link.preemph[0];
+    out->crTries = h->link.cr_tries;
+    out->eqTries = h->link.eq_tries;
+    out->fbWidth = h->fb.width;
+    out->fbHeight = h->fb.height;
+    out->fbRowBytes = h->fb.stride;
+    out->fbGgtt = h->fb.ggtt;
+    out->fbVramOffset = h->fb.vram_offset;
+    out->fbBytes = h->fb.bytes;
+    out->fbFixed = h->fb.fixed;
     out->modesets = d->modesets;
     out->failures = d->modeset_failures;
     out->trainFailures = d->train_failures;
     out->auxTransfers = d->aux_transfers;
     out->auxRetries = d->aux_retries;
     out->auxFailures = d->aux_failures;
-    out->frameCount = d->last_frame_count;
+    out->frameCount = h->last_frame_count;
     out->lastError = d->last_error;
     if (mon) {
         out->sinkMaxRate = mon->sink.max_rate;
@@ -736,9 +788,9 @@ void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
             fill_mode(m, &out->modes[i]);
             if (xe_display_mode_possible(xe, out->monitorPort, m))
                 out->modes[i].flags |= ARCXE_MODE_POSSIBLE;
-            if (d->active && d->port == out->monitorPort && !out->modeIndex && m->clock == d->mode.clock &&
-                m->hdisplay == d->mode.hdisplay && m->vdisplay == d->mode.vdisplay && m->htotal == d->mode.htotal &&
-                m->vtotal == d->mode.vtotal)
+            if (h->active && h->port == out->monitorPort && !out->modeIndex && m->clock == h->mode.clock &&
+                m->hdisplay == h->mode.hdisplay && m->vdisplay == h->mode.vdisplay && m->htotal == h->mode.htotal &&
+                m->vtotal == h->mode.vtotal)
                 out->modeIndex = i + 1;
         }
     }

@@ -339,6 +339,7 @@ struct xe_vram_mgr {
     u64 visible_size;               /* the part of that BAR 2 reaches */
     u64 avail, visible_avail;       /* bytes free in all of it, and in the visible part */
     u64 reserved;                   /* bytes kept out of use: the firmware's display, stolen memory */
+    u64 place_start, place_size;    /* the range kept for the second head's framebuffers (xe_options), 0: none */
     struct xe_vram_extent resv[XE_VRAM_MAX_RESERVED];   /* those ranges: never handed out, never taken back */
     u32 nresv;
     u32 live;                       /* allocations not yet freed */
@@ -1044,6 +1045,9 @@ struct xe_options {
                                        finding out, in one run, what a card makes of each of them */
     unsigned int pc_wait_ms;        /* how long the GuC's frequency control is given to report a state (0: Linux's
                                        5 ms) */
+    /* mode setting: video memory kept out of use from the start for the second head's framebuffers, so that a
+     * framebuffer driver can be told where a second monitor's screen will be before the card is touched (0: none) */
+    u64 display_place_offset, display_place_bytes;
 };
 
 struct xe_device {

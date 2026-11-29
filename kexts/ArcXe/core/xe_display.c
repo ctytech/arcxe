@@ -22,18 +22,28 @@
  *   intel_plane_initial.c   (the reverse of it: a framebuffer in video memory behind global GTT entries)
  * Copyright (c) Intel Corporation.
  *
- * What Linux computes for a whole atomic state is computed here for the one case this driver has: pipe A, one
- * DisplayPort output, one linear XRGB8888 plane, nothing else on the card's display engine. Only watermark level 0
- * is enabled: the deeper levels exist for power states this driver never enters.
+ * What Linux computes for a whole atomic state is computed here for the one case this driver has, twice: a pipe,
+ * one DisplayPort output, one linear XRGB8888 plane. Only watermark level 0 is enabled: the deeper levels exist
+ * for power states this driver never enters.
+ *
+ * Two heads (skl_watermark.c: dg2_allowed_dbufs, skl_crtc_allocate_ddb, mbus_ddb_offset; intel_cdclk.c:
+ * intel_cdclk_can_squash, _bxt_set_cdclk). Head 0 is pipe A, where a firmware puts its picture. Head 1 is pipe C
+ * and not B, for the data buffer: on this card pipes A and B share slices 1 and 2, one each when both run, so
+ * lighting B would shrink A's share under a running picture, which Linux does in step with the vertical blank.
+ * Pipe C has slices 3 and 4, behind a memory bus of their own, whether A runs or not. So the second head comes
+ * and goes with nothing of the first one's changing, each has the 2048 blocks a pipe alone has, and a plane's
+ * blocks are numbered from its own bus's first slice: the same numbers on both heads. The one thing the heads
+ * share is the core clock, which must carry the faster of the two: it is raised under a running pipe the way
+ * Linux raises it on this card (the squasher's waveform; the PLL stays locked), and lowered only when every pipe
+ * is off.
  */
 #include <string.h>
 #include "xe_core.h"
 #include "xe_display.h"
 
-#define PIPE            0u              /* pipe A */
-#define TRANSCODER      0u              /* transcoder A */
-#define DBUF_SLICES     0x3u            /* slices 1 and 2: what Linux gives pipe A alone on this card */
-#define DDB_BLOCKS      2048u
+static const u8 head_pipes[XE_DISPLAY_HEADS] = { 0, 2 };            /* pipe A, pipe C */
+static const u8 head_slices[XE_DISPLAY_HEADS] = { 0x3, 0xc };       /* slices 1 and 2; slices 3 and 4 */
+#define DDB_BLOCKS      2048u           /* a head's two slices */
 #define DDB_CURSOR      32u             /* kept for a cursor plane, at the top, as Linux keeps it */
 #define FB_GGTT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits */
 #define FB_ALIGN        ((u64)SZ_64K)
@@ -295,6 +305,27 @@ bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, con
 }
 
 /* --- detection --------------------------------------------------------------------------------------------------- */
+/* The head that has this port lit, or this pipe running: none when it is nobody's, or somebody else's. */
+static struct xe_display_head *head_on_port(struct xe_display *d, unsigned int port)
+{
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active && d->head[i].port == port)
+            return &d->head[i];
+    return NULL;
+}
+
+static struct xe_display_head *head_on_pipe(struct xe_display *d, unsigned int pipe)
+{
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active && d->head[i].pipe == pipe)
+            return &d->head[i];
+    return NULL;
+}
+
 static void aux_power(struct xe_device *xe, enum xe_port_id port, bool on)
 {
     (void)xe_display_power_well(xe, XD_ICL_PWR_WELL_CTL_AUX2, xe->display.ports[port].vbt.aux_ch, on, true, "AUX");
@@ -318,7 +349,7 @@ int xe_display_detect(struct xe_device *xe)
     for (p = 0; p < XE_PORT_COUNT; p++) {
         struct xe_display_port *port = &d->ports[p];
         const struct xe_port_desc *pd = &xe_port_descs[p];
-        bool keep_aux = d->active && d->port == p;
+        bool keep_aux = head_on_port(d, p) != NULL;
         int ret;
 
         /* (a pin of a port the board does not have floats: only the table's ports count) */
@@ -379,13 +410,13 @@ int xe_display_detect(struct xe_device *xe)
 }
 
 /* --- the framebuffer ---------------------------------------------------------------------------------------------- */
-static void fb_release(struct xe_device *xe)
+static void fb_release(struct xe_device *xe, struct xe_display_head *h)
 {
-    struct xe_display_fb *fb = &xe->display.fb;
+    struct xe_display_fb *fb = &h->fb;
 
     if (!fb->bytes)
         return;
-    xe_ggtt_unmap_range(xe, xe->display.ggtt_base, (u32)(fb->bytes >> XE_PAGE_SHIFT));
+    xe_ggtt_unmap_range(xe, h->ggtt_base, (u32)(fb->bytes >> XE_PAGE_SHIFT));
     if (!fb->fixed)
         xe_ttm_vram_mgr_free(xe, fb->vram_offset, fb->bytes);
     memset(fb, 0, sizeof(*fb));
@@ -411,26 +442,26 @@ static bool fb_fixed_fits(const struct xe_device *xe, const struct xe_display_re
 }
 
 /*
- * Video memory the CPU reaches, for width x height in 32 bits, behind the display's range of the global GTT:
+ * Video memory the CPU reaches, for width x height in 32 bits, behind the head's range of the global GTT:
  * allocated here, or the place the request names (checked by the caller with fb_fixed_fits).
  */
-static int fb_create(struct xe_device *xe, u32 width, u32 height, const struct xe_display_request *req)
+static int fb_create(struct xe_device *xe, struct xe_display_head *h, u32 width, u32 height,
+                     const struct xe_display_request *req)
 {
-    struct xe_display *d = &xe->display;
     u32 stride;
     const u64 bytes = xe_display_fb_bytes(width, height, &stride);
     u64 offset;
     int ret;
 
-    if (!d->ggtt_bytes) {
-        ret = xe_ggtt_alloc_range(xe, FB_GGTT_BYTES, &d->ggtt_base);
+    if (!h->ggtt_bytes) {
+        ret = xe_ggtt_alloc_range(xe, FB_GGTT_BYTES, &h->ggtt_base);
         if (ret) {
             xe_err(xe, "display: no room in the global GTT for a framebuffer (error %d)", -ret);
             return ret;
         }
-        d->ggtt_bytes = FB_GGTT_BYTES;
+        h->ggtt_bytes = FB_GGTT_BYTES;
     }
-    if (bytes > d->ggtt_bytes)
+    if (bytes > h->ggtt_bytes)
         return -XE_E2BIG;
     if (req->fb_fixed) {
         offset = req->fb_vram_offset;
@@ -442,19 +473,19 @@ static int fb_create(struct xe_device *xe, u32 width, u32 height, const struct x
             return ret;
         }
     }
-    ret = xe_ggtt_map_vram(xe, d->ggtt_base, offset, bytes);
+    ret = xe_ggtt_map_vram(xe, h->ggtt_base, offset, bytes);
     if (ret) {
         if (!req->fb_fixed)
             xe_ttm_vram_mgr_free(xe, offset, bytes);
         return ret;
     }
-    d->fb.fixed = req->fb_fixed;
-    d->fb.vram_offset = offset;
-    d->fb.bytes = bytes;
-    d->fb.ggtt = d->ggtt_base;
-    d->fb.width = width;
-    d->fb.height = height;
-    d->fb.stride = stride;
+    h->fb.fixed = req->fb_fixed;
+    h->fb.vram_offset = offset;
+    h->fb.bytes = bytes;
+    h->fb.ggtt = h->ggtt_base;
+    h->fb.width = width;
+    h->fb.height = height;
+    h->fb.stride = stride;
     return 0;
 }
 
@@ -481,9 +512,10 @@ static const struct xe_port_desc *port_by_ddi(unsigned int ddi, unsigned int *id
 static void pipe_off(struct xe_device *xe, unsigned int pipe)
 {
     struct xe_display *d = &xe->display;
+    const struct xe_display_head *h = head_on_pipe(d, pipe);
     const u32 conf = rd(xe, XD_TRANSCONF(pipe));
     const u32 func = rd(xe, XD_TRANS_DDI_FUNC_CTL(pipe));
-    const bool ours = d->active && pipe == PIPE;
+    const bool ours = h != NULL;
     const struct xe_port_desc *pd = NULL;
     unsigned int port_id = 0, n;
     u32 v;
@@ -491,7 +523,7 @@ static void pipe_off(struct xe_device *xe, unsigned int pipe)
     if (conf == ~0u)
         return;
     if (ours) {                             /* this driver's own: the port is known, however far the mode set got */
-        port_id = d->port;
+        port_id = h->port;
         pd = &xe_port_descs[port_id];
     } else if (func != ~0u && (func & XD_TRANS_DDI_PORT_MASK)) {
         pd = port_by_ddi(XD_TRANS_DDI_PORT_OF(func), &port_id);
@@ -521,7 +553,7 @@ static void pipe_off(struct xe_device *xe, unsigned int pipe)
     if (pd) {
         u8 d3 = 0x02;
 
-        if (ours && d->link.trained)        /* the receiver may sleep (DPCD SET_POWER D3) */
+        if (ours && h->link.trained)        /* the receiver may sleep (DPCD SET_POWER D3) */
             (void)xe_dp_aux_native_write(xe, d->ports[port_id].vbt.aux_ch, 0x600, &d3, 1);
         v = rd(xe, XD_DDI_BUF_CTL(pd->ddi));
         if (v & XD_DDI_BUF_CTL_ENABLE)
@@ -544,92 +576,166 @@ static bool pipe_well_up(struct xe_device *xe, unsigned int pipe)
     return rd(xe, XD_HSW_PWR_WELL_CTL2) & XD_PWR_WELL_STATE(XD_PW_IDX_PW_A + pipe);
 }
 
-/* Everything dark: this driver's output, and any pipe somebody else left running. */
+/* The slices of the data buffer the lit heads have between them; the first one alone when nothing is lit. */
+static u32 dbuf_slices_wanted(const struct xe_display *d)
+{
+    u32 mask = 0;
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active)
+            mask |= head_slices[i];
+    return mask ? mask : 0x1;
+}
+
+static void head_dark(struct xe_device *xe, struct xe_display_head *h)
+{
+    fb_release(xe, h);
+    h->active = false;
+    h->scaled = false;
+    memset(&h->link, 0, sizeof(h->link));
+}
+
+/* Every running pipe that is no head's: somebody else lit it (a firmware). Off, in order, and its power with it. */
+static void foreign_pipes_off(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int p;
+
+    for (p = 0; p < XE_MAX_PIPES; p++) {
+        u32 conf;
+
+        if (!pipe_well_up(xe, p) || head_on_pipe(d, p))
+            continue;
+        conf = rd(xe, XD_TRANSCONF(p));
+        if (conf == ~0u || !(conf & XD_TRANSCONF_ENABLE))
+            continue;
+        xe_info(xe, "display: pipe %c was lit by somebody else: switched off", 'A' + p);
+        d->took_over = true;
+        pipe_off(xe, p);
+        (void)xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + p, false, false, "pipe");
+    }
+}
+
+/*
+ * One head dark: its pipe and port, its pipe's power, its framebuffer, and (slices) its slices of the data buffer.
+ * The slices are touched only where this driver has set them: for a head that was lit, or for a mode set that
+ * failed beside the other head's picture. A head that was never lit has none, and the ones that are powered may
+ * be a firmware's running pipe's (xe_display_hw_init leaves them for that reason).
+ */
+static void head_off(struct xe_device *xe, struct xe_display_head *h, bool slices)
+{
+    struct xe_display *d = &xe->display;
+
+    if (h->active) {
+        slices = true;
+        pipe_off(xe, h->pipe);
+        if (pipe_well_up(xe, h->pipe))
+            (void)xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + h->pipe, false, false, "pipe");
+    }
+    head_dark(xe, h);
+    if (slices)
+        (void)xe_display_dbuf_slices(xe, dbuf_slices_wanted(d));
+}
+
+/* One head dark; the other head's picture, and anybody else's, is not touched by any of it. */
+void xe_display_head_off(struct xe_device *xe, unsigned int head)
+{
+    struct xe_display *d = &xe->display;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
+        return;
+    head_off(xe, &d->head[head], false);
+}
+
+/* Everything dark: this driver's outputs, and any pipe somebody else left running. */
 void xe_display_disable(struct xe_device *xe)
 {
     struct xe_display *d = &xe->display;
-    bool own_done = false;
-    unsigned int p;
+    unsigned int p, i;
 
     if (!d->hw_ready)
         return;
     xe_os_checkpoint(xe->os, "display: off");
+    /* (in the pipes' order, whoever lit each) */
     for (p = 0; p < XE_MAX_PIPES; p++) {
+        struct xe_display_head *h = head_on_pipe(d, p);
         u32 conf;
 
         if (!pipe_well_up(xe, p))
             continue;
         conf = rd(xe, XD_TRANSCONF(p));
-        if (conf == ~0u || (!(conf & XD_TRANSCONF_ENABLE) && !(d->active && p == PIPE)))
+        if (conf == ~0u || (!(conf & XD_TRANSCONF_ENABLE) && !h))
             continue;
-        if (!(d->active && p == PIPE)) {
+        if (!h) {
             xe_info(xe, "display: pipe %c was lit by somebody else: switched off", 'A' + p);
             d->took_over = true;
         }
         pipe_off(xe, p);
-        if (d->active && p == PIPE)
-            own_done = true;
+        if (h)
+            h->active = false;              /* (its port is off: nothing of it is undone a second time) */
         (void)xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + p, false, false, "pipe");
     }
-    if (d->active && !own_done)             /* (a mode set that ended before its pipe had power) */
-        pipe_off(xe, PIPE);
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        if (d->head[i].active)              /* (a mode set that ended before its pipe had power) */
+            pipe_off(xe, d->head[i].pipe);
+        d->head[i].active = false;
+    }
     (void)xe_display_dbuf_slices(xe, 0x1);
-    fb_release(xe);
-    d->active = false;
-    d->scaled = false;
-    memset(&d->link, 0, sizeof(d->link));
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        head_dark(xe, &d->head[i]);
 }
 
 /* --- on ------------------------------------------------------------------------------------------------------------ */
-static void write_timings(struct xe_device *xe, const struct xe_mode *m)
+static void write_timings(struct xe_device *xe, unsigned int t, const struct xe_mode *m)
 {
     /* the vertical blank starts with the last active line: no latency, and the register's own start is unused */
-    wr(xe, XD_TRANS_SET_CONTEXT_LATENCY(TRANSCODER), 0);
-    wr(xe, XD_TRANS_VSYNCSHIFT(TRANSCODER), 0);
-    wr(xe, XD_TRANS_HTOTAL(TRANSCODER), ((u32)(m->htotal - 1) << 16) | (u32)(m->hdisplay - 1));
-    wr(xe, XD_TRANS_HBLANK(TRANSCODER), ((u32)(m->htotal - 1) << 16) | (u32)(m->hdisplay - 1));
-    wr(xe, XD_TRANS_HSYNC(TRANSCODER), ((u32)(m->hsync_end - 1) << 16) | (u32)(m->hsync_start - 1));
-    wr(xe, XD_TRANS_VTOTAL(TRANSCODER), ((u32)(m->vtotal - 1) << 16) | (u32)(m->vdisplay - 1));
-    wr(xe, XD_TRANS_VBLANK(TRANSCODER), (u32)(m->vtotal - 1) << 16);
-    wr(xe, XD_TRANS_VSYNC(TRANSCODER), ((u32)(m->vsync_end - 1) << 16) | (u32)(m->vsync_start - 1));
+    wr(xe, XD_TRANS_SET_CONTEXT_LATENCY(t), 0);
+    wr(xe, XD_TRANS_VSYNCSHIFT(t), 0);
+    wr(xe, XD_TRANS_HTOTAL(t), ((u32)(m->htotal - 1) << 16) | (u32)(m->hdisplay - 1));
+    wr(xe, XD_TRANS_HBLANK(t), ((u32)(m->htotal - 1) << 16) | (u32)(m->hdisplay - 1));
+    wr(xe, XD_TRANS_HSYNC(t), ((u32)(m->hsync_end - 1) << 16) | (u32)(m->hsync_start - 1));
+    wr(xe, XD_TRANS_VTOTAL(t), ((u32)(m->vtotal - 1) << 16) | (u32)(m->vdisplay - 1));
+    wr(xe, XD_TRANS_VBLANK(t), (u32)(m->vtotal - 1) << 16);
+    wr(xe, XD_TRANS_VSYNC(t), ((u32)(m->vsync_end - 1) << 16) | (u32)(m->vsync_start - 1));
 }
 
-static void write_plane(struct xe_device *xe, bool arm)
+static void write_plane(struct xe_device *xe, const struct xe_display_head *h, bool arm)
 {
-    const struct xe_display *d = &xe->display;
-    const struct xe_display_fb *fb = &d->fb;
+    const struct xe_display_fb *fb = &h->fb;
+    const unsigned int pipe = h->pipe;
     unsigned int level;
 
-    wr(xe, XD_PLANE_STRIDE(PIPE), fb->stride / 64);
-    wr(xe, XD_PLANE_POS(PIPE), 0);
-    wr(xe, XD_PLANE_SIZE(PIPE), ((fb->height - 1) << 16) | (fb->width - 1));
-    wr(xe, XD_PLANE_KEYVAL(PIPE), 0);
-    wr(xe, XD_PLANE_KEYMSK(PIPE), 0);
-    wr(xe, XD_PLANE_KEYMAX(PIPE), XD_PLANE_KEYMAX_ALPHA(0xff));
-    wr(xe, XD_PLANE_OFFSET(PIPE), 0);
-    wr(xe, XD_PLANE_COLOR_CTL(PIPE), XD_PLANE_COLOR_PLANE_GAMMA_DISABLE);
-    wr(xe, XD_PLANE_WM(PIPE, 0), XD_PLANE_WM_EN | XD_PLANE_WM_LINES(d->wm.lines) | d->wm.blocks);
+    wr(xe, XD_PLANE_STRIDE(pipe), fb->stride / 64);
+    wr(xe, XD_PLANE_POS(pipe), 0);
+    wr(xe, XD_PLANE_SIZE(pipe), ((fb->height - 1) << 16) | (fb->width - 1));
+    wr(xe, XD_PLANE_KEYVAL(pipe), 0);
+    wr(xe, XD_PLANE_KEYMSK(pipe), 0);
+    wr(xe, XD_PLANE_KEYMAX(pipe), XD_PLANE_KEYMAX_ALPHA(0xff));
+    wr(xe, XD_PLANE_OFFSET(pipe), 0);
+    wr(xe, XD_PLANE_COLOR_CTL(pipe), XD_PLANE_COLOR_PLANE_GAMMA_DISABLE);
+    wr(xe, XD_PLANE_WM(pipe, 0), XD_PLANE_WM_EN | XD_PLANE_WM_LINES(h->wm.lines) | h->wm.blocks);
     for (level = 1; level < 8; level++)
-        wr(xe, XD_PLANE_WM(PIPE, level), 0);
-    wr(xe, XD_PLANE_WM_TRANS(PIPE), 0);
-    wr(xe, XD_PLANE_BUF_CFG(PIPE), XD_PLANE_BUF_END(d->wm.ddb_end - 1) | XD_PLANE_BUF_START(d->wm.ddb_start));
+        wr(xe, XD_PLANE_WM(pipe, level), 0);
+    wr(xe, XD_PLANE_WM_TRANS(pipe), 0);
+    wr(xe, XD_PLANE_BUF_CFG(pipe), XD_PLANE_BUF_END(h->wm.ddb_end - 1) | XD_PLANE_BUF_START(h->wm.ddb_start));
     for (level = 0; level < 8; level++)
-        wr(xe, XD_CUR_WM(PIPE, level), 0);
-    wr(xe, XD_CUR_WM_TRANS(PIPE), 0);
-    wr(xe, XD_CUR_BUF_CFG(PIPE), XD_PLANE_BUF_END(DDB_BLOCKS - 1) | XD_PLANE_BUF_START(DDB_BLOCKS - DDB_CURSOR));
+        wr(xe, XD_CUR_WM(pipe, level), 0);
+    wr(xe, XD_CUR_WM_TRANS(pipe), 0);
+    wr(xe, XD_CUR_BUF_CFG(pipe), XD_PLANE_BUF_END(DDB_BLOCKS - 1) | XD_PLANE_BUF_START(DDB_BLOCKS - DDB_CURSOR));
     if (arm) {
         /* the control register arms itself when the plane was off; the surface register arms the rest */
-        wr(xe, XD_PLANE_CTL(PIPE), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) | XD_PLANE_CTL_FORMAT_XRGB_8888);
-        wr(xe, XD_PLANE_SURF(PIPE), fb->ggtt);
+        wr(xe, XD_PLANE_CTL(pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) | XD_PLANE_CTL_FORMAT_XRGB_8888);
+        wr(xe, XD_PLANE_SURF(pipe), fb->ggtt);
     }
 }
 
 /* The plane of a mode that was set with the plane left off (so that the framebuffer could be painted first). */
-int xe_display_plane_on(struct xe_device *xe)
+int xe_display_plane_on(struct xe_device *xe, unsigned int head)
 {
-    if (!xe->display.active)
+    if (head >= XE_DISPLAY_HEADS || !xe->display.head[head].active)
         return -XE_ENODEV;
-    write_plane(xe, true);
+    write_plane(xe, &xe->display.head[head], true);
     return 0;
 }
 
@@ -643,19 +749,20 @@ static u32 wm_latency_us(struct xe_device *xe)
     return val & 0xff;
 }
 
-static int light(struct xe_device *xe, enum xe_port_id port_id, const struct xe_mode *mode, u32 fb_w, u32 fb_h,
-                 unsigned int bpc, const struct link_choice *choice, bool plane)
+static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_id port_id, const struct xe_mode *mode,
+                 u32 fb_w, u32 fb_h, unsigned int bpc, const struct link_choice *choice, bool plane)
 {
     struct xe_display *d = &xe->display;
     struct xe_display_port *port = &d->ports[port_id];
     const struct xe_port_desc *pd = &xe_port_descs[port_id];
+    const unsigned int pipe = h->pipe, t = h->pipe;
     const u32 bpp = bpc * 3;
     const u32 pixel_rate = pipe_pixel_rate(mode, fb_w, fb_h);
     u32 func, v, linetime;
     int ret;
 
-    d->link.rate = choice->rate;
-    d->link.lanes = choice->lanes;
+    h->link.rate = choice->rate;
+    h->link.lanes = choice->lanes;
 
     xe_os_checkpoint(xe->os, "display: port clock and power");
     ret = xe_dp_mpllb_enable(xe, pd->phy, choice->rate);
@@ -664,121 +771,136 @@ static int light(struct xe_device *xe, enum xe_port_id port_id, const struct xe_
     ret = xe_display_power_well(xe, XD_ICL_PWR_WELL_CTL_DDI2, pd->ddi, true, false, "DDI IO");
     if (ret)
         return ret;
-    wr(xe, XD_TRANS_CLK_SEL(TRANSCODER), XD_TRANS_CLK_SEL_PORT(pd->phy));
-    wr(xe, XD_TRANS_DP2_CTL(TRANSCODER), 0);
+    wr(xe, XD_TRANS_CLK_SEL(t), XD_TRANS_CLK_SEL_PORT(pd->phy));
+    wr(xe, XD_TRANS_DP2_CTL(t), 0);
     func = XD_TRANS_DDI_SELECT_PORT(pd->ddi) | XD_TRANS_DDI_MODE_SELECT_DP_SST |
            (bpc == 10 ? XD_TRANS_DDI_BPC_10 : XD_TRANS_DDI_BPC_8) | XD_DDI_PORT_WIDTH(choice->lanes) |
            ((mode->flags & XE_MODE_PVSYNC) ? XD_TRANS_DDI_PVSYNC : 0) |
            ((mode->flags & XE_MODE_PHSYNC) ? XD_TRANS_DDI_PHSYNC : 0);
-    wr(xe, XD_TRANS_DDI_FUNC_CTL(TRANSCODER), func);
+    wr(xe, XD_TRANS_DDI_FUNC_CTL(t), func);
 
     xe_os_checkpoint(xe->os, "display: link training");
-    ret = xe_dp_link_train(xe, port_id, TRANSCODER, &port->sink, &d->link);
+    ret = xe_dp_link_train(xe, port_id, t, &port->sink, &h->link);
     if (ret) {
         d->train_failures++;
         return ret;
     }
-    xe_dp_link_stop(xe, port_id, TRANSCODER);
-    wr(xe, XD_TRANS_MSA_MISC(TRANSCODER), XD_MSA_MISC_SYNC_CLOCK | (bpc == 10 ? XD_MSA_MISC_10_BPC : XD_MSA_MISC_8_BPC));
+    xe_dp_link_stop(xe, port_id, t);
+    wr(xe, XD_TRANS_MSA_MISC(t), XD_MSA_MISC_SYNC_CLOCK | (bpc == 10 ? XD_MSA_MISC_10_BPC : XD_MSA_MISC_8_BPC));
 
     xe_os_checkpoint(xe->os, "display: transcoder and pipe");
-    wr(xe, XD_PIPESRC(PIPE), ((fb_w - 1) << 16) | (fb_h - 1));
-    wr(xe, XD_PIPE_MISC(PIPE), (bpc == 10 ? XD_PIPE_MISC_BPC_10 : XD_PIPE_MISC_BPC_8) | XD_PIPE_MISC_PIXEL_ROUNDING_TRUNC);
-    xe_display_compute_m_n(bpp, choice->lanes, mode->clock, choice->rate, &d->data_m, &d->data_n, &d->link_m,
-                           &d->link_n);
-    wr(xe, XD_PIPE_DATA_M1(TRANSCODER), XD_TU_SIZE(64) | d->data_m);
-    wr(xe, XD_PIPE_DATA_N1(TRANSCODER), d->data_n);
-    wr(xe, XD_PIPE_LINK_M1(TRANSCODER), d->link_m);
-    wr(xe, XD_PIPE_LINK_N1(TRANSCODER), d->link_n);
-    write_timings(xe, mode);
-    wr(xe, XD_TRANS_VRR_CTL(TRANSCODER), 0);
-    wr(xe, XD_TRANS_MULT(TRANSCODER), 0);
-    rmw(xe, XD_CHICKEN_TRANS(TRANSCODER), XD_HSW_FRAME_START_DELAY_MASK, 0);
-    wr(xe, XD_TRANSCONF(TRANSCODER), 0);
-    (void)rd(xe, XD_TRANSCONF(TRANSCODER));
+    wr(xe, XD_PIPESRC(pipe), ((fb_w - 1) << 16) | (fb_h - 1));
+    wr(xe, XD_PIPE_MISC(pipe), (bpc == 10 ? XD_PIPE_MISC_BPC_10 : XD_PIPE_MISC_BPC_8) | XD_PIPE_MISC_PIXEL_ROUNDING_TRUNC);
+    xe_display_compute_m_n(bpp, choice->lanes, mode->clock, choice->rate, &h->data_m, &h->data_n, &h->link_m,
+                           &h->link_n);
+    wr(xe, XD_PIPE_DATA_M1(t), XD_TU_SIZE(64) | h->data_m);
+    wr(xe, XD_PIPE_DATA_N1(t), h->data_n);
+    wr(xe, XD_PIPE_LINK_M1(t), h->link_m);
+    wr(xe, XD_PIPE_LINK_N1(t), h->link_n);
+    write_timings(xe, t, mode);
+    wr(xe, XD_TRANS_VRR_CTL(t), 0);
+    wr(xe, XD_TRANS_MULT(t), 0);
+    rmw(xe, XD_CHICKEN_TRANS(t), XD_HSW_FRAME_START_DELAY_MASK, 0);
+    wr(xe, XD_TRANSCONF(t), 0);
+    (void)rd(xe, XD_TRANSCONF(t));
 
-    if (d->scaled) {
-        u32 x, y, w, h;
+    if (h->scaled) {
+        u32 x, y, w, hh;
 
-        scaled_window(mode, fb_w, fb_h, &x, &y, &w, &h);
-        wr(xe, XD_PS_CTRL(PIPE), XD_PS_SCALER_EN);
-        wr(xe, XD_PS_VPHASE(PIPE), XD_PS_Y_PHASE(0) | XD_PS_UV_RGB_PHASE(scaler_phase(fb_h, h)));
-        wr(xe, XD_PS_HPHASE(PIPE), XD_PS_Y_PHASE(0) | XD_PS_UV_RGB_PHASE(scaler_phase(fb_w, w)));
-        wr(xe, XD_PS_WIN_POS(PIPE), (x << 16) | y);
-        wr(xe, XD_PS_WIN_SZ(PIPE), (w << 16) | h);
+        scaled_window(mode, fb_w, fb_h, &x, &y, &w, &hh);
+        wr(xe, XD_PS_CTRL(pipe), XD_PS_SCALER_EN);
+        wr(xe, XD_PS_VPHASE(pipe), XD_PS_Y_PHASE(0) | XD_PS_UV_RGB_PHASE(scaler_phase(fb_h, hh)));
+        wr(xe, XD_PS_HPHASE(pipe), XD_PS_Y_PHASE(0) | XD_PS_UV_RGB_PHASE(scaler_phase(fb_w, w)));
+        wr(xe, XD_PS_WIN_POS(pipe), (x << 16) | y);
+        wr(xe, XD_PS_WIN_SZ(pipe), (w << 16) | hh);
     }
     /* no gamma, no colour matrix, a black background */
-    wr(xe, XD_GAMMA_MODE(PIPE), 0);
-    wr(xe, XD_PIPE_CSC_MODE(PIPE), 0);
-    wr(xe, XD_SKL_BOTTOM_COLOR(PIPE), 0);
+    wr(xe, XD_GAMMA_MODE(pipe), 0);
+    wr(xe, XD_PIPE_CSC_MODE(pipe), 0);
+    wr(xe, XD_SKL_BOTTOM_COLOR(pipe), 0);
     /* in eighths of a microsecond, rounded up as the Linux this was compared with on the card (6.18) rounds it */
     linetime = (mode->htotal * 1000u * 8u + mode->clock - 1) / mode->clock;
-    wr(xe, XD_WM_LINETIME(PIPE), linetime > 0x1ff ? 0x1ff : linetime);
+    wr(xe, XD_WM_LINETIME(pipe), linetime > 0x1ff ? 0x1ff : linetime);
     /* Display WA #1153 and Wa_1605353570 as on every pipe; underrun recovery off (its bit is inverted on DG2);
      * Wa_14010547955 */
-    rmw(xe, XD_PIPE_CHICKEN(PIPE), XD_UNDERRUN_RECOVERY_ENABLE_DG2,
+    rmw(xe, XD_PIPE_CHICKEN(pipe), XD_UNDERRUN_RECOVERY_ENABLE_DG2,
         XD_PER_PIXEL_ALPHA_BYPASS_EN | XD_PIXEL_ROUNDING_TRUNC_FB_PASSTHRU | XD_DG2_RENDER_CCSTAG_4_3_EN);
-    rmw(xe, XD_PIPE_MBUS_DBOX_CTL(PIPE),
+    rmw(xe, XD_PIPE_MBUS_DBOX_CTL(pipe),
         XD_MBUS_DBOX_B2B_TRANSACTIONS_MAX_MASK | XD_MBUS_DBOX_B2B_TRANSACTIONS_DELAY_MASK |
         XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN | XD_MBUS_DBOX_BW_CREDIT_MASK | XD_MBUS_DBOX_B_CREDIT_MASK |
         XD_MBUS_DBOX_A_CREDIT_MASK,
         XD_MBUS_DBOX_B2B_TRANSACTIONS_MAX(16) | XD_MBUS_DBOX_B2B_TRANSACTIONS_DELAY(1) |
         XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN | XD_MBUS_DBOX_BW_CREDIT(2) | XD_MBUS_DBOX_B_CREDIT(12) |
         XD_MBUS_DBOX_A_CREDIT(2));
-    ret = compute_wm(pixel_rate, mode->htotal, fb_w, wm_latency_us(xe), DDB_BLOCKS - DDB_CURSOR, &d->wm);
+    ret = compute_wm(pixel_rate, mode->htotal, fb_w, wm_latency_us(xe), DDB_BLOCKS - DDB_CURSOR, &h->wm);
     if (ret) {
         xe_err(xe, "display: no watermark for %ux%u at %u kHz fits the data buffer", fb_w, fb_h, pixel_rate);
         return ret;
     }
-    d->wm.ddb_start = 0;
-    d->wm.ddb_end = DDB_BLOCKS - DDB_CURSOR;
-    write_plane(xe, false);
+    /* (counted from the first slice of the pipe's own memory bus: the same numbers on pipe A and on pipe C) */
+    h->wm.ddb_start = 0;
+    h->wm.ddb_end = DDB_BLOCKS - DDB_CURSOR;
+    write_plane(xe, h, false);
 
     xe_os_checkpoint(xe->os, "display: enable the transcoder");
-    wr(xe, XD_TRANS_DDI_FUNC_CTL2(TRANSCODER), 0);
-    wr(xe, XD_TRANS_DDI_FUNC_CTL(TRANSCODER), func | XD_TRANS_DDI_FUNC_ENABLE);
-    rmw(xe, XD_PIPE_ARB_CTL(PIPE), 0, XD_PIPE_ARB_USE_PROG_SLOTS);     /* Wa_22012358565 */
-    wr(xe, XD_TRANSCONF(TRANSCODER), XD_TRANSCONF_ENABLE);
-    (void)rd(xe, XD_TRANSCONF(TRANSCODER));
-    if (wait_reg(xe, XD_TRANSCONF(TRANSCODER), XD_TRANSCONF_STATE_ENABLE, XD_TRANSCONF_STATE_ENABLE, 100000, &v)) {
-        xe_err(xe, "display: pipe A did not start (TRANSCONF %#x)", v);
+    wr(xe, XD_TRANS_DDI_FUNC_CTL2(t), 0);
+    wr(xe, XD_TRANS_DDI_FUNC_CTL(t), func | XD_TRANS_DDI_FUNC_ENABLE);
+    rmw(xe, XD_PIPE_ARB_CTL(pipe), 0, XD_PIPE_ARB_USE_PROG_SLOTS);     /* Wa_22012358565 */
+    wr(xe, XD_TRANSCONF(t), XD_TRANSCONF_ENABLE);
+    (void)rd(xe, XD_TRANSCONF(t));
+    if (wait_reg(xe, XD_TRANSCONF(t), XD_TRANSCONF_STATE_ENABLE, XD_TRANSCONF_STATE_ENABLE, 100000, &v)) {
+        xe_err(xe, "display: pipe %c did not start (TRANSCONF %#x)", 'A' + pipe, v);
         return -XE_ETIMEDOUT;
     }
     /* underruns of the start-up are not this picture's: the sticky bits are written back to clear them */
-    wr(xe, XD_PIPE_STATUS(PIPE), rd(xe, XD_PIPE_STATUS(PIPE)));
+    wr(xe, XD_PIPE_STATUS(pipe), rd(xe, XD_PIPE_STATUS(pipe)));
     if (plane)
-        write_plane(xe, true);
+        write_plane(xe, h, true);
     return 0;
 }
 
 /*
- * Lights an output. Whatever was lit before goes dark first (a full mode set every time). On failure everything
- * is dark and the reason is in the log; -XE_ENODEV when nothing suitable is plugged in.
+ * Lights an output on a head. What that head had lit goes dark first (a full mode set every time), and so does
+ * any pipe somebody else left running; the other head's picture stays. On failure the head is dark and the reason
+ * is in the log; -XE_ENODEV when nothing suitable is plugged in.
  */
-int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *req)
+int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_display_request *req)
 {
     struct xe_display *d = &xe->display;
     const unsigned int bpc = req->bpc == 10 ? 10 : 8;
     struct link_choice choices[12];
     const struct xe_mode *mode;
     struct xe_display_port *port;
-    unsigned int nchoices, c, p;
+    struct xe_display_head *h, *taken;
+    unsigned int nchoices, c, p, i;
     u32 fb_w, fb_h, cdclk;
+    bool others = false;
     int port_id = -1, ret;
 
-    if (!d->hw_ready)
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
         return -XE_ENODEV;
+    h = &d->head[head];
+    h->pipe = head_pipes[head];
     d->modesets++;
     if (req->port >= 0 && req->port < XE_PORT_COUNT) {
         port_id = req->port;
     } else {
-        for (p = 0; p < XE_PORT_COUNT && port_id < 0; p++)
-            if (d->ports[p].dp_sink && d->ports[p].info.nmodes)
+        for (p = 0; p < XE_PORT_COUNT && port_id < 0; p++) {
+            taken = head_on_port(d, p);
+            if (d->ports[p].dp_sink && d->ports[p].info.nmodes && (!taken || taken == h))
                 port_id = (int)p;
+        }
     }
     if (port_id < 0 || !d->ports[port_id].dp_sink || !d->ports[port_id].info.nmodes) {
         ret = -XE_ENODEV;
-        xe_err(xe, "display: no DisplayPort monitor with a readable EDID to light%s", port_id >= 0 ? " on that port" : "");
+        xe_err(xe, "display: no DisplayPort monitor with a readable EDID to light%s", port_id >= 0 ? " on that port" :
+               head ? " that the other head has not" : "");
+        goto fail;
+    }
+    taken = head_on_port(d, (unsigned int)port_id);
+    if (taken && taken != h) {
+        ret = -XE_EBUSY;
+        xe_err(xe, "display: port %s is lit by the other head", xe_port_descs[port_id].name);
         goto fail;
     }
     port = &d->ports[port_id];
@@ -817,58 +939,88 @@ int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *re
                mode->vdisplay, mode->clock, bpc, nchoices ? "the card's display clock" : "the link to this monitor");
         goto fail;
     }
+    /* the core clock carries the faster of the heads */
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        const struct xe_display_head *o = &d->head[i];
+        u32 need;
 
-    xe_display_disable(xe);
+        if (o == h || !o->active)
+            continue;
+        others = true;
+        need = xe_display_cdclk_for(pipe_pixel_rate(&o->mode, o->fb.width, o->fb.height), NULL);
+        if (need > cdclk)
+            cdclk = need;
+    }
+
+    if (others) {
+        foreign_pipes_off(xe);
+        xe_display_head_off(xe, head);
+    } else {
+        xe_display_disable(xe);
+    }
 
     xe_os_checkpoint(xe->os, "display: framebuffer, core clock, pipe power");
-    ret = fb_create(xe, fb_w, fb_h, req);
+    ret = fb_create(xe, h, fb_w, fb_h, req);
     if (ret)
         goto fail;
-    ret = xe_display_set_cdclk(xe, cdclk);
+    if (!others) {
+        ret = xe_display_set_cdclk(xe, cdclk);
+    } else if (d->cdclk < cdclk) {
+        /* under the other head's running pipe: up only, by the squasher (intel_cdclk_can_squash) */
+        xe_info(xe, "display: core clock %u kHz -> %u kHz while pipe %c runs", d->cdclk, cdclk,
+                'A' + d->head[head ? 0 : 1].pipe);
+        d->cdclk_live_changes++;
+        ret = xe_display_set_cdclk(xe, cdclk);
+    }
     if (ret)
         goto fail_dark;
-    ret = xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A, true, false, "PW_A");
+    ret = xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + h->pipe, true, false,
+                                h->pipe == 0 ? "PW_A" : h->pipe == 2 ? "PW_C" : "pipe");
     if (ret)
         goto fail_dark;
-    ret = xe_display_dbuf_slices(xe, DBUF_SLICES);
+    /* this head's slices beside the ones the other head has */
+    ret = xe_display_dbuf_slices(xe, (others ? dbuf_slices_wanted(d) : 0) | head_slices[head]);
     if (ret)
         goto fail_dark;
 
-    d->active = true;                       /* from here on xe_display_disable has this driver's own work to undo */
-    d->port = (u8)port_id;
-    d->bpc = (u8)bpc;
-    d->mode = *mode;
-    d->scaled = fb_w != mode->hdisplay || fb_h != mode->vdisplay;
+    h->active = true;                       /* from here on switching the head off has this driver's own work to undo */
+    h->port = (u8)port_id;
+    h->bpc = (u8)bpc;
+    h->mode = *mode;
+    h->scaled = fb_w != mode->hdisplay || fb_h != mode->vdisplay;
     aux_power(xe, (enum xe_port_id)port_id, true);
 
     /* the link Linux would take first; when it does not train, the wider and faster ones that also carry the mode */
     for (c = 0; c < nchoices; c++) {
-        ret = light(xe, (enum xe_port_id)port_id, mode, fb_w, fb_h, bpc, &choices[c], !req->plane_off);
+        ret = light(xe, h, (enum xe_port_id)port_id, mode, fb_w, fb_h, bpc, &choices[c], !req->plane_off);
         if (!ret)
             break;
         xe_err(xe, "display: port %s did not light at %u kHz x %u lanes (error %d)%s", xe_port_descs[port_id].name,
                choices[c].rate, choices[c].lanes, -ret, c + 1 < nchoices ? "; trying the next link" : "");
         /* dark again, keeping the framebuffer and the pipe's power for the next try */
-        pipe_off(xe, PIPE);
-        d->link.trained = false;
+        pipe_off(xe, h->pipe);
+        h->link.trained = false;
         if (c + 1 < nchoices)
             aux_power(xe, (enum xe_port_id)port_id, true);
     }
     if (ret)
         goto fail_dark;
 
-    xe_info(xe, "display: port %s lit: %ux%u at %u.%03u Hz (%u kHz), %u bits a colour, link %u kHz x %u lanes "
+    xe_info(xe, "display: port %s lit%s: %ux%u at %u.%03u Hz (%u kHz), %u bits a colour, link %u kHz x %u lanes "
             "(TPS%u, swing %u, pre-emphasis %u, %u+%u tries); framebuffer %ux%u stride %u at video memory %#llx%s, "
-            "GTT %#x%s; core clock %u kHz", xe_port_descs[port_id].name, mode->hdisplay, mode->vdisplay,
-            xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock, bpc, d->link.rate,
-            d->link.lanes, d->link.pattern, d->link.vswing[0], d->link.preemph[0], d->link.cr_tries,
-            d->link.eq_tries, fb_w, fb_h, d->fb.stride, (unsigned long long)d->fb.vram_offset,
-            d->fb.fixed ? " (the place it was given)" : "", d->fb.ggtt, d->scaled ? ", scaled by the pipe" : "", d->cdclk);
+            "GTT %#x%s; core clock %u kHz", xe_port_descs[port_id].name, head ? " on pipe C" : "", mode->hdisplay,
+            mode->vdisplay, xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock, bpc,
+            h->link.rate, h->link.lanes, h->link.pattern, h->link.vswing[0], h->link.preemph[0], h->link.cr_tries,
+            h->link.eq_tries, fb_w, fb_h, h->fb.stride, (unsigned long long)h->fb.vram_offset,
+            h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt, h->scaled ? ", scaled by the pipe" : "", d->cdclk);
     d->last_error = 0;
     return 0;
 
 fail_dark:
-    xe_display_disable(xe);
+    if (others)
+        head_off(xe, h, true);              /* (its slices may be on already: back to the other head's alone) */
+    else
+        xe_display_disable(xe);
 fail:
     d->modeset_failures++;
     d->last_error = ret;
@@ -876,64 +1028,140 @@ fail:
 }
 
 /*
- * Is the picture going out? Looks, over `wait_ms`, at whether the pipe counts frames, whether it has reported an
- * underrun since the last look, and what the receiver says of the link (lanes locked, aligned, in sync). 0 when all
- * three are well; the log says which is not.
+ * Is a head's picture going out? Looks, over `wait_ms`, at whether the pipe counts frames, whether it has reported
+ * an underrun since the last look, and what the receiver says of the link (lanes locked, aligned, in sync). 0 when
+ * all three are well; the log says which is not.
  */
-int xe_display_check(struct xe_device *xe, u32 wait_ms)
+int xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms)
 {
     struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    unsigned int pipe;
     u32 f0, f1, status;
     u8 st[4];
     int ret = 0;
 
-    if (!d->active)
+    if (head >= XE_DISPLAY_HEADS || !d->head[head].active)
         return -XE_ENODEV;
-    f0 = rd(xe, XD_PIPE_FRMCOUNT(PIPE));
+    h = &d->head[head];
+    pipe = h->pipe;
+    f0 = rd(xe, XD_PIPE_FRMCOUNT(pipe));
     xe_os_usleep(wait_ms * 1000);
-    f1 = rd(xe, XD_PIPE_FRMCOUNT(PIPE));
-    d->last_frame_count = f1;
-    status = rd(xe, XD_PIPE_STATUS(PIPE));
+    f1 = rd(xe, XD_PIPE_FRMCOUNT(pipe));
+    h->last_frame_count = f1;
+    status = rd(xe, XD_PIPE_STATUS(pipe));
     if (f1 == f0) {
-        xe_err(xe, "display: pipe A counted no frame in %u ms (frame count %u)", wait_ms, f1);
+        xe_err(xe, "display: pipe %c counted no frame in %u ms (frame count %u)", 'A' + pipe, wait_ms, f1);
         ret = -XE_EIO;
     }
     if (status & (XD_PIPE_STATUS_UNDERRUN | XD_PIPE_STATUS_SOFT_UNDERRUN | XD_PIPE_STATUS_HARD_UNDERRUN |
                   XD_PIPE_STATUS_PORT_UNDERRUN)) {
-        xe_err(xe, "display: pipe A reports an underrun (status %#x)", status);
-        wr(xe, XD_PIPE_STATUS(PIPE), status);
+        xe_err(xe, "display: pipe %c reports an underrun (status %#x)", 'A' + pipe, status);
+        wr(xe, XD_PIPE_STATUS(pipe), status);
         ret = -XE_EIO;
     }
-    if (xe_dp_aux_native_read(xe, d->ports[d->port].vbt.aux_ch, 0x202, st, sizeof(st)) < 0) {
-        xe_err(xe, "display: the receiver on port %s does not answer", xe_port_descs[d->port].name);
+    if (xe_dp_aux_native_read(xe, d->ports[h->port].vbt.aux_ch, 0x202, st, sizeof(st)) < 0) {
+        xe_err(xe, "display: the receiver on port %s does not answer", xe_port_descs[h->port].name);
         return -XE_EIO;
     }
-    memcpy(d->link.status, st, sizeof(st));
+    memcpy(h->link.status, st, sizeof(st));
     {
-        const u8 lane_mask = d->link.lanes == 4 ? 0x77 : d->link.lanes == 2 ? 0x77 : 0x07;
-        const bool lanes_ok = (st[0] & lane_mask) == lane_mask && (d->link.lanes < 4 || (st[1] & 0x77) == 0x77);
+        const u8 lane_mask = h->link.lanes == 4 ? 0x77 : h->link.lanes == 2 ? 0x77 : 0x07;
+        const bool lanes_ok = (st[0] & lane_mask) == lane_mask && (h->link.lanes < 4 || (st[1] & 0x77) == 0x77);
 
         if (!lanes_ok || !(st[2] & 0x01)) {
-            xe_err(xe, "display: the receiver reports the link lost (lane status %02x %02x, align %02x, sink %02x)",
-                   st[0], st[1], st[2], st[3]);
+            xe_err(xe, "display: the receiver on port %s reports the link lost (lane status %02x %02x, align %02x, "
+                   "sink %02x)", xe_port_descs[h->port].name, st[0], st[1], st[2], st[3]);
             ret = -XE_EIO;
         } else if (!(st[3] & 0x01)) {
-            xe_err(xe, "display: the receiver's link is up and it reports no stream in sync (sink status %02x)", st[3]);
+            xe_err(xe, "display: the link to port %s is up and its receiver reports no stream in sync (sink status "
+                   "%02x)", xe_port_descs[h->port].name, st[3]);
             ret = -XE_EIO;
         }
     }
     return ret;
 }
 
+/* --- a head's own place ------------------------------------------------------------------------------------------- */
+/*
+ * `bytes` of video memory the CPU reaches, kept for a head's framebuffers until the display engine is given up:
+ * where a mode set with fb_fixed puts them, so that a framebuffer driver's mapping of the screen stays good over
+ * every mode set. (Head 0 on a card a firmware lit has the firmware's framebuffer for that; this is for a head
+ * no firmware lit.) Asked for again, the same place is answered if it is large enough; a larger one only while
+ * the head has no framebuffer in the old one.
+ */
+int xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *offset)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    u64 at;
+    int ret;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !bytes)
+        return -XE_ENODEV;
+    h = &d->head[head];
+    bytes = ALIGN(bytes, (u64)SZ_2M);
+    if (bytes > FB_GGTT_BYTES)
+        return -XE_E2BIG;
+    if (h->place_bytes >= bytes) {
+        *offset = h->place_offset;
+        return 0;
+    }
+    /* head 1 where a place was kept for it since the bring-up (xe_options): that one, and no other */
+    if (head == 1 && xe->vram_mgr.place_size) {
+        if (bytes > xe->vram_mgr.place_size)
+            return -XE_E2BIG;
+        h->place_offset = xe->vram_mgr.place_start;
+        h->place_bytes = xe->vram_mgr.place_size;
+        *offset = h->place_offset;
+        return 0;
+    }
+    if (h->place_bytes) {
+        if (h->fb.bytes && h->fb.fixed)
+            return -XE_EBUSY;
+        xe_ttm_vram_mgr_free(xe, h->place_offset, h->place_bytes);
+        h->place_offset = h->place_bytes = 0;
+    }
+    ret = xe_ttm_vram_mgr_alloc(xe, bytes, (u64)SZ_2M, XE_VRAM_ALLOC_VISIBLE, &at);
+    if (ret) {
+        xe_err(xe, "display: no %llu MiB of CPU-reachable video memory for the second head's framebuffers (error %d)",
+               (unsigned long long)(bytes >> 20), -ret);
+        return ret;
+    }
+    h->place_offset = at;
+    h->place_bytes = bytes;
+    *offset = at;
+    return 0;
+}
+
+/* The port a firmware's picture goes out of (the first running pipe's), or -1: so that a take-over lights the
+ * monitor the firmware lit, whichever else is plugged in. */
+int xe_display_boot_port(const struct xe_device *xe)
+{
+    const struct xe_pipe_state *pipe = xe_display_boot_pipe(xe, NULL);
+    unsigned int p, ddi;
+
+    if (!pipe || pipe->ddi_func_ctl == ~0u || !(pipe->ddi_func_ctl & XD_TRANS_DDI_PORT_MASK))
+        return -1;
+    ddi = XD_TRANS_DDI_PORT_OF(pipe->ddi_func_ctl);
+    for (p = 0; p < XE_PORT_COUNT; p++)
+        if (xe_port_descs[p].ddi == ddi)
+            return (int)p;
+    return -1;
+}
+
 /* --- up and down --------------------------------------------------------------------------------------------------- */
 int xe_display_init(struct xe_device *xe)
 {
     struct xe_display *d = &xe->display;
+    unsigned int i;
     int ret;
 
     if (d->hw_ready)
         return 0;
     d->supported = true;
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        d->head[i].pipe = head_pipes[i];
     ret = xe_display_hw_init(xe);
     if (ret) {
         d->last_error = ret;
@@ -948,9 +1176,16 @@ int xe_display_init(struct xe_device *xe)
 void xe_display_fini(struct xe_device *xe)
 {
     struct xe_display *d = &xe->display;
+    unsigned int i;
 
     if (!d->hw_ready)
         return;
     xe_display_disable(xe);
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        /* (a place the memory manager kept from the start was never the allocator's) */
+        if (d->head[i].place_bytes && !(xe->vram_mgr.place_size && d->head[i].place_offset == xe->vram_mgr.place_start))
+            xe_ttm_vram_mgr_free(xe, d->head[i].place_offset, d->head[i].place_bytes);
+        d->head[i].place_offset = d->head[i].place_bytes = 0;
+    }
     xe_display_hw_fini(xe);
 }

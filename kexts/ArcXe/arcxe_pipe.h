@@ -82,11 +82,17 @@ static inline void arcxe_wr64(void *p, size_t off, uint64_t v) { memcpy((uint8_t
 
 struct arcxe_agdc {
     uint32_t vendor, device;        /* the card's PCI IDs */
-    uint32_t width, height;         /* the one mode: what the firmware set */
-    /* The card's PCI device and its one framebuffer as the class's kernel side wants them in attribute 0x980:
+    uint32_t width, height;         /* the first framebuffer's mode: what the firmware set, or what was set since */
+    /* The card's PCI device and its framebuffer as the class's kernel side wants them in attribute 0x980:
      * pointers to the registry entries themselves (Apple's base class turns them into registry IDs before the
      * answer leaves the kernel). The model puts tokens here. 0: there is no framebuffer, and the object is not made. */
     uint64_t pci_object, fb_object;
+    /* A second framebuffer (a second monitor's: ArcXeFB's second head), or 0: there is one. It is the second entry
+     * of attribute 0x980's list, and so framebuffer 1 to the two attributes that are asked for a framebuffer by
+     * its place in that list (0x921, 0x711) and pipe 1 to the pipe's clients (arcxe_pipe_set_index). Its mode:
+     * what its monitor is lit at, and until it is lit the first framebuffer's (an end point must have a size). */
+    uint64_t fb2_object;
+    uint32_t width2, height2;
     /* what was asked, for the record */
     uint32_t asked_vendor, asked_fbs, asked_endpoint, asked_planes, asked_other_kinds, asked_init, asked_unknown;
     uint32_t last_unknown;          /* the last attribute that is not one of the four */
@@ -103,6 +109,25 @@ static inline void arcxe_agdc_init(struct arcxe_agdc *a, uint32_t vendor, uint32
     a->height = height;
     a->pci_object = pci_object;
     a->fb_object = fb_object;
+}
+
+/* A second framebuffer beside the first (see struct arcxe_agdc). */
+static inline void arcxe_agdc_second(struct arcxe_agdc *a, uint64_t fb2_object, uint32_t width, uint32_t height)
+{
+    a->fb2_object = fb2_object;
+    a->width2 = width;
+    a->height2 = height;
+}
+
+/* How many framebuffers the object has, and the mode of each by its place in attribute 0x980's list. */
+static inline uint32_t arcxe_agdc_fbs(const struct arcxe_agdc *a) { return a->fb2_object ? 2u : 1u; }
+static inline uint32_t arcxe_agdc_fb_width(const struct arcxe_agdc *a, uint32_t fb)
+{
+    return fb == 1 && a->fb2_object ? (a->width2 ? a->width2 : a->width) : a->width;
+}
+static inline uint32_t arcxe_agdc_fb_height(const struct arcxe_agdc *a, uint32_t fb)
+{
+    return fb == 1 && a->fb2_object ? (a->height2 ? a->height2 : a->height) : a->height;
 }
 
 /* May the object be made at all: a card, a framebuffer, a mode that is one. */
@@ -143,49 +168,68 @@ static inline uint32_t arcxe_agdc_attribute(struct arcxe_agdc *a, uint32_t attr,
             return ARCXE_KIO_UNSUPPORTED;
         }
         memset(out, 0, ARCXE_AGDC_FBS_BYTES);
-        /* four masks with one bit for each framebuffer, from bit 1 up; five counts; the device; the framebuffers */
-        arcxe_wr64(out, 0x00, 2);
-        arcxe_wr64(out, 0x08, 2);
-        arcxe_wr64(out, 0x10, 2);
-        arcxe_wr64(out, 0x18, 2);
-        arcxe_wr32(out, 0x20, 1);
-        arcxe_wr32(out, 0x24, 1);
-        arcxe_wr32(out, 0x28, 1);
-        arcxe_wr32(out, 0x2c, 1);
-        arcxe_wr32(out, 0x30, 1);                               /* how many of the entries from +0x3c count */
-        arcxe_wr64(out, 0x34, a->pci_object);
-        arcxe_wr64(out, 0x3c, a->fb_object);
+        {
+            /* four masks with one bit for each framebuffer, from bit 1 up; five counts; the device; the
+             * framebuffers. (With two framebuffers every count is 2, as with one every count is 1: Apple's
+             * smallest object has one, and what each of the five counts apart was not decoded.) */
+            const uint32_t n = arcxe_agdc_fbs(a);
+            const uint64_t mask = n == 2 ? 6 : 2;
+
+            arcxe_wr64(out, 0x00, mask);
+            arcxe_wr64(out, 0x08, mask);
+            arcxe_wr64(out, 0x10, mask);
+            arcxe_wr64(out, 0x18, mask);
+            arcxe_wr32(out, 0x20, n);
+            arcxe_wr32(out, 0x24, n);
+            arcxe_wr32(out, 0x28, n);
+            arcxe_wr32(out, 0x2c, n);
+            arcxe_wr32(out, 0x30, n);                           /* how many of the entries from +0x3c count */
+            arcxe_wr64(out, 0x34, a->pci_object);
+            arcxe_wr64(out, 0x3c, a->fb_object);
+            if (n == 2)
+                arcxe_wr64(out, 0x44, a->fb2_object);
+        }
         return ARCXE_KIO_OK;
 
-    case ARCXE_AGDC_ATTR_ENDPOINT:
+    case ARCXE_AGDC_ATTR_ENDPOINT: {
+        /* which framebuffer, by its place in attribute 0x980's list: the first word that comes in (none: the first) */
+        const uint32_t fb = in && in_size >= 4 ? arcxe_rd32(in, 0) : 0;
+        uint32_t width, height;
+
         a->asked_endpoint++;
-        if (out_bytes != ARCXE_AGDC_ENDPOINT_BYTES || (in && in_size >= 4 && arcxe_rd32(in, 0) != 0)) {
+        if (out_bytes != ARCXE_AGDC_ENDPOINT_BYTES || fb >= arcxe_agdc_fbs(a)) {
             a->bad_sizes++;
             return ARCXE_KIO_UNSUPPORTED;
         }
+        width = arcxe_agdc_fb_width(a, fb);
+        height = arcxe_agdc_fb_height(a, fb);
         memset(out, 0, ARCXE_AGDC_ENDPOINT_BYTES);
         arcxe_wr64(out, 0x08, 1);                               /* (the virtual GPU's value; bit 0 makes user space ask
                                                                  * for link capabilities, which this object has not) */
-        arcxe_wr32(out, 0x1c, a->width);
-        arcxe_wr32(out, 0x20, a->height);
+        arcxe_wr32(out, 0x1c, width);
+        arcxe_wr32(out, 0x20, height);
         /* +0x2c: the pixel clock. 0: not known (the firmware's mode has no timing); user space then takes 60 Hz */
-        arcxe_wr32(out, 0x44, a->width);                        /* active pixels of a line: the end point's width */
-        arcxe_wr32(out, 0x54, a->height);                       /* active lines: its height. The blanking beside each: 0 */
+        arcxe_wr32(out, 0x44, width);                           /* active pixels of a line: the end point's width */
+        arcxe_wr32(out, 0x54, height);                          /* active lines: its height. The blanking beside each: 0 */
         arcxe_wr64(out, 0x84, 1);                               /* (the virtual GPU's value) */
         return ARCXE_KIO_OK;
+    }
 
     case ARCXE_AGDC_ATTR_PIPELINE: {
-        uint32_t kind;
+        uint32_t kind, fb, width, height;
 
         if (!in || in_size != ARCXE_AGDC_PIPELINE_BYTES || out_bytes != ARCXE_AGDC_PIPELINE_BYTES) {
             a->bad_sizes++;
             return ARCXE_KIO_UNSUPPORTED;
         }
         kind = arcxe_rd32(in, 4);
-        if (arcxe_rd32(in, 0) != 0) {                           /* which framebuffer: there is one */
+        fb = arcxe_rd32(in, 0);
+        if (fb >= arcxe_agdc_fbs(a)) {                          /* which framebuffer: one this object has */
             a->bad_sizes++;
             return ARCXE_KIO_BAD_ARGUMENT;
         }
+        width = arcxe_agdc_fb_width(a, fb);
+        height = arcxe_agdc_fb_height(a, fb);
         if (kind != ARCXE_AGDC_KIND_PLANE) {
             a->asked_other_kinds++;
             return ARCXE_KIO_UNSUPPORTED;                       /* no scaler, no gamma, no matrix, no cursor plane... */
@@ -197,16 +241,16 @@ static inline uint32_t arcxe_agdc_attribute(struct arcxe_agdc *a, uint32_t attr,
         /* The plane: no flags, no blending; two lists of records with one record each, as the virtual GPU's
          * plane has them: the mode's height, width, height, width, and the formats (BGRA). */
         arcxe_wr32(out, 0x0c + 0x1c, 1);
-        arcxe_wr32(out, 0x0c + 0x24 + 0x00, a->height);
-        arcxe_wr32(out, 0x0c + 0x24 + 0x04, a->width);
-        arcxe_wr32(out, 0x0c + 0x24 + 0x08, a->height);
-        arcxe_wr32(out, 0x0c + 0x24 + 0x0c, a->width);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x00, height);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x04, width);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x08, height);
+        arcxe_wr32(out, 0x0c + 0x24 + 0x0c, width);
         arcxe_wr32(out, 0x0c + 0x24 + 0x10, ARCXE_AGDC_FORMAT_BGRA);
         arcxe_wr32(out, 0x0c + 0x1a4, 1);
-        arcxe_wr32(out, 0x0c + 0x1ac + 0x00, a->height);
-        arcxe_wr32(out, 0x0c + 0x1ac + 0x04, a->width);
-        arcxe_wr32(out, 0x0c + 0x1ac + 0x08, a->height);
-        arcxe_wr32(out, 0x0c + 0x1ac + 0x0c, a->width);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x00, height);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x04, width);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x08, height);
+        arcxe_wr32(out, 0x0c + 0x1ac + 0x0c, width);
         arcxe_wr32(out, 0x0c + 0x1ac + 0x10, ARCXE_AGDC_FORMAT_BGRA);
         return ARCXE_KIO_OK;
     }
@@ -545,6 +589,9 @@ struct arcxe_pipe_state {           /* what ARCXE_PIPE_SEL_STATE returns; also t
 struct arcxe_pipe_client {
     uint64_t owner;                 /* the caller's name for this client; never 0 */
     int index_set, notify_set, closed;
+    uint32_t pipes;                 /* how many pipes there are to choose from with selector 0: 1, or 2 with a second
+                                     * framebuffer (the caller's to set after arcxe_pipe_client_init) */
+    uint32_t index;                 /* which pipe this client is: the framebuffer's place in the AGDC object's list */
     uint32_t next_id;
     uint32_t destination;           /* the surface transactions are copied to; 0: none */
     uint64_t unknown_sets;          /* every bit a transaction set that this pipe does not know, so far */
@@ -568,7 +615,7 @@ struct arcxe_pipe_ops {
     int  (*message)(void *ctx, uint64_t owner, const uint64_t words[ARCXE_PIPE_MESSAGE_WORDS]);
 };
 
-#define ARCXE_PIPE_MAX_CLIENTS      4u
+#define ARCXE_PIPE_MAX_CLIENTS      8u
 
 /* May this task open a pipe client (IOServiceOpen type 4 on the accelerator)? allowed: the config of the last
  * bring-up said pipe=1, that bring-up was asked for by hand and ended serving. In this stage only root's
@@ -592,18 +639,21 @@ static inline void arcxe_pipe_client_init(struct arcxe_pipe_client *c, uint64_t 
     memset(c, 0, sizeof(*c));
     c->owner = owner;
     c->next_id = 1;
+    c->pipes = 1;
 }
 
-/* selector 0: which pipe. There is one, number 0. The ID that comes back is what user space then hands to
- * IOSurface as "the accelerator's ID" for every surface it puts on a plane; this pipe has no such ID and says 0. */
+/* selector 0: which pipe: a framebuffer's place in the AGDC object's list (IOPresentment hands over just that).
+ * There is one, number 0, or two. The ID that comes back is what user space then hands to IOSurface as "the
+ * accelerator's ID" for every surface it puts on a plane; this pipe has no such ID and says 0. */
 static inline uint32_t arcxe_pipe_set_index(struct arcxe_pipe_client *c, uint64_t index, uint64_t *id_out)
 {
     if (c->closed)
         return ARCXE_KIO_NOT_READY;
-    if (index != 0) {
+    if (index >= (c->pipes ? c->pipes : 1u)) {
         c->s.refused++;
         return ARCXE_KIO_BAD_ARGUMENT;
     }
+    c->index = (uint32_t)index;
     c->index_set = 1;
     *id_out = 0;
     return ARCXE_KIO_OK;

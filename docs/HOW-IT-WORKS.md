@@ -1050,6 +1050,74 @@ WindowServer, the pointer and the display pipe all have that memory mapped. So t
   none of this applies and the mirror remains. No mode larger than the place holds. A bring-up by hand is refused
   while the desktop is on such a picture, and `off` is too. Sleep is still not handled.
 
+**A second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; config `display-heads=2`).** Three things had one of
+everything and now have two: the display engine's driver (a second *head*), macOS's side (a second framebuffer),
+and the display pipe (a second screen to copy frames to).
+
+- *The second head is pipe C, not pipe B* (`core/xe_display.c`). Head 0 stays pipe A, where a firmware puts its
+  picture. The reason is the data buffer: on this card pipes A and B share slices 1 and 2, one each when both run
+  (Linux's `dg2_allowed_dbufs`), so lighting B would halve A's share under a running picture, which Linux does in
+  step with the vertical blank. Pipe C has slices 3 and 4 behind a memory bus of their own whether A runs or not,
+  and a plane's blocks are numbered from its own bus's first slice (`mbus_ddb_offset`): the same numbers on both
+  pipes. So a second monitor comes, changes its mode and goes **with nothing of the first one's changing**: its
+  own port and PLL (each port has a PHY and a PLL to itself), its own pipe power well, its own two slices, its
+  own 64 MiB range of the global GTT. What was not tried: three monitors, or two with one on pipe B.
+- *The one thing the heads share is the core clock*, which must carry the faster of the two pipes. With every
+  pipe off it is set to what the mode needs, as before. Under the other head's running pipe it is only ever
+  raised, the way Linux raises it on this card: the squasher's waveform is rewritten with the PLL locked
+  (`intel_cdclk_can_squash`, `_bxt_set_cdclk`; with Wa_15010685871 the squasher is switched off for an instant
+  first, which is the full clock, never less). It is not taken down again until every pipe is off.
+- *A port belongs to one head.* A mode set names a head; with no port named it takes the first monitor the other
+  head has not lit. A take-over in place now lights **the port the firmware's picture was on**
+  (`xe_display_boot_port`, from the firmware's transcoder), so that with two monitors plugged in the desktop
+  stays on the screen it was on; the other monitor is the second head's.
+- *The second head's framebuffer has a place of its own.* Head 0 on a PC lives in the firmware's framebuffer
+  (above). Head 1 has nothing of the kind, so it is given one (`xe_display_place`): video memory the CPU
+  reaches, kept until the display engine is given up. Every mode of head 1 is set with `fb_fixed` there, so its
+  framebuffer driver has one address for every mode, exactly as head 0's has. Where a framebuffer driver is to
+  have that screen, the place is decided **before the card is touched**: 32 MiB (3840 x 2160 fits) right behind
+  what the memory manager keeps for the firmware's framebuffer (one formula for both,
+  `arcxe_display_boot_fb_keep`), which the core is told to keep out of use at the bring-up
+  (`ArcXeOptions.displayPlaceOffset`; a range that is not free memory the CPU reaches is not kept, and the second
+  monitor is then not lit). By hand, without a second framebuffer, the place is allocated when it is first
+  wanted, sized for the monitor's largest mode (16 to 64 MiB).
+- *macOS wants one `IOFramebuffer` for each display, and wants it there when WindowServer starts.* CoreDisplay
+  makes its displays, and IOPresentment its display pipes, from the framebuffers there are then. So with
+  `display-heads=2` ArcXe asks ArcXeFB early at boot, before it makes the AGDC object, for a second framebuffer
+  (`ARCXEFB_FN_SECOND_HEAD`): the first one makes a second object of its class on the same PCI device, by hand
+  (`attach`, `start`; IOFramebuffer's own `start` registers it). That one adopts no picture, is not the console,
+  and answers "nothing connected" (`kConnectionCheckEnable` 0), which is what every port of a card without a
+  monitor is to IOGraphics: an offline framebuffer, asked for little (one placeholder mode that is never set).
+  **But it must have video memory from its first moment.** CoreDisplay maps every framebuffer's video memory
+  (`getVRAMRange`) while WindowServer starts, connected or not, and a framebuffer it cannot map is dropped for
+  the life of that WindowServer: the first try on a card ended with "Failed to create FB 2 of 2 (Failed to map
+  VRAM)", the connection closed again, and a monitor that was lit, handed over and "online" to IOGraphics with
+  nobody in user space to hear of it. So the request for the second framebuffer says where its screen will be
+  (the place above), and it publishes that memory at once. The two framebuffers declare no dependency
+  (`IOFBDependentID`): each has a controller of its own in IOGraphics, so a connection change of the second is
+  processed for the second alone.
+- *When it goes online.* After the take-over ArcXe lights a second monitor on head 1, black, and (five seconds
+  after the display pipe's first frame, with the first framebuffer's modes) tells the second framebuffer what it
+  tells the first: the monitor's modes, its EDID, and the screen (the place: its address in BAR 2, its
+  capacity, the size lit). The framebuffer takes that if it is the memory it was made with
+  (`arcxefb_display_check_second`), maps it for its pointer, and calls the connection-change interrupt. To
+  IOGraphics and WindowServer a monitor has been plugged in. Its modes are then set through ArcXe as the first
+  one's are (`ArcXeDisplaySetMode` now names its head; a mode set darkens that head's pipe only).
+- *The display pipe gets a second screen.* The AGDC object's answer to attribute 0x980 lists both framebuffers;
+  IOPresentment hands a pipe client the framebuffer's place in that list (selector 0), and attributes 0x921 and
+  0x711 are asked with it. Pipe 1 copies its frames into head 1's place (`screenAttachSecond`), with the second
+  framebuffer's pointer on them. Until the second monitor is lit, pipe 1 has no destination and its end point
+  answers with the first one's size (an end point must have one).
+- *What it is not.* Hot-plug is still not an event: the second monitor must be plugged in at boot, and one that
+  is unplugged stays "connected" to macOS. Without `display-heads=2` nothing of this exists and the driver is
+  0.18.0's. In a virtual machine (the console on an emulated adapter) there is no second framebuffer: only the
+  sysctl's `on head=1`, which shows the test picture.
+
+By hand (`sudo sysctl debug.arcxe_display=...`), on any machine whose first head is this driver's: `on head=1`
+lights the next free monitor on pipe C with the test picture (black, if ArcXeFB's second framebuffer is there
+to be drawn on), `2560x1440@144 head=1`, `check head=1`, `off head=1`, and `modes head=1` hands a lit second
+monitor to the second framebuffer. `ioreg -r -c ArcXe -d 1` has the second head under `ArcXeDisplaySecond`.
+
 **Tests** (`tests/host/test_display.h`, model in `tests/host/mock_display.c`). The model has the display
 engine's registers behave (wells that come up, PLLs that lock, the flash, hot-plug pins) and a monitor behind an
 AUX channel: its DPCD, its EDID (the real monitor's 384 bytes), and a training state machine that wants the
@@ -1062,7 +1130,13 @@ never locks (the next link is taken), late and garbled AUX replies, a PLL or pow
 come up (everything dark and given back each time), no table on a board with crossed lanes (nothing trains, and
 that is said), a firmware's pipe taken over, the same in place (the framebuffer where the firmware's was, mode
 after mode, nothing of it ever given to the allocator, an AUX channel's power left as found), and the
-framebuffer driver's list of modes built from what the core hands over.
+framebuffer driver's list of modes built from what the core hands over. With 0.19.0 the model has two monitors and
+two pipes (A and C), and counts two more things hardware does not forgive: a core clock taken below what a
+running pipe needs, and a slice of the data buffer taken from the pipe that uses it. `test_display_two_heads`
+lights a second monitor beside the first, changes each one's mode with the other running (the core clock raised
+under a running pipe, and not taken down), fails a link on one, switches each off alone, and takes a firmware's
+picture over with the second head beside it; the AGDC answers and the pipe's index are tested with two
+framebuffers.
 
 ## 4. Testing without a card
 

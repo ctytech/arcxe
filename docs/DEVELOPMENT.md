@@ -1401,8 +1401,12 @@ In the order they depend on each other:
    monitor asks; (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines, and DDC over GMBUS); (e) the
    cursor plane, a flip instead of a copy, the vertical blank interrupt (the framebuffer's vertical blank is a
    timer at the mode's rate, not the pipe's); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
-   colour from macOS, a second head; (g) sleep and wake, and holding the card's power state, which nothing does
-   yet.
+   colour from macOS; (g) sleep and wake, and holding the card's power state, which nothing does
+   yet. **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
+   framebuffer, a second screen of the display pipe; [HANDOFF.md](HANDOFF.md), section 0f, for what ran): two
+   DisplayPort monitors that are both plugged in at boot. What that leaves: a third, the second one's hot-plug
+   (it rests on (c)), a mode larger than the 32 MiB kept for the second screen, `system_profiler` naming both
+   displays, and one copying thread for two screens.
 
 ## Licence and credits
 

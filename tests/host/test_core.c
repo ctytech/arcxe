@@ -4244,6 +4244,7 @@ int main(int argc, char **argv)
     RUN(test_display_lane_reversal());
     RUN(test_display_takeover());
     RUN(test_display_inplace());
+    RUN(test_display_two_heads());
     RUN(test_fb_modes());
     RUN(test_pipe_clients());
     RUN(test_boot_session());

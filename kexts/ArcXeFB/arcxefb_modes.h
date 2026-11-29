@@ -122,6 +122,8 @@ static inline const char *arcxefb_display_check(const struct ArcXeFBDisplay *d, 
 
     if (d->version != ARCXE_DISPLAY_LINK_VERSION)
         return "another version of the interface";
+    if (d->head != 0)
+        return "not the first head's monitor";
     if (g->foreign || !g->resolved)
         return "this framebuffer's picture is not on the card";
     if (d->screen.physical != g->phys)
@@ -141,6 +143,43 @@ static inline const char *arcxefb_display_check(const struct ArcXeFBDisplay *d, 
     m = &d->modes[d->screen.modeIndex - 1];
     if (m->width != g->width || m->height != g->height || arcxe_display_row_bytes(m->width) != g->rowBytes)
         return "the mode that is lit has another size or row length than the picture";
+    return NULL;
+}
+
+/*
+ * The same question for the second framebuffer (ArcXeFB 0.6.0), which adopted no picture but was told at its
+ * making where its screen would be (`physical`, `capacity`: arcxe_bridge.h, struct ArcXeFBSecondHead) and has
+ * given that memory to macOS since. What ArcXe says it lit on its head 1 is taken if it is that very memory,
+ * with rows of the length both kexts compute and one of the monitor's modes of that very size lit on it. NULL
+ * when it is, else why not.
+ */
+static inline const char *arcxefb_display_check_second(const struct ArcXeFBDisplay *d, uint64_t physical, uint64_t capacity)
+{
+    const struct ArcXeDisplayMode *m;
+
+    if (d->version != ARCXE_DISPLAY_LINK_VERSION)
+        return "another version of the interface";
+    if (d->head != 1)
+        return "not the second head's monitor";
+    if (!physical || d->screen.physical != physical || d->screen.capacity != capacity)
+        return "the screen is not the memory this framebuffer was made with";
+    if (d->screen.width < 640 || d->screen.height < 480 || d->screen.width > 16384 || d->screen.height > 16384)
+        return "a screen of no usable size";
+    if (d->screen.rowBytes != arcxe_display_row_bytes(d->screen.width))
+        return "rows of another length than a framebuffer of that width has";
+    if ((uint64_t)d->screen.rowBytes * d->screen.height > d->screen.capacity || d->screen.capacity > (1ull << 30))
+        return "the memory given for the modes does not hold the picture there is";
+    if (d->screen.scaled)
+        return "the mode that is lit is not the screen's size (the pipe scales it): no mode to call current";
+    if (!d->nmodes || d->nmodes > ARCXE_DISPLAY_MAX_MODES)
+        return "no list of modes";
+    if (d->edidBytes > ARCXE_EDID_MAX || (d->edidBytes % 128))
+        return "an EDID that is not whole blocks";
+    if (!arcxefb_mode_id_of(d, d->screen.modeIndex))
+        return "the mode that is lit is not one that can be offered";
+    m = &d->modes[d->screen.modeIndex - 1];
+    if (m->width != d->screen.width || m->height != d->screen.height)
+        return "the mode that is lit has another size than the screen";
     return NULL;
 }
 

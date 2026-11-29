@@ -35,9 +35,14 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   (`display-modes=1`): run on one PC with one monitor (2560 x 1440, 60 to 250 Hz, and its smaller modes), over a few boots and
   for minutes each; the machine's owner looked at the screen, a resolution change included, and found it right. In a
   virtual machine macOS still sees the emulated adapter's one
-  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI, a second
-  display, hot-plug, sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
+  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI,
+  hot-plug, sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
   the memory the firmware's picture left. Both settings are off unless asked for.
+- **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0, not in a release yet). With
+  `display-heads=2` beside the three settings above, a second DisplayPort monitor that is plugged in at boot
+  becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
+  the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. It must be
+  there at boot; a third monitor, HDMI and hot-plug are not there.
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.

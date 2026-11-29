@@ -2,9 +2,10 @@
 /*
  * Mode setting: the card's display engine, driven by this driver instead of adopted from a firmware.
  *
- * What is here is one head: pipe A and transcoder A, one DisplayPort output (single stream, 8b/10b, up to HBR3),
- * its primary plane on a linear XRGB8888 framebuffer in video memory, and pipe scaler 1 when the framebuffer is
- * not the mode's size. No HDMI, no second head, no hardware cursor plane, no DSC, no MST, no power saving.
+ * What is here is a head, twice: a pipe and its transcoder, one DisplayPort output (single stream, 8b/10b, up to
+ * HBR3), the pipe's primary plane on a linear XRGB8888 framebuffer in video memory, and pipe scaler 1 when the
+ * framebuffer is not the mode's size. Head 0 is pipe A, head 1 is pipe C (why C and not B: xe_display.c). No HDMI,
+ * no hardware cursor plane, no DSC, no MST, no power saving.
  *
  * Ported from Linux v6.12 drivers/gpu/drm/i915/display (Copyright (c) Intel Corporation, MIT); each file names
  * the functions it follows. The register offsets and bit names below are those of i915_reg.h and of the display
@@ -383,18 +384,15 @@ struct xe_display_wm {
     u16 ddb_start, ddb_end;     /* the plane's share of the data buffer, end exclusive */
 };
 
-struct xe_display {
-    bool supported;             /* the PCI ID's display engine is one this code knows */
-    bool hw_ready;              /* power well 1, the core clock and the data buffer are up */
-    bool took_over;             /* a pipe somebody else had lit was switched off first */
-    bool vbt_valid;
-    u16  vbt_size;
-    u32  cdclk;                 /* kHz, 0: the core clock's PLL is off */
-    u32  phy_failed;            /* a bit per PHY whose calibration did not finish */
-    struct xe_display_port ports[XE_PORT_COUNT];
+/*
+ * A head: one pipe with its transcoder, lighting one port. Which pipe a head is never changes (xe_display.c,
+ * head_pipes): head 0 is pipe A, head 1 is pipe C.
+ */
+#define XE_DISPLAY_HEADS    2
 
-    /* what is lit */
+struct xe_display_head {
     bool active;
+    u8   pipe;                  /* the pipe and transcoder this head is */
     u8   port;                  /* enum xe_port_id */
     u8   bpc;                   /* 8 or 10 */
     struct xe_mode mode;
@@ -406,16 +404,36 @@ struct xe_display {
 
     /* the framebuffer's place in the global GTT: one range, kept for good and re-pointed at each framebuffer */
     u32  ggtt_base, ggtt_bytes;
+    /*
+     * A place of this head's own in video memory for framebuffers of any mode (xe_display_place): what a head
+     * that never had a firmware's framebuffer gives a framebuffer driver to keep mapped over its mode sets.
+     */
+    u64  place_offset, place_bytes;
+    u32  last_frame_count;      /* PIPE_FRMCOUNT when last looked at */
+};
+
+struct xe_display {
+    bool supported;             /* the PCI ID's display engine is one this code knows */
+    bool hw_ready;              /* power well 1, the core clock and the data buffer are up */
+    bool took_over;             /* a pipe somebody else had lit was switched off first */
+    bool vbt_valid;
+    u16  vbt_size;
+    u32  cdclk;                 /* kHz, 0: the core clock's PLL is off */
+    u32  phy_failed;            /* a bit per PHY whose calibration did not finish */
+    struct xe_display_port ports[XE_PORT_COUNT];
+
+    /* what is lit */
+    struct xe_display_head head[XE_DISPLAY_HEADS];
 
     /* counts, for the report */
     u32  modesets, modeset_failures, aux_transfers, aux_retries, aux_failures, train_failures;
-    u32  last_frame_count;      /* PIPE_FRMCOUNT when last looked at */
+    u32  cdclk_live_changes;    /* the core clock raised while another head's pipe ran */
     int  last_error;
 };
 
 /* what to light */
 struct xe_display_request {
-    int  port;                  /* enum xe_port_id, or -1: the first connected DisplayPort output */
+    int  port;                  /* enum xe_port_id, or -1: the first connected DisplayPort output no other head has */
     u32  width, height;         /* 0: the monitor's preferred mode; else the mode of that size (and refresh) */
     u32  refresh_hz;            /* 0: the highest the list has for that size, up to 60 Hz if there is one */
     u32  fb_width, fb_height;   /* 0: the mode's size; else a framebuffer of this size, scaled to the mode */
@@ -437,11 +455,14 @@ struct xe_display_request {
 /* xe_display.c */
 int  xe_display_init(struct xe_device *xe);
 int  xe_display_detect(struct xe_device *xe);
-int  xe_display_modeset(struct xe_device *xe, const struct xe_display_request *req);
+int  xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_display_request *req);
+void xe_display_head_off(struct xe_device *xe, unsigned int head);
 void xe_display_disable(struct xe_device *xe);
 void xe_display_fini(struct xe_device *xe);
-int  xe_display_plane_on(struct xe_device *xe);
-int  xe_display_check(struct xe_device *xe, u32 wait_ms);
+int  xe_display_plane_on(struct xe_device *xe, unsigned int head);
+int  xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms);
+int  xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *offset);
+int  xe_display_boot_port(const struct xe_device *xe);
 const struct xe_mode *xe_display_pick_mode(const struct xe_edid_info *info, u32 width, u32 height, u32 refresh_hz);
 bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, const struct xe_mode *mode);
 u64  xe_display_fb_bytes(u32 width, u32 height, u32 *stride);

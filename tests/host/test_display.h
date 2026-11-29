@@ -281,7 +281,7 @@ static struct xe_os *disp_up(struct xe_device *xe, u8 *vbt, bool vbt_reversed, b
     if (vbt)
         mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, vbt_reversed, 249));
     os->disp.board_lanes_reversed = board_reversed;
-    os->disp.need_vswing = 1;                   /* what this monitor asked the card for under Linux */
+    os->disp.sink[0].need_vswing = 1;                   /* what this monitor asked the card for under Linux */
     mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
     return os;
 }
@@ -304,7 +304,7 @@ static bool disp_all_dark(struct xe_os *os)
            !(mock_peek32(os, 0x60540) & (1u << 31)) && !(mock_peek32(os, 0x46014) & (1u << 31)) &&
            !(mock_peek32(os, 0x169004) & (1u << 31)) && mock_peek32(os, 0x46140) == 0 &&
            !(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(XD_PW_IDX_PW_A)) && mock_peek32(os, 0x45454) == 0 &&
-           mock_peek32(os, 0x45444) == 0 && !os->disp.plane_on;
+           mock_peek32(os, 0x45444) == 0 && !os->disp.pipe[0].plane_on;
 }
 
 /* The whole way, held to what Linux left in this card's registers for this monitor. */
@@ -347,7 +347,7 @@ static void test_display_modeset(void)
     if (!os)
         return;
     live0 = xe.vram_mgr.live;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENODEV);         /* nothing is up yet */
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENODEV);         /* nothing is up yet */
     CHECK(xe_display_init(&xe) == 0);
     CHECK(d->hw_ready && d->vbt_valid && d->cdclk == 163200 && !d->phy_failed);
     CHECK(d->ports[XE_PORT_B].vbt.lane_reversal && d->ports[XE_PORT_D].vbt.aux_ch == 7);
@@ -360,11 +360,11 @@ static void test_display_modeset(void)
     CHECK(!strcmp(d->ports[XE_PORT_B].info.name, "G25H4"));
     CHECK(mock_peek32(os, 0x45444) == 0);                       /* the AUX channel's power is not left on */
 
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->active && d->port == XE_PORT_B && d->bpc == 10 && d->mode.clock == 241700);
-    CHECK(d->link.rate == 270000 && d->link.lanes == 4 && d->link.trained && d->link.pattern == 4);
-    CHECK(d->link.vswing[0] == 1 && d->link.preemph[0] == 0 && d->link.cr_tries == 2 && d->link.eq_tries == 1);
-    CHECK(d->cdclk == 204000 && !d->scaled);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].active && d->head[0].port == XE_PORT_B && d->head[0].bpc == 10 && d->head[0].mode.clock == 241700);
+    CHECK(d->head[0].link.rate == 270000 && d->head[0].link.lanes == 4 && d->head[0].link.trained && d->head[0].link.pattern == 4);
+    CHECK(d->head[0].link.vswing[0] == 1 && d->head[0].link.preemph[0] == 0 && d->head[0].link.cr_tries == 2 && d->head[0].link.eq_tries == 1);
+    CHECK(d->cdclk == 204000 && !d->head[0].scaled);
     for (i = 0; i < sizeof(linux_regs) / sizeof(linux_regs[0]); i++) {
         const u32 v = xe_os_read32(os, linux_regs[i].reg);
 
@@ -374,34 +374,34 @@ static void test_display_modeset(void)
         CHECK((v & linux_regs[i].mask) == (linux_regs[i].want & linux_regs[i].mask));
     }
     /* the framebuffer: video memory the CPU reaches, behind the plane's GTT address, every page of it */
-    CHECK(d->fb.width == 2560 && d->fb.height == 1440 && d->fb.stride == 10240 && d->fb.bytes >= 10240ull * 1440);
-    CHECK(d->fb.vram_offset + d->fb.bytes <= xe.vram.cpu_visible && xe.vram_mgr.live == live0 + 1);
-    CHECK(mock_peek32(os, 0x7019c) == d->fb.ggtt && os->disp.plane_on && os->disp.scan_vram == d->fb.vram_offset);
-    pages = (u32)(d->fb.bytes >> 12);
-    CHECK((mock_peek_pte(os, d->fb.ggtt + ((u64)(pages - 1) << 12)) & ~0xfffull) == d->fb.vram_offset + ((u64)(pages - 1) << 12));
+    CHECK(d->head[0].fb.width == 2560 && d->head[0].fb.height == 1440 && d->head[0].fb.stride == 10240 && d->head[0].fb.bytes >= 10240ull * 1440);
+    CHECK(d->head[0].fb.vram_offset + d->head[0].fb.bytes <= xe.vram.cpu_visible && xe.vram_mgr.live == live0 + 1);
+    CHECK(mock_peek32(os, 0x7019c) == d->head[0].fb.ggtt && os->disp.pipe[0].plane_on && os->disp.pipe[0].scan_vram == d->head[0].fb.vram_offset);
+    pages = (u32)(d->head[0].fb.bytes >> 12);
+    CHECK((mock_peek_pte(os, d->head[0].fb.ggtt + ((u64)(pages - 1) << 12)) & ~0xfffull) == d->head[0].fb.vram_offset + ((u64)(pages - 1) << 12));
     CHECK(mock_peek32(os, 0x7027c) == ((2015u << 16) | 0) && mock_peek32(os, 0x7017c) == ((2047u << 16) | 2016));
     /* it runs: sixty frames a second, no underrun, and the monitor says it has the stream */
     f0 = xe_os_read32(os, 0x70040);
     xe_os_usleep(1000000);
     f1 = xe_os_read32(os, 0x70040);
     CHECK(f1 - f0 >= 59 && f1 - f0 <= 61);
-    CHECK(xe_display_check(&xe, 100) == 0);
-    CHECK(os->disp.pipe_enables == 1 && os->disp.plane_arms == 1 && os->disp.aux_timeouts == 0);
+    CHECK(xe_display_check(&xe, 0, 100) == 0);
+    CHECK(os->disp.pipe[0].pipe_enables == 1 && os->disp.pipe[0].plane_arms == 1 && os->disp.aux_timeouts == 0);
     CHECK(d->modesets == 1 && d->modeset_failures == 0 && d->train_failures == 0);
 
     /* the same again at 8 bits a colour: a full mode set, the old framebuffer given back */
     req.bpc = 0;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->bpc == 8 && xe.vram_mgr.live == live0 + 1 && os->disp.pipe_enables == 2 && os->disp.pipe_disables == 1);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].bpc == 8 && xe.vram_mgr.live == live0 + 1 && os->disp.pipe[0].pipe_enables == 2 && os->disp.pipe[0].pipe_disables == 1);
     CHECK(xe_os_read32(os, 0x60400) == 0x92010006 && xe_os_read32(os, 0x60410) == 0x21);
     CHECK(xe_os_read32(os, 0x60030) == (0x7e000000u | 5632018) && (xe_os_read32(os, 0x70030) & 0x1e0) == 0x100);
-    CHECK(xe_display_check(&xe, 100) == 0);
+    CHECK(xe_display_check(&xe, 0, 100) == 0);
 
     /* off: every enable gone in the registers, the memory and the addresses given back */
     xe_display_disable(&xe);
-    CHECK(!d->active && disp_all_dark(os) && xe.vram_mgr.live == live0 && d->fb.bytes == 0);
-    CHECK(mock_peek_pte(os, d->ggtt_base) == 0 && d->ggtt_bytes == (64u << 20));
-    CHECK(xe_display_check(&xe, 10) == -XE_ENODEV);
+    CHECK(!d->head[0].active && disp_all_dark(os) && xe.vram_mgr.live == live0 && d->head[0].fb.bytes == 0);
+    CHECK(mock_peek_pte(os, d->head[0].ggtt_base) == 0 && d->head[0].ggtt_bytes == (64u << 20));
+    CHECK(xe_display_check(&xe, 0, 10) == -XE_ENODEV);
     CHECK((xe_os_read32(os, 0x45008) & (1u << 30)) && !(xe_os_read32(os, 0x44fe8) & (1u << 30)));
     disp_down(&xe, os);
 }
@@ -421,62 +421,62 @@ static void test_display_modes(void)
     CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
     /* 144 Hz: 580.08 MHz x 24 bits needs four lanes of 5.4 Gbit/s and a faster core clock */
     req.width = 2560; req.height = 1440; req.refresh_hz = 144;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->mode.clock == 580080 && d->link.rate == 540000 && d->link.lanes == 4 && d->cdclk == 326400);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].mode.clock == 580080 && d->head[0].link.rate == 540000 && d->head[0].link.lanes == 4 && d->cdclk == 326400);
     CHECK(mock_peek32(os, 0x169004) == 0xab000000 && mock_peek32(os, 0x46008) == 0x8f00aaaa);
     f0 = xe_os_read32(os, 0x70040);
     xe_os_usleep(1000000);
     f1 = xe_os_read32(os, 0x70040);
-    CHECK(f1 - f0 >= 143 && f1 - f0 <= 145 && xe_display_check(&xe, 50) == 0);
+    CHECK(f1 - f0 >= 143 && f1 - f0 <= 145 && xe_display_check(&xe, 0, 50) == 0);
     /* 250 Hz: only HBR3 carries it */
     req.refresh_hz = 250;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->mode.clock == 985570 && d->link.rate == 810000 && d->link.lanes == 4 && d->cdclk == 530400);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].mode.clock == 985570 && d->head[0].link.rate == 810000 && d->head[0].link.lanes == 4 && d->cdclk == 530400);
     CHECK(mock_peek32(os, 0x169000) == 0x088226fe && mock_peek32(os, 0x16901c) == 0x2124);
-    CHECK(xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_check(&xe, 0, 50) == 0);
     /* ... and at 30 bits not even that: refused before anything is touched, the picture stays */
     req.bpc = 10;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_EINVAL && d->active && d->mode.clock == 985570);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_EINVAL && d->head[0].active && d->head[0].mode.clock == 985570);
     req.bpc = 0;
     /* 1080p on two lanes when the request allows no more: 148.5 MHz x 24 on 2 x 270000 */
     req.width = 1920; req.height = 1080; req.refresh_hz = 60; req.max_lanes = 2;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->link.rate == 270000 && d->link.lanes == 2 && mock_peek32(os, 0x64100) == 0x80010002);
-    CHECK((mock_peek32(os, 0x60400) & 0xe) == 0x2 && xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].link.rate == 270000 && d->head[0].link.lanes == 2 && mock_peek32(os, 0x64100) == 0x80010002);
+    CHECK((mock_peek32(os, 0x60400) & 0xe) == 0x2 && xe_display_check(&xe, 0, 50) == 0);
     req.max_lanes = 0;
     /* a mode it does not list, a port with nothing on it */
     req.width = 3840; req.height = 2160; req.refresh_hz = 0;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_EINVAL && d->active && d->mode.hdisplay == 1920);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_EINVAL && d->head[0].active && d->head[0].mode.hdisplay == 1920);
     req.port = XE_PORT_A; req.width = req.height = 0;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENODEV && d->active);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENODEV && d->head[0].active);
     req.port = -1;
 
     /* a framebuffer of another size (the virtual machine's desktop is 2560 x 1600): the pipe's scaler fits it */
     req.fb_width = 2560; req.fb_height = 1600;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->scaled && d->mode.vdisplay == 1440 && d->fb.height == 1600 && d->fb.stride == 10240);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].scaled && d->head[0].mode.vdisplay == 1440 && d->head[0].fb.height == 1600 && d->head[0].fb.stride == 10240);
     CHECK(mock_peek32(os, 0x6001c) == ((2559u << 16) | 1599) && mock_peek32(os, 0x70190) == ((1599u << 16) | 2559));
     /* its shape kept: 2304 x 1440 in the middle of 2560 x 1440 */
     CHECK(mock_peek32(os, 0x68180) == 0x80000000 && mock_peek32(os, 0x68174) == ((2304u << 16) | 1440));
     CHECK(mock_peek32(os, 0x68170) == (128u << 16) && (mock_peek32(os, 0x68188) & 1) == 1);
-    CHECK(mock_peek32(os, 0x6000c) == 0x05c8059f && xe_display_check(&xe, 50) == 0);
+    CHECK(mock_peek32(os, 0x6000c) == 0x05c8059f && xe_display_check(&xe, 0, 50) == 0);
     /* a smaller one is enlarged the same way: 1280 x 1024 becomes 1800 x 1440 */
     req.fb_width = 1280; req.fb_height = 1024;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->scaled && mock_peek32(os, 0x68174) == ((1800u << 16) | 1440));
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].scaled && mock_peek32(os, 0x68174) == ((1800u << 16) | 1440));
     CHECK(mock_peek32(os, 0x68170) == (380u << 16) && (mock_peek32(os, 0x68188) & 1) == 0);
-    CHECK(d->cdclk == 204000 && xe_display_check(&xe, 50) == 0);
+    CHECK(d->cdclk == 204000 && xe_display_check(&xe, 0, 50) == 0);
     /* back to its own size: the scaler is off again */
     req.fb_width = req.fb_height = 0;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && !d->scaled && mock_peek32(os, 0x68180) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && !d->head[0].scaled && mock_peek32(os, 0x68180) == 0);
     /* a framebuffer the scaler cannot shrink that far */
     req.fb_width = 5120; req.fb_height = 4320;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_EINVAL && d->active);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_EINVAL && d->head[0].active);
     req.fb_width = req.fb_height = 0;
 
     /* painted before it is shown: the plane stays off until asked for */
     req.plane_off = true;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && !os->disp.plane_on && !(mock_peek32(os, 0x70180) >> 31));
-    CHECK(xe_display_plane_on(&xe) == 0 && os->disp.plane_on && os->disp.scan_vram == d->fb.vram_offset);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && !os->disp.pipe[0].plane_on && !(mock_peek32(os, 0x70180) >> 31));
+    CHECK(xe_display_plane_on(&xe, 0) == 0 && os->disp.pipe[0].plane_on && os->disp.pipe[0].scan_vram == d->head[0].fb.vram_offset);
     disp_down(&xe, os);
 }
 
@@ -496,75 +496,75 @@ static void test_display_failures(void)
     CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
 
     /* a receiver that wants more swing and pre-emphasis than the first try: the training follows it */
-    os->disp.need_vswing = 2; os->disp.need_preemph = 1;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->link.vswing[0] == 2 && d->link.preemph[0] == 1 && d->link.trained);
-    CHECK(mock_peek32(os, 0x169300) == ((55u << 18) | (7u << 10)) && xe_display_check(&xe, 50) == 0);
+    os->disp.sink[0].need_vswing = 2; os->disp.sink[0].need_preemph = 1;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].link.vswing[0] == 2 && d->head[0].link.preemph[0] == 1 && d->head[0].link.trained);
+    CHECK(mock_peek32(os, 0x169300) == ((55u << 18) | (7u << 10)) && xe_display_check(&xe, 0, 50) == 0);
     /* one that wants what the PHY does not have together (swing 3 with pre-emphasis 1): it ends, dark */
-    os->disp.need_vswing = 3; os->disp.need_preemph = 1;
-    CHECK(xe_display_modeset(&xe, &req) != 0);
-    CHECK(!d->active && disp_all_dark(os) && xe.vram_mgr.live == live0 && d->train_failures > 0);
-    os->disp.need_vswing = 1; os->disp.need_preemph = 0;
+    os->disp.sink[0].need_vswing = 3; os->disp.sink[0].need_preemph = 1;
+    CHECK(xe_display_modeset(&xe, 0, &req) != 0);
+    CHECK(!d->head[0].active && disp_all_dark(os) && xe.vram_mgr.live == live0 && d->train_failures > 0);
+    os->disp.sink[0].need_vswing = 1; os->disp.sink[0].need_preemph = 0;
 
     /* a rate at which this cable locks nothing: the next link that carries the mode is taken */
-    os->disp.fail_rate = 270000;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    CHECK(d->link.rate == 540000 && d->link.lanes == 2 && xe_display_check(&xe, 50) == 0);
-    os->disp.fail_rate = 0;
+    os->disp.sink[0].fail_rate = 270000;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK(d->head[0].link.rate == 540000 && d->head[0].link.lanes == 2 && xe_display_check(&xe, 0, 50) == 0);
+    os->disp.sink[0].fail_rate = 0;
 
     /* replies that come late or garbled, and an EDID given four bytes at a time with a bad first read */
-    os->disp.aux_defer_every = 3; os->disp.aux_garble = 2; os->disp.edid_chunk = 4; os->disp.edid_corrupt_once = true;
+    os->disp.aux_defer_every = 3; os->disp.aux_garble = 2; os->disp.sink[0].edid_chunk = 4; os->disp.sink[0].edid_corrupt_once = true;
     CHECK(xe_display_detect(&xe) == 1 && d->ports[XE_PORT_B].edid_len == 384);
     CHECK(!memcmp(d->ports[XE_PORT_B].edid, disp_edid, 384) && os->disp.aux_defers > 20 && d->aux_retries > 20);
-    CHECK(xe_display_modeset(&xe, &req) == 0 && xe_display_check(&xe, 50) == 0);
-    os->disp.aux_defer_every = 0; os->disp.edid_chunk = 0;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && xe_display_check(&xe, 0, 50) == 0);
+    os->disp.aux_defer_every = 0; os->disp.sink[0].edid_chunk = 0;
 
     /* the link dies under a running picture (the cable): the check says so */
-    os->disp.fail_rate = d->link.rate;
-    CHECK(xe_display_check(&xe, 50) != 0);
-    os->disp.fail_rate = 0;
+    os->disp.sink[0].fail_rate = d->head[0].link.rate;
+    CHECK(xe_display_check(&xe, 0, 50) != 0);
+    os->disp.sink[0].fail_rate = 0;
     /* a pipe that stops counting frames; one that reports an underrun */
-    CHECK(xe_display_modeset(&xe, &req) == 0 && xe_display_check(&xe, 50) == 0);
-    os->disp.pipe_frozen = true;
-    CHECK(xe_display_check(&xe, 50) != 0);
-    os->disp.pipe_frozen = false;
-    os->disp.pipe_status = XD_PIPE_STATUS_UNDERRUN;
-    CHECK(xe_display_check(&xe, 50) != 0 && os->disp.pipe_status == 0 && xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && xe_display_check(&xe, 0, 50) == 0);
+    os->disp.pipe[0].pipe_frozen = true;
+    CHECK(xe_display_check(&xe, 0, 50) != 0);
+    os->disp.pipe[0].pipe_frozen = false;
+    os->disp.pipe[0].pipe_status = XD_PIPE_STATUS_UNDERRUN;
+    CHECK(xe_display_check(&xe, 0, 50) != 0 && os->disp.pipe[0].pipe_status == 0 && xe_display_check(&xe, 0, 50) == 0);
 
     /* the port's PLL does not lock; pipe A's power well does not come up; the pipe does not start */
     os->disp.pll_never_locks = true;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ETIMEDOUT && !d->active && disp_all_dark(os));
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ETIMEDOUT && !d->head[0].active && disp_all_dark(os));
     os->disp.pll_never_locks = false;
     os->disp.stuck_well = XD_PW_IDX_PW_A + 1;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ETIMEDOUT && !d->active && xe.vram_mgr.live == live0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ETIMEDOUT && !d->head[0].active && xe.vram_mgr.live == live0);
     os->disp.stuck_well = 0;
-    os->disp.pipe_never_starts = true;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ETIMEDOUT && !d->active && disp_all_dark(os));
-    os->disp.pipe_never_starts = false;
+    os->disp.pipe[0].pipe_never_starts = true;
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ETIMEDOUT && !d->head[0].active && disp_all_dark(os));
+    os->disp.pipe[0].pipe_never_starts = false;
     /* no video memory for the framebuffer */
     {
         const u64 keep = xe.vram_mgr.visible_size;
 
         xe.vram_mgr.visible_size = 0;
-        CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active && disp_all_dark(os));
+        CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENOSPC && !d->head[0].active && disp_all_dark(os));
         xe.vram_mgr.visible_size = keep;
     }
-    CHECK(xe_display_modeset(&xe, &req) == 0 && xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && xe_display_check(&xe, 0, 50) == 0);
 
     /* the monitor is unplugged: detection finds nothing, a mode set has nothing to light and says so */
-    os->disp.sink_ddi = -1;
+    os->disp.sink[0].sink_ddi = -1;
     CHECK(xe_display_detect(&xe) == 0 && !d->ports[XE_PORT_B].connected);
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENODEV);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENODEV);
     xe_display_disable(&xe);
     CHECK(disp_all_dark(os) && xe.vram_mgr.live == live0);
     /* plugged into port D instead (the display engine's eighth port, the fourth PHY, AUX channel 7) */
     mock_display_plug(os, 7, 7, disp_edid, sizeof(disp_edid));
     CHECK(xe_display_detect(&xe) == 1 && d->ports[XE_PORT_D].dp_sink);
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->port == XE_PORT_D);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].port == XE_PORT_D);
     CHECK((mock_peek32(os, 0x60400) >> 27) == (0x10 | 8) && mock_peek32(os, 0x46140) == 0x40000000);
     CHECK((mock_peek32(os, 0x64700) >> 31) && (xe_os_read32(os, 0x4601c) >> 30) == 3 && mock_peek32(os, 0x16b004) >> 31);
     CHECK(mock_peek32(os, 0x45454) == (3u << 14) && mock_peek32(os, 0x45444) == (3u << 14));
-    CHECK(xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_check(&xe, 0, 50) == 0);
     /* an HDMI monitor on the HDMI-only port C: seen, said, not lit */
     xe_display_disable(&xe);
     mock_display_plug(os, 2, 2, disp_edid, sizeof(disp_edid));
@@ -586,8 +586,8 @@ static void test_display_lane_reversal(void)
     CHECK(xe_display_init(&xe) == 0 && !d->vbt_valid && os->disp.spi_reads > 100000);
     CHECK(d->ports[XE_PORT_B].vbt.present && d->ports[XE_PORT_B].vbt.dp && !d->ports[XE_PORT_B].vbt.lane_reversal);
     CHECK(xe_display_detect(&xe) == 1);                         /* the AUX channel has no lanes to cross */
-    CHECK(xe_display_modeset(&xe, &req) != 0 && !d->active && disp_all_dark(os));
-    CHECK(d->train_failures >= 3 && os->disp.cr_reached == 0);  /* every link that carries the mode was tried */
+    CHECK(xe_display_modeset(&xe, 0, &req) != 0 && !d->head[0].active && disp_all_dark(os));
+    CHECK(d->train_failures >= 3 && os->disp.sink[0].cr_reached == 0);  /* every link that carries the mode was tried */
     disp_down(&xe, os);
 
     /* a table that says straight on a board that is straight; one that says reversed on a board that is */
@@ -595,7 +595,7 @@ static void test_display_lane_reversal(void)
     if (!os)
         return;
     CHECK(xe_display_init(&xe) == 0 && d->vbt_valid && xe_display_detect(&xe) == 1);
-    CHECK(xe_display_modeset(&xe, &req) == 0 && mock_peek32(os, 0x64100) == 0x80000006);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && mock_peek32(os, 0x64100) == 0x80000006);
     disp_down(&xe, os);
 }
 
@@ -614,7 +614,7 @@ static void test_display_takeover(void)
     /* as a firmware leaves port A: wells, clock, PLL, buffer, transcoder clock and function, HDMI */
     mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, true, 249));
     os->disp.board_lanes_reversed = true;
-    os->disp.need_vswing = 1;
+    os->disp.sink[0].need_vswing = 1;
     mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
     xe_os_write32(os, 0x45404, 0x80a);
     xe_os_write32(os, 0x45454, 0x2);
@@ -627,7 +627,7 @@ static void test_display_takeover(void)
     mock_poke32(os, 0x60400, 0x88000000 | (1u << 24));
     mock_poke32(os, 0x60044, 0x80000);
     mock_poke32(os, 0x60034, 0x800000);
-    os->disp.plane_on = true;
+    os->disp.pipe[0].plane_on = true;
     boot = xe_display_boot_pipe(&xe, NULL);
     CHECK(boot && (mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x70180) >> 31));
 
@@ -635,13 +635,13 @@ static void test_display_takeover(void)
     /* bringing the engine up does not disturb the picture: the clock it runs on is kept */
     CHECK(d->cdclk == 163200 && (mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x64000) >> 31));
     CHECK(xe_display_detect(&xe) == 1);
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->took_over && d->port == XE_PORT_B);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->took_over && d->head[0].port == XE_PORT_B);
     /* port A is off, in every part; port B is lit; the framebuffer is not where the firmware's was */
     CHECK(!(mock_peek32(os, 0x64000) >> 31) && !(mock_peek32(os, 0x46010) >> 31) && !(mock_peek32(os, 0x168004) >> 31));
     CHECK(!(mock_peek32(os, 0x45454) & 0x3) && mock_peek32(os, 0x60400) == 0x92010006);
-    CHECK(boot && d->fb.vram_offset >= boot->lmem_offset + (u64)boot->stride_bytes * boot->plane_h);
-    CHECK(d->fb.ggtt != boot->plane_surf && xe_display_check(&xe, 50) == 0);
-    CHECK(os->disp.pipe_disables == 1 && os->disp.pipe_enables == 1);
+    CHECK(boot && d->head[0].fb.vram_offset >= boot->lmem_offset + (u64)boot->stride_bytes * boot->plane_h);
+    CHECK(d->head[0].fb.ggtt != boot->plane_surf && xe_display_check(&xe, 0, 50) == 0);
+    CHECK(os->disp.pipe[0].pipe_disables == 1 && os->disp.pipe[0].pipe_enables == 1);
     disp_down(&xe, os);
 }
 
@@ -654,7 +654,7 @@ static struct xe_os *disp_firmware_up(struct xe_device *xe, u8 *vbt)
         return NULL;
     mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, true, 249));
     os->disp.board_lanes_reversed = true;
-    os->disp.need_vswing = 1;
+    os->disp.sink[0].need_vswing = 1;
     mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
     xe_os_write32(os, 0x45404, 0x80a);
     xe_os_write32(os, 0x45454, 0x2);
@@ -667,7 +667,7 @@ static struct xe_os *disp_firmware_up(struct xe_device *xe, u8 *vbt)
     mock_poke32(os, 0x60400, 0x88000000 | (1u << 24));
     mock_poke32(os, 0x60044, 0x80000);
     mock_poke32(os, 0x60034, 0x800000);
-    os->disp.plane_on = true;
+    os->disp.pipe[0].plane_on = true;
     return os;
 }
 
@@ -713,7 +713,7 @@ static void test_display_inplace(void)
     CHECK(xe_display_detect(&xe) == 1 && (mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(1)));
     xe_os_write32(os, 0x45444, 0);
     /* the monitor's list as the framebuffer driver gets it: timings, which can be lit, nothing lit yet */
-    arcxe_core_display_state(&xe, &st);
+    arcxe_core_display_state(&xe, 0, &st);
     CHECK(st.nmodes >= 10 && st.modeIndex == 0 && !st.active && st.widthMm == 540 && st.heightMm == 310);
     for (i = 0; i < st.nmodes; i++) {
         const struct ArcXeDisplayMode *m = &st.modes[i];
@@ -734,60 +734,60 @@ static void test_display_inplace(void)
 
     /* a framebuffer that does not fit the place: refused before anything is touched, the firmware's picture stays */
     req.fb_fixed = true; req.fb_vram_offset = place; req.fb_capacity = 4 * (u64)SZ_1M;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active && !d->took_over);
-    CHECK((mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x64000) >> 31) && os->disp.pipe_disables == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENOSPC && !d->head[0].active && !d->took_over);
+    CHECK((mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x64000) >> 31) && os->disp.pipe[0].pipe_disables == 0);
     /* a place that is no whole page, one beyond what the CPU reaches */
     req.fb_capacity = capacity; req.fb_vram_offset = place + 0x800;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENOSPC && !d->head[0].active);
     req.fb_vram_offset = xe.vram.cpu_visible;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active && os->disp.pipe_disables == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ENOSPC && !d->head[0].active && os->disp.pipe[0].pipe_disables == 0);
     req.fb_vram_offset = place;
 
     /* taken over in place: the firmware's pipe off, the monitor's port lit, the framebuffer where the firmware's was */
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->took_over && d->active && d->port == XE_PORT_B);
-    CHECK(d->fb.fixed && d->fb.vram_offset == place && d->fb.width == 2560 && d->fb.height == 1440 && d->fb.stride == 10240);
-    CHECK(xe.vram_mgr.live == live0 && os->disp.plane_on && os->disp.scan_vram == place);
-    CHECK(d->fb.ggtt == d->ggtt_base && d->fb.ggtt != boot->plane_surf);
-    pages = (u32)(d->fb.bytes >> 12);
-    CHECK((mock_peek_pte(os, d->fb.ggtt) & ~0xfffull) == place);
-    CHECK((mock_peek_pte(os, d->fb.ggtt + ((u64)(pages - 1) << 12)) & ~0xfffull) == place + ((u64)(pages - 1) << 12));
-    CHECK(!(mock_peek32(os, 0x64000) >> 31) && xe_display_check(&xe, 50) == 0 && os->disp.pipe_disables == 1);
-    arcxe_core_display_state(&xe, &st);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->took_over && d->head[0].active && d->head[0].port == XE_PORT_B);
+    CHECK(d->head[0].fb.fixed && d->head[0].fb.vram_offset == place && d->head[0].fb.width == 2560 && d->head[0].fb.height == 1440 && d->head[0].fb.stride == 10240);
+    CHECK(xe.vram_mgr.live == live0 && os->disp.pipe[0].plane_on && os->disp.pipe[0].scan_vram == place);
+    CHECK(d->head[0].fb.ggtt == d->head[0].ggtt_base && d->head[0].fb.ggtt != boot->plane_surf);
+    pages = (u32)(d->head[0].fb.bytes >> 12);
+    CHECK((mock_peek_pte(os, d->head[0].fb.ggtt) & ~0xfffull) == place);
+    CHECK((mock_peek_pte(os, d->head[0].fb.ggtt + ((u64)(pages - 1) << 12)) & ~0xfffull) == place + ((u64)(pages - 1) << 12));
+    CHECK(!(mock_peek32(os, 0x64000) >> 31) && xe_display_check(&xe, 0, 50) == 0 && os->disp.pipe[0].pipe_disables == 1);
+    arcxe_core_display_state(&xe, 0, &st);
     CHECK(st.active && st.fbFixed && st.modeIndex == 1 && st.fbVramOffset == place && st.fbRowBytes == 10240);
 
     /* another mode of the same size by its number: the same framebuffer in the same place */
     req.mode_index = idx144;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->mode.clock == 580080 && d->fb.vram_offset == place && d->fb.stride == 10240);
-    arcxe_core_display_state(&xe, &st);
-    CHECK(st.modeIndex == idx144 && st.linkRate == 540000 && xe.vram_mgr.live == live0 && xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].mode.clock == 580080 && d->head[0].fb.vram_offset == place && d->head[0].fb.stride == 10240);
+    arcxe_core_display_state(&xe, 0, &st);
+    CHECK(st.modeIndex == idx144 && st.linkRate == 540000 && xe.vram_mgr.live == live0 && xe_display_check(&xe, 0, 50) == 0);
     /* a smaller one: shorter rows from the same first byte, the plane left off until the caller has cleared them */
     req.mode_index = idx1080; req.plane_off = true;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->fb.width == 1920 && d->fb.stride == 7680 && d->fb.vram_offset == place);
-    CHECK(!os->disp.plane_on && xe_display_plane_on(&xe) == 0 && os->disp.plane_on && os->disp.scan_vram == place);
-    CHECK(mock_peek32(os, 0x70188) == 7680 / 64 && mock_peek32(os, 0x70190) == ((1079u << 16) | 1919) && !d->scaled);
-    CHECK(xe_display_check(&xe, 50) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].fb.width == 1920 && d->head[0].fb.stride == 7680 && d->head[0].fb.vram_offset == place);
+    CHECK(!os->disp.pipe[0].plane_on && xe_display_plane_on(&xe, 0) == 0 && os->disp.pipe[0].plane_on && os->disp.pipe[0].scan_vram == place);
+    CHECK(mock_peek32(os, 0x70188) == 7680 / 64 && mock_peek32(os, 0x70190) == ((1079u << 16) | 1919) && !d->head[0].scaled);
+    CHECK(xe_display_check(&xe, 0, 50) == 0);
     req.plane_off = false;
     /* a number the monitor does not have: refused, the picture stays */
     req.mode_index = st.nmodes + 1;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_EINVAL && d->active && d->fb.width == 1920);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_EINVAL && d->head[0].active && d->head[0].fb.width == 1920);
     /* the desktop's size kept while another mode is lit: the pipe's scaler, still in place */
     req.mode_index = idx1080; req.fb_width = 2560; req.fb_height = 1440;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->scaled && d->fb.stride == 10240 && d->fb.vram_offset == place);
-    arcxe_core_display_state(&xe, &st);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].scaled && d->head[0].fb.stride == 10240 && d->head[0].fb.vram_offset == place);
+    arcxe_core_display_state(&xe, 0, &st);
     CHECK(st.scaled && st.fbWidth == 2560 && st.mode.width == 1920);
     req.fb_width = req.fb_height = 0;
 
     /* a mode set that fails on the way leaves the place alone: nothing of it goes back to the allocator */
     req.mode_index = 1;
     os->disp.pll_never_locks = true;
-    CHECK(xe_display_modeset(&xe, &req) == -XE_ETIMEDOUT && !d->active && disp_all_dark(os) && xe.vram_mgr.live == live0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_ETIMEDOUT && !d->head[0].active && disp_all_dark(os) && xe.vram_mgr.live == live0);
     os->disp.pll_never_locks = false;
-    CHECK(mock_peek_pte(os, d->ggtt_base) == 0);
-    CHECK(xe_display_modeset(&xe, &req) == 0 && d->fb.vram_offset == place && xe_display_check(&xe, 50) == 0);
+    CHECK(mock_peek_pte(os, d->head[0].ggtt_base) == 0);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].fb.vram_offset == place && xe_display_check(&xe, 0, 50) == 0);
     /* off: the addresses given back, the memory not (it was never the allocator's), and an allocation of every
      * free byte the CPU reaches still does not get it */
     xe_display_disable(&xe);
-    CHECK(!d->active && d->fb.bytes == 0 && xe.vram_mgr.live == live0 && mock_peek_pte(os, d->ggtt_base) == 0);
+    CHECK(!d->head[0].active && d->head[0].fb.bytes == 0 && xe.vram_mgr.live == live0 && mock_peek_pte(os, d->head[0].ggtt_base) == 0);
     {
         u64 got = 0;
 
@@ -797,7 +797,7 @@ static void test_display_inplace(void)
     }
     /* without a place of its own it is an ordinary framebuffer again, elsewhere */
     req.fb_fixed = false;
-    CHECK(xe_display_modeset(&xe, &req) == 0 && !d->fb.fixed && d->fb.vram_offset >= place + capacity);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && !d->head[0].fb.fixed && d->head[0].fb.vram_offset >= place + capacity);
     CHECK(xe.vram_mgr.live == live0 + 1);
     disp_down(&xe, os);
 
@@ -812,6 +812,240 @@ static void test_display_inplace(void)
     xe.pipe[0].plane_enabled = false;
     CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == -XE_ENODEV);
     xe.pipe[0].plane_enabled = true;
+    disp_down(&xe, os);
+}
+
+/*
+ * Two monitors, two heads: pipe A and pipe C, each with its own port, PLL, slices of the data buffer and framebuffer.
+ * One comes, changes its mode and goes with the other's picture running; the core clock they share is raised under
+ * a running pipe and never taken down under one.
+ */
+static void test_display_two_heads(void)
+{
+    struct xe_display_request req = { .port = -1 }, req1 = { .port = -1 };
+    struct ArcXeDisplayState st;
+    struct xe_device xe;
+    u8 vbt[DISP_VBT_MAX];
+    struct xe_os *os = disp_up(&xe, vbt, true, true);
+    struct xe_display *d = &xe.display;
+    u64 place = 0, place2 = 0, capacity = 0;
+    u32 live0;
+
+    if (!os)
+        return;
+    os->disp.sink[1].need_vswing = 1;
+    mock_display_plug_second(os, 7, 7, disp_edid, sizeof(disp_edid));       /* port D: DDI 7, AUX channel 7 */
+    live0 = xe.vram_mgr.live;
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 2);
+    CHECK(d->ports[XE_PORT_B].dp_sink && d->ports[XE_PORT_D].dp_sink && xe_display_boot_port(&xe) == -1);
+    /* a head that is none */
+    CHECK(xe_display_modeset(&xe, 2, &req) == -XE_ENODEV && xe_display_check(&xe, 2, 10) == -XE_ENODEV);
+    CHECK(xe_display_plane_on(&xe, 2) == -XE_ENODEV && xe_display_place(&xe, 2, SZ_2M, &place) == -XE_ENODEV);
+
+    /* head 0 takes the first monitor, as it always did; nothing of pipe C is touched */
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].port == XE_PORT_B && d->head[0].pipe == 0);
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && !(mock_peek32(os, 0x72008) >> 31) && d->cdclk == 204000);
+    CHECK(!(xe_os_read32(os, 0x44300) & (1u << 30)) && !(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)));
+    /* the port head 0 has lit is not head 1's to take, and head 0's picture is not touched by the asking */
+    req1.port = XE_PORT_B;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == -XE_EBUSY && d->head[0].active && !d->head[1].active);
+    CHECK(os->disp.pipe[0].pipe_disables == 0 && xe_display_check(&xe, 0, 50) == 0);
+
+    /* head 1 takes the monitor that is left: port D on pipe C, with pipe A's picture running throughout */
+    req1.port = -1;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].active && d->head[1].port == XE_PORT_D && d->head[1].pipe == 2);
+    CHECK(os->disp.pipe[0].pipe_disables == 0 && os->disp.pipe[0].pipe_enables == 1 && os->disp.pipe[1].pipe_enables == 1);
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    /* transcoder C: port D (the display engine's eighth) selected and enabled, clocked by PHY D; PLL D running */
+    CHECK((mock_peek32(os, 0x62400) >> 27) == (0x10 | 8) && (mock_peek32(os, 0x46148) >> 28) == 4);
+    CHECK((mock_peek32(os, 0x64700) >> 31) && (mock_peek32(os, 0x4601c) >> 31) && (mock_peek32(os, 0x16b004) >> 31));
+    /* pipe C's power well, port D's lanes and AUX channel; port B's as they were */
+    CHECK((mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(XD_PW_IDX_PW_A)));
+    CHECK((mock_peek32(os, 0x45454) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45454) & XD_PWR_WELL_REQ(1)));
+    CHECK((mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(1)));
+    /* slices 3 and 4 for pipe C beside 1 and 2 for pipe A; a plane's blocks counted from its own bus's first slice */
+    CHECK((xe_os_read32(os, 0x45008) & (1u << 30)) && (xe_os_read32(os, 0x44fe8) & (1u << 30)));
+    CHECK((xe_os_read32(os, 0x44300) & (1u << 30)) && (xe_os_read32(os, 0x44304) & (1u << 30)));
+    CHECK(mock_peek32(os, 0x7227c) == (2015u << 16) && mock_peek32(os, 0x7027c) == (2015u << 16));
+    CHECK(mock_peek32(os, 0x7217c) == mock_peek32(os, 0x7017c) && mock_peek32(os, 0x72240) == mock_peek32(os, 0x70240));
+    /* its own timings and link ratios, its own framebuffer behind its own range of the global GTT */
+    CHECK(mock_peek32(os, 0x62000) == mock_peek32(os, 0x60000) && mock_peek32(os, 0x6200c) == mock_peek32(os, 0x6000c));
+    CHECK(mock_peek32(os, 0x62040) == mock_peek32(os, 0x60040) && mock_peek32(os, 0x6201c) == 0x09ff059f);
+    CHECK(mock_peek32(os, 0x7219c) == d->head[1].fb.ggtt && d->head[1].fb.ggtt != d->head[0].fb.ggtt);
+    CHECK(d->head[1].ggtt_base != d->head[0].ggtt_base && d->head[1].fb.vram_offset != d->head[0].fb.vram_offset);
+    CHECK(os->disp.pipe[1].plane_on && os->disp.pipe[1].scan_vram == d->head[1].fb.vram_offset);
+    CHECK(os->disp.pipe[0].scan_vram == d->head[0].fb.vram_offset && xe.vram_mgr.live == live0 + 2);
+    /* what each head says of itself, and of the other */
+    arcxe_core_display_state(&xe, 1, &st);
+    CHECK(st.active && st.port == XE_PORT_D && st.monitorPort == XE_PORT_D && st.heads == 3 && st.modeIndex == 1);
+    CHECK(st.sinks == ((1u << XE_PORT_B) | (1u << XE_PORT_D)) && st.fbVramOffset == d->head[1].fb.vram_offset);
+    arcxe_core_display_state(&xe, 0, &st);
+    CHECK(st.active && st.port == XE_PORT_B && st.monitorPort == XE_PORT_B && st.heads == 3 && !st.cdclkLiveChanges);
+    arcxe_core_display_state(&xe, 2, &st);
+    CHECK(!st.active && !st.ready && !st.nmodes);
+    /* the port head 1 has lit is not head 0's either */
+    req.port = XE_PORT_D;
+    CHECK(xe_display_modeset(&xe, 0, &req) == -XE_EBUSY && d->head[0].active && d->head[0].port == XE_PORT_B);
+    req.port = -1;
+
+    /* head 0 to a mode that needs a faster core clock: raised under pipe C's running picture, as Linux raises it */
+    req.width = 2560; req.height = 1440; req.refresh_hz = 240;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].mode.clock == 972680 && d->head[0].port == XE_PORT_B);
+    CHECK(d->cdclk == 489600 && d->cdclk_live_changes == 1 && os->disp.cdclk_changes_live >= 1);
+    CHECK(os->disp.pipe[1].pipe_disables == 0 && os->disp.pipe[1].plane_on && os->disp.pipe[0].pipe_disables == 1);
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    /* ... and back: the clock is not taken down under a running pipe */
+    req.refresh_hz = 60;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->cdclk == 489600 && d->cdclk_live_changes == 1);
+    /* head 1 to a faster mode of its own: the clock is fast enough already, pipe A is not touched */
+    req1.width = 2560; req1.height = 1440; req1.refresh_hz = 144;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].mode.clock == 580080 && d->cdclk == 489600);
+    CHECK(d->head[1].link.rate == 540000 && d->head[0].link.rate == 270000 && os->disp.pipe[0].pipe_disables == 2);
+    CHECK(os->disp.pipe[1].pipe_disables == 1 && xe_display_check(&xe, 0, 50) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    /* a mode head 1's monitor has not: refused, both pictures as they were */
+    req1.width = 1234;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == -XE_EINVAL && d->head[1].active && os->disp.pipe[1].pipe_disables == 1);
+    /* a link that does not train on head 1: head 1 dark and given back, head 0 running */
+    req1.width = 2560;
+    os->disp.sink[1].need_vswing = 3; os->disp.sink[1].need_preemph = 1;
+    CHECK(xe_display_modeset(&xe, 1, &req1) != 0 && !d->head[1].active && d->head[0].active);
+    CHECK(xe.vram_mgr.live == live0 + 1 && !(mock_peek32(os, 0x4601c) >> 31) && xe_display_check(&xe, 0, 50) == 0);
+    CHECK(!(xe_os_read32(os, 0x44300) & (1u << 30)) && (xe_os_read32(os, 0x44fe8) & (1u << 30)));
+    os->disp.sink[1].need_vswing = 1; os->disp.sink[1].need_preemph = 0;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && xe_display_check(&xe, 1, 50) == 0 && xe_display_check(&xe, 0, 50) == 0);
+
+    /* head 1 goes dark alone: its port, its pipe's power and its slices with it; pipe A as it was */
+    xe_display_head_off(&xe, 1);
+    CHECK(!d->head[1].active && d->head[0].active && !(mock_peek32(os, 0x72008) >> 31) && !(mock_peek32(os, 0x64700) >> 31));
+    CHECK(!(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)) && !(xe_os_read32(os, 0x44300) & (1u << 30)));
+    CHECK(!(xe_os_read32(os, 0x44304) & (1u << 30)) && (xe_os_read32(os, 0x44fe8) & (1u << 30)));
+    CHECK(!(mock_peek32(os, 0x4601c) >> 31) && !(mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)));
+    CHECK((mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(1)) && mock_peek32(os, 0x46148) == 0 && !os->disp.pipe[1].plane_on);
+    CHECK(os->disp.pipe[0].pipe_disables == 2 && xe_display_check(&xe, 0, 50) == 0 && xe.vram_mgr.live == live0 + 1);
+    CHECK(xe_display_check(&xe, 1, 10) == -XE_ENODEV && mock_peek_pte(os, d->head[1].ggtt_base) == 0);
+    xe_display_head_off(&xe, 1);                                /* (dark already: nothing) */
+    CHECK(d->head[0].active && xe_display_check(&xe, 0, 50) == 0);
+
+    /* a place of head 1's own: every mode's framebuffer at one address, none of them the allocator's */
+    CHECK(xe_display_place(&xe, 1, 19 * (u64)SZ_1M, &place) == 0 && !(place & (SZ_2M - 1)) && xe.vram_mgr.live == live0 + 2);
+    CHECK(xe_display_place(&xe, 1, 8 * (u64)SZ_1M, &place2) == 0 && place2 == place && xe.vram_mgr.live == live0 + 2);
+    CHECK(d->head[1].place_bytes == 20 * (u64)SZ_1M && place + 20 * (u64)SZ_1M <= xe.vram.cpu_visible);
+    req1 = (struct xe_display_request){ .port = -1, .fb_fixed = true, .fb_vram_offset = place, .fb_capacity = 20 * (u64)SZ_1M };
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].fb.fixed && d->head[1].fb.vram_offset == place);
+    req1.width = 1920; req1.height = 1080; req1.plane_off = true;
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].fb.width == 1920 && d->head[1].fb.vram_offset == place);
+    CHECK(!os->disp.pipe[1].plane_on && xe_display_plane_on(&xe, 1) == 0 && os->disp.pipe[1].plane_on);
+    CHECK(xe.vram_mgr.live == live0 + 2 && os->disp.pipe[1].scan_vram == place && xe_display_check(&xe, 1, 50) == 0);
+    CHECK(os->disp.pipe[0].plane_on && os->disp.pipe[0].scan_vram == d->head[0].fb.vram_offset);
+    /* a larger place cannot be had while a framebuffer lives in this one, nor one the head's GTT range cannot hold */
+    CHECK(xe_display_place(&xe, 1, 40 * (u64)SZ_1M, &place2) == -XE_EBUSY);
+    CHECK(xe_display_place(&xe, 1, 65 * (u64)SZ_1M, &place2) == -XE_E2BIG && d->head[1].place_offset == place);
+
+    /* head 0 dark with head 1 lit: pipe C alone keeps its slices and the clock */
+    xe_display_head_off(&xe, 0);
+    CHECK(!d->head[0].active && d->head[1].active && xe_display_check(&xe, 1, 50) == 0 && os->disp.pipe[1].plane_on);
+    CHECK(!(xe_os_read32(os, 0x45008) & (1u << 30)) && (xe_os_read32(os, 0x44300) & (1u << 30)) && d->cdclk == 489600);
+    CHECK(!(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(XD_PW_IDX_PW_A)) && (mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)));
+    /* ... and head 0 again beside it, on the monitor that is free */
+    req = (struct xe_display_request){ .port = -1 };
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].port == XE_PORT_B && os->disp.pipe[1].pipe_disables == 4);
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    /* everything off: both heads' registers, the framebuffer that was allocated; the place stays until the end */
+    xe_display_disable(&xe);
+    CHECK(!d->head[0].active && !d->head[1].active && disp_all_dark(os) && !(mock_peek32(os, 0x72008) >> 31));
+    CHECK(!os->disp.pipe[1].plane_on && !(mock_peek32(os, 0x62400) >> 31) && !(mock_peek32(os, 0x64700) >> 31));
+    CHECK(!(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)) && xe.vram_mgr.live == live0 + 1);
+    CHECK((xe_os_read32(os, 0x45008) & (1u << 30)) && !(xe_os_read32(os, 0x44300) & (1u << 30)));
+    /* with every pipe off the clock goes back to what one mode needs */
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->cdclk == 204000 && xe_display_check(&xe, 0, 50) == 0);
+    disp_down(&xe, os);
+
+    /* A place kept for head 1 from the bring-up (the kexts': a second monitor's screen, told to the framebuffer
+     * driver before the card was touched): right behind what is kept for the firmware's framebuffer. */
+    {
+        const struct xe_options kept = { .display_place_offset = 64 * (u64)SZ_1M,
+                                         .display_place_bytes = ARCXE_SECOND_PLACE_BYTES };
+        const struct xe_options bad_place = { .display_place_offset = 0, .display_place_bytes = ARCXE_SECOND_PLACE_BYTES };
+        u64 got = 0, at = 0, n = 0;
+
+        os = up_to_stage(&xe, XE_STAGE_MEM_REBIND, &kept);
+        if (!os)
+            return;
+        /* (what the kexts and the memory manager both compute for a firmware's framebuffer) */
+        CHECK(xe_ttm_vram_mgr_boot_fb_end(&xe.pipe[0]) == xe.pipe[0].lmem_offset +
+              arcxe_display_boot_fb_keep((u64)xe.pipe[0].stride_bytes * xe.pipe[0].plane_h));
+        CHECK(arcxe_display_boot_fb_keep(10240ull * 1440) == 32 * (u64)SZ_1M && arcxe_display_boot_fb_keep(1) == 18 * (u64)SZ_1M);
+        mock_poke32(os, 0x70008, 0);                            /* (no firmware's pipe is running from here) */
+        mock_poke32(os, 0x70180, 0);
+        mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, true, 249));
+        os->disp.board_lanes_reversed = true;
+        os->disp.sink[0].need_vswing = os->disp.sink[1].need_vswing = 1;
+        mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
+        mock_display_plug_second(os, 7, 7, disp_edid, sizeof(disp_edid));
+        live0 = xe.vram_mgr.live;
+        CHECK(arcxe_core_display_kept_place(&xe, &at, &n) == 0 && at == kept.display_place_offset && n == ARCXE_SECOND_PLACE_BYTES);
+        /* nobody else is given any of it */
+        CHECK(xe_ttm_vram_mgr_alloc(&xe, 200 * (u64)SZ_1M, SZ_2M, XE_VRAM_ALLOC_VISIBLE, &got) != 0);
+        CHECK(xe_ttm_vram_mgr_alloc(&xe, 4 * (u64)SZ_1M, SZ_2M, XE_VRAM_ALLOC_VISIBLE, &got) == 0);
+        CHECK(got + 4 * (u64)SZ_1M <= at || got >= at + n);
+        xe_ttm_vram_mgr_free(&xe, got, 4 * (u64)SZ_1M);
+        CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 2);
+        /* head 1's place is that one, whatever is asked for that fits; head 0 has no such place */
+        CHECK(xe_display_place(&xe, 1, 16 * (u64)SZ_1M, &place) == 0 && place == at && d->head[1].place_bytes == n);
+        CHECK(xe_display_place(&xe, 1, n, &place2) == 0 && place2 == at && xe.vram_mgr.live == live0);
+        CHECK(xe_display_place(&xe, 1, n + SZ_2M, &place2) == -XE_E2BIG);
+        req = (struct xe_display_request){ .port = -1 };
+        req1 = (struct xe_display_request){ .port = -1, .fb_fixed = true, .fb_vram_offset = at, .fb_capacity = n };
+        CHECK(xe_display_modeset(&xe, 0, &req) == 0 && xe_display_modeset(&xe, 1, &req1) == 0);
+        CHECK(d->head[1].fb.vram_offset == at && os->disp.pipe[1].scan_vram == at && xe_display_check(&xe, 1, 50) == 0);
+        CHECK(xe.vram_mgr.live == live0 + 1);
+        disp_down(&xe, os);                                     /* (given up without the place being "freed") */
+
+        /* a place that is the firmware's own memory is not kept, and head 1 then has an allocated one as before */
+        os = up_to_stage(&xe, XE_STAGE_MEM_REBIND, &bad_place);
+        if (!os)
+            return;
+        CHECK(arcxe_core_display_kept_place(&xe, &at, &n) == -XE_ENODEV && xe.vram_mgr.place_size == 0);
+        mock_destroy(os);
+    }
+
+    /* On a card a firmware lit: its pipe is taken over by head 0 in place, and head 1 lights beside that. */
+    os = disp_firmware_up(&xe, vbt);
+    if (!os)
+        return;
+    os->disp.sink[1].need_vswing = 1;
+    mock_display_plug_second(os, 7, 7, disp_edid, sizeof(disp_edid));
+    live0 = xe.vram_mgr.live;
+    /* (the firmware's port, as the bring-up's read of the display engine would have found it: port A, then D) */
+    xe.pipe[0].ddi_func_ctl = mock_peek32(os, 0x60400);
+    CHECK(xe_display_boot_port(&xe) == XE_PORT_A && arcxe_core_display_boot_port(&xe) == XE_PORT_A);
+    xe.pipe[0].ddi_func_ctl = 0xc2000000;
+    CHECK(xe_display_boot_port(&xe) == XE_PORT_D);
+    xe.pipe[0].ddi_func_ctl = 0x82000000;
+    CHECK(xe_display_boot_port(&xe) == -1);
+    xe.pipe[0].ddi_func_ctl = mock_peek32(os, 0x60400);
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == 0);
+    CHECK(arcxe_core_display_place(&xe, 1, 16 * (u64)SZ_1M, &place2) == -XE_ENODEV);       /* (the engine is not up) */
+    xe_os_write32(os, 0x44fe8, 1u << 31);                       /* (the firmware's pipe has slice 2 as well) */
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 2);
+    /* a head that was never lit, switched off: nothing of the firmware's picture is taken, its slices least of all */
+    xe_display_head_off(&xe, 1);
+    xe_display_head_off(&xe, 0);
+    CHECK((xe_os_read32(os, 0x44fe8) & (1u << 30)) && (xe_os_read32(os, 0x45008) & (1u << 30)) && !d->took_over);
+    CHECK((mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x64000) >> 31) && os->disp.pipe[0].pipe_disables == 0);
+    req = (struct xe_display_request){ .port = -1, .fb_fixed = true, .fb_vram_offset = place, .fb_capacity = capacity };
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->took_over && d->head[0].port == XE_PORT_B);
+    CHECK(d->head[0].fb.vram_offset == place && os->disp.pipe[0].pipe_disables == 1 && xe.vram_mgr.live == live0);
+    CHECK(arcxe_core_display_place(&xe, 1, 16 * (u64)SZ_1M, &place2) == 0 && xe.vram_mgr.live == live0 + 1);
+    CHECK(place2 >= place + capacity || place2 + 16 * (u64)SZ_1M <= place);
+    req1 = (struct xe_display_request){ .port = -1, .fb_fixed = true, .fb_vram_offset = place2,
+                                        .fb_capacity = 16 * (u64)SZ_1M, .plane_off = true };
+    CHECK(xe_display_modeset(&xe, 1, &req1) == 0 && d->head[1].port == XE_PORT_D && !os->disp.pipe[1].plane_on);
+    CHECK(xe_display_plane_on(&xe, 1) == 0 && os->disp.pipe[1].plane_on && os->disp.pipe[1].scan_vram == place2);
+    CHECK(os->disp.pipe[0].pipe_disables == 1 && os->disp.pipe[0].scan_vram == place);
+    CHECK(xe_display_check(&xe, 0, 50) == 0 && xe_display_check(&xe, 1, 50) == 0);
+    arcxe_core_display_state(&xe, 1, &st);
+    CHECK(st.active && st.fbFixed && st.fbVramOffset == place2 && st.tookOver && st.heads == 3);
     disp_down(&xe, os);
 }
 
@@ -833,8 +1067,8 @@ static void test_fb_modes(void)
     CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == 0);
     CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
     req.fb_fixed = true; req.fb_vram_offset = place; req.fb_capacity = capacity;
-    CHECK(xe_display_modeset(&xe, &req) == 0);
-    arcxe_core_display_state(&xe, &st);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    arcxe_core_display_state(&xe, 0, &st);
     /* as ArcXe::displayJoin fills it */
     memset(&disp, 0, sizeof(disp));
     disp.version = ARCXE_DISPLAY_LINK_VERSION;
@@ -893,7 +1127,7 @@ static void test_fb_modes(void)
     CHECK(!arcxefb_mode_offered(&bad, 1));
 
     /* what is not this framebuffer's picture is not taken */
-    bad = disp; bad.version = 2;
+    bad = disp; bad.version = ARCXE_DISPLAY_LINK_VERSION + 1;
     CHECK(arcxefb_display_check(&bad, &geom) != NULL);
     bad = disp; bad.screen.physical += 0x1000;
     CHECK(arcxefb_display_check(&bad, &geom) != NULL);
@@ -921,6 +1155,32 @@ static void test_fb_modes(void)
     geom.foreign = 1;
     CHECK(arcxefb_display_check(&disp, &geom) != NULL);
     geom.foreign = 0;
+
+    /* the second framebuffer adopted nothing: what ArcXe lit on its head 1 is its first picture, if it is whole */
+    bad = disp;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the first head's is not the second's) */
+    bad.head = 1;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) == NULL && arcxefb_display_check(&bad, &geom) != NULL);
+    /* (the memory it was made with, and no other: macOS has had that mapped since WindowServer started) */
+    bad.screen.physical += 0x200000;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    bad = disp; bad.head = 1;
+    CHECK(arcxefb_display_check_second(&bad, 0, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity + 0x200000) != NULL);
+    bad = disp; bad.head = 1; bad.screen.rowBytes = 10304;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    bad = disp; bad.head = 1; bad.screen.capacity = 10240ull * 1440 - 1;
+    CHECK(arcxefb_display_check_second(&bad, bad.screen.physical, bad.screen.capacity) != NULL);
+    bad = disp; bad.head = 1; bad.screen.scaled = 1;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    bad = disp; bad.head = 1; bad.screen.modeIndex = 0;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    bad = disp; bad.head = 1; bad.screen.width = 1920; bad.screen.rowBytes = 7680; bad.screen.height = 1080;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the mode lit is 2560 x 1440) */
+    bad = disp; bad.head = 1; bad.edidBytes = 100;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    bad = disp; bad.head = 1; bad.version = 1;
+    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
 
     /* the EDID, a block at a time from 1, as IODisplay asks for it */
     CHECK(disp.edidBytes == 384 && arcxefb_edid_block(&disp, 1, block) && !memcmp(block, disp_edid, 128));

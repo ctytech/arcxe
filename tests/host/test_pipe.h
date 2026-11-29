@@ -225,6 +225,56 @@ static void test_pipe_agdc(void)
         b = a; b.width = 16384; b.height = 16384;
         CHECK(arcxe_agdc_valid(&b));
     }
+
+    /* a second framebuffer (a second monitor's): the second entry of the list, framebuffer 1 to the two
+     * attributes that are asked for a framebuffer by its place there, with a mode of its own */
+    {
+        struct arcxe_agdc b = a;
+        const uint64_t second = os->pipe_fb_object + 0x1000;
+
+        CHECK(arcxe_agdc_fbs(&b) == 1 && arcxe_agdc_fb_width(&b, 1) == 2560);
+        arcxe_agdc_second(&b, second, 0, 0);
+        CHECK(arcxe_agdc_valid(&b) && arcxe_agdc_fbs(&b) == 2);
+        memset(out, 0xa5, sizeof(out));
+        size = ARCXE_AGDC_FBS_BYTES;
+        CHECK(arcxe_agdc_attribute(&b, 0x980, NULL, 0, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd64(out, 0) == 6 && arcxe_rd64(out, 8) == 6 && arcxe_rd64(out, 0x10) == 6 && arcxe_rd64(out, 0x18) == 6);
+        CHECK(arcxe_rd32(out, 0x20) == 2 && arcxe_rd32(out, 0x24) == 2 && arcxe_rd32(out, 0x28) == 2 && arcxe_rd32(out, 0x2c) == 2 &&
+              arcxe_rd32(out, 0x30) == 2);
+        CHECK(arcxe_rd64(out, 0x34) == os->pipe_pci_object && arcxe_rd64(out, 0x3c) == os->pipe_fb_object &&
+              arcxe_rd64(out, 0x44) == second && pipe_all(out, 0x4c, 0xdc, 0) && pipe_all(out, 0xdc, 0xf0, 0xa5));
+        /* until it is lit its end point has the first one's size; then its own. The first one's is not changed by it */
+        memset(in, 0, sizeof(in));
+        arcxe_wr32(in, 0, 1);
+        size = ARCXE_AGDC_ENDPOINT_BYTES;
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd32(out, 0x44) == 2560 && arcxe_rd32(out, 0x54) == 1440);
+        arcxe_agdc_second(&b, second, 1920, 1080);
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd32(out, 0x44) == 1920 && arcxe_rd32(out, 0x54) == 1080 && arcxe_rd32(out, 0x1c) == 1920);
+        arcxe_wr32(in, 0, 0);
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd32(out, 0x44) == 2560 && arcxe_rd32(out, 0x54) == 1440);
+        arcxe_wr32(in, 0, 2);
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_UNSUPPORTED);
+        /* its plane: the same one kind, with its own mode's size */
+        {
+            static uint8_t pin[ARCXE_AGDC_PIPELINE_BYTES], pout[ARCXE_AGDC_PIPELINE_BYTES];
+            size_t psize = ARCXE_AGDC_PIPELINE_BYTES;
+
+            memset(pin, 0, sizeof(pin));
+            arcxe_wr32(pin, 0, 1);
+            arcxe_wr32(pin, 4, ARCXE_AGDC_KIND_PLANE);
+            CHECK(arcxe_agdc_attribute(&b, 0x711, pin, sizeof(pin), pout, &psize) == ARCXE_KIO_OK);
+            CHECK(arcxe_rd32(pout, 8) == 1 && arcxe_rd32(pout, 0x0c + 0x24) == 1080 && arcxe_rd32(pout, 0x0c + 0x24 + 4) == 1920);
+            CHECK(arcxe_rd32(pout, 0x0c + 0x1ac) == 1080 && arcxe_rd32(pout, 0x0c + 0x1ac + 4) == 1920);
+            arcxe_wr32(pin, 0, 0);
+            CHECK(arcxe_agdc_attribute(&b, 0x711, pin, sizeof(pin), pout, &psize) == ARCXE_KIO_OK);
+            CHECK(arcxe_rd32(pout, 0x0c + 0x24) == 1440 && arcxe_rd32(pout, 0x0c + 0x24 + 4) == 2560);
+            arcxe_wr32(pin, 0, 2);
+            CHECK(arcxe_agdc_attribute(&b, 0x711, pin, sizeof(pin), pout, &psize) == ARCXE_KIO_BAD_ARGUMENT);
+        }
+    }
     mock_destroy(os);
 }
 
@@ -651,7 +701,13 @@ static void test_pipe_transactions(void)
     CHECK(arcxe_pipe_begin(&c, &id) == ARCXE_KIO_NOT_READY);
     /* selector 0: one pipe, number 0; the ID that comes back is 0 */
     CHECK(arcxe_pipe_set_index(&c, 1, &id) == ARCXE_KIO_BAD_ARGUMENT && !c.index_set);
-    CHECK(arcxe_pipe_set_index(&c, 0, &id) == ARCXE_KIO_OK && id == 0 && c.index_set);
+    /* ... or two, where there is a second framebuffer: the pipe is the framebuffer's place in the AGDC object's list */
+    c.pipes = 2;
+    CHECK(arcxe_pipe_set_index(&c, 2, &id) == ARCXE_KIO_BAD_ARGUMENT && !c.index_set);
+    CHECK(arcxe_pipe_set_index(&c, 1, &id) == ARCXE_KIO_OK && id == 0 && c.index_set && c.index == 1);
+    c.pipes = 1;
+    c.index_set = 0;
+    CHECK(arcxe_pipe_set_index(&c, 0, &id) == ARCXE_KIO_OK && id == 0 && c.index_set && c.index == 0);
     /* selector 2: the two keys, as text that ends in a zero */
     CHECK(arcxe_pipe_caps(&c, caps, sizeof(caps), &len) == ARCXE_KIO_OK && len == strlen(caps) + 1);
     CHECK(strstr(caps, "<key>DisplayPipeSupported</key><true/>") && strstr(caps, "<key>TransactionsSupported</key><true/>"));

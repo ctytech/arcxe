@@ -1,4 +1,94 @@
-# ArcXe development handoff — 2026-11-29: a browser draws on the card (on `main`, not in a release); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a second monitor (branch `mode-setting`, not merged); a browser draws on the card (on `main`, not in a release); mode setting under the desktop (0.18.0, released)
+
+## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; branch `mode-setting`, not merged, not released)
+
+The owner connected a second monitor ("MAG 273Q X24", on the card's DisplayPort D) to the second physical PC
+(`<physical-pc>`; the first, "G25H4", is on port B) and asked for multiple monitor support, on branch
+`mode-setting`, which was first fast-forwarded to `main` (it was six commits behind; nothing pushed). The owner
+said yes, in a question dialog, to installing and restarting that PC "as needed" for this day's testing. What
+follows was run there, on macOS 26.7.3; the design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a, "A second
+monitor". The records are in `out/readings/multihead-2026-11-30/` (not in the repository).
+
+- **What exists now.** In the core: two heads (`struct xe_display_head`; head 0 is pipe A, head 1 **pipe C**,
+  which has slices 3 and 4 of the data buffer to itself, so nothing of pipe A's changes when it comes or goes);
+  a mode set, a switch-off, a check and a plane per head; the core clock raised under the other head's running
+  pipe (the squasher, as Linux does it) and lowered only with every pipe off; a place per head for its
+  framebuffers, for head 1 either allocated or kept from the bring-up (`ArcXeOptions.displayPlaceOffset`); the
+  firmware's port, so that a take-over lights the monitor the firmware lit. In ArcXeFB 0.6.0: a second
+  framebuffer object made by the first on request, offline until it is handed a monitor. In ArcXe 0.19.0:
+  `display-heads=2`, the sysctl's `head=1`, an AGDC object that names two framebuffers, a display pipe with two
+  screens. **Without `display-heads=2` none of the macOS side exists**: one framebuffer, one pipe, as 0.18.0.
+- **The model first.** `tests/run.sh`: 102,486 checks, 0 failed (it was 102,334). The model's display engine has
+  two monitors and two pipes now and counts two more things hardware does not forgive (a core clock below what
+  a running pipe needs, a slice taken from the pipe that uses it). The 51 registers Linux left for one monitor
+  are still what a single head leaves.
+- **An independent review of the diff before it ran** found no certain fault in the boot flow and seven edge
+  paths, all changed: a head that was never lit, switched off by hand, would have taken data buffer slices a
+  firmware's running pipe may use (now only a head this driver lit gives slices back); a lost race in making
+  the second framebuffer would have called IOFramebuffer's `stop` on an object that has no controller yet (one
+  maker at a time now); a framebuffer told twice believed the second word without comparing the screen; the
+  pipe's second screen could outlive its memory after an `off head=1` by hand; its geometry was taken outside
+  the lock; `on` for head 0 could read the ports anew under a second framebuffer that has its modes; and the
+  wait in front of the AGDC object was too long.
+- **By hand first, WindowServer not involved** (0.19.0 installed, the config as it was; 08:51): the boot was
+  0.18.0's (take-over on port B, "the firmware's picture is on port B", modes, 240 Hz). Then
+  `sudo sysctl debug.arcxe_display="on head=1"`: **port D lit on pipe C at the first attempt**, 2560 x 1440 at
+  59.951 Hz, 2.7 Gbit/s x 4 (swing 2, 3 + 1 tries), framebuffer at video memory 0xd600000, with the first
+  monitor's picture running at 240 Hz beside it; `check` and `check head=1` both pass. Head 1 through 240 Hz
+  (1051.01 MHz, 8.1 x 4: "core clock 489600 kHz -> 530400 kHz while pipe A runs", the desktop's pipe), 1920 x
+  1080 and back; a size its monitor has not is refused with the picture left. Head 0 through macOS
+  (`arcxe-modes`: 60 Hz, 1920 x 1080, 144, 240, 250) with head 1 running, both checks passing after each;
+  `off head=1` and on again; with head 0 at 60 Hz alone (204 MHz) and head 1 lit beside it, 250 Hz on head 0
+  raised the clock a second time under pipe C (`CoreClockRaisedUnderARunningPipe` 2). WindowServer the same
+  process throughout.
+- **With `display-heads=2`, the first try: macOS dropped the second framebuffer.** Everything in the kernel
+  happened (the second framebuffer made at 8.2 s, WindowServer opened it, the AGDC object named two, port D
+  lit at 11.8 s, handed over and "online" at 19.8 s) and macOS still had one display. CoreDisplay's own log
+  says why: "Creating FB 2 of 2", "MemoryMapFramebuffer: Can't map framebuffer error(0xe00002c2)", "Failed to
+  create FB 2 of 2 (Failed to map VRAM)". **It maps every framebuffer's video memory when WindowServer starts,
+  connected or not**, and the second framebuffer had none until its monitor was lit. Nothing crashed; the
+  second monitor stayed lit and black. Since then the second screen has a place that is decided before the
+  card is touched (32 MiB right behind what is kept for the firmware's framebuffer) and the second framebuffer
+  publishes it from its making.
+- **The second try, and the third boot the same** (09:01, 09:05): "Created FB 2 of 2", "GPU: FB: 2 of 2 opened";
+  port D lit at 12.0 s in its place (video memory 0x2000000); both framebuffers told at 19.9 and 20.0 s;
+  `arcxe-modes` lists **display 1: vendor 0x3669, 581 x 339 mm, 2560 x 1440, 11 modes** beside display 0, with
+  an `IODisplayConnect` under the second framebuffer. The pipe has two clients; in the first two minutes of the
+  third boot 475 frames went to the first screen and 37 to the second (`ScreenFrames`, `SecondScreenFrames`),
+  which is the second monitor composited on the card. Modes set by macOS on display 1 (1920 x 1080, 240 Hz,
+  120 Hz, 60) and on display 0 between them, six in a row: all set, both checks passing after each. The failed
+  transactions are the ones there always were (the colour matrix of a fade, one rectangle per change of size).
+  Both framebuffers stay in power state "on".
+- **A WindowServer that starts later** (killed on purpose, as before): the new one made both framebuffers
+  ("2 of 2 opened"), set a mode on each, no crash report; it composites in software, as every WindowServer
+  after the boot session's does.
+- **Not seen by this session: the screens.** What says two pictures are there is what said it of one: each pipe
+  counts frames, reports no underrun, each monitor's own registers say its lanes are locked and a stream is in
+  sync, macOS lists two displays, and frames are copied to both screens. Whether the second monitor shows the
+  desktop right, where macOS has arranged it, and whether the pointer crosses over well is the owner's to say.
+  **The owner's word, the same morning, asked "Does the second monitor show the macOS desktop correctly?":
+  "Looks right."** (No more was asked or said: not about the arrangement, the pointer, or a mode change seen
+  by eye.)
+- **Found and not followed.** `system_profiler SPDisplaysDataType` lists only the first display, while
+  WindowServer (`CGGetOnlineDisplayList`) has both; what it keys on was not read (the two framebuffers declare
+  no `IOFBDependentID`). The pipe's copies run one after the other on one thread: two screens at high refresh
+  rates share it.
+- **What the PC is left as.** ArcXe 0.19.0 and ArcXeFB 0.6.0 installed (what they replaced:
+  `/Library/ArcXe/backup/20261130-*`; the Metal bundle is still `chrome-gpu`'s), `/Library/ArcXe/config` = the
+  eight lines it had plus `display-heads=2` (before: `config.pre-heads-20261130` beside it; copy it back and
+  restart for one display as before). Running since 09:05 with two displays. `~/arcxe-dev/mm` holds the kexts
+  and the installer that were used. OpenCore and the boot arguments: untouched.
+- **Open, in the order they matter**: nothing ran for more than minutes; hot-plug is still not an event (the
+  second monitor must be there at boot; one that is unplugged stays connected to macOS, and a boot with
+  `display-heads=2` and one monitor, where the second framebuffer should simply stay offline, was not run);
+  a preferred mode larger than the 32 MiB place (5K) is not lit; three monitors, or HDMI; mirroring from System
+  Settings and the arrangement of the two displays were not tried; `system_profiler` (above); sleep; the VM.
+- **The checks to repeat after any change here:** `tests/run.sh` (102,486 checks); on the PC
+  `sudo sysctl debug.arcxe_display=check` and `="check head=1"`, `~/arcxe-modes` (two displays), a mode of
+  another size set and set back on each (`arcxe-modes -d 1 set 1920 1080`), `ScreenFrames` and
+  `SecondScreenFrames` in `ArcXePipe` both counting, CoreDisplay's "GPU: FB: 2 of 2 opened" in WindowServer's
+  log, and `sudo killall -9 WindowServer` once (it ends the login session).
+
 
 ## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, merged into `main` the same night; not released)
 

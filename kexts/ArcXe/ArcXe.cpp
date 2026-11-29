@@ -93,6 +93,14 @@
 //   display-modes=1    with that: tell ArcXeFB (arcxe_bridge.h, ARCXEFB_FN_DISPLAY). It then offers macOS the
 //                      monitor's modes and its EDID instead of the one mode it adopted, and a mode chosen in System
 //                      Settings is set by this driver. The sysctl's word is "modes"
+//   display-heads=2    with those three (display=1, display-takeover=1, display-modes=1): a second monitor (0.19.0).
+//                      ArcXeFB is asked, early at boot, for a second framebuffer (arcxe_bridge.h,
+//                      ARCXEFB_FN_SECOND_HEAD; ArcXeFB 0.6.0), which is offline until, after the take-over, this
+//                      driver has lit a second DisplayPort monitor on its second head (pipe C) and told that
+//                      framebuffer: macOS then has a second display, as after a monitor was plugged in, and sets
+//                      its modes through this driver. Without a second monitor the second framebuffer stays
+//                      offline for the boot. The sysctl's words are "head=1" (or "second"): "on head=1",
+//                      "1920x1080@60 head=1", "check head=1", "off head=1", "modes head=1"
 //   `sudo sysctl debug.arcxe_display=<words>` does the same by hand at any time after such a bring-up:
 //                      "on" (the preferred mode), "2560x1440" or "2560x1440@144", "off", "detect", "check"; and with
 //                      a mode: "port=B", "bpc=10", "fb=2560x1600" (a framebuffer of that size, scaled by the pipe),
@@ -150,7 +158,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.18.0"
+#define ARCXE_VERSION "0.19.0"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -207,7 +215,8 @@ static IOReturn arcxe_new_accelerator_client(ArcXeAccelerator *accel, task_t own
 //   - it hangs under ArcXe, not directly under the card's PCI device (AppleGraphicsPowerManagement keeps a
 //     pointer to an object whose parent is named like a GPU, and never lets go of it);
 //   - attribute 0x980 names the PCI device and the framebuffer as the objects they are, which this object holds
-//     for as long as it lives;
+//     for as long as it lives (two framebuffers where a second monitor has one of its own, 0.19.0: the second
+//     is the second entry, and so framebuffer 1 to attributes 0x921 and 0x711 and pipe 1 to the pipe's clients);
 //   - it lets no task open it: Apple's base class would let in WindowServer, which is not to meet it yet;
 //   - it can be taken away: the base class's terminate refuses while the provider lives, so this one goes
 //     straight to IOService's.
@@ -220,12 +229,13 @@ class ArcXeGraphicsDeviceControl : public AppleGraphicsDeviceControl {
     arcxe_agdc fDesc;
     IOPCIDevice *fCard;
     IOFramebuffer *fFramebuffer;
+    IOFramebuffer *fFramebuffer2;                   // the second monitor's, or nothing
     ArcXe *fOwner;                                  // the boot session's admission; ArcXe outlives the object
 
 public:
-    bool setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer, ArcXe *owner);
+    bool setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer, IOFramebuffer *second, ArcXe *owner);
     void copyDesc(arcxe_agdc *out);
-    void setMode(uint32_t width, uint32_t height);
+    void setMode(uint32_t head, uint32_t width, uint32_t height);
     uint64_t registryIDOf(uint64_t object);
     void free() override;
 
@@ -240,9 +250,12 @@ public:
 
 OSDefineMetaClassAndStructors(ArcXeGraphicsDeviceControl, AppleGraphicsDeviceControl)
 
-bool ArcXeGraphicsDeviceControl::setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer, ArcXe *owner)
+bool ArcXeGraphicsDeviceControl::setUp(const arcxe_agdc *desc, IOPCIDevice *card, IOFramebuffer *framebuffer,
+                                       IOFramebuffer *second, ArcXe *owner)
 {
     if (!desc || !card || !framebuffer || !arcxe_agdc_valid(desc)) return false;
+    // (the description names the second framebuffer exactly when there is one)
+    if ((desc->fb2_object != 0) != (second != nullptr) || (second && desc->fb2_object != (uint64_t)(uintptr_t)second)) return false;
     fLock = IOLockAlloc();
     if (!fLock) return false;
     fOwner = owner;
@@ -251,11 +264,14 @@ bool ArcXeGraphicsDeviceControl::setUp(const arcxe_agdc *desc, IOPCIDevice *card
     fCard->retain();
     fFramebuffer = framebuffer;
     fFramebuffer->retain();
+    fFramebuffer2 = second;
+    if (fFramebuffer2) fFramebuffer2->retain();
     return true;
 }
 
 void ArcXeGraphicsDeviceControl::free()
 {
+    OSSafeReleaseNULL(fFramebuffer2);
     OSSafeReleaseNULL(fFramebuffer);
     OSSafeReleaseNULL(fCard);
     if (fLock) { IOLockFree(fLock); fLock = nullptr; }
@@ -271,20 +287,27 @@ void ArcXeGraphicsDeviceControl::copyDesc(arcxe_agdc *out)
     IOLockUnlock(fLock);
 }
 
-// The mode this object answers with, after the framebuffer has set another (mode setting, 0.18.0).
-void ArcXeGraphicsDeviceControl::setMode(uint32_t width, uint32_t height)
+// The mode this object answers with for a framebuffer, after that framebuffer has set another (mode setting,
+// 0.18.0) or, for the second, once its monitor is lit (0.19.0).
+void ArcXeGraphicsDeviceControl::setMode(uint32_t head, uint32_t width, uint32_t height)
 {
     if (!fLock) return;
     IOLockLock(fLock);
-    fDesc.width = width;
-    fDesc.height = height;
+    if (head == 0) {
+        fDesc.width = width;
+        fDesc.height = height;
+    } else if (head == 1 && fDesc.fb2_object) {
+        fDesc.width2 = width;
+        fDesc.height2 = height;
+    }
     IOLockUnlock(fLock);
 }
 
-// The registry ID of one of the two objects attribute 0x980 names; 0 for anything else.
+// The registry ID of one of the objects attribute 0x980 names; 0 for anything else.
 uint64_t ArcXeGraphicsDeviceControl::registryIDOf(uint64_t object)
 {
     if (object && object == (uint64_t)(uintptr_t)fFramebuffer) return fFramebuffer->getRegistryEntryID();
+    if (object && fFramebuffer2 && object == (uint64_t)(uintptr_t)fFramebuffer2) return fFramebuffer2->getRegistryEntryID();
     if (object && object == (uint64_t)(uintptr_t)fCard) return fCard->getRegistryEntryID();
     return 0;
 }
@@ -419,14 +442,37 @@ class ArcXe : public IOService {
     uint32_t fDesktopEarlyEnds = 0;                 // what /Library/ArcXe/desktop-guard said at this boot
     uint64_t fGrantUs = 0;                          // when the session's WindowServer took the device
     char fBootWhyNot[96] {};                        // why the boot pipe was not made, for the report
-    arcxe_pipe_image fScreenImage {};               // the firmware framebuffer, kept mapped for every transaction
-    size_t fScreenMapBytes = 0;
+    // A screen the pipe copies frames to, one for each framebuffer (arcxe_pipe.h: a pipe client says which with
+    // selector 0, the framebuffer's place in the AGDC object's list). [0]: the firmware framebuffer's memory, or
+    // the console on another display adapter. [1]: the second monitor's, which is the place head 1's framebuffers
+    // live in (0.19.0). All of it under fPipeLock.
+    struct PipeScreen {
+        arcxe_pipe_image image {};          // the screen's memory, kept mapped for every transaction
+        size_t mapBytes = 0;
+        IOMemoryMap *map = nullptr;
+        // The pointer ArcXeFB draws on this screen (arcxe_bridge.h, arcxe_cursor.h): its lock and its state, while
+        // the pipe is attached; the framebuffer is retained meanwhile.
+        arcxefb_cursor_share cursorShare {};
+        IOService *cursorFb = nullptr;
+        uint32_t modeWidth = 0, modeHeight = 0;     // the mode the AGDC object answers with for this framebuffer
+        uint64_t copies = 0;                // transactions of this screen's pipe that were copied
+    };
+    PipeScreen fScreen[ARCXE_DISPLAY_HEADS];
     uint64_t fPipeCopyUs = 0, fPipeCopyLastUs = 0, fPipeCopyMaxUs = 0, fPipeCopyPasses = 0;    // under fPipeLock
-    // The pointer ArcXeFB draws on the screen the pipe copies frames to (arcxe_bridge.h, arcxe_cursor.h): its lock
-    // and its state, while the pipe is attached. Under fPipeLock; the framebuffer is retained meanwhile.
-    arcxefb_cursor_share fCursorShare {};
-    IOService *fCursorFb = nullptr;
     void cursorAttach(bool on);
+    void cursorAttachHead(uint32_t head);
+    bool screenAttachSecond();
+    void screenDetachSecond();
+    // The second monitor's framebuffer (ArcXeFB's second head; config display-heads=2), asked for once, early at
+    // boot, before the AGDC object names the card's framebuffers. Retained until the driver stops. Set before
+    // anything else can use it and never changed afterwards.
+    IOService *fSecondFb = nullptr;
+    // Where the second monitor's screen is: video memory the second framebuffer has given to macOS since it was
+    // made, which the core is told to keep out of use at every bring-up from then on (ArcXeOptions).
+    uint64_t fSecondPlaceOffset = 0, fSecondPlaceBytes = 0;
+    int fDisplayHeadsCfg = 1;                       // config: display-heads=
+    void secondHeadEarly(bool wanted, const char *whyNot);
+    IOService *copyFramebufferOfHead(uint32_t head);
     uint32_t fBringUpsRefused = 0;                  // bring-ups refused because the device was open (0.15.2)
     bool fScreenForeign = false;                    // the screen is another display adapter's memory, not the card's
     uint64_t fScreenWordWriteUs = 0;
@@ -437,9 +483,6 @@ class ArcXe : public IOService {
 public:
     void sourceSpeedProbe(const arcxe_pipe_image *im);     // called with the pipe lock held (a frame's surface)
 private:
-    IOMemoryMap *fScreenMap = nullptr;              // its mapping when it is not video memory (a console on another
-                                                    // display adapter: ArcXeFB with arcxefb=2, a virtual machine)
-    uint32_t fModeWidth = 0, fModeHeight = 0;       // the firmware's mode, as the last bring-up read it
     uint16_t fDeviceID = 0;
     arcxe_pipe_marks fPipeMarks {};
     ArcXePipeClient *fPipeClients[ARCXE_PIPE_MAX_CLIENTS] {};
@@ -484,20 +527,28 @@ private:
     int fDisplayCfg = 0;                            // config: display=
     ArcXeDisplayRequest fDisplayCfgReq {};          // config: display-width= and the others
     char fDisplayStatus[160] {};                    // what the sysctl reads (under fDisplayLock)
-    void displayReport(const ArcXeDisplayState &st, const char *note);
+    void displayReport(uint32_t head, const ArcXeDisplayState &st, const char *note);
     void displayPaint(const ArcXeDisplayState &st);
     void displayUnmap();
     int displayLight(const ArcXeDisplayRequest &req, bool takeover, bool mirror, const char *who, bool placeOnly = false);
     // The framebuffer in place (0.18.0): on a card a firmware lit, what this driver lights lives in the video
     // memory the firmware's framebuffer was in, which is the picture ArcXeFB adopted and the desktop is on. All of
     // it under fDisplayLock. Joined: ArcXeFB has been given the monitor's modes and sets them through this driver.
-    bool fDisplayInPlace = false, fDisplayJoined = false;
-    uint64_t fPlaceOffset = 0, fPlaceCapacity = 0;  // that memory: where in video memory, how much of it
-    uint32_t fPlaceWidth = 0, fPlaceHeight = 0, fPlaceRowBytes = 0;     // the desktop's framebuffer there now
-    ArcXeDisplayRequest fDisplayLast {};            // the request that lit what is lit, to light it again
-    uint32_t fFbModeSets = 0, fFbModeSetFailures = 0, fFbRelit = 0;
+    // Head 1 (0.19.0), a second monitor on pipe C, is always "in place": no firmware lit it, so its place is
+    // video memory of that head's own (arcxe_core_display_place), large enough for its monitor's largest mode.
+    struct DisplayHead {
+        bool inPlace = false, joined = false;
+        uint64_t placeOffset = 0, placeCapacity = 0;    // that memory: where in video memory, how much of it
+        uint32_t placeWidth = 0, placeHeight = 0, placeRowBytes = 0;    // the desktop's framebuffer there now
+        ArcXeDisplayRequest last {};                    // the request that lit what is lit, to light it again
+        uint32_t fbModeSets = 0, fbModeSetFailures = 0, fbRelit = 0;
+    };
+    DisplayHead fHead[ARCXE_DISPLAY_HEADS];
+    char fDisplayStatus2[160] {};                   // head 1's line of what the sysctl reads (under fDisplayLock)
     IOService *copyCardFramebuffer(uint64_t *phys, uint32_t *width, uint32_t *height, uint32_t *rowBytes);
-    int displayJoin(const char *who);
+    int displayJoin(uint32_t head, const char *who);
+    int displayLightSecond(const ArcXeDisplayRequest &req, const char *who);
+    void displayPaintAt(volatile uint32_t *base, uint32_t w, uint32_t h, uint32_t row, bool black);
     // display-modes=1 at boot: the framebuffer driver is told only once WindowServer composites (five seconds after
     // the display pipe's first frame), or after a minute when no frame comes. A WindowServer that starts while the
     // list of modes changes under it aborts (CoreDisplay's build_mode_list_if_needed; seen on macOS 26.7.3).
@@ -506,9 +557,9 @@ private:
     static void joinEntry(thread_call_param_t p0, thread_call_param_t p1);
     void joinLater(uint32_t seconds);
     IOReturn displaySetModeForFb(ArcXeDisplaySetMode *io);
-    bool screenRemap(uint64_t capacity);
-    void screenGeometry(uint32_t width, uint32_t height, uint32_t rowBytes);
-    void placeClear(uint64_t bytes);
+    bool screenRemap(uint32_t head, uint64_t capacity);
+    void screenGeometry(uint32_t head, uint32_t width, uint32_t height, uint32_t rowBytes);
+    void placeClear(uint32_t head, uint64_t bytes, bool testPicture = false, uint32_t w = 0, uint32_t h = 0, uint32_t row = 0);
     // The mirror (display-mirror=1): the boot console's screen, which is another display adapter's memory, copied
     // to the framebuffer this driver lit. Everything of it is under fDisplayLock.
     thread_call_t fMirrorCall = nullptr;
@@ -570,7 +621,7 @@ public:
     bool bootDeviceAdmits(task_t task);
     // for ArcXeAccelerator and ArcXePipeClient
     IOReturn pipeMayOpen(UInt32 type, bool root, task_t task);
-    int pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out, bool write);  // called with the pipe lock held
+    int pipeScreenForTask(task_t task, int pid, uint32_t index, arcxe_pipe_image *out, bool write);  // called with the pipe lock held
     bool pipeClientOpen(ArcXePipeClient *client);
     void pipeClientClose(ArcXePipeClient *client);
     void pipeLock() { IOLockLock(fPipeLock); }
@@ -890,7 +941,7 @@ void ArcXe::bringUp()
     // picture to say where the framebuffer driver's memory is.
     if (manual && fDisplayLock) {
         IOLockLock(fDisplayLock);
-        const bool inPlace = fDisplayInPlace;
+        const bool inPlace = fHead[0].inPlace || fHead[1].joined;
         IOLockUnlock(fDisplayLock);
         if (inPlace) {
             arcxe_trace_write(&fOS, ARCXE_TRACE_OFF " (the desktop's picture is lit by this driver: no bring-up; "
@@ -930,7 +981,7 @@ void ArcXe::bringUp()
     unsigned unfinished = 0;
     int autoRun = 1, busMaster = 0, watchMs = 0, watchStepMs = 50, watchMmio = 0, bootSettleMs = 20000, metal = 0, pipe = 0;
     int metalAtBoot = -1, windowServerAtBoot = -1, pipeAtBoot = -1, rehearsal = 0, heartbeatS = 0, bootAer = 0;
-    int desktop = 0, displayCfg = 0, displayMirror = 0, displayTakeover = 0, displayModes = 0;
+    int desktop = 0, displayCfg = 0, displayMirror = 0, displayTakeover = 0, displayModes = 0, displayHeads = 1;
     ArcXeDisplayRequest displayReq = {};
     displayReq.port = -1;
     bool bootMetal = false;
@@ -1011,6 +1062,7 @@ void ArcXe::bringUp()
             displayMirror = arcxe_config_int(text, len, "display-mirror=", 0);
             displayTakeover = arcxe_config_int(text, len, "display-takeover=", 0);
             displayModes = arcxe_config_int(text, len, "display-modes=", 0);
+            displayHeads = arcxe_config_int(text, len, "display-heads=", 1);
             if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
                 len = arcxe_config_without(text, len, "metal-at-boot=");
                 len = arcxe_config_without(text, len, "windowserver-at-boot=");
@@ -1083,6 +1135,24 @@ void ArcXe::bringUp()
     setProperty("ArcXePipeExpected", fPipeBoot ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("ArcXePipeReady", kOSBooleanFalse);
     setProperty("ArcXePipeState", fPipeBoot ? "expected" : "none");
+    // display-heads=2: the second monitor's framebuffer must be there before WindowServer starts and before the
+    // AGDC object below names the card's framebuffers. Asked of ArcXeFB now, at boot only, from the registry alone
+    // (nothing of the card is touched). It is offline until this boot's bring-up has lit a second monitor; it is
+    // asked for only where that can happen and macOS can then be told (a take-over with the framebuffer's modes).
+    fDisplayHeadsCfg = displayHeads;
+    if (!manual && displayHeads >= 2) {
+        const bool willRun = fLevel >= 4 && autoRun && (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
+        const char *whyNot = displayHeads > ARCXE_DISPLAY_HEADS ? "this driver has two heads" :
+                             displayCfg < 1 || displayTakeover != 1 || displayModes != 1 ?
+                             "it needs display=1, display-takeover=1 and display-modes=1 with it" :
+                             displayMirror == 1 ? "not with display-mirror=1" :
+                             !willRun ? "this boot has no bring-up that reaches level 4" : nullptr;
+        secondHeadEarly(whyNot == nullptr, whyNot);
+    }
+    // (the second monitor's screen is macOS's from the moment its framebuffer was made: the core keeps that memory
+    // out of use at this bring-up and at every later one of this boot)
+    opt.displayPlaceOffset = fSecondPlaceOffset;
+    opt.displayPlaceBytes = fSecondPlaceBytes;
     // A one-shot boot experiment publishes the bare service before the bring-up, for the whole boot (no timer:
     // arcxe_metal_boot_keep). It grants nothing by itself: the bundle's gate gives WindowServer a device only if
     // windowserver-at-boot=1 was consumed and the card serves processes.
@@ -1170,6 +1240,9 @@ void ArcXe::bringUp()
     fDisplayCfgReq = displayReq;
     fDisplayCfgMirror = displayMirror == 1;
     strlcpy(fDisplayStatus, "off (a bring-up is running)", sizeof(fDisplayStatus));
+    // (a second monitor lit by hand goes dark with the core; one macOS has keeps a bring-up from running at all)
+    fHead[1] = DisplayHead();
+    fDisplayStatus2[0] = 0;
     IOLockUnlock(fDisplayLock);
     removeProperty("ArcXeDisplay");
     if (fCoreUsed) {
@@ -1271,6 +1344,26 @@ void ArcXe::bringUp()
         xe_os_checkpoint(&fOS, "display=1: light the card's own output");
         const int derr = displayLight(displayReq, displayTakeover == 1, displayMirror == 1, "display=1", true);
         arcxe_trace_write(&fOS, "== display: display=1: %s (error %d)", derr ? "nothing lit" : "lit", derr);
+        // display-heads=2: a second monitor, on the second head, once the first shows the desktop in its place.
+        // Only where ArcXeFB made its second framebuffer at this boot: a monitor lit with nothing in macOS to
+        // draw on it would show the test picture for good.
+        if (!derr && fSecondFb && !fOS.stopping) {
+            IOLockLock(fDisplayLock);
+            const bool firstInPlace = fHead[0].inPlace;
+            IOLockUnlock(fDisplayLock);
+            if (firstInPlace) {
+                xe_os_checkpoint(&fOS, "display-heads=2: light a second monitor");
+                ArcXeDisplayRequest second = {};
+                second.port = -1;
+                const int serr = displayLightSecond(second, "display-heads=2");
+                arcxe_trace_write(&fOS, "== display: display-heads=2: %s (error %d)", serr == ENODEV ?
+                                  "no second monitor: the second framebuffer stays offline" : serr ?
+                                  "the second monitor was not lit: its framebuffer stays offline" : "a second monitor is lit", serr);
+            } else {
+                arcxe_trace_write(&fOS, "== display: display-heads=2: the first head is not in the firmware's framebuffer: "
+                                  "no second monitor is lit");
+            }
+        }
         if (!derr && displayModes == 1 && fJoinCall) {
             IOLockLock(fPipeLock);
             fJoinPending = true;
@@ -1303,21 +1396,21 @@ void ArcXe::bringUp()
     fPipeAllowed = manual && pipe == 1 && fServing;
     bool modeFromConsole = false;
     if (!fPipeBoot) {
-        fModeWidth = fModeHeight = 0;
+        fScreen[0].modeWidth = fScreen[0].modeHeight = 0;
         for (unsigned i = 0; i < ARCXE_MAX_PIPES; i++) {
             if (info.pipe[i].enabled && info.pipe[i].hactive && info.pipe[i].vactive) {
-                fModeWidth = info.pipe[i].hactive;
-                fModeHeight = info.pipe[i].vactive;
+                fScreen[0].modeWidth = info.pipe[i].hactive;
+                fScreen[0].modeHeight = info.pipe[i].vactive;
                 break;
             }
         }
         // No pipe of the card's is running (the card passed through to a virtual machine, where no firmware lit
         // it): the mode the AGDC object answers with is then the boot console's, the screen the desktop is on.
-        if (!fModeWidth) {
+        if (!fScreen[0].modeWidth) {
             uint32_t w = 0, h = 0, rowBytes = 0;
             if (consoleMode(&w, &h, &rowBytes, nullptr, 0)) {
-                fModeWidth = w;
-                fModeHeight = h;
+                fScreen[0].modeWidth = w;
+                fScreen[0].modeHeight = h;
                 modeFromConsole = true;
             }
         }
@@ -1326,7 +1419,7 @@ void ArcXe::bringUp()
     IOLockUnlock(fPipeLock);
     if (modeFromConsole)
         IOLog("ArcXe: display pipe: no pipe of the card's is running; the mode is the boot console's, %ux%u\n",
-              fModeWidth, fModeHeight);
+              fScreen[0].modeWidth, fScreen[0].modeHeight);
     if (!manual && fPipeBoot) bootPipeAfterBringUp(info);
     // The rehearsal: a session as a boot would make it, now, for the test program arcxe-rehearse.
     if (manual && rehearsal == 1 && metal == 1 && pipe == 1 && fServing) {
@@ -1469,12 +1562,12 @@ void ArcXe::mirrorTick()
     IOLockLock(fPipeLock);
     passes = fPipeCopyPasses;
     pipeWrites = fPipeReady;
-    if (fCursorFb && fCursorShare.lock && fCursorShare.cursor) {
-        IOLockLock((IOLock *)fCursorShare.lock);
-        const arcxe_cursor *c = fCursorShare.cursor;
+    if (fScreen[0].cursorFb && fScreen[0].cursorShare.lock && fScreen[0].cursorShare.cursor) {
+        IOLockLock((IOLock *)fScreen[0].cursorShare.lock);
+        const arcxe_cursor *c = fScreen[0].cursorShare.cursor;
         paints = c->paints + c->erases;
         if (c->drawn) { curY0 = c->dy; curY1 = (int64_t)c->dy + c->dh; }
-        IOLockUnlock((IOLock *)fCursorShare.lock);
+        IOLockUnlock((IOLock *)fScreen[0].cursorShare.lock);
     }
     IOLockUnlock(fPipeLock);
 
@@ -1527,11 +1620,25 @@ void ArcXe::mirrorTick()
 // sides, eight colour bars, a grey ramp under them, and a cross through the middle.
 void ArcXe::displayPaint(const ArcXeDisplayState &st)
 {
-    static const uint32_t bars[8] = { 0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000,
-                                      0xff0000ff, 0xff101010 };
     const uint32_t w = st.fbWidth, h = st.fbHeight, row = st.fbRowBytes;
     if (!fDisplayMap || !w || !h || row < w * 4 || fDisplayMap->getLength() < (uint64_t)row * h) return;
-    volatile uint32_t *base = (volatile uint32_t *)fDisplayMap->getVirtualAddress();
+    displayPaintAt((volatile uint32_t *)fDisplayMap->getVirtualAddress(), w, h, row, false);
+}
+
+// The test picture (bars, a ramp, a chequered band, a white edge and a cross), or black, into a mapped framebuffer.
+void ArcXe::displayPaintAt(volatile uint32_t *base, uint32_t w, uint32_t h, uint32_t row, bool black)
+{
+    static const uint32_t bars[8] = { 0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000,
+                                      0xff0000ff, 0xff101010 };
+    if (!base || !w || !h || row < w * 4) return;
+    if (black) {
+        for (uint32_t y = 0; y < h; y++) {
+            volatile uint64_t *px = (volatile uint64_t *)((volatile uint8_t *)base + (size_t)y * row);
+            for (uint32_t x = 0; x < row / 8; x++) px[x] = 0;
+        }
+        arcxe_sfence();
+        return;
+    }
     const uint32_t rampTop = h * 2 / 3, rampEnd = h * 5 / 6;
     for (uint32_t y = 0; y < h; y++) {
         volatile uint32_t *px = (volatile uint32_t *)((volatile uint8_t *)base + (size_t)y * row);
@@ -1545,10 +1652,14 @@ void ArcXe::displayPaint(const ArcXeDisplayState &st)
             px[x] = c;
         }
     }
+    arcxe_sfence();
 }
 
-void ArcXe::displayReport(const ArcXeDisplayState &st, const char *note)
+// What a head has lit, for the registry: ArcXeDisplay (head 0, as before 0.19.0) and ArcXeDisplaySecond (head 1).
+void ArcXe::displayReport(uint32_t head, const ArcXeDisplayState &st, const char *note)
 {
+    if (head >= ARCXE_DISPLAY_HEADS) return;
+    const DisplayHead &H = fHead[head];
     OSDictionary *d = OSDictionary::withCapacity(40);
     if (!d) return;
     auto num = [&](const char *key, uint64_t v) {
@@ -1615,21 +1726,26 @@ void ArcXe::displayReport(const ArcXeDisplayState &st, const char *note)
         d->setObject("ScaledByThePipe", st.scaled ? kOSBooleanTrue : kOSBooleanFalse);
         num("FrameCount", st.frameCount);
     }
-    d->setObject("InTheFirmwareFramebuffer", fDisplayInPlace ? kOSBooleanTrue : kOSBooleanFalse);
-    d->setObject("FramebufferSetsModes", fDisplayJoined ? kOSBooleanTrue : kOSBooleanFalse);
-    if (fDisplayInPlace) {
-        num("PlaceVideoMemoryOffset", fPlaceOffset);
-        num("PlaceBytes", fPlaceCapacity);
-        num("DesktopWidth", fPlaceWidth);
-        num("DesktopHeight", fPlaceHeight);
-        num("DesktopRowBytes", fPlaceRowBytes);
+    // (head 0: its place is the firmware's framebuffer. Head 1: video memory of the head's own)
+    d->setObject(head ? "InAPlaceOfItsOwn" : "InTheFirmwareFramebuffer", H.inPlace ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("FramebufferSetsModes", H.joined ? kOSBooleanTrue : kOSBooleanFalse);
+    num("Head", head);
+    num("HeadsLit", st.heads);
+    num("CoreClockRaisedUnderARunningPipe", st.cdclkLiveChanges);
+    if (head) d->setObject("SecondFramebuffer", fSecondFb ? kOSBooleanTrue : kOSBooleanFalse);
+    if (H.inPlace) {
+        num("PlaceVideoMemoryOffset", H.placeOffset);
+        num("PlaceBytes", H.placeCapacity);
+        num("DesktopWidth", H.placeWidth);
+        num("DesktopHeight", H.placeHeight);
+        num("DesktopRowBytes", H.placeRowBytes);
         num("ModeIndex", st.modeIndex);
-        num("FramebufferModeSets", fFbModeSets);
-        num("FramebufferModeSetFailures", fFbModeSetFailures);
-        num("LitAgainAfterAFailure", fFbRelit);
+        num("FramebufferModeSets", H.fbModeSets);
+        num("FramebufferModeSetFailures", H.fbModeSetFailures);
+        num("LitAgainAfterAFailure", H.fbRelit);
     }
-    d->setObject("Mirror", fMirrorOn ? kOSBooleanTrue : kOSBooleanFalse);
-    if (fMirrorOn || fMirrorFull) {
+    if (!head) d->setObject("Mirror", fMirrorOn ? kOSBooleanTrue : kOSBooleanFalse);
+    if (!head && (fMirrorOn || fMirrorFull)) {
         num("MirrorFullCopies", fMirrorFull);
         num("MirrorPointerCopies", fMirrorPartial);
         num("MirrorCopyMicroseconds", fMirrorNs / 1000);
@@ -1647,8 +1763,28 @@ void ArcXe::displayReport(const ArcXeDisplayState &st, const char *note)
     num("AUXRetries", st.auxRetries);
     num("AUXFailures", st.auxFailures);
     num("LastError", (uint64_t)(uint32_t)(st.lastError < 0 ? -st.lastError : st.lastError));
-    setProperty("ArcXeDisplay", d);
+    setProperty(head ? "ArcXeDisplaySecond" : "ArcXeDisplay", d);
     d->release();
+}
+
+// The project's framebuffer of a head, retained: the one on the card's boot picture (head 0: the object of its
+// class under the card that is not the second monitor's), or the second monitor's (head 1). Nothing if there is none.
+IOService *ArcXe::copyFramebufferOfHead(uint32_t head)
+{
+    IOService *fb = nullptr;
+    if (head == 1) {
+        fb = fSecondFb;
+        if (fb) fb->retain();
+        return fb;
+    }
+    if (OSIterator *it = fPCI ? fPCI->getChildIterator(gIOServicePlane) : nullptr) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *f = OSDynamicCast(IOService, o);
+            if (f && !fb && f != fSecondFb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
+        }
+        it->release();
+    }
+    return fb;
 }
 
 // The project's framebuffer on the card, when it sits on the card's own picture (not on a console that is another
@@ -1659,7 +1795,7 @@ IOService *ArcXe::copyCardFramebuffer(uint64_t *phys, uint32_t *width, uint32_t 
     if (OSIterator *it = fPCI ? fPCI->getChildIterator(gIOServicePlane) : nullptr) {
         while (OSObject *o = it->getNextObject()) {
             IOService *f = OSDynamicCast(IOService, o);
-            if (f && !fb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
+            if (f && !fb && f != fSecondFb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
         }
         it->release();
     }
@@ -1684,24 +1820,26 @@ IOService *ArcXe::copyCardFramebuffer(uint64_t *phys, uint32_t *width, uint32_t 
     return fb;
 }
 
-// The pipe's own mapping of the screen, made large enough for any mode's framebuffer in the place. True when it
-// is (or when the pipe has no mapping of the card's memory at all: then there is nothing to grow).
-bool ArcXe::screenRemap(uint64_t capacity)
+// The pipe's own mapping of a head's screen, made large enough for any mode's framebuffer in the place. True when
+// it is (or when the pipe has no mapping of that screen at all: then there is nothing to grow).
+bool ArcXe::screenRemap(uint32_t head, uint64_t capacity)
 {
+    if (head >= ARCXE_DISPLAY_HEADS) return false;
     bool ok = true;
     IOLockLock(fPipeLock);
-    if (fScreenImage.base && !fScreenForeign && fScreenMapBytes < capacity) {
+    PipeScreen &S = fScreen[head];
+    if (S.image.base && !(head == 0 && fScreenForeign) && S.mapBytes < capacity) {
         IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-            (IOPhysicalAddress)(fOS.barStart[2] + fPlaceOffset), (IOByteCount)capacity, kIODirectionInOut);
+            (IOPhysicalAddress)(fOS.barStart[2] + fHead[head].placeOffset), (IOByteCount)capacity, kIODirectionInOut);
         IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
         OSSafeReleaseNULL(md);
         if (map && map->getVirtualAddress() && map->getLength() >= capacity) {
             // (the copies run under this lock: none is using the old mapping now)
-            OSSafeReleaseNULL(fScreenMap);
-            fScreenMap = map;
-            fScreenMapBytes = (size_t)capacity;
-            fScreenImage.base = (uint8_t *)map->getVirtualAddress();
-            fScreenImage.bytes = capacity;
+            OSSafeReleaseNULL(S.map);
+            S.map = map;
+            S.mapBytes = (size_t)capacity;
+            S.image.base = (uint8_t *)map->getVirtualAddress();
+            S.image.bytes = capacity;
         } else {
             OSSafeReleaseNULL(map);
             ok = false;
@@ -1711,35 +1849,43 @@ bool ArcXe::screenRemap(uint64_t capacity)
     return ok;
 }
 
-// The desktop's framebuffer has another size from now on: what the display pipe writes its frames into, and the
-// mode the AGDC object answers with.
-void ArcXe::screenGeometry(uint32_t width, uint32_t height, uint32_t rowBytes)
+// A head's framebuffer has another size from now on: what the display pipe writes that screen's frames into, and
+// the mode the AGDC object answers with for it.
+void ArcXe::screenGeometry(uint32_t head, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
+    if (head >= ARCXE_DISPLAY_HEADS) return;
     IOLockLock(fPipeLock);
-    if (fScreenImage.base && !fScreenForeign && (uint64_t)rowBytes * height <= fScreenMapBytes) {
-        fScreenImage.width = width;
-        fScreenImage.height = height;
-        fScreenImage.bytes_per_row = rowBytes;
+    PipeScreen &S = fScreen[head];
+    if (S.image.base && !(head == 0 && fScreenForeign) && (uint64_t)rowBytes * height <= S.mapBytes) {
+        S.image.width = width;
+        S.image.height = height;
+        S.image.bytes_per_row = rowBytes;
     }
-    fModeWidth = width;
-    fModeHeight = height;
-    if (fAgdc) fAgdc->setMode(width, height);
+    S.modeWidth = width;
+    S.modeHeight = height;
+    if (fAgdc) fAgdc->setMode(head, width, height);
     IOLockUnlock(fPipeLock);
 }
 
-// Black in the first `bytes` of the place, before a plane of another size shows what the old one left there.
-void ArcXe::placeClear(uint64_t bytes)
+// Black in the first `bytes` of a head's place, before a plane of another size shows what the old one left there.
+// Or, for a monitor no framebuffer driver has (head 1 lit by hand), the test picture of w x h in rows of `row`.
+void ArcXe::placeClear(uint32_t head, uint64_t bytes, bool testPicture, uint32_t w, uint32_t h, uint32_t row)
 {
+    if (head >= ARCXE_DISPLAY_HEADS) return;
     const uint64_t mapped = (bytes + PAGE_SIZE - 1) & ~(uint64_t)(PAGE_SIZE - 1);
-    if (!bytes || mapped > fPlaceCapacity || !fOS.barStart[2]) return;
+    if (!bytes || mapped > fHead[head].placeCapacity || !fOS.barStart[2]) return;
     IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
-        (IOPhysicalAddress)(fOS.barStart[2] + fPlaceOffset), (IOByteCount)mapped, kIODirectionInOut);
+        (IOPhysicalAddress)(fOS.barStart[2] + fHead[head].placeOffset), (IOByteCount)mapped, kIODirectionInOut);
     IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
     OSSafeReleaseNULL(md);
     if (map && map->getVirtualAddress() && map->getLength() >= mapped) {
-        volatile uint64_t *px = (volatile uint64_t *)map->getVirtualAddress();
-        for (uint64_t i = 0; i < mapped / 8; i++) px[i] = 0;
-        arcxe_sfence();
+        if (testPicture && w && h && row >= w * 4 && (uint64_t)row * h <= mapped) {
+            displayPaintAt((volatile uint32_t *)map->getVirtualAddress(), w, h, row, false);
+        } else {
+            volatile uint64_t *px = (volatile uint64_t *)map->getVirtualAddress();
+            for (uint64_t i = 0; i < mapped / 8; i++) px[i] = 0;
+            arcxe_sfence();
+        }
     }
     OSSafeReleaseNULL(map);
 }
@@ -1765,11 +1911,12 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
     boot.version = ARCXE_BOOT_DISPLAY_VERSION;
 
     IOLockLock(fDisplayLock);
-    if (fDisplayJoined) {
-        // (reading the sysctl still says what is lit)
+    if (fHead[0].joined || fHead[1].joined) {
+        // (reading the sysctl still says what is lit. Either framebuffer's: lighting the first head looks at
+        // every port anew, and a framebuffer that has a monitor's modes knows them by their place in the list)
         IOLockUnlock(fDisplayLock);
         OSSafeReleaseNULL(cardFb);
-        IOLog("ArcXe: display (%s): the framebuffer sets the modes now (System Settings): nothing done\n", who);
+        IOLog("ArcXe: display (%s): a framebuffer sets the modes now (System Settings): nothing done\n", who);
         return EBUSY;
     }
     displayUnmap();                         // (a mode set gives the old framebuffer back)
@@ -1790,7 +1937,7 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
         err = ENXIO;
         strlcpy(note, "no bring-up has run", sizeof(note));
     } else {
-        arcxe_core_display_state(fCore, &st);
+        arcxe_core_display_state(fCore, 0, &st);
         arcxe_core_boot_display(fCore, &boot);
         const bool firmware = boot.state == kArcXeBootDisplayValid;
         // A pipe a firmware lit is the picture the framebuffer driver adopted and the desktop is on: taking it
@@ -1801,8 +1948,8 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
         } else if (firmware && cardFb) {
             // ... and what is lit instead lives in the firmware's framebuffer: the desktop's size and rows, in the
             // memory ArcXeFB, IOFramebuffer, WindowServer and the display pipe have mapped.
-            const uint32_t w = fDisplayInPlace ? fPlaceWidth : fbW, h = fDisplayInPlace ? fPlaceHeight : fbH;
-            const uint32_t wantRow = fDisplayInPlace ? fPlaceRowBytes : fbRow;
+            const uint32_t w = fHead[0].inPlace ? fHead[0].placeWidth : fbW, h = fHead[0].inPlace ? fHead[0].placeHeight : fbH;
+            const uint32_t wantRow = fHead[0].inPlace ? fHead[0].placeRowBytes : fbRow;
             uint32_t row = 0;
             if (arcxe_core_display_boot_place(fCore, &placeOffset, &placeCapacity) ||
                 fOS.barStart[2] + placeOffset != fbPhys) {
@@ -1836,25 +1983,36 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
                 err = ENODEV;
                 strlcpy(note, "no DisplayPort monitor with a readable EDID is plugged in", sizeof(note));
             } else {
+                // In place and no port asked for: the monitor the firmware's picture is on, whichever else is
+                // plugged in (the desktop stays on the screen it was on; another monitor is the second head's).
+                if (place && req.port < 0 && !st.active) {
+                    ArcXeDisplayState seen = {};
+                    arcxe_core_display_state(fCore, 0, &seen);
+                    const int bootPort = arcxe_core_display_boot_port(fCore);
+                    if (bootPort >= 0 && (seen.sinks & (1u << bootPort))) req.port = bootPort;
+                    IOLog("ArcXe: display (%s): the firmware's picture is on port %s%s\n", who,
+                          bootPort >= 0 ? arcxe_core_display_port_name((uint32_t)bootPort) : "?",
+                          req.port >= 0 ? ": that monitor is lit again" : ", which has no monitor this driver can light: the first found is taken");
+                }
                 // in place and no mode asked for: the desktop's own size, where the monitor has it
                 const bool sized = place && !req.width && !req.height && !req.modeIndex;
                 const bool wasLit = st.active != 0;
                 if (sized) { req.width = req.fbWidth; req.height = req.fbHeight; }
-                int r = arcxe_core_display_modeset(fCore, &req);
+                int r = arcxe_core_display_modeset(fCore, 0, &req);
                 if (r == -EINVAL && sized) {    // (it has not: its preferred mode, the desktop scaled into it)
                     req.width = req.height = 0;
-                    r = arcxe_core_display_modeset(fCore, &req);
+                    r = arcxe_core_display_modeset(fCore, 0, &req);
                 }
                 if (r && place) {
                     // If that went dark, the desktop is on nothing. Once more; then what this driver had lit before.
-                    arcxe_core_display_state(fCore, &st);
+                    arcxe_core_display_state(fCore, 0, &st);
                     if (!st.active || !wasLit) {
                         IOLog("ArcXe: display (%s): the mode set in place failed (error %d): once more\n", who, -r);
-                        r = arcxe_core_display_modeset(fCore, &req);
-                        if (r && fDisplayInPlace && fDisplayLast.fbFixed) {
-                            arcxe_core_display_state(fCore, &st);
-                            if (!st.active && !arcxe_core_display_modeset(fCore, &fDisplayLast)) {
-                                fFbRelit++;
+                        r = arcxe_core_display_modeset(fCore, 0, &req);
+                        if (r && fHead[0].inPlace && fHead[0].last.fbFixed) {
+                            arcxe_core_display_state(fCore, 0, &st);
+                            if (!st.active && !arcxe_core_display_modeset(fCore, 0, &fHead[0].last)) {
+                                fHead[0].fbRelit++;
                                 strlcpy(note, "the mode was not set; what was lit before is lit again", sizeof(note));
                             }
                         }
@@ -1866,7 +2024,7 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
                 }
             }
         }
-        arcxe_core_display_state(fCore, &st);
+        arcxe_core_display_state(fCore, 0, &st);
     }
     coreLeave();
     OSSafeReleaseNULL(cardFb);
@@ -1874,17 +2032,17 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
     if (!err && st.active && place) {
         coreEnter();
         if (fCoreUsed) {
-            check = arcxe_core_display_check(fCore, 300);
-            arcxe_core_display_state(fCore, &st);
+            check = arcxe_core_display_check(fCore, 0, 300);
+            arcxe_core_display_state(fCore, 0, &st);
         }
         coreLeave();
-        fDisplayInPlace = true;
-        fPlaceOffset = placeOffset;
-        fPlaceCapacity = placeCapacity;
-        fPlaceWidth = st.fbWidth;
-        fPlaceHeight = st.fbHeight;
-        fPlaceRowBytes = st.fbRowBytes;
-        fDisplayLast = req;
+        fHead[0].inPlace = true;
+        fHead[0].placeOffset = placeOffset;
+        fHead[0].placeCapacity = placeCapacity;
+        fHead[0].placeWidth = st.fbWidth;
+        fHead[0].placeHeight = st.fbHeight;
+        fHead[0].placeRowBytes = st.fbRowBytes;
+        fHead[0].last = req;
         if (check) strlcpy(note, "lit, and the check afterwards found a fault: see the log", sizeof(note));
     } else if (!err && st.active) {
         // The framebuffer as IOFramebuffer maps a screen: write-combining, from a descriptor of its own.
@@ -1904,9 +2062,9 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
         }
         coreEnter();
         if (fCoreUsed) {
-            arcxe_core_display_plane_on(fCore);
-            check = arcxe_core_display_check(fCore, 300);
-            arcxe_core_display_state(fCore, &st);
+            arcxe_core_display_plane_on(fCore, 0);
+            check = arcxe_core_display_check(fCore, 0, 300);
+            arcxe_core_display_state(fCore, 0, &st);
         }
         coreLeave();
         if (check) strlcpy(note, "lit, and the check afterwards found a fault: see the log", sizeof(note));
@@ -1920,7 +2078,7 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
                  check ? " (check failed)" : "");
     else
         snprintf(fDisplayStatus, sizeof(fDisplayStatus), "%s%s%s", st.ready ? "dark" : "off", note[0] ? ": " : "", note);
-    displayReport(st, note);
+    displayReport(0, st, note);
     IOLockUnlock(fDisplayLock);
 
     IOLog("ArcXe: display (%s): %s%s%s\n", who, fDisplayStatus, st.active && note[0] ? ": " : "", st.active ? note : "");
@@ -1928,53 +2086,203 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
     return err ? err : check ? EIO : 0;
 }
 
-// The picture is this driver's, in the firmware's framebuffer: the framebuffer driver is told, with the monitor's
-// modes and its EDID (arcxe_bridge.h). From its answer on it offers them to macOS and sets one by asking this
-// driver (displaySetModeForFb). The answer is an errno value.
-int ArcXe::displayJoin(const char *who)
+// Lights a second monitor on head 1 (pipe C), beside whatever head 0 shows. Its framebuffer lives in a place of
+// that head's own in video memory, large enough for the monitor's largest mode, so that the second framebuffer of
+// ArcXeFB (if there is one) can be given one address for every mode. With that framebuffer there, the screen
+// starts black and macOS draws on it once displayJoin(1) has told the framebuffer; without it (by hand, a card
+// whose ArcXeFB has no second head) the test picture is shown. The answer is an errno value.
+int ArcXe::displayLightSecond(const ArcXeDisplayRequest &reqIn, const char *who)
 {
     if (!fDisplayLock || fOS.stopping) return ENXIO;
+    ArcXeDisplayRequest req = reqIn;
+    ArcXeDisplayState st = {}, st0 = {};
+    ArcXeBootDisplay boot = {};
+    char note[160] = "";
+    int err = 0, check = 0;
+    uint64_t offset = 0, capacity = 0;
+    boot.version = ARCXE_BOOT_DISPLAY_VERSION;
+
+    IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[1];
+    if (H.joined) {
+        IOLockUnlock(fDisplayLock);
+        IOLog("ArcXe: display (%s): the second monitor's framebuffer sets its modes now (System Settings): nothing done\n", who);
+        return EBUSY;
+    }
+    coreEnter();
+    if (!fCoreUsed) {
+        err = ENXIO;
+        strlcpy(note, "no bring-up has run", sizeof(note));
+    } else {
+        arcxe_core_display_state(fCore, 0, &st0);
+        arcxe_core_boot_display(fCore, &boot);
+        // A firmware's picture that this driver has not taken over is the desktop's: lighting anything switches
+        // every pipe of somebody else's off (core/xe_display.c), so the first head comes first.
+        if (boot.state == kArcXeBootDisplayValid && !st0.tookOver && !st0.active) {
+            err = EBUSY;
+            strlcpy(note, "a firmware lit this card's display and it is not taken over: the first head first (\"on takeover\")", sizeof(note));
+        } else {
+            const int found = st0.ready ? 1 : arcxe_core_display_up(fCore);
+            arcxe_core_display_state(fCore, 1, &st);
+            if (found < 0) {
+                err = found == -ENODEV ? ENODEV : EIO;
+                snprintf(note, sizeof(note), "the display engine did not come up (error %d)", -found);
+            } else if (!st.nmodes || (req.port >= 0 && !(st.sinks & (1u << req.port)))) {
+                err = ENODEV;
+                strlcpy(note, req.port >= 0 ? "no DisplayPort monitor with a readable EDID on that port" :
+                        "no second DisplayPort monitor with a readable EDID is plugged in", sizeof(note));
+            } else {
+                // The place: room for the largest mode that can be lit of the monitor head 1 will have (the one
+                // the state above describes: the first the other head has not). A port that was named may have
+                // another monitor on it: then room for any.
+                uint64_t most = 0;
+                for (uint32_t i = 0; i < st.nmodes; i++) {
+                    if (!(st.modes[i].flags & ARCXE_MODE_POSSIBLE)) continue;
+                    const uint64_t b = arcxe_core_display_fb_bytes(st.modes[i].width, st.modes[i].height, nullptr);
+                    if (b > most) most = b;
+                }
+                if (req.port >= 0 && (uint32_t)req.port != st.monitorPort) most = 64ull << 20;
+                if (most < (16ull << 20)) most = 16ull << 20;
+                if (most > (64ull << 20)) most = 64ull << 20;
+                const uint64_t want = (most + (2ull << 20) - 1) & ~((2ull << 20) - 1);
+                uint64_t keptOffset = 0, keptBytes = 0;
+                int r = 0;
+                if (!arcxe_core_display_kept_place(fCore, &keptOffset, &keptBytes)) {
+                    // The second framebuffer's screen: the place the core has kept since the bring-up, which is
+                    // the memory that framebuffer gave macOS. All of it, whatever this monitor's modes need (one
+                    // that does not fit is not offered, and a preferred mode that does not fit is not lit).
+                    r = arcxe_core_display_place(fCore, 1, keptBytes, &offset);
+                    capacity = keptBytes;
+                    if (!r && (offset != fSecondPlaceOffset || keptBytes != fSecondPlaceBytes)) r = -EINVAL;
+                } else if (fSecondFb) {
+                    // (the framebuffer has a screen and the core could not keep it: nothing may be lit elsewhere
+                    // and called that framebuffer's)
+                    r = -ENOSPC;
+                } else if (H.inPlace && H.placeCapacity >= want) {
+                    offset = H.placeOffset;
+                    capacity = H.placeCapacity;
+                } else {
+                    r = arcxe_core_display_place(fCore, 1, want, &offset);
+                    capacity = want;
+                }
+                if (r) {
+                    err = r == -EBUSY ? EBUSY : ENOMEM;
+                    snprintf(note, sizeof(note), "no video memory the CPU reaches for the second monitor's framebuffers "
+                             "(%llu MiB wanted, error %d)%s", (unsigned long long)(want >> 20), -r,
+                             fSecondFb ? ": the place its framebuffer was made with was not kept" : "");
+                } else {
+                    req.fbFixed = 1;
+                    req.fbVramOffset = offset;
+                    req.fbCapacity = capacity;
+                    req.fbWidth = req.fbHeight = 0;         // (the mode's own size: no scaler on a screen macOS is to have)
+                    req.planeOff = 1;
+                    r = arcxe_core_display_modeset(fCore, 1, &req);
+                    if (r) {
+                        err = r == -ENODEV ? ENODEV : r == -EINVAL ? EINVAL : r == -ENOSPC ? ENOSPC : r == -EBUSY ? EBUSY : EIO;
+                        snprintf(note, sizeof(note), "the mode was not set on the second head (error %d): see the log", -r);
+                    }
+                }
+            }
+        }
+        arcxe_core_display_state(fCore, 1, &st);
+    }
+    coreLeave();
+
+    if (!err && st.active) {
+        H.inPlace = true;
+        H.placeOffset = offset;
+        H.placeCapacity = capacity;
+        H.placeWidth = st.fbWidth;
+        H.placeHeight = st.fbHeight;
+        H.placeRowBytes = st.fbRowBytes;
+        H.last = req;
+        H.last.planeOff = 0;
+        // Black where a framebuffer driver will have macOS draw, the test picture where nobody will.
+        placeClear(1, (uint64_t)st.fbRowBytes * st.fbHeight, fSecondFb == nullptr, st.fbWidth, st.fbHeight, st.fbRowBytes);
+        coreEnter();
+        if (fCoreUsed) {
+            arcxe_core_display_plane_on(fCore, 1);
+            check = arcxe_core_display_check(fCore, 1, 300);
+            arcxe_core_display_state(fCore, 1, &st);
+        }
+        coreLeave();
+        if (check) strlcpy(note, "lit, and the check afterwards found a fault: see the log", sizeof(note));
+    } else if (!err) {
+        err = EIO;
+    }
+    if (st.active)
+        snprintf(fDisplayStatus2, sizeof(fDisplayStatus2), "second: lit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, "
+                 "frame %u, on pipe C%s", arcxe_core_display_port_name(st.port), st.monitor, st.mode.width, st.mode.height,
+                 st.mode.refreshMilliHz / 1000, st.mode.refreshMilliHz % 1000, st.linkRate, st.lanes, st.frameCount,
+                 check ? " (check failed)" : "");
+    else
+        snprintf(fDisplayStatus2, sizeof(fDisplayStatus2), "second: dark%s%s", note[0] ? ": " : "", note);
+    displayReport(1, st, note);
+    IOLockUnlock(fDisplayLock);
+    // (the size the AGDC object answers with for the second framebuffer, and the pipe's second screen if a boot
+    // session's pipe is waiting for it)
+    if (!err && st.active) {
+        screenGeometry(1, st.fbWidth, st.fbHeight, st.fbRowBytes);
+        screenAttachSecond();
+    }
+    IOLog("ArcXe: display (%s): %s%s%s\n", who, fDisplayStatus2, st.active && note[0] ? ": " : "", st.active ? note : "");
+    arcxe_trace_write(&fOS, "== display (%s): %s", who, fDisplayStatus2);
+    return err ? err : check ? EIO : 0;
+}
+
+// A head's picture is this driver's, in that head's place (head 0: the firmware's framebuffer; head 1: its own):
+// the head's framebuffer driver is told, with the monitor's modes and its EDID (arcxe_bridge.h). From its answer
+// on it offers them to macOS and sets one by asking this driver (displaySetModeForFb). For head 1 that is also
+// what puts the second framebuffer online. The answer is an errno value.
+int ArcXe::displayJoin(uint32_t head, const char *who)
+{
+    if (!fDisplayLock || fOS.stopping || head >= ARCXE_DISPLAY_HEADS) return ENXIO;
     uint64_t fbPhys = 0;
     uint32_t fbW = 0, fbH = 0, fbRow = 0;
-    IOService *fb = copyCardFramebuffer(&fbPhys, &fbW, &fbH, &fbRow);
+    IOService *fb = head == 0 ? copyCardFramebuffer(&fbPhys, &fbW, &fbH, &fbRow) : copyFramebufferOfHead(1);
     ArcXeFBDisplay *d = (ArcXeFBDisplay *)IOMalloc(sizeof(ArcXeFBDisplay));
     ArcXeDisplayState st = {};
     char note[160] = "";
     int err = 0;
 
     IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[head];
     if (!fb) {
         err = ENODEV;
-        strlcpy(note, "ArcXeFB is not on the card's own picture: there is no framebuffer to give the modes to", sizeof(note));
+        strlcpy(note, head ? "ArcXeFB has no second framebuffer (config display-heads=2 at boot): none to give the "
+                "second monitor's modes to" : "ArcXeFB is not on the card's own picture: there is no framebuffer "
+                "to give the modes to", sizeof(note));
     } else if (!d) {
         err = ENOMEM;
-    } else if (fDisplayJoined) {
+    } else if (H.joined) {
         strlcpy(note, "the framebuffer has the monitor's modes already", sizeof(note));
-    } else if (!fDisplayInPlace) {
+    } else if (!H.inPlace) {
         err = ENXIO;
-        strlcpy(note, "nothing is lit in the firmware's framebuffer yet (\"on takeover\" first)", sizeof(note));
+        strlcpy(note, head ? "the second monitor is not lit yet (\"on head=1\" first)" :
+                "nothing is lit in the firmware's framebuffer yet (\"on takeover\" first)", sizeof(note));
     } else {
         bzero(d, sizeof(*d));
         coreEnter();
         if (fCoreUsed) {
-            arcxe_core_display_state(fCore, &st);
+            arcxe_core_display_state(fCore, head, &st);
             if (st.active) d->edidBytes = arcxe_core_display_edid(fCore, st.port, d->edid, sizeof(d->edid));
         }
         coreLeave();
         if (!st.active || !st.fbFixed) {
             err = ENXIO;
-            strlcpy(note, "nothing is lit in the firmware's framebuffer", sizeof(note));
-        } else if (!screenRemap(fPlaceCapacity)) {
+            strlcpy(note, head ? "the second monitor is not lit in its place" : "nothing is lit in the firmware's framebuffer", sizeof(note));
+        } else if (!screenRemap(head, H.placeCapacity)) {
             err = ENOMEM;
             strlcpy(note, "the display pipe's screen could not be mapped for every mode", sizeof(note));
         } else {
             d->version = ARCXE_DISPLAY_LINK_VERSION;
+            d->head = head;
             d->port = st.port;
-            d->screen.physical = fOS.barStart[2] + fPlaceOffset;
-            d->screen.capacity = fPlaceCapacity;
-            d->screen.width = fPlaceWidth;
-            d->screen.height = fPlaceHeight;
-            d->screen.rowBytes = fPlaceRowBytes;
+            d->screen.physical = fOS.barStart[2] + H.placeOffset;
+            d->screen.capacity = H.placeCapacity;
+            d->screen.width = H.placeWidth;
+            d->screen.height = H.placeHeight;
+            d->screen.rowBytes = H.placeRowBytes;
             d->screen.modeIndex = st.modeIndex;
             d->screen.refreshMilliHz = st.mode.refreshMilliHz;
             d->screen.scaled = st.scaled;
@@ -1989,21 +2297,22 @@ int ArcXe::displayJoin(const char *who)
             OSSafeReleaseNULL(fn);
             if (r != kIOReturnSuccess) {
                 err = r == kIOReturnUnsupported ? ENOTSUP : EIO;
-                snprintf(note, sizeof(note), "the framebuffer driver did not take the monitor's modes (%#x)%s", r,
-                         r == kIOReturnUnsupported ? ": an ArcXeFB before 0.5.0" : "");
+                snprintf(note, sizeof(note), "the framebuffer driver did not take the %smonitor's modes (%#x)%s",
+                         head ? "second " : "", r, r == kIOReturnUnsupported || r == kIOReturnBadArgument ?
+                         ": an ArcXeFB of another version" : "");
             } else {
-                fDisplayJoined = true;
-                snprintf(note, sizeof(note), "the framebuffer has the monitor's %u modes and %u bytes of EDID; modes are set "
-                         "through it", st.nmodes, d->edidBytes);
+                H.joined = true;
+                snprintf(note, sizeof(note), "the %sframebuffer has the monitor's %u modes and %u bytes of EDID; modes are set "
+                         "through it", head ? "second " : "", st.nmodes, d->edidBytes);
             }
         }
-        displayReport(st, note);
+        displayReport(head, st, note);
     }
     IOLockUnlock(fDisplayLock);
     if (d) IOFree(d, sizeof(ArcXeFBDisplay));
     OSSafeReleaseNULL(fb);
-    IOLog("ArcXe: display (%s, modes): %s (error %d)\n", who, note, err);
-    arcxe_trace_write(&fOS, "== display (%s, modes): %s (error %d)", who, note, err);
+    IOLog("ArcXe: display (%s, modes%s): %s (error %d)\n", who, head ? ", second monitor" : "", note, err);
+    arcxe_trace_write(&fOS, "== display (%s, modes%s): %s (error %d)", who, head ? ", second monitor" : "", note, err);
     return err;
 }
 
@@ -2025,22 +2334,34 @@ void ArcXe::joinEntry(thread_call_param_t p0, thread_call_param_t)
     me->fJoinPending = false;
     IOLockUnlock(me->fPipeLock);
     if (!pending) return;
-    const int jerr = me->displayJoin(frame ? "display-modes=1, after the first frame" : "display-modes=1, no frame in a minute");
+    const int jerr = me->displayJoin(0, frame ? "display-modes=1, after the first frame" : "display-modes=1, no frame in a minute");
     arcxe_trace_write(&me->fOS, "== display: display-modes=1: %s (error %d)",
                       jerr ? "the framebuffer keeps its one mode" : "the framebuffer has the monitor's modes", jerr);
+    // The second monitor, if this driver has lit one and ArcXeFB has a framebuffer for it: plugged in, to macOS.
+    IOLockLock(me->fDisplayLock);
+    const bool second = me->fHead[1].inPlace && !me->fHead[1].joined && me->fSecondFb != nullptr;
+    IOLockUnlock(me->fDisplayLock);
+    if (second) {
+        const int serr = me->displayJoin(1, "display-heads=2");
+        arcxe_trace_write(&me->fOS, "== display: display-heads=2: %s (error %d)", serr ? "the second framebuffer stays offline" :
+                          "the second framebuffer has its monitor's modes and goes online", serr);
+    }
 }
 
 // ArcXeFB's setDisplayMode, once it has the monitor's modes: the mode of that number, its framebuffer of the
 // mode's own size at the same place. A mode whose framebuffer has another size than the last is shown only after
 // the place was made black and the display pipe knows the new size. When the mode cannot be lit, the one before
 // is lit again. Called with IOGraphics' locks held, from WindowServer's thread; it waits for the mode set.
+// io->head says which framebuffer asks: only that head's pipe goes dark for the mode set, the other monitor's
+// picture runs on.
 IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
 {
-    if (!io || io->version != ARCXE_DISPLAY_LINK_VERSION) return kIOReturnBadArgument;
+    if (!io || io->version != ARCXE_DISPLAY_LINK_VERSION || io->head >= ARCXE_DISPLAY_HEADS) return kIOReturnBadArgument;
     if (!fDisplayLock || fOS.stopping) return kIOReturnNotReady;
     // (Not refused while a bring-up runs: at boot the framebuffer is given its modes from inside the bring-up, and
     // WindowServer may set one before its last lines are written. The core is whole whenever the framebuffer has
     // the modes: a later bring-up is refused while the desktop is on this picture.)
+    const uint32_t head = io->head;
     ArcXeDisplayState st = {};
     ArcXeDisplayRequest req = {};
     IOReturn result = kIOReturnSuccess;
@@ -2050,7 +2371,8 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
     const uint64_t t0 = mach_absolute_time();
 
     IOLockLock(fDisplayLock);
-    if (!fDisplayJoined || !fDisplayInPlace) {
+    DisplayHead &H = fHead[head];
+    if (!H.joined || !H.inPlace) {
         IOLockUnlock(fDisplayLock);
         return kIOReturnNotPermitted;
     }
@@ -2058,66 +2380,66 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
     if (!fCoreUsed) {
         r = -ENXIO;
     } else {
-        arcxe_core_display_state(fCore, &st);
+        arcxe_core_display_state(fCore, head, &st);
         const uint32_t i = io->modeIndex;
         if (!st.active || !i || i > st.nmodes || !(st.modes[i - 1].flags & ARCXE_MODE_POSSIBLE)) {
             r = -EINVAL;
         } else {
             w = st.modes[i - 1].width;
             h = st.modes[i - 1].height;
-            if (arcxe_core_display_fb_bytes(w, h, &row) > fPlaceCapacity) r = -ENOSPC;
+            if (arcxe_core_display_fb_bytes(w, h, &row) > H.placeCapacity) r = -ENOSPC;
         }
         if (!r) {
-            changes = w != fPlaceWidth || h != fPlaceHeight || row != fPlaceRowBytes;
+            changes = w != H.placeWidth || h != H.placeHeight || row != H.placeRowBytes;
             req.port = (int32_t)st.port;
             req.modeIndex = i;
             req.fbFixed = 1;
-            req.fbVramOffset = fPlaceOffset;
-            req.fbCapacity = fPlaceCapacity;
+            req.fbVramOffset = H.placeOffset;
+            req.fbCapacity = H.placeCapacity;
             req.fbWidth = w;
             req.fbHeight = h;
             req.planeOff = changes ? 1 : 0;
-            r = arcxe_core_display_modeset(fCore, &req);
+            r = arcxe_core_display_modeset(fCore, head, &req);
             if (r) {
-                arcxe_core_display_state(fCore, &st);
+                arcxe_core_display_state(fCore, head, &st);
                 // dark: the mode that was lit, and once more if that does not light at the first try
-                if (!st.active) relit = arcxe_core_display_modeset(fCore, &fDisplayLast) == 0 ||
-                                        arcxe_core_display_modeset(fCore, &fDisplayLast) == 0;
+                if (!st.active) relit = arcxe_core_display_modeset(fCore, head, &H.last) == 0 ||
+                                        arcxe_core_display_modeset(fCore, head, &H.last) == 0;
             }
         }
-        arcxe_core_display_state(fCore, &st);
+        arcxe_core_display_state(fCore, head, &st);
     }
     coreLeave();
     if (!r) {
         if (changes) {
-            screenGeometry(w, h, row);
-            placeClear((uint64_t)row * h);
+            screenGeometry(head, w, h, row);
+            placeClear(head, (uint64_t)row * h);
             coreEnter();
-            if (fCoreUsed) arcxe_core_display_plane_on(fCore);
+            if (fCoreUsed) arcxe_core_display_plane_on(fCore, head);
             coreLeave();
         }
-        fPlaceWidth = w;
-        fPlaceHeight = h;
-        fPlaceRowBytes = row;
-        fDisplayLast = req;
-        fDisplayLast.planeOff = 0;
-        fFbModeSets++;
+        H.placeWidth = w;
+        H.placeHeight = h;
+        H.placeRowBytes = row;
+        H.last = req;
+        H.last.planeOff = 0;
+        H.fbModeSets++;
         coreEnter();
         if (fCoreUsed) {
-            check = arcxe_core_display_check(fCore, 100);
-            arcxe_core_display_state(fCore, &st);
+            check = arcxe_core_display_check(fCore, head, 100);
+            arcxe_core_display_state(fCore, head, &st);
         }
         coreLeave();
     } else {
-        fFbModeSetFailures++;
-        if (relit) fFbRelit++;
+        H.fbModeSetFailures++;
+        if (relit) H.fbRelit++;
         result = r == -EINVAL ? kIOReturnUnsupportedMode : r == -ENOSPC ? kIOReturnNoSpace : kIOReturnError;
     }
-    io->screen.physical = fOS.barStart[2] + fPlaceOffset;
-    io->screen.capacity = fPlaceCapacity;
-    io->screen.width = fPlaceWidth;
-    io->screen.height = fPlaceHeight;
-    io->screen.rowBytes = fPlaceRowBytes;
+    io->screen.physical = fOS.barStart[2] + H.placeOffset;
+    io->screen.capacity = H.placeCapacity;
+    io->screen.width = H.placeWidth;
+    io->screen.height = H.placeHeight;
+    io->screen.rowBytes = H.placeRowBytes;
     io->screen.modeIndex = st.modeIndex;
     io->screen.refreshMilliHz = st.mode.refreshMilliHz;
     io->screen.scaled = st.scaled;
@@ -2125,19 +2447,20 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
     absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
     char note[160];
     if (!r)
-        snprintf(note, sizeof(note), "the framebuffer set mode %u in %llu ms%s%s", io->modeIndex, ns / 1000000,
-                 changes ? ", a framebuffer of another size" : "", check ? "; the check afterwards found a fault" : "");
+        snprintf(note, sizeof(note), "the %sframebuffer set mode %u in %llu ms%s%s", head ? "second " : "", io->modeIndex,
+                 ns / 1000000, changes ? ", a framebuffer of another size" : "", check ? "; the check afterwards found a fault" : "");
     else
-        snprintf(note, sizeof(note), "the framebuffer asked for mode %u: not set (error %d); %s", io->modeIndex, -r,
-                 relit ? "what was lit before is lit again" : st.active ? "what was lit stays" : "NOTHING IS LIT");
+        snprintf(note, sizeof(note), "the %sframebuffer asked for mode %u: not set (error %d); %s", head ? "second " : "",
+                 io->modeIndex, -r, relit ? "what was lit before is lit again" : st.active ? "what was lit stays" : "NOTHING IS LIT");
+    char *status = head ? fDisplayStatus2 : fDisplayStatus;
     if (st.active)
-        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "lit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u, "
-                 "in the firmware's framebuffer, set by the framebuffer%s", arcxe_core_display_port_name(st.port), st.monitor,
+        snprintf(status, sizeof(fDisplayStatus), "%slit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u, "
+                 "%s, set by the framebuffer%s", head ? "second: " : "", arcxe_core_display_port_name(st.port), st.monitor,
                  st.mode.width, st.mode.height, st.mode.refreshMilliHz / 1000, st.mode.refreshMilliHz % 1000, st.linkRate,
-                 st.lanes, st.frameCount, check ? " (check failed)" : "");
+                 st.lanes, st.frameCount, head ? "on pipe C" : "in the firmware's framebuffer", check ? " (check failed)" : "");
     else
-        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "dark: %s", note);
-    displayReport(st, note);
+        snprintf(status, sizeof(fDisplayStatus), "%sdark: %s", head ? "second: " : "", note);
+    displayReport(head, st, note);
     IOLockUnlock(fDisplayLock);
     // (no line in the trace from here: this is WindowServer's thread, which may not write that file. ArcXeFB
     // records each mode it set there, from a thread of the kernel's)
@@ -2150,6 +2473,10 @@ void ArcXe::displayStatus(char *out, size_t cap)
     if (!fDisplayLock || !cap) return;
     IOLockLock(fDisplayLock);
     strlcpy(out, fDisplayStatus[0] ? fDisplayStatus : "off", cap);
+    if (fDisplayStatus2[0]) {
+        strlcat(out, "; ", cap);
+        strlcat(out, fDisplayStatus2, cap);
+    }
     IOLockUnlock(fDisplayLock);
 }
 
@@ -2185,6 +2512,7 @@ int ArcXe::displayRequest(const char *text)
     ArcXeDisplayRequest req = {};
     req.port = -1;
     bool on = false, off = false, detect = false, checkOnly = false, takeover = false, mirror = false, modes = false;
+    uint32_t head = 0;
     char buf[160];
     strlcpy(buf, text ? text : "", sizeof(buf));
     for (char *word = buf; *word; ) {
@@ -2203,6 +2531,8 @@ int ArcXe::displayRequest(const char *text)
         else if (!strcmp(word, "takeover")) takeover = true;
         else if (!strcmp(word, "mirror")) { mirror = true; on = true; }
         else if (!strcmp(word, "modes")) modes = true;
+        else if (!strcmp(word, "second")) head = 1;
+        else if (!strncmp(word, "head=", 5)) { value = word + 5; if (!arcxe_parse_uint(&value, &a) || *value || a >= ARCXE_DISPLAY_HEADS) return EINVAL; head = a; }
         else if (!strncmp(word, "port=", 5)) {
             int found = -1;
             for (uint32_t p = 0; p < ARCXE_DISPLAY_PORTS; p++)
@@ -2219,30 +2549,40 @@ int ArcXe::displayRequest(const char *text)
         if (last) break;
         word = end + 1;
     }
-    // "modes" alone: what is lit in the firmware's framebuffer already is given to the framebuffer driver
-    if (modes && !on && !off && !detect && !checkOnly && !mirror) return displayJoin("sysctl");
+    // "modes" alone: what is lit in a head's place already is given to that head's framebuffer driver
+    if (modes && !on && !off && !detect && !checkOnly && !mirror) return displayJoin(head, "sysctl");
     if (off + detect + checkOnly + on != 1 || (modes && (!on || mirror))) return EINVAL;
+    // The second head: a second monitor beside the first (pipe C). No take-over (the first head's), no mirror, no
+    // framebuffer of another size than the mode (the screen is to be macOS's).
+    if (head == 1 && (takeover || mirror || req.fbWidth || req.fbHeight || detect)) return EINVAL;
+    if (on && head == 1) {
+        const int lit = displayLightSecond(req, "sysctl");
+        return lit || !modes ? lit : displayJoin(1, "sysctl");
+    }
     if (on) {
         const int lit = displayLight(req, takeover, mirror, "sysctl");
-        return lit || !modes ? lit : displayJoin("sysctl");
+        return lit || !modes ? lit : displayJoin(0, "sysctl");
     }
     {
-        // The desktop is on what is lit in the firmware's framebuffer: it is not switched off from here. And once
-        // the framebuffer has the monitor's modes by their numbers, the list is not read anew under it.
+        // The desktop is on what is lit in a head's place: it is not switched off from here ("off" alone is every
+        // head). And once a framebuffer has a monitor's modes by their numbers, the list is not read anew under it.
         IOLockLock(fDisplayLock);
-        const bool inPlace = fDisplayInPlace, joined = fDisplayJoined;
+        const bool inPlace0 = fHead[0].inPlace, joined = fHead[0].joined || fHead[1].joined, joined1 = fHead[1].joined;
         IOLockUnlock(fDisplayLock);
-        if ((off && inPlace) || (detect && joined)) return EBUSY;
+        if ((off && head == 0 && (inPlace0 || joined1)) || (off && head == 1 && joined1) || (detect && joined)) return EBUSY;
     }
 
     ArcXeDisplayState st = {};
     char note[120] = "";
     int err = 0;
     IOLockLock(fDisplayLock);
-    if (off) displayUnmap();
+    if (off && head == 0) displayUnmap();
     coreEnter();
     if (!fCoreUsed) {
         err = ENXIO;
+    } else if (off && head == 1) {
+        arcxe_core_display_head_off(fCore, 1);
+        strlcpy(note, "switched off through the sysctl", sizeof(note));
     } else if (off) {
         arcxe_core_display_off(fCore);
         strlcpy(note, "switched off through the sysctl", sizeof(note));
@@ -2251,23 +2591,42 @@ int ArcXe::displayRequest(const char *text)
         if (found < 0) { err = found == -ENODEV ? ENODEV : EIO; snprintf(note, sizeof(note), "the display engine did not come up (error %d)", -found); }
         else snprintf(note, sizeof(note), "%d DisplayPort monitor(s) found", found);
     } else {
-        const int r = arcxe_core_display_check(fCore, 500);
+        const int r = arcxe_core_display_check(fCore, head, 500);
         if (r) { err = r == -ENODEV ? ENODEV : EIO; snprintf(note, sizeof(note), "the check found a fault (error %d): see the log", -r); }
         else strlcpy(note, "checked: frames counted, no underrun, the monitor has the stream", sizeof(note));
-        mirrorCompare();
+        if (head == 0) mirrorCompare();
     }
-    if (fCoreUsed) arcxe_core_display_state(fCore, &st);
+    if (fCoreUsed) arcxe_core_display_state(fCore, head, &st);
     coreLeave();
+    if (off) {
+        // ("off" alone is every head. What went dark is nobody's place any more; the video memory of the second
+        // head's place stays the core's until the display engine is given up.)
+        fHead[1].inPlace = false;
+        fDisplayStatus2[0] = 0;
+        if (head == 0) fHead[0].inPlace = false;
+    }
+    char *status = head ? fDisplayStatus2 : fDisplayStatus;
     if (st.active)
-        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "lit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u%s",
-                 arcxe_core_display_port_name(st.port), st.monitor, st.mode.width, st.mode.height,
+        snprintf(status, sizeof(fDisplayStatus), "%slit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u%s%s",
+                 head ? "second: " : "", arcxe_core_display_port_name(st.port), st.monitor, st.mode.width, st.mode.height,
                  st.mode.refreshMilliHz / 1000, st.mode.refreshMilliHz % 1000, st.linkRate, st.lanes, st.frameCount,
-                 err ? " (check failed)" : "");
+                 head ? ", on pipe C" : "", err ? " (check failed)" : "");
+    else if (head)
+        snprintf(status, sizeof(fDisplayStatus), "second: dark%s%s", note[0] ? ": " : "", note);
     else
-        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "%s%s%s", st.ready ? "dark" : "off", note[0] ? ": " : "", note);
-    if (!err || st.ready) displayReport(st, note);
+        snprintf(status, sizeof(fDisplayStatus), "%s%s%s", st.ready ? "dark" : "off", note[0] ? ": " : "", note);
+    if (!err || st.ready) displayReport(head, st, note);
+    if (off && head == 0 && fCoreUsed) {
+        // (every head went dark with the first: the second one's report says so too)
+        ArcXeDisplayState st1 = {};
+        coreEnter();
+        if (fCoreUsed) arcxe_core_display_state(fCore, 1, &st1);
+        coreLeave();
+        displayReport(1, st1, note);
+    }
     IOLockUnlock(fDisplayLock);
-    IOLog("ArcXe: display (sysctl %s): %s\n", off ? "off" : detect ? "detect" : "check", fDisplayStatus);
+    if (off) screenDetachSecond();
+    IOLog("ArcXe: display (sysctl %s%s): %s\n", off ? "off" : detect ? "detect" : "check", head ? ", second head" : "", status);
     return err;
 }
 
@@ -2532,12 +2891,15 @@ int ArcXe::agdcOpPublish(void *ctx)
         IOLog("ArcXe: AppleGraphicsDeviceControl is not the class this driver knows (%s): no AGDC object\n", why);
         return EINVAL;
     }
-    // The card's framebuffer: the one service directly under the card's PCI device that is an IOFramebuffer.
-    IOFramebuffer *fb = nullptr;
+    // The card's framebuffer: the one service directly under the card's PCI device that is an IOFramebuffer. And,
+    // where ArcXeFB was asked for one, the second monitor's (it says which it is: ARCXEFB_PROP_HEAD), which is
+    // not counted as the card's.
+    IOFramebuffer *fb = nullptr, *second = nullptr;
     unsigned found = 0;
     if (OSIterator *it = me->fPCI->getChildIterator(gIOServicePlane)) {
         while (OSObject *o = it->getNextObject()) {
             if (IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o)) {
+                if (me->fSecondFb && f == me->fSecondFb) { if (!second) { second = f; second->retain(); } continue; }
                 if (!found++) { fb = f; fb->retain(); }
             }
         }
@@ -2545,22 +2907,28 @@ int ArcXe::agdcOpPublish(void *ctx)
     }
     if (found != 1) {
         OSSafeReleaseNULL(fb);
+        OSSafeReleaseNULL(second);
         snprintf(me->fAgdcWhyNot, sizeof(me->fAgdcWhyNot), "%u framebuffers under the card, not one", found);
         IOLog("ArcXe: no AGDC object: %s\n", me->fAgdcWhyNot);
         return ENODEV;
     }
     arcxe_agdc desc;
-    arcxe_agdc_init(&desc, 0x8086, me->fDeviceID, me->fModeWidth, me->fModeHeight, (uint64_t)(uintptr_t)me->fPCI,
+    arcxe_agdc_init(&desc, 0x8086, me->fDeviceID, me->fScreen[0].modeWidth, me->fScreen[0].modeHeight, (uint64_t)(uintptr_t)me->fPCI,
                     (uint64_t)(uintptr_t)fb);
+    // (the second monitor's end point: its own mode once it is lit, the first one's size until then)
+    if (second) arcxe_agdc_second(&desc, (uint64_t)(uintptr_t)second, me->fScreen[1].modeWidth, me->fScreen[1].modeHeight);
     ArcXeGraphicsDeviceControl *d = arcxe_agdc_valid(&desc) ? OSTypeAlloc(ArcXeGraphicsDeviceControl) : nullptr;
-    if (!d || !d->init() || !d->setUp(&desc, me->fPCI, fb, me)) {
+    if (!d || !d->init() || !d->setUp(&desc, me->fPCI, fb, second, me)) {
         OSSafeReleaseNULL(d);
+        OSSafeReleaseNULL(second);
         fb->release();
         strlcpy(me->fAgdcWhyNot, "no mode read from the card, or no memory", sizeof(me->fAgdcWhyNot));
-        IOLog("ArcXe: no AGDC object: %s (%ux%u)\n", me->fAgdcWhyNot, me->fModeWidth, me->fModeHeight);
+        IOLog("ArcXe: no AGDC object: %s (%ux%u)\n", me->fAgdcWhyNot, me->fScreen[0].modeWidth, me->fScreen[0].modeHeight);
         return EINVAL;
     }
     fb->release();                                          // (the object holds it now)
+    if (second) d->setProperty("ArcXeFramebuffers", 2ull, 32);
+    OSSafeReleaseNULL(second);
     d->setProperty("NeedsPolicyDriver", kOSBooleanFalse);   // before the start: AppleGraphicsDevicePolicy declines
     d->setProperty("ArcXeVersion", ARCXE_VERSION);
     if (me->fPipeBoot) d->setProperty("ArcXeBootPipe", kOSBooleanTrue);
@@ -2636,18 +3004,19 @@ void ArcXe::pipeReset(const char *why)
     if (!fPipeLock) return;
     IOLockLock(fPipeLock);
     const int was = fAgdcSwitch.published;
-    const bool hadScreen = fScreenImage.base != nullptr, hadBoot = fPipeBoot;
+    const bool hadScreen = fScreen[0].image.base != nullptr || fScreen[1].image.base != nullptr, hadBoot = fPipeBoot;
     arcxe_metal_reset(&fAgdcSwitch, &sAgdcOps, this);
     fPipeAllowed = false;
     fPipeBoot = false;
     fPipeReady = false;
     bzero(&fPipeMarks, sizeof(fPipeMarks));
-    // (the copies run under this lock: none is using the mapping now)
-    if (hadScreen) {
-        OSSafeReleaseNULL(fScreenMap);
-        fScreenForeign = false;
-        bzero(&fScreenImage, sizeof(fScreenImage));
-        fScreenMapBytes = 0;
+    // (the copies run under this lock: none is using the mappings now)
+    for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) {
+        if (!fScreen[h].image.base) continue;
+        OSSafeReleaseNULL(fScreen[h].map);
+        if (h == 0) fScreenForeign = false;
+        bzero(&fScreen[h].image, sizeof(fScreen[h].image));
+        fScreen[h].mapBytes = 0;
     }
     IOLockUnlock(fPipeLock);
     cursorAttach(false);                // (the pointer is ArcXeFB's alone again; nothing if it was never shared)
@@ -2764,6 +3133,79 @@ IOMemoryMap *ArcXe::bootPipeMapForeign(IOService *fb, uint32_t width, uint32_t h
     return map;
 }
 
+// display-heads=2, at boot: ArcXeFB is asked for the second monitor's framebuffer (arcxe_bridge.h,
+// ARCXEFB_FN_SECOND_HEAD). The card's framebuffer is matched on the card in the same instant as this driver and is
+// waited for in the registry, for a second at most: this runs in front of the display pipe's AGDC object, which
+// must be there before WindowServer builds its map (bootPipeEarly). This driver touches nothing of the card here;
+// the framebuffer that is made reads the card's configuration space as the first one did moments earlier (vendor,
+// device, command). Once made, the second framebuffer stays for the boot (an IOFramebuffer cannot be taken away
+// under WindowServer) and so does this driver's hold on it.
+void ArcXe::secondHeadEarly(bool wanted, const char *whyNot)
+{
+    if (fSecondFb) return;
+    if (!wanted) {
+        IOLog("ArcXe: display-heads=2: no second framebuffer: %s\n", whyNot ? whyNot : "");
+        arcxe_trace_write(&fOS, "== display: display-heads=2: no second framebuffer is asked for: %s", whyNot ? whyNot : "");
+        return;
+    }
+    // Where its screen will be, decided from the registry alone: right behind what the core's memory manager keeps
+    // for the firmware's framebuffer (the same formula: arcxe_display_boot_fb_keep), in BAR 2. The second
+    // framebuffer gives that memory to macOS at once (CoreDisplay maps every framebuffer's video memory when
+    // WindowServer starts), and the core is told to keep it at every bring-up of this boot.
+    const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_SECOND_HEAD);
+    IOService *fb = nullptr, *second = nullptr;
+    IOReturn r = kIOReturnNotReady;
+    uint64_t placeOffset = 0, fbPhys = 0;
+    uint32_t fbW = 0, fbH = 0, fbRow = 0;
+    const char *whyNotPlace = nullptr;
+    for (unsigned tries = 0; fn && tries < 40 && !fOS.stopping; tries++) {
+        if (!fb) fb = copyCardFramebuffer(&fbPhys, &fbW, &fbH, &fbRow);
+        if (fb) {
+            const uint64_t bar = fOS.barStart[2], barLen = fOS.barLen[2];
+            if (!bar || fbPhys < bar || fbPhys - bar >= barLen || !fbRow || !fbH) {
+                whyNotPlace = "the card's framebuffer is not in BAR 2";
+                r = kIOReturnUnsupported;
+                break;
+            }
+            const uint64_t first = (fbPhys - bar) & ~((2ull << 20) - 1);
+            placeOffset = (fbPhys - bar + arcxe_display_boot_fb_keep((uint64_t)fbRow * fbH) + (2ull << 20) - 1) & ~((2ull << 20) - 1);
+            if (placeOffset <= first || placeOffset > barLen || ARCXE_SECOND_PLACE_BYTES > barLen - placeOffset) {
+                whyNotPlace = "BAR 2 has no room behind the firmware's framebuffer for a second screen";
+                r = kIOReturnNoSpace;
+                break;
+            }
+            ArcXeFBSecondHead req = {};
+            req.version = ARCXEFB_SECOND_HEAD_VERSION;
+            req.physical = bar + placeOffset;
+            req.capacity = ARCXE_SECOND_PLACE_BYTES;
+            r = fb->callPlatformFunction(fn, false, &req, nullptr, nullptr, nullptr);
+            second = (IOService *)req.framebuffer;
+            if (r != kIOReturnNotReady) break;              // (not ready: its own start has not ended yet)
+        }
+        IOSleep(25);
+    }
+    OSSafeReleaseNULL(fn);
+    if (r == kIOReturnSuccess && second) {
+        second->retain();
+        fSecondFb = second;
+        fSecondPlaceOffset = placeOffset;
+        fSecondPlaceBytes = ARCXE_SECOND_PLACE_BYTES;
+        IOLog("ArcXe: display-heads=2: ArcXeFB made the second monitor's framebuffer\n");
+        arcxe_trace_write(&fOS, "== display: display-heads=2: ArcXeFB made a second framebuffer for a second monitor "
+                          "(offline until one is lit); its screen: %llu MiB of video memory at %#llx", (unsigned long long)
+                          (fSecondPlaceBytes >> 20), (unsigned long long)fSecondPlaceOffset);
+    } else {
+        IOLog("ArcXe: display-heads=2: no second framebuffer (%#x)\n", r);
+        arcxe_trace_write(&fOS, "== display: display-heads=2: no second framebuffer (%#x): %s", r,
+                          whyNotPlace ? whyNotPlace :
+                          !fb ? "ArcXeFB is not on the card's own picture (boot argument arcxefb=1)" :
+                          r == kIOReturnUnsupported ? "ArcXeFB is older than 0.6.0" :
+                          r == kIOReturnNotReady ? "ArcXeFB did not finish starting" : "ArcXeFB could not make it");
+    }
+    OSSafeReleaseNULL(fb);
+    setProperty("ArcXeSecondFramebuffer", fSecondFb ? kOSBooleanTrue : kOSBooleanFalse);
+}
+
 // The boot session's AGDC object, made before the card may be touched (bringUp, before the settle). What it answers
 // needs the mode and the two objects attribute 0x980 names. The mode is the boot console's: the firmware
 // framebuffer the booter left (IOPlatformExpert::getConsoleInfo; 32 bits a pixel, rows long enough). It is taken
@@ -2799,7 +3241,7 @@ void ArcXe::bootPipeEarly()
         if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
             while (OSObject *o = it->getNextObject()) {
                 IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o);
-                if (!f || found++) continue;
+                if (!f || f == fSecondFb || found++) continue;      // (the second monitor's is not the card's boot display)
                 strlcpy(fbName, f->getName() ? f->getName() : "", sizeof(fbName));
                 if (OSNumber *n = OSDynamicCast(OSNumber, f->getProperty("IOFBMemorySize"))) fbMemory = n->unsigned64BitValue();
                 fbForeign = f->getProperty(ARCXEFB_PROP_FOREIGN) == kOSBooleanTrue;
@@ -2837,8 +3279,10 @@ void ArcXe::bootPipeEarly()
     if (OSData *d = OSDynamicCast(OSData, fPCI->getProperty("device-id")))
         if (d->getLength() >= 4) dev = *(const uint32_t *)d->getBytesNoCopy();
     IOLockLock(fPipeLock);
-    fModeWidth = (uint32_t)width;
-    fModeHeight = (uint32_t)height;
+    fScreen[0].modeWidth = (uint32_t)width;
+    fScreen[0].modeHeight = (uint32_t)height;
+    // (the second monitor's end point has the console's size until that monitor is lit: an end point needs one)
+    fScreen[1].modeWidth = fScreen[1].modeHeight = 0;
     fDeviceID = (uint16_t)dev;
     fConsoleRowBytes = (uint32_t)rowBytes;
     const arcxe_metal_result r = fPipeBoot ? arcxe_metal_boot_keep(&fAgdcSwitch, &sAgdcOps, this) : ARCXE_METAL_FAILED;
@@ -2852,8 +3296,9 @@ void ArcXe::bootPipeEarly()
     }
     IOLog("ArcXe: boot display pipe: AGDC object made before the bring-up, for the console's %llux%llu "
           "(%llu bytes a row) on the card's boot display %s\n", width, height, rowBytes, fbName);
-    arcxe_trace_write(&fOS, "== pipe: boot session AGDC object made early: console %llux%llu, %llu a row, framebuffer %s%s",
-                      width, height, rowBytes, fbName, fbForeign ? " (the console is another display adapter's)" : "");
+    arcxe_trace_write(&fOS, "== pipe: boot session AGDC object made early: console %llux%llu, %llu a row, framebuffer %s%s%s",
+                      width, height, rowBytes, fbName, fbForeign ? " (the console is another display adapter's)" : "",
+                      fSecondFb ? "; and the second monitor's framebuffer, as framebuffer 1" : "");
     pipeReport();
 }
 
@@ -2886,7 +3331,7 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
 {
     IOLockLock(fPipeLock);
     const bool early = fAgdcSwitch.published != 0;
-    const uint32_t width = fModeWidth, height = fModeHeight, rowBytes = fConsoleRowBytes;
+    const uint32_t width = fScreen[0].modeWidth, height = fScreen[0].modeHeight, rowBytes = fConsoleRowBytes;
     IOLockUnlock(fPipeLock);
     if (!early) return;                                     // (bootPipeFailed has said why)
     if (!fServing) { bootPipeFailed("the bring-up did not end serving"); return; }
@@ -2907,17 +3352,17 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
         if (!map) { bootPipeFailed(whyNot); return; }
         IOLockLock(fPipeLock);
         bool ready = false;
-        if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
-            fScreenMap = map;
+        if (fPipeBoot && fAgdcSwitch.published && !fScreen[0].image.base) {
+            fScreen[0].map = map;
             fScreenForeign = true;
-            fScreenMapBytes = (size_t)map->getLength();
-            fScreenImage.base = (uint8_t *)map->getVirtualAddress();
-            fScreenImage.bytes = (uint64_t)rowBytes * height;
-            fScreenImage.width = width;
-            fScreenImage.height = height;
-            fScreenImage.bytes_per_row = rowBytes;
-            fScreenImage.format = ARCXE_PIPE_FORMAT_BGRA;
-            fScreenImage.id = ARCXE_PIPE_DESTINATION_FB;
+            fScreen[0].mapBytes = (size_t)map->getLength();
+            fScreen[0].image.base = (uint8_t *)map->getVirtualAddress();
+            fScreen[0].image.bytes = (uint64_t)rowBytes * height;
+            fScreen[0].image.width = width;
+            fScreen[0].image.height = height;
+            fScreen[0].image.bytes_per_row = rowBytes;
+            fScreen[0].image.format = ARCXE_PIPE_FORMAT_BGRA;
+            fScreen[0].image.id = ARCXE_PIPE_DESTINATION_FB;
             fPipeReady = true;
             ready = true;
         }
@@ -2944,13 +3389,13 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
     uint32_t sw = width, sh = height, srow = rowBytes;
     uint64_t consoleOffset = 0, wanted = 0;
     IOLockLock(fDisplayLock);
-    const bool inPlace = fDisplayInPlace;
+    const bool inPlace = fHead[0].inPlace;
     if (inPlace) {
-        sw = fPlaceWidth;
-        sh = fPlaceHeight;
-        srow = fPlaceRowBytes;
-        consoleOffset = fPlaceOffset;
-        wanted = fDisplayJoined ? fPlaceCapacity : 0;       // (room for every mode the framebuffer may set)
+        sw = fHead[0].placeWidth;
+        sh = fHead[0].placeHeight;
+        srow = fHead[0].placeRowBytes;
+        consoleOffset = fHead[0].placeOffset;
+        wanted = fHead[0].joined ? fHead[0].placeCapacity : 0;       // (room for every mode the framebuffer may set)
     } else {
         const ArcXePipeInfo *screen = nullptr;
         for (unsigned i = 0; i < ARCXE_MAX_PIPES; i++) {
@@ -2996,17 +3441,17 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
     }
     IOLockLock(fPipeLock);
     bool ready = false;
-    if (fPipeBoot && fAgdcSwitch.published && !fScreenImage.base) {
-        fScreenMap = screenMap;
+    if (fPipeBoot && fAgdcSwitch.published && !fScreen[0].image.base) {
+        fScreen[0].map = screenMap;
         fScreenForeign = false;
-        fScreenMapBytes = (size_t)mapped;
-        fScreenImage.base = base;
-        fScreenImage.bytes = mapped;
-        fScreenImage.width = sw;
-        fScreenImage.height = sh;
-        fScreenImage.bytes_per_row = srow;
-        fScreenImage.format = ARCXE_PIPE_FORMAT_BGRA;
-        fScreenImage.id = ARCXE_PIPE_DESTINATION_FB;
+        fScreen[0].mapBytes = (size_t)mapped;
+        fScreen[0].image.base = base;
+        fScreen[0].image.bytes = mapped;
+        fScreen[0].image.width = sw;
+        fScreen[0].image.height = sh;
+        fScreen[0].image.bytes_per_row = srow;
+        fScreen[0].image.format = ARCXE_PIPE_FORMAT_BGRA;
+        fScreen[0].image.id = ARCXE_PIPE_DESTINATION_FB;
         fPipeReady = true;
         ready = true;
     }
@@ -3025,6 +3470,99 @@ void ArcXe::bootPipeAfterBringUp(const ArcXeInfo &info)
           inPlace ? ", the picture lit by this driver in the firmware's framebuffer" : "");
     arcxe_trace_write(&fOS, "== pipe: boot display pipe ready (%ux%u, stride %u%s)", sw, sh, srow,
                       inPlace ? ", lit by this driver in the firmware's framebuffer" : "");
+    // The second monitor's screen, if this driver has lit it: the pipe's second destination.
+    screenAttachSecond();
+}
+
+// The second monitor's screen as the pipe's second destination (pipe 1: the second framebuffer of the AGDC object's
+// list): head 1's place in video memory, all of it mapped, write-combining, with the size that is lit there now.
+// Only for a boot session's pipe whose AGDC object names that framebuffer, and only once head 1 is lit. True when
+// the screen is the pipe's (now or already).
+bool ArcXe::screenAttachSecond()
+{
+    if (!fSecondFb || !fDisplayLock || !fPipeLock || fOS.stopping) return false;
+    // fDisplayLock is held until the screen is the pipe's (as for the first screen, bootPipeAfterBringUp): a mode
+    // the second framebuffer sets meanwhile finds either no screen yet or the one it has to resize.
+    IOLockLock(fDisplayLock);
+    const DisplayHead H = fHead[1];
+    IOLockLock(fPipeLock);
+    const bool have = fScreen[1].image.base != nullptr;
+    const bool wanted = fPipeBoot && fPipeReady && fAgdcSwitch.published && !have;
+    IOLockUnlock(fPipeLock);
+    if (have || !wanted || !H.inPlace || !H.placeCapacity || !fOS.barStart[2] || H.placeOffset > fOS.barLen[2] ||
+        H.placeCapacity > fOS.barLen[2] - H.placeOffset || (uint64_t)H.placeRowBytes * H.placeHeight > H.placeCapacity) {
+        IOLockUnlock(fDisplayLock);
+        return have;
+    }
+    IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
+        (IOPhysicalAddress)(fOS.barStart[2] + H.placeOffset), (IOByteCount)H.placeCapacity, kIODirectionInOut);
+    IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+    OSSafeReleaseNULL(md);
+    bool taken = false;
+    if (map && map->getVirtualAddress() && map->getLength() >= H.placeCapacity) {
+        IOLockLock(fPipeLock);
+        if (fPipeBoot && fPipeReady && fAgdcSwitch.published && !fScreen[1].image.base) {
+            PipeScreen &S = fScreen[1];
+            S.map = map;
+            S.mapBytes = (size_t)H.placeCapacity;
+            S.image.base = (uint8_t *)map->getVirtualAddress();
+            S.image.bytes = H.placeCapacity;
+            S.image.width = H.placeWidth;
+            S.image.height = H.placeHeight;
+            S.image.bytes_per_row = H.placeRowBytes;
+            S.image.format = ARCXE_PIPE_FORMAT_BGRA;
+            S.image.id = ARCXE_PIPE_DESTINATION_FB;
+            S.modeWidth = H.placeWidth;
+            S.modeHeight = H.placeHeight;
+            if (fAgdc) fAgdc->setMode(1, H.placeWidth, H.placeHeight);
+            taken = true;
+        }
+        IOLockUnlock(fPipeLock);
+    }
+    IOLockUnlock(fDisplayLock);
+    if (!taken) {
+        OSSafeReleaseNULL(map);
+        if (!map) arcxe_trace_write(&fOS, "== pipe: the second monitor's screen could not be mapped: its pipe has no destination");
+        return false;
+    }
+    cursorAttachHead(1);
+    IOLog("ArcXe: the display pipe's second screen is ready (%ux%u, stride %u, the second monitor)\n", H.placeWidth,
+          H.placeHeight, H.placeRowBytes);
+    arcxe_trace_write(&fOS, "== pipe: the second monitor's screen is the pipe's second destination (%ux%u, stride %u, %llu "
+                      "KiB mapped)", H.placeWidth, H.placeHeight, H.placeRowBytes, (unsigned long long)(H.placeCapacity >> 10));
+    return true;
+}
+
+// The second monitor went dark (by hand): its screen is no destination of the pipe's any more, before the video
+// memory of its place can become another's. The pointer's lock and state go back to the second framebuffer.
+// Never called with fPipeLock or fDisplayLock held.
+void ArcXe::screenDetachSecond()
+{
+    if (!fPipeLock) return;
+    IOLockLock(fPipeLock);
+    PipeScreen &S = fScreen[1];
+    IOMemoryMap *map = S.map;
+    IOService *fb = S.cursorFb;
+    const bool had = S.image.base != nullptr;
+    // (the copies run under this lock: none is using the mapping now)
+    S.map = nullptr;
+    S.mapBytes = 0;
+    bzero(&S.image, sizeof(S.image));
+    S.cursorFb = nullptr;
+    bzero(&S.cursorShare, sizeof(S.cursorShare));
+    IOLockUnlock(fPipeLock);
+    OSSafeReleaseNULL(map);
+    if (fb) {
+        arcxefb_cursor_share share {};
+        share.version = ARCXEFB_CURSOR_SHARE_VERSION;
+        share.attach = 0;
+        if (const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
+            fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr);
+            fn->release();
+        }
+        fb->release();
+    }
+    if (had && !fOS.stopping) arcxe_trace_write(&fOS, "== pipe: the second monitor's screen is no destination any more (it went dark)");
 }
 
 uint32_t ArcXe::agdcSecondsLeft()
@@ -3111,7 +3649,11 @@ void ArcXe::pipeReport()
     }
     const arcxe_pipe_marks marks = fPipeMarks;
     const uint32_t opens = fPipeOpens, opensRefused = fPipeOpensRefused, classRefusals = fAgdcClassRefusals;
-    const uint32_t width = fModeWidth, height = fModeHeight;
+    const uint32_t width = fScreen[0].modeWidth, height = fScreen[0].modeHeight;
+    // (each screen's own: how many frames were written to it; the second monitor's size and whether it is there)
+    const uint64_t copies0 = fScreen[0].copies, copies1 = fScreen[1].copies;
+    const uint32_t width1 = fScreen[1].image.width, height1 = fScreen[1].image.height;
+    const bool second = fScreen[1].image.base != nullptr, secondFb = fSecondFb != nullptr;
     const bool bootPipe = fPipeBoot;
     const bool agdcGoing = fAgdcGoing != nullptr;
     ArcXeGraphicsDeviceControl *d = fAgdc;
@@ -3140,6 +3682,13 @@ void ArcXe::pipeReport()
         setNumber(dict, "AGDCClassRefusals", classRefusals, 32);
         setNumber(dict, "ModeWidth", width, 32);
         setNumber(dict, "ModeHeight", height, 32);
+        setNumber(dict, "ScreenFrames", copies0, 64);
+        if (secondFb) {
+            dict->setObject("SecondScreen", second ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(dict, "SecondScreenFrames", copies1, 64);
+            setNumber(dict, "SecondScreenWidth", width1, 32);
+            setNumber(dict, "SecondScreenHeight", height1, 32);
+        }
         if (m.published) {
             setNumber(dict, "AskedVendor", desc.asked_vendor, 32);
             setNumber(dict, "AskedFramebuffers", desc.asked_fbs, 32);
@@ -3198,7 +3747,7 @@ void ArcXe::bootReport()
 {
     if (!fPipeLock || !fBootLock) return;
     IOLockLock(fPipeLock);
-    const bool bootPipe = fPipeBoot, ready = fPipeReady, mapped = fScreenImage.base != nullptr, foreign = fScreenForeign;
+    const bool bootPipe = fPipeBoot, ready = fPipeReady, mapped = fScreen[0].image.base != nullptr, foreign = fScreenForeign;
     char bootWhyNot[96];
     strlcpy(bootWhyNot, fBootWhyNot, sizeof(bootWhyNot));
     IOLockUnlock(fPipeLock);
@@ -3266,18 +3815,22 @@ IOReturn ArcXe::pipeMayOpen(UInt32 type, bool root, task_t task)
 // Called with the pipe lock held (fBootLock is a leaf).
 // (stores that went to write-combining memory are in the card's memory when this returns)
 
-int ArcXe::pipeScreenForTask(task_t task, int pid, arcxe_pipe_image *out, bool write)
+int ArcXe::pipeScreenForTask(task_t task, int pid, uint32_t index, arcxe_pipe_image *out, bool write)
 {
-    if (!out || !fPipeBoot || !fPipeReady || !fScreenImage.base || !bootOwns(task, pid))
+    // (index: which pipe the client is, the framebuffer's place in the AGDC object's list. The second monitor's
+    // screen is there only while that monitor is lit: until then its pipe's transactions have no destination.)
+    if (!out || index >= ARCXE_DISPLAY_HEADS || !fPipeBoot || !fPipeReady || !fScreen[index].image.base || !bootOwns(task, pid))
         return -1;
-    *out = fScreenImage;
+    PipeScreen &S = fScreen[index];
+    *out = S.image;
+    if (write) S.copies++;
     // The screen has a pointer on it that ArcXeFB draws: the frame is written under that pointer's lock and with
     // the pointer on its rows (pipeOpRelease gives the lock back). Only for the image that is written: a
     // transaction that names the screen as its source too must not take the lock twice.
-    if (write && fCursorShare.lock && fCursorShare.cursor) {
-        IOLockLock((IOLock *)fCursorShare.lock);
-        out->overlay = fCursorShare.cursor;
-        out->held[0] = fCursorShare.lock;
+    if (write && S.cursorShare.lock && S.cursorShare.cursor) {
+        IOLockLock((IOLock *)S.cursorShare.lock);
+        out->overlay = S.cursorShare.cursor;
+        out->held[0] = S.cursorShare.lock;
     }
     return 0;
 }
@@ -3305,16 +3858,16 @@ void ArcXe::screenSpeedTest()
     if (!fProbe) return;
     uint64_t rd = 0, wr = 0;
     IOLockLock(fPipeLock);
-    if (fPipeReady && fScreenImage.base && fScreenImage.bytes >= mib) {
-        IOLock *pointer = (IOLock *)fCursorShare.lock;
+    if (fPipeReady && fScreen[0].image.base && fScreen[0].image.bytes >= mib) {
+        IOLock *pointer = (IOLock *)fScreen[0].cursorShare.lock;
         if (pointer) IOLockLock(pointer);
         const uint64_t t0 = xe_os_time_us();
-        memcpy(fProbe, fScreenImage.base, mib);
+        memcpy(fProbe, fScreen[0].image.base, mib);
         const uint64_t t1 = xe_os_time_us();
-        memcpy(fScreenImage.base, fProbe, mib);
+        memcpy(fScreen[0].image.base, fProbe, mib);
         arcxe_sfence();
         const uint64_t t2 = xe_os_time_us();
-        arcxe_screen_copy(fScreenImage.base, fProbe, mib);          // (the same again, as the pipe writes it)
+        arcxe_screen_copy(fScreen[0].image.base, fProbe, mib);          // (the same again, as the pipe writes it)
         arcxe_sfence();
         const uint64_t t3 = xe_os_time_us();
         if (pointer) IOLockUnlock(pointer);
@@ -3328,68 +3881,71 @@ void ArcXe::screenSpeedTest()
           "(memcpy) and in %llu us (64-bit stores)\n", rd, wr, fScreenWordWriteUs);
     arcxe_trace_write(&fOS, "== pipe: the screen's memory: a MiB read in %llu us, written in %llu us by memcpy and in %llu us "
                       "by 64-bit stores (a frame is %llu KiB)", rd, wr, fScreenWordWriteUs,
-                      (unsigned long long)(((uint64_t)fScreenImage.bytes_per_row * fScreenImage.height) >> 10));
+                      (unsigned long long)(((uint64_t)fScreen[0].image.bytes_per_row * fScreen[0].image.height) >> 10));
 }
 
-// Tells ArcXeFB that the pipe writes the screen's frames from now on (or no longer), and takes (gives back) the
-// pointer's lock and state. Never called with fPipeLock held: the framebuffer takes its own lock for it.
-void ArcXe::cursorAttach(bool on)
+// Tells ArcXeFB that the pipe writes a screen's frames from now on, and takes the pointer's lock and state of that
+// screen's framebuffer. Never called with fPipeLock held: the framebuffer takes its own lock for it.
+void ArcXe::cursorAttachHead(uint32_t head)
 {
-    if (on) {
-        IOService *fb = nullptr;
-        if (OSIterator *it = fPCI->getChildIterator(gIOServicePlane)) {
-            while (OSObject *o = it->getNextObject()) {
-                IOService *f = OSDynamicCast(IOService, o);
-                if (f && !fb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
-            }
-            it->release();
-        }
-        if (!fb) return;
-        arcxefb_cursor_share share {};
-        share.version = ARCXEFB_CURSOR_SHARE_VERSION;
-        share.attach = 1;
-        const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE);
-        const IOReturn r = fn ? fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
-        OSSafeReleaseNULL(fn);
-        bool taken = false;
-        if (r == kIOReturnSuccess && share.lock && share.cursor) {
-            IOLockLock(fPipeLock);
-            if (fPipeReady && fScreenImage.base && !fCursorFb) {
-                fCursorShare = share;
-                fCursorFb = fb;
-                taken = true;
-            }
-            IOLockUnlock(fPipeLock);
-        }
-        IOLog("ArcXe: the pointer on the pipe's screen: %s (%#x)\n", taken ? "ArcXeFB's, drawn with each frame" :
-              "not shared by the framebuffer", r);
-        arcxe_trace_write(&fOS, "== pipe: the pointer: %s (%#x)", taken ? "ArcXeFB's, drawn with each frame" : "not shared", r);
-        if (!taken) {
-            if (r == kIOReturnSuccess) {            // (said yes and the pipe went meanwhile: take the word back)
-                share.attach = 0;
-                if (const OSSymbol *fn2 = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
-                    fb->callPlatformFunction(fn2, false, &share, nullptr, nullptr, nullptr);
-                    fn2->release();
-                }
-            }
-            fb->release();
-        }
-        return;
-    }
-    IOLockLock(fPipeLock);
-    IOService *fb = fCursorFb;
-    fCursorFb = nullptr;
-    bzero(&fCursorShare, sizeof(fCursorShare));
-    IOLockUnlock(fPipeLock);
+    if (head >= ARCXE_DISPLAY_HEADS) return;
+    IOService *fb = copyFramebufferOfHead(head);
     if (!fb) return;
     arcxefb_cursor_share share {};
     share.version = ARCXEFB_CURSOR_SHARE_VERSION;
-    share.attach = 0;
-    if (const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
-        fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr);
-        fn->release();
+    share.attach = 1;
+    const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE);
+    const IOReturn r = fn ? fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
+    OSSafeReleaseNULL(fn);
+    bool taken = false;
+    if (r == kIOReturnSuccess && share.lock && share.cursor) {
+        IOLockLock(fPipeLock);
+        if (fPipeReady && fScreen[head].image.base && !fScreen[head].cursorFb) {
+            fScreen[head].cursorShare = share;
+            fScreen[head].cursorFb = fb;
+            taken = true;
+        }
+        IOLockUnlock(fPipeLock);
     }
-    fb->release();
+    IOLog("ArcXe: the pointer on the pipe's %sscreen: %s (%#x)\n", head ? "second " : "",
+          taken ? "ArcXeFB's, drawn with each frame" : "not shared by the framebuffer", r);
+    arcxe_trace_write(&fOS, "== pipe: the pointer%s: %s (%#x)", head ? " on the second monitor" : "",
+                      taken ? "ArcXeFB's, drawn with each frame" : "not shared", r);
+    if (!taken) {
+        if (r == kIOReturnSuccess) {            // (said yes and the pipe went meanwhile: take the word back)
+            share.attach = 0;
+            if (const OSSymbol *fn2 = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
+                fb->callPlatformFunction(fn2, false, &share, nullptr, nullptr, nullptr);
+                fn2->release();
+            }
+        }
+        fb->release();
+    }
+}
+
+// ... for the first screen (on), or no longer for any (off): the pointers' locks and states are given back.
+void ArcXe::cursorAttach(bool on)
+{
+    if (on) {
+        cursorAttachHead(0);
+        return;
+    }
+    for (uint32_t head = 0; head < ARCXE_DISPLAY_HEADS; head++) {
+        IOLockLock(fPipeLock);
+        IOService *fb = fScreen[head].cursorFb;
+        fScreen[head].cursorFb = nullptr;
+        bzero(&fScreen[head].cursorShare, sizeof(fScreen[head].cursorShare));
+        IOLockUnlock(fPipeLock);
+        if (!fb) continue;
+        arcxefb_cursor_share share {};
+        share.version = ARCXEFB_CURSOR_SHARE_VERSION;
+        share.attach = 0;
+        if (const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_CURSOR_SHARE)) {
+            fb->callPlatformFunction(fn, false, &share, nullptr, nullptr, nullptr);
+            fn->release();
+        }
+        fb->release();
+    }
 }
 
 bool ArcXe::pipeClientOpen(ArcXePipeClient *client)
@@ -3402,8 +3958,11 @@ bool ArcXe::pipeClientOpen(ArcXePipeClient *client)
             if (!fPipeClients[i]) {
                 fPipeClients[i] = client;
                 arcxe_pipe_client_init(&client->fPipe, (uint64_t)(uintptr_t)client->task());
-                if (boot)
+                if (boot) {
                     client->fPipe.destination = ARCXE_PIPE_DESTINATION_FB;
+                    // (a pipe for each framebuffer the session's AGDC object names)
+                    if (fSecondFb && fAgdc) client->fPipe.pipes = ARCXE_DISPLAY_HEADS;
+                }
                 fPipeOpens++;
                 ok = true;
             }
@@ -3564,7 +4123,8 @@ static int pipeOpSurface(void *ctx, uint64_t, uint32_t id, int write, struct arc
 {
     ArcXePipeClient *client = (ArcXePipeClient *)ctx;
     if (id == ARCXE_PIPE_DESTINATION_FB)
-        return client && client->owner() ? client->owner()->pipeScreenForTask(client->task(), client->pid(), im, write != 0) : -1;
+        return client && client->owner() ? client->owner()->pipeScreenForTask(client->task(), client->pid(), client->fPipe.index,
+                                                                              im, write != 0) : -1;
     IOSurfaceRoot *root = arcxe_iosurface_root();
     if (!root || !id) return -1;
     IOSurface *s = arcxe_iosurface_lookup(root, id, client->task());
@@ -4537,6 +5097,7 @@ void ArcXe::stop(IOService *provider)
     }
     OSSafeReleaseNULL(fLogMem);
     OSSafeReleaseNULL(fCoreMem);
+    OSSafeReleaseNULL(fSecondFb);
     if (fOS.coreLock) {
         IOLock *lock = fOS.coreLock;
         fOS.coreLock = nullptr;

@@ -102,10 +102,12 @@ struct mock_engine {
     int  contexts_run, batches_executed, tlb_flushes;
 };
 
-/* The display engine and a DisplayPort monitor (mock_display.c). */
-struct mock_display {
-    /* the monitor */
-    int  sink_ddi, sink_aux;        /* the port (its DDI index) a monitor is on, -1: none; its AUX channel */
+/* The display engine and up to two DisplayPort monitors (mock_display.c). */
+#define MOCK_SINKS  2
+#define MOCK_PIPES  2               /* the two pipes that are modelled: A and C, the driver's two heads */
+
+struct mock_sink {
+    int  sink_ddi, sink_aux;        /* the port (its DDI index) the monitor is on, -1: none; its AUX channel */
     const u8 *edid;
     u32  edid_len;
     u8   edid_segment, edid_offset;
@@ -113,22 +115,31 @@ struct mock_display {
     bool edid_corrupt_once;         /* the base block's checksum arrives wrong the first time */
     u32  edid_stops;
     u8   dpcd[0x700], dpcd_ext[16];
-    bool board_lanes_reversed;      /* the board crosses the lanes: nothing locks unless the port is told */
     u8   need_vswing, need_preemph; /* the levels at which the receiver recovers the clock, and equalises */
     u32  fail_rate;                 /* a link rate (kHz) at which nothing ever locks */
     bool trained;
     u32  cr_reached, pattern_writes;
+};
+
+struct mock_pipe {
+    bool pipe_frozen, pipe_never_starts, plane_on;
+    u64  pipe_start_us, scan_vram;
+    u32  frames_at_stop, pipe_status, pipe_enables, pipe_disables, plane_arms;
+};
+
+struct mock_display {
+    struct mock_sink sink[MOCK_SINKS];
+    struct mock_pipe pipe[MOCK_PIPES];
+    bool board_lanes_reversed;      /* the board crosses the lanes: nothing locks unless the port is told */
     u32  aux_transactions, aux_timeouts, aux_defers, aux_defer_count;
     u32  aux_defer_every;           /* every n-th transaction is answered "not yet" (0: none) */
     u32  aux_garble;                /* this many transactions come back undecodable */
     /* the flash */
     const u8 *vbt;
     u32  vbt_len, vbt_flash_at, orom_offset, spi_addr, spi_reads;
-    /* the pipe */
-    bool model_pipe;                /* pipe A is modelled (off: its registers only store, as the firmware's picture) */
-    bool pipe_frozen, pipe_never_starts, plane_on;
-    u64  pipe_start_us, scan_vram;
-    u32  frames_at_stop, pipe_status, pipe_enables, pipe_disables, plane_arms;
+    /* the pipes */
+    bool model_pipe;                /* the pipes are modelled (off: their registers only store, as a firmware's picture) */
+    u32  cdclk_changes_live;        /* the core clock changed while a pipe ran (allowed upwards: counted) */
     /* faults */
     u32  stuck_well;                /* 1 + the index of a main power well that never comes up (0: none) */
     bool pll_never_locks, cdclk_never_locks, no_idle_done;
@@ -513,6 +524,7 @@ bool  mock_display_read(struct xe_os *os, u32 off, u32 *v);
 bool  mock_display_write(struct xe_os *os, u32 off, u32 value);
 void  mock_display_reset(struct xe_os *os);
 void  mock_display_plug(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
+void  mock_display_plug_second(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
 void  mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len);
 void  mock_destroy(struct xe_os *os);
 bool  mock_user_view_live(const struct xe_os *os, const void *task, u64 addr);

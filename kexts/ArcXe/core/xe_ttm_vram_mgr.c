@@ -17,6 +17,7 @@
 #include <string.h>
 
 #include "xe_core.h"
+#include "arcxe_bridge.h"
 
 #define MGR_FIRST_EXTENTS   32
 #define MGR_MIN_ALIGN       ((u64)SZ_4K)
@@ -125,7 +126,18 @@ static int mgr_reserve(struct xe_device *xe, struct xe_vram_mgr *m, u64 start, u
 /* Where the range kept for a firmware's plane ends: the plane, rounded up, and 16 MiB more. */
 u64 xe_ttm_vram_mgr_boot_fb_end(const struct xe_pipe_state *p)
 {
-    return p->lmem_offset + ALIGN((u64)p->stride_bytes * p->plane_h, (u64)SZ_2M) + 16 * (u64)SZ_1M;
+    return p->lmem_offset + arcxe_display_boot_fb_keep((u64)p->stride_bytes * p->plane_h);
+}
+
+/* Is [start, start + size) free, all of it, in one piece? */
+static bool mgr_all_free(const struct xe_vram_mgr *m, u64 start, u64 size)
+{
+    u32 i;
+
+    for (i = 0; i < m->nfree; i++)
+        if (start >= m->free[i].start && size <= m->free[i].size && start - m->free[i].start <= m->free[i].size - size)
+            return true;
+    return false;
 }
 
 int xe_ttm_vram_mgr_init(struct xe_device *xe)
@@ -164,6 +176,26 @@ int xe_ttm_vram_mgr_init(struct xe_device *xe)
     }
     if (!ret && v->stolen_base && v->stolen_base < m->size)
         ret = mgr_reserve(xe, m, ALIGN_DOWN(v->stolen_base, (u64)SZ_64K), m->size);
+    /*
+     * The second head's place (xe_options): somebody outside was told, before the card was touched, that a second
+     * monitor's screen will be there. Kept only if it is whole pages the CPU reaches and nothing else has any of
+     * it (the firmware's display, stolen memory); if not, there is no such place and the log says why.
+     */
+    if (!ret && xe->opt.display_place_bytes) {
+        const u64 at = xe->opt.display_place_offset, bytes = xe->opt.display_place_bytes;
+
+        if ((at & (SZ_2M - 1)) || (bytes & (SZ_2M - 1)) || at >= m->visible_size || bytes > m->visible_size - at ||
+            !mgr_all_free(m, at, bytes)) {
+            xe_err(xe, "video memory manager: the %llu MiB at %#llx asked for as the second head's place are not "
+                   "free memory the CPU reaches: not kept", (unsigned long long)(bytes >> 20), (unsigned long long)at);
+        } else {
+            ret = mgr_reserve(xe, m, at, at + bytes);
+            if (!ret) {
+                m->place_start = at;
+                m->place_size = bytes;
+            }
+        }
+    }
     if (ret) {
         xe_ttm_vram_mgr_fini(xe);
         return ret;
