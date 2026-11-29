@@ -18,7 +18,7 @@ also under macOS 26.7.3 (25G342):
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; of what those families name, tessellation is not there yet, and indirect command buffers only as far as the processor fills them |
-| Programs | **Google Chrome draws on the card** (in the source since 2026-11-29; not in a release yet, 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list; nothing but what is on it is touched |
+| Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list; nothing but what is on it is touched |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
@@ -38,7 +38,7 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI,
   hot-plug, sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
   the memory the firmware's picture left. Both settings are off unless asked for.
-- **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0, not in a release yet). With
+- **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0). With
   `display-heads=2` beside the three settings above, a second DisplayPort monitor that is plugged in at boot
   becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
   the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. It must be
@@ -146,8 +146,8 @@ it does nothing at boot beyond what `level` and `auto` say, and the desktop stay
 
 With the desktop alone, WindowServer is the only process that has a Metal device: every other program is told
 "no device" by the driver bundle and goes on as on a Mac without a GPU (in Chrome, `chrome://gpu` lists every
-feature as disabled or software only, and WebGL is not available). To let programs draw on the card (with a
-build of this source: the release 0.18.0 has neither the option nor what it needs in the Metal bundle):
+feature as disabled or software only, and WebGL is not available). To let programs draw on the card (since
+release 0.19.0: 0.18.0 has neither the option nor what it needs in the Metal bundle):
 
 ```bash
 sudo package/install.sh --desktop --apps

@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: a second monitor (branch `mode-setting`, not merged); a browser draws on the card (on `main`, not in a release); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a second monitor, and a browser on the card (0.19.0, on `main`); mode setting under the desktop (0.18.0, released)
 
-## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; branch `mode-setting`, not merged, not released)
+## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; developed on branch `mode-setting`, merged into `main` the same day)
 
 The owner connected a second monitor ("MAG 273Q X24", on the card's DisplayPort D) to the second physical PC
 (`<physical-pc>`; the first, "G25H4", is on port B) and asked for multiple monitor support, on branch
@@ -90,7 +90,7 @@ monitor". The records are in `out/readings/multihead-2026-11-30/` (not in the re
   log, and `sudo killall -9 WindowServer` once (it ends the login session).
 
 
-## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, merged into `main` the same night; not released)
+## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, merged into `main` the same night; released with 0.19.0, section 0f)
 
 The owner asked: "Complete the gpu features support for this driver project, the physical PC has the latest build
 installed but in its Chrome browser's chrome://gpu/ page it displays it has every features disabled and cannot use
