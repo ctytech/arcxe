@@ -59,7 +59,9 @@ section 3a, "On a PC". The records are in `out/readings/modeset-pc-2026-11-29/` 
 - **Not seen by this session: the screen.** Everything above is what the pipe counts, what the monitor's own
   registers say (`check`: frames, no underrun, lanes locked, "in sync") and what macOS reports. Whether the
   picture is right at each mode, how long the dark is, and whether the pointer sits right after a change of size
-  is the owner's to say.
+  is the owner's to say. **The owner's word, the same evening, asked "Does the PC's screen look right, including
+  after a resolution change in System Settings?": "Looks right."** (No more was asked or said: not which modes
+  were tried from System Settings, nor about the pointer.)
 - **What the PC is left as.** ArcXe 0.18.0 and ArcXeFB 0.5.0 installed (what they replaced is in
   `/Library/ArcXe/backup/20261129-*`), `/Library/ArcXe/config` = `level=8 auto=1 desktop=1 boot-settle-ms=2000
   display=1 display-takeover=1 display-modes=1` (without the last three lines: `config.pre-display-20261129`

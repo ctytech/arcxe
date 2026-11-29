@@ -32,7 +32,7 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   the card it can take that picture over with the desktop left on it (`display-takeover=1`), and then give
   macOS the monitor's name, resolutions and refresh rates, so that System Settings changes them
   (`display-modes=1`): run on one PC with one monitor (2560 x 1440, 60 to 250 Hz, and its smaller modes), over a few boots and
-  for minutes each; the picture itself was judged by counters and the monitor's own status, not by eye. In a
+  for minutes each; the machine's owner looked at the screen, a resolution change included, and found it right. In a
   virtual machine macOS still sees the emulated adapter's one
   mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI, a second
   display, hot-plug, sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
