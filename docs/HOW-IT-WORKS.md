@@ -2038,6 +2038,14 @@ What building for macOS needed besides:
   signalled fence; elsewhere it is a mutex and a condition variable that were never initialised. The fence is
   now initialised and destroyed. The conformance tests found this too, with a build with assertions
   (section 7).
+- **A break out of a selection that Mesa's SPIR-V front end dropped** (`src/compiler/spirv/vtn_structured_cfg.c`,
+  one character: `|=` for `=`). SPIR-V lets a block inside a selection branch to the selection's merge block,
+  and Mesa gives such a selection a loop of its own to break out of when the branch is not simply the end of
+  one of its sides. It decides that for each such block in turn, and wrote the answer over the last one: a
+  block that needs the loop, followed by one that does not, left the selection without it, the first block's
+  break was not written at all, and the blocks behind it ran. Compilers that write SPIR-V from GLSL do not
+  make that shape; the translator does, of a loop that ANGLE has rewritten
+  ([section 8](#a-browsers-gpu-process-on-the-card), item 9). The fix is not specific to this port.
 
 Not changed: the i915 backend and everything for other generations is still compiled, as in Mesa. The common
 window-system code is compiled with no platform, so there are no surfaces and no swapchains.
@@ -4063,6 +4071,52 @@ in the order it was met, each found by running the browser and reading what it a
    converts them (200 is 200.0); Vulkan does so for a format called "scaled" and leaves it undefined for one
    called "int", which is what the driver named. It now reads from the vertex function's module which inputs
    are floats (`axm_spv_info.float_inputs`) and names the scaled format for those. (family.int_attributes)
+9. **A loop left three ways.** Khronos's tests of WebGL 2 run dEQP's shader tests in the browser, and one case
+   of some 15,000 in `shaders/functions` gave a wrong result, as a vertex and as a fragment function:
+   `functions.control_flow.mixed_return_break_continue`, a `for` loop whose body has a `continue`, a `break`
+   and a `return`. It returned what stands behind the loop and not what the `return` in it names. ANGLE
+   writes such a loop as a `while` with a flag, Apple's compiler makes a switch over "how the body was left" of
+   it, and the translator's SPIR-V for that is valid (`spirv-val`) and, read by hand, right: a selection in
+   the loop one side of which either joins the other side's code or branches to the selection's merge block.
+   Mesa lost that branch: see "A break out of a selection" under Mesa's changes (section 6). Found by printing
+   what Mesa makes of the module on the development Mac (`spirv2nir` of the same Mesa tree, with
+   `MESA_SPIRV_DEBUG=structured`): the `if` that should have held a `break` had two empty sides. The same
+   shader is `tests/browser/control-flow.js`.
+10. **An array of uniform blocks.** `conformance2/buffers/uniform-buffers`: a draw with
+   `uniform UBOData { ... } UBOA[2]` read zeroes from both blocks. ANGLE hands such an array to the function
+   as an argument buffer of two pointers, `metal::array<constant UBOData *, 2>` at `[[id(0)]]`, and fills it
+   with the function's argument encoder. Metal describes an array of textures or samplers written that way as
+   an array, and an array of buffers as a struct with one member, `__elems`, which is the array (asked of the
+   development Mac's own Metal). The encoder's layout took every struct for plain bytes, so index 0 was "a
+   constant", `setBuffer:offset:atIndex:` was refused with a line in the log, and the function read the
+   buffer's zeroes as addresses. A struct that holds a texture, a sampler or a buffer, however deep, is now
+   entered, and its members lie at the struct's place (`holds_resources`, `metal/driver/AXMArgument.m`).
+   (argbuf.wrapped)
+11. **A barrier in a fragment function.** `conformance2/extensions/webgl-shader-pixel-local-storage`: for a
+   GPU without framebuffer fetch ANGLE keeps a pixel's local storage in a texture that the fragment function
+   reads and writes inside a raster order group (which this device has had since the family answer, above),
+   with `simdgroup_barrier(mem_flags::mem_texture)` before and after the write. The translator made a kernel's
+   barrier of the call, which SPIR-V does not have in a fragment function, and refused the function by its own
+   check; the pipeline state drew nothing and eight of the page's 444 checks failed. In a fragment or a vertex
+   function the call says something of memory only, and it is now the memory barrier that every stage may
+   have (`translator/translator/src/native/stage_barrier.rs`, `NOTICE`). (family.raster_order, the rounds with
+   barriers)
+
+**What was not the driver's.** Two of the same tests' pages (`rendering/framebuffer-texture-level1`,
+`draw-with-integer-texture-base-level`) ended the browser's GPU process on this machine, and after the second
+time the browser switched WebGL off for the page. ANGLE says "Attempting to change base level while the mutable
+texture is inconsistently defined" there, a message of its own front end, and Chrome answers that message, once
+in a GPU process's life, with a crash report that is meant to leave the process running
+(`base::debug::DumpWithoutCrashing`, `gpu/command_buffer/service/gles2_cmd_decoder_passthrough.cc`). On this
+PC the report ends the process: `EXC_GUARD`, an illegal move of Mach port 0x103, inside Chrome's own code. It
+does so with the driver refusing the browser (`ARCXE_METAL=0`) and WebGL drawn by the processor
+(`--enable-unsafe-swiftshader`) just the same, so the card has no part in it; with Chrome's own switch
+`--disable-dump-without-crashing-on-angle-portability-messages` both pages pass on the card. The conformance
+runs after that finding were made with the switch.
+
+**A function that was refused, on disk.** A browser's functions are all called `main0`, so the driver's dump
+(`ARCXE_METAL_DUMP=<directory>`, which needs a browser without its sandbox) wrote one file over and over. The
+assembly of a function that was not translated is now also kept as `<name>.refused-<n>.ll`.
 
 **What ran, as the logged-in user, sandboxed, with no switch of any kind** (after a restart with
 `client-any-user=1` and the list `Google Chrome Helper*`): `chrome://gpu`'s feature list read through the

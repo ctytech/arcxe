@@ -335,6 +335,41 @@ static uint64_t type_extent(MTLStructType *st, uint32_t *align)
     return end ? (end + *align - 1) & ~((uint64_t)*align - 1) : 0;
 }
 
+/* Whether something in a struct is a texture, a sampler or a buffer, however deep: then the struct is no run of
+ * plain bytes, and its members have argument indices of their own. metal::array<T, N> is such a struct to Metal:
+ * one member, "__elems", which is the array. */
+static bool holds_resources(MTLStructType *st, unsigned depth)
+{
+    if (depth > 8)
+        return false;
+    for (MTLStructMember *m in st.members) {
+        uint32_t size = 0, align = 1;
+        MTLDataType t = m.dataType;
+
+        if (t == MTLDataTypeArray) {
+            MTLArrayType *at = m.arrayType;
+
+            while (at.elementType == MTLDataTypeArray && at.elementArrayType)
+                at = at.elementArrayType;
+            if (at.elementType == MTLDataTypeStruct) {
+                if (holds_resources(at.elementStructType, depth + 1))
+                    return true;
+                continue;
+            }
+            t = at.elementType;
+        }
+        if (t == MTLDataTypeStruct) {
+            if (holds_resources(m.structType, depth + 1))
+                return true;
+            continue;
+        }
+        const uint8_t kind = axm_arg_type((uint32_t)t, &size, &align);
+        if (kind == AXM_ARG_TEXTURE || kind == AXM_ARG_SAMPLER || kind == AXM_ARG_BUFFER)
+            return true;
+    }
+    return false;
+}
+
 @implementation AXMArgumentLayout
 
 - (void)dealloc { axm_arg_free(&_l); }
@@ -372,8 +407,20 @@ static MTLStructType *nested_type(MTLPointerType *pt)
     _why = nil;
     for (MTLStructMember *m in type.members)
         placed |= m.offset != 0;
+    [self axmAddMembersOf:type at:0 placed:placed depth:0];
+    if (!_why && axm_arg_place(&_l))
+        _why = @"it would be longer than a buffer can be";
+    if (_why) {
+        axm_error("no layout for an argument buffer: %s", _why.UTF8String);
+        axm_arg_free(&_l);
+    }
+}
+
+/* The members of a struct, each where it lies: base is where the struct itself begins in the argument buffer. */
+- (void)axmAddMembersOf:(MTLStructType *)type at:(uint64_t)base placed:(bool)placed depth:(unsigned)depth
+{
     for (MTLStructMember *m in type.members) {
-        const uint64_t offset = placed ? m.offset : AXM_ARG_UNPLACED;
+        const uint64_t offset = placed ? base + m.offset : AXM_ARG_UNPLACED;
         const uint32_t index = (uint32_t)MIN(m.argumentIndex, (NSUInteger)UINT32_MAX);
         uint32_t size = 0, align = 1, count = 1;
         uint8_t kind = axm_arg_type((uint32_t)m.dataType, &size, &align);
@@ -396,6 +443,13 @@ static MTLStructType *nested_type(MTLPointerType *pt)
                 kind = bytes && bytes <= UINT32_MAX ? AXM_ARG_CONSTANT : AXM_ARG_NONE;
                 size = (uint32_t)bytes;
             }
+        } else if (m.dataType == MTLDataTypeStruct && placed && depth < 8 && holds_resources(m.structType, 0)) {
+            /* a struct of resources (metal::array<T, N> of textures, samplers or buffers; a struct the program
+             * groups its resources in): its members are the argument buffer's own, at the struct's place */
+            [self axmAddMembersOf:m.structType at:base + m.offset placed:true depth:depth + 1];
+            if (_why)
+                break;
+            continue;
         } else if (m.dataType == MTLDataTypeStruct) {
             const uint64_t bytes = member_extent(m, &align);
 
@@ -409,12 +463,6 @@ static MTLStructType *nested_type(MTLPointerType *pt)
                     "or lies where no member can", m.name, (unsigned long)m.argumentIndex, (unsigned long)m.dataType];
             break;
         }
-    }
-    if (!_why && axm_arg_place(&_l))
-        _why = @"it would be longer than a buffer can be";
-    if (_why) {
-        axm_error("no layout for an argument buffer: %s", _why.UTF8String);
-        axm_arg_free(&_l);
     }
 }
 

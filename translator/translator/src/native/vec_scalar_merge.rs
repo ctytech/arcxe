@@ -21,6 +21,12 @@ pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Cow<'_, str> {
         Cow::Owned(picked) => Cow::Owned(picked),
         Cow::Borrowed(_) => san_ll,
     };
+    // ArcXe (2026-11-29): and a fourth: a barrier in a fragment or a vertex function, which SPIR-V has for kernels
+    // only, is the fence it is there (stage_barrier).
+    let san_ll: Cow<'_, str> = match super::stage_barrier::lower_barriers_outside_kernels(&san_ll) {
+        Cow::Owned(fenced) => Cow::Owned(fenced),
+        Cow::Borrowed(_) => san_ll,
+    };
     // the primary emit, both raw construction tiers and reflection lower the same text: once per translation
     match crate::native::ir::parse_cache::text_pass("vector_scalar_pointer_merge", &san_ll, |text| {
         match lower_impl(text, true) {

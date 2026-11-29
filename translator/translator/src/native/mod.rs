@@ -31,6 +31,7 @@ mod relooper;
 mod render;
 mod rewrites;
 mod sampler_index;
+mod stage_barrier;
 mod scalar_byte_step;
 mod vec_scalar_merge;
 mod atomic_image_format;

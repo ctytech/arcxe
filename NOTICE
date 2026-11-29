@@ -47,10 +47,11 @@ Direct Rendering Manager headers (MIT-style permission notice in each file)
 Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
   Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
   commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
-  - anv/anv-macos.patch holds this project's changes to 22 of Mesa's files (the build files, src/util,
-    src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build and
-    src/intel/vulkan), under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel
-    Vulkan driver with those changes.
+  - anv/anv-macos.patch holds this project's changes to 23 of Mesa's files (the build files, src/util,
+    src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build,
+    src/intel/vulkan, and one line of src/compiler/spirv/vtn_structured_cfg.c, a fix that is not specific to
+    macOS), under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel Vulkan driver
+    with those changes.
   - anv/arcxe/libdrm/xf86drm.h declares the device and version types the way Mesa's src/util/libdrm.h does
     (MIT, Copyright (c) 2023 Google, Inc., notice kept in the file); the names, arguments and return values of
     its functions are those of libdrm's xf86drm.h (MIT-style notice; Copyright 1999 Precision Insight, Inc.,
@@ -176,6 +177,15 @@ Shader translator: translator/ (LGPL-3.0-or-later)
       reaches a sampler array that GLSL indexes with a loop variable. Found by Khronos's WebGL conformance tests in
       a browser (glsl/bugs/sampler-array-using-loop-index); tools/metal/amt_family.m has it on the card
       (family.sampler_index).
+    - native/stage_barrier.rs (new), native/mod.rs, native/vec_scalar_merge.rs: a third rewrite of the assembly,
+      with tests in the new file and in tests/arcxe_family.rs (testdata/arcxe_fragment_barrier.metal and .ll). A
+      call of air.simdgroup.barrier or air.wg.barrier in a module whose entry point is a fragment or a vertex
+      function becomes air.atomic.fence with the same flags, which the emitter makes OpMemoryBarrier of. Until
+      now it became OpControlBarrier, which SPIR-V has for kernels and tessellation control only, and the
+      function was refused by the translator's own check. ANGLE writes WebGL's pixel local storage so for a GPU
+      without framebuffer fetch: found by Khronos's WebGL 2 conformance tests in a browser
+      (conformance2/extensions/webgl-shader-pixel-local-storage); tools/metal/amt_family.m has it on the card
+      (family.raster_order, the rounds with barriers).
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

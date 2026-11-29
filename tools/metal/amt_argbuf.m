@@ -18,6 +18,8 @@
  *   direct       the same picture as "render" without an encoder: the numbers written straight into the buffer
  *   kinds        a cube, an array, a 3D, a depth, an integer and a multisampled texture in one argument buffer
  *   arrays       an array of textures and an array of samplers as members, the member chosen per fragment
+ *   wrapped      an array of buffers that is a metal::array, which Metal describes as a struct (as ANGLE passes
+ *                an array of uniform blocks; found by WebGL 2's conformance tests in a browser)
  *   null         a member that names no texture
  *   heap         textures of an MTLHeap named in an argument buffer (useHeap:)
  *   late         an argument buffer that gets its bytes after the draw was encoded: from the CPU before the
@@ -122,6 +124,21 @@ static NSString *const g_source =
      /* (the texture by the column, the sampler by the row: the first reads a texel as it is, the second, with a
       * border, reads the border outside the texture) */
      "    return l.texs[x / 2 % 4].sample(l.smps[y / 4 % 2], y % 2 == 0 ? float2(0.25, 0.25) : float2(1.5, 0.25));\n"
+     "}\n"
+     /* (an array of buffers as metal::array: to Metal a struct with one member, "__elems", which is the array.
+      * ANGLE passes an array of uniform blocks so) */
+     "struct Blk { float4 color; };\n"
+     "struct Wrapped { array<constant Blk *, 2> blks [[id(0)]]; float4 tint [[id(2)]]; };\n"
+     /* (the argument buffer is "constant" as the blocks are, as ANGLE writes it: the translator does not follow
+      * a "constant" pointer that it loads from a "device" argument buffer) */
+     "fragment float4 ab_wrapped(VOut in [[stage_in]], constant Wrapped &w [[buffer(0)]])\n"
+     "{\n"
+     /* (each member named by a constant, as a GLSL shader names uniform blocks; a member picked by a value is a
+      * pointer picked at run time, which the translator does not follow) */
+     "    float4 first = w.blks[0]->color, second = w.blks[1]->color;\n"
+     "    float4 c = uint(in.position.x) / 2 % 2 == 0 ? first : second;\n"
+     "    c.b = w.tint.b;\n"
+     "    return c;\n"
      "}\n"
      "struct Maybe { texture2d<float> tex [[id(0)]]; texture2d<float> other [[id(1)]]; };\n"
      "fragment float4 ab_null(VOut in [[stage_in]], const device Maybe &m [[buffer(0)]])\n"
@@ -740,6 +757,51 @@ static bool ab_arrays(struct amt *t, id<MTLLibrary> lib)
     return true;
 }
 
+/* --- an array of buffers in metal::array ---------------------------------------------------------------------------- */
+
+static bool ab_wrapped(struct amt *t, id<MTLLibrary> lib)
+{
+    static uint8_t want[RN * RN * 4];
+    id<MTLRenderPipelineState> pso = amt_pipeline(t, lib, @"gaps_vs", @"ab_wrapped", MTLPixelFormatRGBA8Unorm, nil, "wrapped");
+    id<MTLArgumentEncoder> enc = [ab_function(lib, @"ab_wrapped") newArgumentEncoderWithBufferIndex:0];
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, RN, RN, MTLTextureUsageRenderTarget);
+    id<MTLBuffer> blocks = [t->dev newBufferWithLength:512 options:MTLResourceStorageModeShared];
+
+    NEED(pso && enc && target && blocks, "wrapped: a pipeline state of a function whose argument buffer has a metal::array of two buffers");
+    CHECK(enc.encodedLength >= 32, "wrapped: the encoder's length holds two pointers and a float4 (%lu)", (unsigned long)enc.encodedLength);
+    /* (the two blocks in one buffer, the second 256 bytes in, as a browser binds two ranges of a uniform buffer) */
+    memset(blocks.contents, 0, blocks.length);
+    for (int k = 0; k < 2; k++)
+        for (int c = 0; c < 4; c++)
+            ((float *)((uint8_t *)blocks.contents + 256 * k))[c] = g_colors[k][c] / 255.0f;
+    id<MTLBuffer> args = [t->dev newBufferWithLength:enc.encodedLength options:MTLResourceStorageModeShared];
+    memset(args.contents, 0xee, args.length);
+    [enc setArgumentBuffer:args offset:0];
+    [enc setBuffer:blocks offset:0 atIndex:0];
+    [enc setBuffer:blocks offset:256 atIndex:1];
+    float *tint = [enc constantDataAtIndex:2];
+    NEED(tint, "wrapped: the member behind the array has a place (constantDataAtIndex:)");
+    CHECK((uint8_t *)tint - (uint8_t *)args.contents == 16, "wrapped: the member behind the array of two pointers is 16 bytes in (%td)",
+          (uint8_t *)tint - (uint8_t *)args.contents);
+    tint[0] = tint[1] = tint[3] = 0.0f;
+    tint[2] = 77 / 255.0f;
+    NSData *got = gaps_draw(t, pso, target, 4, ^(id<MTLRenderCommandEncoder> e) {
+        [e useResource:blocks usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [e setFragmentBuffer:args offset:0 atIndex:0];
+    }, "wrapped");
+    for (unsigned y = 0; y < RN; y++) {
+        for (unsigned x = 0; x < RN; x++) {
+            uint8_t *w = want + 4 * (y * RN + x);
+
+            memcpy(w, g_colors[x / 2 % 2], 4);
+            w[2] = 77;
+        }
+    }
+    gaps_same_u8(got, want, sizeof(want), 1, "argbuf.wrapped", "wrapped: every fragment reads its block through an array of two buffers "
+                 "that is a metal::array in the argument buffer, and the member behind it");
+    return true;
+}
+
 /* --- null -------------------------------------------------------------------------------------------------------- */
 
 static bool ab_null(struct amt *t, id<MTLLibrary> lib)
@@ -1032,6 +1094,7 @@ bool amt_part_argbuf(struct amt *t)
     RUN("direct", ab_direct(t, lib));
     RUN("kinds", ab_kinds(t, lib));
     RUN("arrays", ab_arrays(t, lib));
+    RUN("wrapped", ab_wrapped(t, lib));
     RUN("null", ab_null(t, lib));
     RUN("heap", ab_heap(t, lib));
     RUN("late", ab_late(t, lib));

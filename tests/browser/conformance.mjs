@@ -2,12 +2,14 @@
 // Khronos's WebGL conformance tests, run in a Chrome started by tests/browser/chrome.sh, from the suite's own
 // runner page (registry.khronos.org): a new tab, its "run" for everything, and a line every half minute with the
 // runner's own totals until they stop moving.
-//   node conformance.mjs [version] [minutes] [result.json]      version: 1.0.4 (WebGL 1) or 2.0.1; default 1.0.4, 60
+//   node conformance.mjs [version] [minutes] [result.json] [include]   version: 1.0.4 (WebGL 1) or 2.0.1; default 1.0.4, 60
+// include: the runner's own "include", regular expressions with commas between them, for a part of the suite:
+// conformance2 is what only WebGL 2 has (2.0.1 runs conformance, then dEQP's tests, which take hours, then that).
 // The tab must stay in front: a tab in the background is given a frame a second. ARCXE_CDP as in cdp.mjs.
 import fs from 'fs';
 const base = process.env.ARCXE_CDP || 'http://127.0.0.1:9333';
-const [version, minutes, outfile] = [process.argv[2] || '1.0.4', Number(process.argv[3] || 60), process.argv[4]];
-const t = await (await fetch(base + '/json/new?' + encodeURIComponent('https://registry.khronos.org/webgl/sdk/tests/webgl-conformance-tests.html?version=' + version), { method: 'PUT' })).json();
+const [version, minutes, outfile, include] = [process.argv[2] || '1.0.4', Number(process.argv[3] || 60), process.argv[4], process.argv[5]];
+const t = await (await fetch(base + '/json/new?' + encodeURIComponent('https://registry.khronos.org/webgl/sdk/tests/webgl-conformance-tests.html?version=' + version + (include ? '&include=' + include : '')), { method: 'PUT' })).json();
 const s = new WebSocket(t.webSocketDebuggerUrl); let id = 0; const wait = new Map();
 await new Promise(ok => s.onopen = ok);
 s.onmessage = m => { const d = JSON.parse(m.data); if (d.id && wait.has(d.id)) { wait.get(d.id)(d); wait.delete(d.id); } };

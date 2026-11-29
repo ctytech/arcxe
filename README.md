@@ -159,9 +159,11 @@ One name to a line; a line that ends in a star stands for every name that begins
 several programs, and which of them draws has changed between versions); `*` alone is every process, which
 nothing was tried with. Add a program with `--allow '<name>'` (the name of its executable, as Activity Monitor
 shows the process; other browsers of the same engine and applications built on it draw in a helper of their own
-name, "Chromium Helper (GPU)", "Code Helper (GPU)" and the like, none of which was tried), or by hand: the file is root's, and a process is asked once, when it first uses Metal, so
-restart the program after a change. The config is read when the card is brought up: `client-any-user=1` needs a
-restart of the machine. On a machine that has the desktop already, the same without reinstalling the kexts:
+name, "Chromium Helper (GPU)", "Code Helper (GPU)" and the like, none of which was tried), or by hand: the
+file is root's, and a process is asked once, when it first uses Metal, so restart the program after a change.
+The config is read when the card is brought up: `client-any-user=1` needs a restart of the machine. (The
+installer writes the config anew: lines added by hand, the display settings for one, have to be added again.)
+On a machine that has the desktop already, the same without reinstalling the kexts:
 
 ```bash
 sudo package/install_metal.sh --bundle out/metal/ArcXeMTLDriver.bundle --allow 'Google Chrome Helper*'

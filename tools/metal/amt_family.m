@@ -11,6 +11,8 @@
  *                           a 3D texture at once, the vertex function choosing the layer
  *   family.stencil_feedback a fragment function that gives the stencil reference of its own fragment
  *   family.raster_order     a fragment function that reads and writes a texture inside a raster order group
+ *                           (and the same with a barrier before and after the write, as ANGLE writes WebGL's
+ *                           pixel local storage; found by WebGL 2's conformance tests in a browser)
  *   family.icb              indirect command buffers filled by the processor: draws and dispatches that an
  *                           encoder executes by range, with a pipeline state and buffers of each entry's own
  *   family.int_attributes   bytes and shorts in a vertex buffer that the function reads as floats (not a family's
@@ -93,6 +95,17 @@ static NSString *const k_source =
      "    const uint2 at = uint2(in.pos.xy);\n"
      "    const uint n = counts.read(at).x;\n"
      "    counts.write(uint4(n * 3 + 1, 0, 0, 0), at);\n"
+     "}\n"
+     /* (the same with a barrier before and after the write, as ANGLE writes WebGL's pixel local storage: in a
+      * fragment function a statement about memory, which the translator makes a memory barrier of) */
+     "fragment void fs_count_barrier(Stacked in [[stage_in]],\n"
+     "                               texture2d<uint, access::read_write> counts [[texture(0), raster_order_group(0)]])\n"
+     "{\n"
+     "    const uint2 at = uint2(in.pos.xy);\n"
+     "    const uint n = counts.read(at).x;\n"
+     "    simdgroup_barrier(mem_flags::mem_texture);\n"
+     "    counts.write(uint4(n * 3 + 1, 0, 0, 0), at);\n"
+     "    simdgroup_barrier(mem_flags::mem_texture);\n"
      "}\n"
      "struct Quad { float4 rect; float4 color; };\n"
      "struct QuadOut { float4 pos [[position]]; float4 color; };\n"
@@ -534,19 +547,29 @@ static bool family_raster_order(struct amt *t)
     id<MTLLibrary> lib = amt_library(t, k_source, "raster_order");
     if (!lib)
         return false;
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    NSError *error = nil;
-    d.vertexFunction = [lib newFunctionWithName:@"vs_stacked"];
-    d.fragmentFunction = [lib newFunctionWithName:@"fs_count"];
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    id<MTLRenderPipelineState> pipeline = [t->dev newRenderPipelineStateWithDescriptor:d error:&error];
-    NEED(pipeline, "raster_order: a render pipeline state whose fragment function has a raster order group%s%s", error ? ": " : "",
-         error ? error.localizedDescription.UTF8String : "");
     id<MTLTexture> color = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, S, S, MTLTextureUsageRenderTarget);
     id<MTLTexture> counts = amt_texture2d(t, MTLPixelFormatR32Uint, S, S, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     NEED(color && counts, "raster_order: a target and an R32Uint texture to count in");
 
-    for (int round = 0; round < 3; round++) {
+    /* (three rounds with the plain function, then two with the one that has barriers around its write) */
+    id<MTLRenderPipelineState> plain = nil, fenced = nil;
+    for (int f = 0; f < 2; f++) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        NSError *error = nil;
+        d.vertexFunction = [lib newFunctionWithName:@"vs_stacked"];
+        d.fragmentFunction = [lib newFunctionWithName:f ? @"fs_count_barrier" : @"fs_count"];
+        d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        id<MTLRenderPipelineState> made = [t->dev newRenderPipelineStateWithDescriptor:d error:&error];
+        NEED(made, "raster_order: a render pipeline state whose fragment function has a raster order group%s%s%s",
+             f ? " and barriers around its write" : "", error ? ": " : "", error ? error.localizedDescription.UTF8String : "");
+        if (f)
+            fenced = made;
+        else
+            plain = made;
+    }
+
+    for (int round = 0; round < 5; round++) {
+        id<MTLRenderPipelineState> pipeline = round < 3 ? plain : fenced;
         id<MTLCommandBuffer> cb = [t->queue commandBuffer];
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         id<MTLBuffer> zero = [t->dev newBufferWithLength:S * S * 4 options:MTLResourceStorageModeShared];
@@ -584,8 +607,8 @@ static bool family_raster_order(struct amt *t)
                     first = n[i];
                 wrong++;
             }
-        CHECK(!wrong, "raster_order: round %d: every texel went through 3 n + 1 twelve times in order and holds %u (%zu of %d do not; "
-              "the first holds %u)", round, want, wrong, S * S, first);
+        CHECK(!wrong, "raster_order: round %d%s: every texel went through 3 n + 1 twelve times in order and holds %u (%zu of %d do not; "
+              "the first holds %u)", round, round < 3 ? "" : " (with barriers)", want, wrong, S * S, first);
     }
     return true;
 }

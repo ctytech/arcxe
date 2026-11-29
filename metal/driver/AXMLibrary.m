@@ -357,6 +357,14 @@ static NSData *key_data(const struct axm_module_key *key)
         }
         axm_stat(AXM_STAT_TRANSLATED, 1);
         if (axm_xlate(_name.UTF8String, _text.bytes, stage, &o, &spirv, &bytes, wants_json ? &json : NULL, &json_bytes, err, sizeof(err))) {
+            /* (with the dump: the text of a function that was refused is kept under a name of its own. A program
+             * whose functions all have one name, which a browser's have, writes <name>.ll over and over) */
+            if (dump && dump[0] && ![_name containsString:@"/"]) {
+                static _Atomic unsigned refused;
+
+                [_text writeToFile:[NSString stringWithFormat:@"%s/%@.refused-%u.ll", dump, _name, atomic_fetch_add(&refused, 1)]
+                        atomically:NO];
+            }
             *why = [NSString stringWithFormat:@"function %@ was not translated%s: %s", _name,
                     samplers ? " for a sampler with coordinates in pixels" : "", err];
             return nil;

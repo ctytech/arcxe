@@ -12,7 +12,8 @@
  *   3. LLVM assembly to SPIR-V: libnvmtl_translate.dylib beside the driver (translator/, LGPL-3.0-or-later,
  *      metal2vulkan with NullMoth's changes; a library of its own, loaded here and not linked into the driver).
  *
- * ARCXE_METAL_DUMP=<directory> writes each function's assembly and SPIR-V there (<name>.ll, <name>.spv).
+ * ARCXE_METAL_DUMP=<directory> writes each function's assembly and SPIR-V there (<name>.ll, <name>.spv), and the
+ * assembly of one that was not translated as <name>.refused-<n>.ll (AXMLibrary.m).
  */
 #import "AXMDriver.h"
 #import "axm_translate.h"

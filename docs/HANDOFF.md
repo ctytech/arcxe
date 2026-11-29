@@ -23,7 +23,8 @@ itself and why is "What the device says of itself" there.
     --apps [--allow <name>]` writes the list and `client-any-user=1`; `tools/arcxe-report.sh` has "programs on
     the card";
   - Mesa's layer (`anv/arcxe/intel_arcxe.c`, `anv/anv-macos.patch`): the accelerator first for every process,
-    `/dev/null` read-only, state tables as anonymous memory;
+    `/dev/null` read-only, state tables as anonymous memory; and one character in Mesa's SPIR-V front end
+    (`vtn_structured_cfg.c`), where a break out of a selection was dropped;
   - the Metal driver: GPU family Mac2 (WindowServer still Common1), several viewports and scissors, layered
     passes, the LOD clamps of a sampler's binding, stencil feedback, raster order groups, indirect command
     buffers filled by the processor (`AXMIndirect.m`), integers in a vertex buffer read as floats, an array of
@@ -32,18 +33,26 @@ itself and why is "What the device says of itself" there.
     buffer that wrote a program's own IOSurface, a pipeline state that draws nothing in place of one whose
     shader cannot be translated (for a listed program only), the shader store falling back to a folder a
     sandboxed process can write (Chrome's sandbox allows neither: no store there), no display-pipe marks from
-    an ordinary user's program, `ARCXE_METAL_VK_ERRORS=1`, `ARCXE_METAL_FAMILY`, `ARCXE_METAL_LENIENT`;
+    an ordinary user's program, an argument encoder that looks inside a struct of resources (an array of
+    buffers as `metal::array`), `ARCXE_METAL_VK_ERRORS=1`, `ARCXE_METAL_FAMILY`, `ARCXE_METAL_LENIENT`, and the
+    dump's `<name>.refused-<n>.ll`;
   - the translator (LGPL, `NOTICE`): the stencil export kept when the driver says the card has it; the pixel
     interlock around a fragment function with an argument in a raster order group; and
     `native/sampler_index.rs`, which makes a sampler picked from an array at run time into a sample of each
-    member and a choice, and ANGLE's table of pointers to such arrays into the arrays;
-  - `tools/metal/amt_family.m`, the part `family`: 136 checks; `tests/browser/`: the browser driven from the
-    development Mac ([DEVELOPMENT.md](DEVELOPMENT.md), "A browser").
-- **Run on the card, as root through Metal's loader** (the test program, `ARCXE_METAL=1`): `family` 136 checks,
-  none failed (and the same program on the development Mac's M4: none failed); the parts that were there, on
-  the final build: bind 47, texture 785, raster 343, compute 410, blit 490, gaps 188, every 165, argbuf 112,
-  caps 94, frameworks 39, layer 252, and with WindowServer's family answer compositor 223 and server 158: none
-  failed. The translator's own suite on the development Mac: 2,279 pass, and `tests/arcxe_family.rs`. (`lost`, `pipe` and `broad` were not run: the first two reach into a session somebody is using.)
+    member and a choice, and ANGLE's table of pointers to such arrays into the arrays; and
+    `native/stage_barrier.rs`, which makes a barrier in a fragment or a vertex function the memory barrier it
+    is there;
+  - `tools/metal/amt_family.m`, the part `family`: 146 checks; `argbuf.wrapped` in `amt_argbuf.m`;
+    `tests/browser/`: the browser driven from the development Mac ([DEVELOPMENT.md](DEVELOPMENT.md), "A
+    browser").
+- **Run on the card, as root through Metal's loader** (the test program, `ARCXE_METAL=1`), on the final build:
+  `family` 146 checks, none failed (and the same program on the development Mac's M4: 143, none failed; the
+  three it passes over say that tessellation is not there); and each part's total with the eight checks the
+  program makes of the device first: family 154, bind 47, texture 785, raster 343, compute 410, blit 490, gaps
+  188, every 165, argbuf 118, caps 94, frameworks 39, layer 252, and with WindowServer's family answer
+  compositor 223 and server 158: none failed. The translator's own suite on the development Mac: 2,281 pass,
+  and `tests/arcxe_family.rs`; the host tests: 102,334 checks, none failed. (`lost`, `pipe` and `broad` were
+  not run: the first two reach into a session somebody is using.)
   - One thing seen and not explained: the compositor part's "transforms: the tree drawn again gives the same
     bytes" failed in the first two full runs of the evening (some 6,000 of 14.7 million bytes apart by up to 2)
     and in none of the fourteen runs after them, with either form of Mesa's state table and with the released
@@ -74,15 +83,47 @@ itself and why is "What the device says of itself" there.
   lost context to ANGLE), and every test after it found WebGL switched off for the page: that is what the state
   that draws nothing is for. In the whole second run the driver's log had lines for that shader and nothing
   else, and the GPU process was the same process from the first test to the last (746 MiB after half an hour).
+- **The same suite's version 2.0.1, for WebGL 2** (later the same night; records in the same folder).
+  - Run whole it does WebGL 1's tests again in a WebGL 2 context, then dEQP's, then what only WebGL 2 has. In
+    forty minutes: the folder `conformance`, **97,510 of 97,514 checks**, the four in the three pages that fail
+    on an Apple GPU too (`shader-precision-format` passes in this version), and 263,922 of 263,924 of dEQP's
+    shader tests as far as they got. The two: `functions.control_flow.mixed_return_break_continue`, as a vertex
+    and as a fragment function, a loop left by `continue`, `break` and `return`, which gave the value behind
+    the loop. **A bug in Mesa's SPIR-V front end** (a break out of a selection dropped; one character,
+    HOW-IT-WORKS.md, section 6, "A break out of a selection"): the page is 15,389 of 15,389 since, and
+    `tests/browser/control-flow.js` is the shader.
+  - The folder `conformance2` alone (`conformance.mjs 2.0.1 120 <file> conformance2`), 46 minutes, on the final
+    build: **301,653 of 301,703 checks passed**. The 50 are in three pages that fail the same way in the same
+    browser on the development Mac's M4: `offscreencanvas/methods-2` and `methods-2-worker` (1 each) and
+    `textures/misc/immutable-tex-render-feedback` (48 of 3,265 there too). The GPU process was one process
+    from the first test to the last (274 MiB and idle afterwards), and the driver's log had five lines: a
+    canvas of 16,384 x 16,384, whose 1 GiB surface the driver could not carry (`vkAllocateMemory`:
+    out of device memory; the test passes, the browser makes do), and one draw with a texture not set.
+  - A first run of that folder found two faults of the driver's, both fixed before the run above:
+    `buffers/uniform-buffers` (2 checks: an array of uniform blocks is an argument buffer with a
+    `metal::array` of buffers, which the argument encoder did not look into) and
+    `extensions/webgl-shader-pixel-local-storage` (8 checks: a barrier in a fragment function, which the
+    translator refused); 49 of 49 and 444 of 444 since.
+  - **And one thing that is not the driver's, which whoever runs these tests has to know**: two pages
+    (`rendering/framebuffer-texture-level1`, `draw-with-integer-texture-base-level`) make ANGLE's front end
+    log a portability message that Chrome answers with `DumpWithoutCrashing`, and on this PC that ends the GPU
+    process (`EXC_GUARD`, an illegal move of Mach port 0x103, in Chrome's own code; three reports in
+    `/Library/Logs/DiagnosticReports`). After the second time the browser switches WebGL off for the page.
+    The same happens with the driver told to refuse the browser and WebGL drawn by the processor, so it is
+    Chrome's on this machine. With `--disable-dump-without-crashing-on-angle-portability-messages` both pages
+    pass on the card, and the run above was made with that switch. A person's own Chrome meets this only on a
+    page that sets a texture's base level before the texture is complete.
 - **The restart.** Asked in a question dialog, "May I add the line and restart the PC now?", the owner chose
   **"Yes, restart now"**. `/Library/ArcXe/config` got `client-any-user=1` (the file before:
   `config.pre-apps-20261129` beside it), the PC was restarted at 20:20, came up with the desktop composited on
   the card by the new bundle (`BootSet=M`, the pipe copying frames, the take-over and the monitor's modes as
   in section 0d), and the owner logged in.
 - **What the PC is left as.** ArcXe 0.18.0 and ArcXeFB 0.5.0 as before. In `/Library/GPUBundles` the bundle of
-  this branch (built on the development Mac from the branch's source: `libarcxe_metal.dylib` sha256 `2a4842cf...`,
-  `libnvmtl_translate.dylib` `704e6b57...`, `libvulkan_intel.dylib` `2e2cc1d1...`, the bundle's own binary
-  `5737e51f...`; Mesa by `build/build_anv.sh`, which gave the same bytes as an incremental build of the same tree) and `ArcXeMTLDriver.allow` with the one line `Google Chrome Helper*`.
+  this branch (built on the development Mac from the branch's source, the last one after WebGL 2's findings:
+  `libarcxe_metal.dylib` sha256 `bc3a69fd...`, `libnvmtl_translate.dylib` `9120a162...`,
+  `libvulkan_intel.dylib` `79618062...`, the bundle's own binary `a8464cde...`; Mesa by `build/build_anv.sh`
+  from pristine Mesa and the patch) and `ArcXeMTLDriver.allow` with the one line `Google Chrome Helper*`.
+  WindowServer has had the bundle of the restart mapped since 20:20 and takes this one at its next start.
   `/Library/ArcXe/config` = `level=8 auto=1 desktop=1 boot-settle-ms=2000 display=1 display-takeover=1
   display-modes=1 client-any-user=1`. The way back: `sudo ~/ArcXe-0.18.0/package/install_metal.sh --bundle
   ~/ArcXe-0.18.0/out/metal/ArcXeMTLDriver.bundle`, remove the `.allow` file, copy `config.pre-apps-20261129`
@@ -105,7 +146,11 @@ itself and why is "What the device says of itself" there.
   more than one tab's worth of memory (all clients share 1,024 MiB of wired system memory and the card's 8 GiB);
   tessellation, the one row of Mac2's families that is not there; Core Animation's `Tc33Xh_Isrc`, which the
   translator cannot translate and which keeps WindowServer on Common1; a place for a sandboxed process's
-  translated shaders; other programs, each to be
+  translated shaders; a surface of 1 GiB (a canvas of 16,384 x 16,384), which the driver cannot carry; in the
+  translator, a buffer picked at run time from an array of buffers in an argument buffer, and a `constant`
+  pointer loaded from a `device` argument buffer (both met while writing `argbuf.wrapped`, neither by the
+  browser); WindowServer itself with the bundle as it is now (it has run the test program's compositor and
+  server parts, not a login); other programs, each to be
   tried before it is put on the list; Safari cannot load the bundle at all. **Nothing of this is merged into
   `main` or released**: both are the owner's to ask for.
 

@@ -21,6 +21,26 @@ diff -ruN -x build -x arcxe a/meson.build b/meson.build
  # Then get each libdrm module
  foreach name, d : _libdrm_checks
    if d['enabled']
+diff -ruN -x build -x arcxe a/src/compiler/spirv/vtn_structured_cfg.c b/src/compiler/spirv/vtn_structured_cfg.c
+--- a/src/compiler/spirv/vtn_structured_cfg.c
++++ b/src/compiler/spirv/vtn_structured_cfg.c
+@@ -916,7 +916,15 @@
+             pos + 1 == inner->end_pos ||
+             (!has_early_merge && (pos + 1 == second_pos));
+ 
+-         inner->needs_nloop = !natural_exit_from_if;
++         /* ArcXe: "|=", where Mesa has "=". A selection can have several blocks
++          * that branch to its merge block, and they are looked at one after the
++          * other: a later one that is a natural exit took the loop away again
++          * that an earlier one needs, whose break was then not emitted at all
++          * and the blocks after it ran.  (An early merge with a conditional
++          * break before it; dEQP's functions.control_flow.mixed_return_break_continue
++          * through ANGLE's Metal back end and this project's translator.)
++          */
++         inner->needs_nloop |= !natural_exit_from_if;
+          return vtn_branch_type_if_break;
+       }
+    }
 diff -ruN -x build -x arcxe a/src/intel/common/intel_gem.h b/src/intel/common/intel_gem.h
 --- a/src/intel/common/intel_gem.h
 +++ b/src/intel/common/intel_gem.h

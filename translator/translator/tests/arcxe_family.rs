@@ -25,6 +25,7 @@ fn line_of(asm: &str, needle: &str) -> Option<usize> {
 
 const RASTER_ORDER: &str = include_str!("../src/testdata/arcxe_raster_order_group.ll");
 const STENCIL_EXPORT: &str = include_str!("../src/testdata/arcxe_stencil_export.ll");
+const FRAGMENT_BARRIER: &str = include_str!("../src/testdata/arcxe_fragment_barrier.ll");
 
 #[test]
 fn raster_order_groups_on_arguments_and_the_stencil_export_kept() {
@@ -55,6 +56,24 @@ fn raster_order_groups_on_arguments_and_the_stencil_export_kept() {
     let plain = asm(&plain_ll);
     assert!(line_of(&plain, "Interlock").is_none(), "{plain}");
     assert!(line_of(&plain, "OpImageWrite").is_some(), "{plain}");
+
+    // --- the same function with a barrier before and after its write, as ANGLE writes WebGL's pixel local storage
+    // (native/stage_barrier.rs): no kernel's barrier, which SPIR-V would not have in a fragment function, but a
+    // memory barrier, and each where the call stood
+    assert!(FRAGMENT_BARRIER.contains("call void @air.simdgroup.barrier("), "the test data has the barriers");
+    let fenced = asm(FRAGMENT_BARRIER);
+    assert!(line_of(&fenced, "OpControlBarrier").is_none(), "{fenced}");
+    let barriers: Vec<usize> =
+        fenced.lines().enumerate().filter(|(_, line)| line.contains("OpMemoryBarrier")).map(|(i, _)| i).collect();
+    assert_eq!(barriers.len(), 2, "{fenced}");
+    let begin = line_of(&fenced, "OpBeginInvocationInterlockEXT").expect("the interlock begins");
+    let end = line_of(&fenced, "OpEndInvocationInterlockEXT").expect("the interlock ends");
+    let read = line_of(&fenced, "OpImageRead").expect("the texture is read");
+    let write = line_of(&fenced, "OpImageWrite").expect("the texture is written");
+    assert!(
+        begin < read && read < barriers[0] && barriers[0] < write && write < barriers[1] && barriers[1] < end,
+        "read, barrier, write, barrier, all inside the interlock:\n{fenced}"
+    );
 
     // --- a fragment function that gives the stencil reference. By itself the translator rewrites it for hardware
     // that cannot export one: a push constant names a bit, and the function discards by it.
