@@ -235,31 +235,32 @@ intel_arcxe_open(const char *node)
       return -1;
    }
 
-   uint32_t client_type = ARCXE_USER_CLIENT_TYPE;
-   const char *process = getprogname();
-   if (process && !strcmp(process, "WindowServer")) {
-      /* WindowServer's sandbox admits the published accelerator, not the bare ArcXe service. Keep `id` as the
-       * device description's ArcXe entry, but open the same user client on its one accelerator child. */
-      io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXeAccelerator"));
+   /* The same user client can be opened in two places: on the ArcXe service itself, and on its accelerator child
+    * while that is published (kexts/ArcXe/arcxe_metal.h). A sandbox that lets a process use a GPU at all names
+    * the class IOAccelerator, never ArcXe: WindowServer's does, and so do the browsers' GPU processes
+    * ("iokit-connection IOAccelerator"). So the accelerator is tried first, by every process, and the service
+    * itself only when there is no accelerator or it says no. `id` stays the ArcXe entry's, which the device
+    * description is read from. */
+   io_connect_t conn = IO_OBJECT_NULL;
+   kern_return_t kr = kIOReturnNotFound;
+   io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXeAccelerator"));
+   if (accel) {
       io_registry_entry_t parent = IO_OBJECT_NULL;
       unsigned long long parent_id = 0;
       bool same = false;
 
-      if (accel && IORegistryEntryGetParentEntry(accel, kIOServicePlane, &parent) == KERN_SUCCESS) {
+      if (IORegistryEntryGetParentEntry(accel, kIOServicePlane, &parent) == KERN_SUCCESS) {
          same = IORegistryEntryGetRegistryEntryID(parent, &parent_id) == KERN_SUCCESS && parent_id == id;
          IOObjectRelease(parent);
       }
-      if (same) {
-         IOObjectRelease(service);
-         service = accel;
-         client_type = ARCXE_ACCEL_CLIENT_TYPE;
-      } else if (accel) {
-         IOObjectRelease(accel);
-      }
+      if (same)
+         kr = IOServiceOpen(accel, mach_task_self(), ARCXE_ACCEL_CLIENT_TYPE, &conn);
+      IOObjectRelease(accel);
    }
-
-   io_connect_t conn = IO_OBJECT_NULL;
-   const kern_return_t kr = IOServiceOpen(service, mach_task_self(), client_type, &conn);
+   if (kr != KERN_SUCCESS) {
+      conn = IO_OBJECT_NULL;
+      kr = IOServiceOpen(service, mach_task_self(), ARCXE_USER_CLIENT_TYPE, &conn);
+   }
    IOObjectRelease(service);
    if (kr != KERN_SUCCESS) {
       /* Only an administrator's process may open the device unless client-any-user=1; the kernel reports a
@@ -273,7 +274,10 @@ intel_arcxe_open(const char *node)
       return -1;
    }
 
-   const int fd = open("/dev/null", O_RDWR | O_CLOEXEC);
+   /* (the descriptor is a number to find the connection by and nothing is ever read from or written to it. Read
+    * only: a sandbox that lets a process use a GPU lets it read /dev/null and not write it, and with O_RDWR the
+    * open failed there, which made a card that had just been opened "no card") */
+   const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
    if (fd < 0 || fd >= ARCXE_MAX_FD) {
       if (fd >= 0)
          close(fd);

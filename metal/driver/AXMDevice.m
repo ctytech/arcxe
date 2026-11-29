@@ -342,6 +342,12 @@ static void axm_watch_properties(Class cls)
         return nil;
     }
     axm_pipe_setup();                   /* (whether the kext's display pipe wants to hear of surfaces: axm_pipe.h) */
+    /* A fragment function that gives its fragment's stencil reference ([[stencil]]): the card's driver takes that
+     * as it is (VK_EXT_shader_stencil_export). The translator is told, because by itself it rewrites such a function
+     * for hardware that cannot, into one a driver has to draw with once for each bit of the stencil (NOTICE). It
+     * reads the switch at each translation, and none has been asked for yet. */
+    if (axm_vk_info()->stencil_export)
+        setenv("NVMTL_STENCIL_EXPORT_NATIVE", "1", 1);
     if (port && IOObjectRetain(port) == KERN_SUCCESS) {
         _port = port;
         IORegistryEntryGetRegistryEntryID(port, &_registryID);
@@ -441,13 +447,26 @@ static void axm_watch_properties(Class cls)
  * _MTLDevice answers these from tables of Apple's own cards. Each is answered here from what this driver does
  * and what the card says; what is not in this driver is "no", whatever the card could do.
  *
- * supportsFamily: says yes to Common1 and to nothing else. What a family is, is written in one place only:
- * Apple's "Metal Feature Set Tables". The edition of 2020-10-21 is the last found with columns for the families a
- * card that is not Apple's can be of (Common1 to Common3, Mac2); the edition of October 2026 has only the first
- * Apple family of each feature. Of the lowest, Common1, the driver has every row, each with a test that passes on
- * the card and on Apple's device (docs/HOW-IT-WORKS.md, section 8, "What the device says of itself"); the last to
- * come was argument buffers. A family is a promise of all of it: Common2 wants tessellation and indirect command
- * buffers, which are not here, so the answer to it and to everything above it is no.
+ * supportsFamily: says yes to Common1, Common2, Common3 and to Mac2 (and Mac1, which Apple's headers no longer
+ * name: the same family before macOS 13), and no to every Apple family, to Metal3 and to Metal4.
+ *
+ * What a family is, is written in one place only: Apple's "Metal Feature Set Tables". The edition of 2020-10-21
+ * is the last found with columns for the families a card that is not Apple's can be of (Common1 to Common3,
+ * Mac2); the edition of October 2026 has only the first Apple family of each feature. Until this stage the
+ * answer was Common1 alone, the one family of which the driver had every row with a test.
+ *
+ * Why more now: a program does not ask a family to learn of one feature, it asks it to decide whether to run on
+ * the device at all. ANGLE's Metal backend, which is what a browser draws WebGL and its own pages with, asks
+ * Apple7 and then Mac2 and gives up on two noes; so does Dawn, the browsers' WebGPU. Every Mac that runs macOS
+ * 13 or later says yes to Mac2, so "no" is an answer nothing is written for. And the card is of that class: what
+ * Mac2 names that was missing here was missing in this driver, not in the hardware.
+ *
+ * So Mac2 is claimed, and the rows of Common2, Common3 and Mac2 are in docs/HOW-IT-WORKS.md (section 8, "What the
+ * device says of itself") with what answers each: those that are there with their tests, and those that are not
+ * yet (the calls answer nil and say so in the log, as every call does that is not in this driver).
+ * ARCXE_METAL_FAMILY=common1 in a process's environment gives the answer of before (Common1 alone), and
+ * ARCXE_METAL_NO_FAMILY=1 no family at all, so that what a program does differently can be seen. WindowServer
+ * is still told Common1 alone (below).
  *
  * Metal's own base class does not answer its private yes-or-no properties from this method: they come from an
  * object it makes when the loader adds the device (initFeatureQueries), out of the device's featureProfile.
@@ -457,12 +476,30 @@ static void axm_watch_properties(Class cls)
  */
 - (BOOL)supportsFamily:(MTLGPUFamily)family
 {
-    static _Atomic int none = -1;       /* ARCXE_METAL_NO_FAMILY=1: no family, as before (to see what a program does differently) */
+    static _Atomic int claim = -1;      /* 0: none; 1: Common1 alone; 2: up to Mac2 */
 
-    if (atomic_load(&none) < 0)
-        atomic_store(&none, getenv("ARCXE_METAL_NO_FAMILY") != NULL);
+    if (atomic_load(&claim) < 0) {
+        const char *only = getenv("ARCXE_METAL_FAMILY"), *name = getprogname();
+        /* (WindowServer is told what it was told when its compositor was brought up on this driver, Common1:
+         * everything about the desktop was seen with that answer and nothing with another. ARCXE_METAL_FAMILY=mac2
+         * in its environment is the way to try.) */
+        const bool compositor = name && !strcmp(name, "WindowServer");
+
+        atomic_store(&claim, getenv("ARCXE_METAL_NO_FAMILY") ? 0 : only && !strcmp(only, "common1") ? 1 :
+                             only && !strcmp(only, "mac2") ? 2 : compositor ? 1 : 2);
+    }
     axm_log("asked: supportsFamily:%ld", (long)family);
-    return family == MTLGPUFamilyCommon1 && !atomic_load(&none);
+    switch ((long)family) {
+    case MTLGPUFamilyCommon1:
+        return atomic_load(&claim) >= 1;
+    case MTLGPUFamilyCommon2:
+    case MTLGPUFamilyCommon3:
+    case 2001:                      /* MTLGPUFamilyMac1: gone from the headers, still asked */
+    case MTLGPUFamilyMac2:
+        return atomic_load(&claim) >= 2;
+    default:
+        return NO;
+    }
 }
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"    /* (the older way to ask the same; still asked) */
@@ -542,7 +579,8 @@ static bool format_has(VkFormat f, VkFormatFeatureFlags want)
 - (NSUInteger)minConstantBufferAlignmentBytes { return MAX((NSUInteger)axm_vk_info()->limits.minStorageBufferOffsetAlignment, 4u); }
 /* (_MTLDevice has no answer of its own to this one: it ends the process) */
 - (BOOL)supportsPlacementSparse { return NO; }
-- (BOOL)areRasterOrderGroupsSupported { return NO; }
+/* Raster order groups, where the card's driver has the interlock they are made of (family.raster_order). */
+- (BOOL)areRasterOrderGroupsSupported { return axm_vk_info()->raster_order; }
 - (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)layerCount { return NO; }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
 - (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)samplingPoint { return NO; }

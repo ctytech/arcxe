@@ -445,6 +445,9 @@ struct Ctx {
     fragment_imageblock_vars: HashMap<u32, (Word, Word)>,
     fragment_sample_positions_var: Option<Word>,
     uses_fragment_imageblock: bool,
+    /// ArcXe (2026-11-29): the entry is a fragment function with an argument in a raster order group: it runs inside the
+    /// pixel interlock, begun where the function begins and ended at each of its returns
+    uses_raster_order_interlock: bool,
     fragment_imageblock_coord_var: Option<Word>,
     writes_frag_depth: bool,
 }
@@ -540,6 +543,7 @@ impl Ctx {
             fragment_imageblock_vars: HashMap::default(),
             fragment_sample_positions_var: None,
             uses_fragment_imageblock: false,
+            uses_raster_order_interlock: false,
             fragment_imageblock_coord_var: None,
             writes_frag_depth: false,
         }

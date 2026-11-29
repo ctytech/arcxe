@@ -132,6 +132,11 @@ pub struct FragMeta {
     pub sample_mask_members: Vec<u32>,
     pub unmodelled_output_members: Vec<(u32, String)>,
     pub fragment_imageblock: Option<FragmentImageblock>,
+    /// ArcXe (2026-11-29): An argument of the function, a texture or a buffer, is in a raster order group
+    /// (`[[raster_order_group(n)]]`, on a card that has no imageblocks: a Mac's). The function then runs inside the
+    /// pixel interlock, whole: Vulkan has one interlock and no groups, and one critical section that holds every
+    /// group's accesses keeps the order each group asks for.
+    pub raster_ordered_arguments: bool,
     pub render_target_indices: Vec<u32>,
     pub buffer_layouts: HashMap<u32, AirType>,
     pub buffer_address_spaces: HashMap<u32, u32>,
@@ -2137,6 +2142,7 @@ fn parse_air_fragment_meta_with_nodes(
     let mut buffer_type_names = HashMap::default();
     let mut buffer_accesses = HashMap::default();
     let mut indirect_buffer_struct_refs: Vec<(u32, u32, u32)> = Vec::new();
+    let mut raster_ordered_arguments = false;
     let param_address_spaces = entry
         .and_then(|name| function_param_pointer_address_spaces(ll, name))
         .unwrap_or_default();
@@ -2152,6 +2158,7 @@ fn parse_air_fragment_meta_with_nodes(
             }
         }
         let strs = role_strings(node);
+        raster_ordered_arguments |= node.contains("!\"air.raster_order_group\"");
         if let Some(count) = declared_descriptor_count(node) {
             declared_descriptor_counts.insert(idx, count);
         }
@@ -2310,6 +2317,7 @@ fn parse_air_fragment_meta_with_nodes(
         stencil_members,
         sample_mask_members,
         unmodelled_output_members,
+        raster_ordered_arguments: raster_ordered_arguments && fragment_imageblock.is_none(),
         fragment_imageblock,
         render_target_indices,
         buffer_layouts,

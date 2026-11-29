@@ -2,13 +2,20 @@
 # Installs ArcXe.kext and ArcXeFB.kext into /Library/Extensions, the GuC firmware into /Library/ArcXe/firmware, and
 # rebuilds the Auxiliary Kernel Collection. It does not touch OpenCore: see README.md for the settings it needs.
 #
-# Usage: sudo package/install.sh [--desktop] [--kexts <dir>] [--with-fb] [--firmware <dg2_guc_70.bin>] [--no-firmware]
-#                                [--bundle <ArcXeMTLDriver.bundle>] [--dry]
+# Usage: sudo package/install.sh [--desktop [--apps] [--allow <process name>]...] [--kexts <dir>] [--with-fb]
+#                                [--firmware <dg2_guc_70.bin>] [--no-firmware] [--bundle <ArcXeMTLDriver.bundle>] [--dry]
 #   --desktop          everything for a desktop composited on the card: both kexts (as --with-fb), the Metal driver
 #                      bundle (package/install_metal.sh), and the settings in /Library/ArcXe/config that make the
 #                      driver bring the card up at every boot and offer WindowServer the device and the display
 #                      pipe (level=8, auto=1, desktop=1, boot-settle-ms=2000). What it cannot do is add the boot
 #                      arguments ArcXeFB needs: it says which are missing. README.md, "Install".
+#   --apps             with --desktop: programs too, not only WindowServer. The setting client-any-user=1, which
+#                      lets processes that are not root's open the card (kexts/ArcXe/ArcXe.cpp), and on the list
+#                      of processes that get a Metal device (package/install_metal.sh) the one program this was
+#                      tried with: Google Chrome, whose GPU process then draws pages, WebGL and WebGPU on the card.
+#                      Everything else stays off the card until it is named with --allow.
+#   --allow <name>     with --desktop --apps: also this process (its executable's name; a star at the end stands
+#                      for every name that begins so). Untried programs find what is not in the driver yet.
 #   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
 #   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
 #   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
@@ -25,6 +32,9 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SRC="$ROOT/out/kexts"; FW=""; NOFW=0; DRY=0; KEXTS="ArcXe"; DESKTOP=0; BUNDLE="$ROOT/out/metal/ArcXeMTLDriver.bundle"
+APPS=0; ALLOW=()
+# what --apps puts on the list by itself: what was tried (docs/HANDOFF.md). A browser's helpers are several programs.
+APPS_DEFAULT=( 'Google Chrome Helper*' )
 while [ $# -gt 0 ]; do
     case "$1" in
         --kexts) SRC=${2:?}; shift 2 ;;
@@ -32,11 +42,16 @@ while [ $# -gt 0 ]; do
         --no-firmware) NOFW=1; shift ;;
         --with-fb) KEXTS="ArcXe ArcXeFB"; shift ;;
         --desktop) KEXTS="ArcXe ArcXeFB"; DESKTOP=1; shift ;;
+        --apps) APPS=1; shift ;;
+        --allow) ALLOW+=(--allow "${2:?}"); shift 2 ;;
         --bundle) BUNDLE=${2:?}; shift 2 ;;
         --dry) DRY=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+[ $APPS -eq 0 ] || [ $DESKTOP -eq 1 ] || { echo "--apps goes with --desktop" >&2; exit 2; }
+[ ${#ALLOW[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--allow goes with --desktop --apps" >&2; exit 2; }
+if [ $APPS -eq 1 ]; then for n in "${APPS_DEFAULT[@]}"; do ALLOW+=(--allow "$n"); done; fi
 EXT=/Library/Extensions
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
@@ -95,7 +110,7 @@ fi
 
 if [ $DESKTOP -eq 1 ]; then
     [ $NOFW -eq 0 ] || [ -f "$STATE/firmware/i915/dg2_guc_70.bin" ] || die "--desktop needs the GuC firmware: there is none installed, so leave --no-firmware out"
-    "$HERE/install_metal.sh" --bundle "$BUNDLE" --dry > "$T/metal.log" 2>&1 \
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} --dry > "$T/metal.log" 2>&1 \
         || { cat "$T/metal.log"; die "the Metal driver bundle cannot be installed (above); nothing was changed"; }
 fi
 
@@ -154,10 +169,10 @@ fi
 rm -f "$STATE/desktop-guard"
 
 if [ $DESKTOP -eq 1 ]; then
-    "$HERE/install_metal.sh" --bundle "$BUNDLE" || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
     [ -f "$STATE/config" ] && cp -p "$STATE/config" "$BK/config"
-    printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n' > "$STATE/config" && chown root:wheel "$STATE/config" && chmod 644 "$STATE/config" \
-        || echo "install: could not write $STATE/config" >&2
+    { printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n'; [ $APPS -eq 0 ] || printf 'client-any-user=1\n'; } > "$STATE/config" \
+        && chown root:wheel "$STATE/config" && chmod 644 "$STATE/config" || echo "install: could not write $STATE/config" >&2
     say "settings written to $STATE/config: $(tr '\n' ' ' < "$STATE/config")"
     # The boot arguments are the machine owner's (OpenCore's config.plist); this only says what is missing.
     ARGS=$(nvram boot-args 2>/dev/null | cut -f2-)

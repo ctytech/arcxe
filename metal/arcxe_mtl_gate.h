@@ -10,10 +10,18 @@
  *
  *   - no name, or the name WindowServer: no;
  *   - ARCXE_METAL=1 in the process's environment: yes. ARCXE_METAL=0: no, whatever the list says;
- *   - the process's name on a line of its own in /Library/ArcXe/metal-allow: yes. The file is read only if it
- *     is a regular file owned by root that nobody else can write (the caller checks that). Lines that start
- *     with '#' and empty lines are passed over; there are no patterns;
+ *   - the process's name on a line of its own in /Library/GPUBundles/ArcXeMTLDriver.allow: yes. The file is read
+ *     only if it is a regular file owned by root that nobody else can write (the caller checks that). Lines that
+ *     start with '#' and empty lines are passed over. A line that ends in '*' stands for every name that begins
+ *     with what is before the star ("Google Chrome Helper*": a browser's helpers are several programs, and
+ *     which of them draws changes from one version to the next); there are no other patterns;
  *   - everything else: no.
+ *
+ * The list lies beside the bundle, not in /Library/ArcXe, since 2026-11-29 (programs on the card): a process in
+ * a sandbox reads what its sandbox lets it read, and one that lets a process load a GPU driver names /Library/GPUBundles (a
+ * browser's GPU process: "(allow file-read* (subpath "/Library/GPUBundles"))") and nothing of this project's.
+ * A process that could map the bundle can read the list; one that cannot read the list could not have loaded
+ * the driver either.
  *
  * "No" costs the process nothing but the load of the bundle's small binary: the driver proper, Mesa and the
  * shader translator are loaded only after a "yes".
@@ -28,7 +36,8 @@
 
 #include <stddef.h>
 
-#define ARCXE_MTL_ALLOW_PATH    "/Library/ArcXe/metal-allow"
+#define ARCXE_MTL_ALLOW_PATH    "/Library/GPUBundles/ArcXeMTLDriver.allow"
+#define ARCXE_MTL_ALLOW_PATH_OLD "/Library/ArcXe/metal-allow"   /* before 2026-11-29: the installer moves its lines over */
 #define ARCXE_MTL_ENV           "ARCXE_METAL"
 #define ARCXE_MTL_HEADLESS_ENV  "ARCXE_METAL_HEADLESS"
 #define ARCXE_MTL_TEST_PROGRAM  "arcxe-metal"
@@ -95,7 +104,19 @@ static inline int arcxe_gate_same(const char *a, const char *b, size_t n)
     return b[n] == 0;
 }
 
-/* Is name on a line of its own in the list? Spaces, tabs and a carriage return around it do not count. */
+/* Does name begin with the n bytes at prefix? (An empty prefix: every name does.) */
+static inline int arcxe_gate_begins(const char *prefix, const char *name, size_t n)
+{
+    size_t i;
+
+    for (i = 0; i < n; i++)
+        if (prefix[i] != name[i] || !name[i])
+            return 0;
+    return 1;
+}
+
+/* Is name on a line of its own in the list, or does it begin with a line that ends in a star? Spaces, tabs and
+ * a carriage return around a line do not count. */
 static inline int arcxe_gate_listed(const char *list, size_t len, const char *name)
 {
     size_t i = 0;
@@ -114,7 +135,8 @@ static inline int arcxe_gate_listed(const char *list, size_t len, const char *na
             end--;
         if (end == start || list[start] == '#')
             continue;
-        if (arcxe_gate_same(list + start, name, end - start))
+        if (list[end - 1] == '*' ? arcxe_gate_begins(list + start, name, end - start - 1) :
+                                    arcxe_gate_same(list + start, name, end - start))
             return 1;
     }
     return 0;

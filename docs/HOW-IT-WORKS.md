@@ -1987,9 +1987,13 @@ Four things about that toolchain cost time and are now in the scripts:
 ### What is changed in Mesa
 
 Mesa's Intel drivers hold a DRM file descriptor and say everything through it. The port keeps that: Mesa goes
-on holding an `int fd`. `intel_arcxe_open()` makes the connection (`IOServiceOpen`, type `AXE1`), opens
+on holding an `int fd`. `intel_arcxe_open()` makes the connection (`IOServiceOpen`), opens
 `/dev/null` and remembers which connection belongs to that descriptor, so the descriptor is a real one and a
-`close()` or `dup()` of it somewhere in Mesa is harmless. Mesa's own virtio layer (`src/intel/dev/virtio`),
+`close()` or `dup()` of it somewhere in Mesa is harmless. The connection is tried on the accelerator service
+first (type `AXE2`, while that service is published) and on the `ArcXe` service itself otherwise (type `AXE1`):
+a sandbox that lets a process use a GPU names the class `IOAccelerator` and never `ArcXe`
+([section 8](#a-browsers-gpu-process-on-the-card)). `/dev/null` is opened for reading only, for the same
+reason: nothing is ever read from or written to that descriptor, and such a sandbox refuses the write. Mesa's own virtio layer (`src/intel/dev/virtio`),
 which also reaches a kernel driver by another way than `ioctl`, was the model for where the hooks go.
 
 | What level 9 said the Mesa side must do | How it is done | Where |
@@ -2016,8 +2020,14 @@ What building for macOS needed besides:
   real missing symbol, the build script looks for undefined symbols that are not weak and stops on any.
 - **`vk_image::drm_format_mod`** exists only on Linux and the BSDs in Mesa and ANV reads it everywhere; the field
   now exists on macOS as well and always holds "no modifier" (the reference makes the same change).
-- **Anonymous files.** ANV's state tables are backed by an unlinked temporary file. Mesa's fallback made a
-  directory in `/tmp`; on macOS the user's own temporary directory is used.
+- **Anonymous files.** ANV's state tables are backed by an unlinked temporary file on Linux (a memfd), which
+  ANV maps again, larger, each time a table grows. macOS has no memfd, and Mesa's fallback, a file in a
+  temporary directory, needs a directory the process may write: a browser's GPU process has none, and
+  `vkCreateDevice` failed there (`anv_allocator.c:137`, [section 8](#a-browsers-gpu-process-on-the-card)). The
+  port has no file: a table's whole range (1 GiB of addresses) is reserved once as anonymous memory, which the
+  kernel backs page by page as it is touched, and growing is saying that more of it is in use. (Until 0.18.0
+  the file was made in the user's own temporary directory; Mesa's `os_create_anonymous_file` is still changed
+  to use that directory, and nothing in the driver calls it any more.)
 - **Options.** expat is the SDK's, so the batch decoder (`INTEL_DEBUG=bat`) is in the build. The on-disk shader
   cache is off: the driver writes nothing into a home directory. Ray tracing is compiled (Mesa's default).
 - **Two extensions that need a window system** (`VK_EXT_headless_surface`, `VK_EXT_hdr_metadata`) are offered
@@ -2748,14 +2758,48 @@ A750 and on Apple's M4):
 | Extract, insert, and reverse bits; SIMD barrier; uniform type | yes | every.language |
 | **Argument buffers tier** ("varies": every device has one) | yes: tier 1 is what the device says ([below](#argument-buffers)) | argbuf.* (123 checks: encoders and their layout, render, vertex and compute functions, every kind of texture, arrays, a member that names nothing, heaps, bytes that arrive late; and what tier 2 adds, which the card does too) |
 
-**The answer.** `supportsFamily:` says **yes to Common1 and no to every other family**. Every row of Common1 has
-a test that passes on the A750 and on Apple's M4; the last was argument buffers. A family that is claimed is
-claimed whole: Common2 adds tessellation and indirect command buffers (neither is in the driver) to things that
-are (arrays of textures, cube arrays, sampler comparison, occlusion queries, base vertex and instance, indirect
-draws, store and resolve); Common3 adds layered rendering, raster order groups, several viewports and stencil
-feedback; Mac2 all of those and texture barriers. `ARCXE_METAL_NO_FAMILY=1` in a process's environment makes the
-device answer no to Common1 as well, as it did before, so that what a program does differently with the family
-can be seen.
+**The answer, until 2026-11-29.** `supportsFamily:` said **yes to Common1 and no to every other family**. Every
+row of Common1 has a test that passes on the A750 and on Apple's M4; the last was argument buffers. A family
+that is claimed is claimed whole: Common2 adds tessellation and indirect command buffers to things that were in
+the driver (arrays of textures, cube arrays, sampler comparison, occlusion queries, base vertex and instance,
+indirect draws, store and resolve); Common3 adds layered rendering, raster order groups, several viewports and
+stencil feedback; Mac2 all of those and texture barriers.
+
+**The answer now: yes to Common1, Common2, Common3 and Mac2** (and to Mac1, which the headers no longer name
+and programs still ask), no to every Apple family, to Metal3 and to Metal4. What changed is not the principle
+but what was learned of how the question is used. A program does not ask a family to find out about one
+feature; it asks it to decide whether to use the device at all. ANGLE's Metal backend, which is what a browser
+draws WebGL and its own pages with, asks `MTLGPUFamilyApple7`, then `MTLGPUFamilyMac2`, and after two noes
+reports that no display could be initialised; Dawn, the browsers' WebGPU, likewise. Every Mac that runs
+macOS 13 or later says yes to Mac2, so nothing is written for a "no" ([A browser's GPU process on the
+card](#a-browsers-gpu-process-on-the-card)). The rows of the three families, with what answers each:
+
+| Row (edition of 2020-10-21) | Family | In the driver | The evidence |
+|---|---|---|---|
+| Arrays of textures, cube map arrays, sampler comparison, counting occlusion queries, base vertex and instance, indirect draws, combined store and resolve, threadgroups of unequal sizes, texture swizzle, read-write textures | Common2 | yes, since the stages that brought them | every.texture_array, gaps.cube_array, texture.sampler_compare, every.visibility, bind.indexed, bind.indirect, raster.msaa_store_resolve, compute.threads, gaps.swizzle, compute.tex_rw |
+| **Tessellation** | Common2 | **no**: a pipeline descriptor that names a post-tessellation vertex function is refused with the reason, `drawPatches:` draws nothing and says so | |
+| **Indirect command buffers** | Common2 | **no**: `newIndirectCommandBufferWithDescriptor:` answers nil and says so; `supportIndirectCommandBuffers` on a pipeline state is NO | |
+| Layered rendering | Common3 | yes, since 2026-11-29: a pass with `renderTargetArrayLength` draws into that many slices of an array, faces of a cube or planes of a 3D texture, from the attachment's slice on; the vertex function names the layer | family.layered |
+| Several viewports and scissors | Common3 | yes, since 2026-11-29: up to 16; how many is the encoder's to say, so both are dynamic state "with count"; a viewport that was given no scissor is cut to the pass's area | family.viewports |
+| Stencil feedback (a fragment function gives its stencil reference) | Common3 | yes, since 2026-11-29: the card's driver has `VK_EXT_shader_stencil_export`, and the translator is told to keep the export (NOTICE) | family.stencil_feedback |
+| Raster order groups | Common3 | yes, since 2026-11-29, for a texture or a buffer argument (the form a card without imageblocks has): the whole fragment function runs inside Vulkan's pixel interlock (`VK_EXT_fragment_shader_interlock`), one critical section for every group (NOTICE). `areRasterOrderGroupsSupported` says what the card's driver says | family.raster_order |
+| Texture barriers | Mac2 | yes: `textureBarrier` and `memoryBarrierWithScope:` (section 9) | gaps.target_read |
+| The LOD clamps given with the call that binds a sampler | (every family: Common1's "sampler LOD clamp") | yes, since 2026-11-29: a pair of clamps makes a sampler state of its own, once, kept by the state it was made from. ANGLE binds every sampler this way | family.lod_clamp_bind |
+
+So two rows of Common2 are missing, and the claim is made all the same: a "no" keeps every browser off the
+card, and a program that does use one of the two is told so at the call, in the log, as with everything this
+driver has not. They are the next work on the Metal driver ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left").
+
+**WindowServer is still told Common1 alone.** Everything about the desktop was seen with that answer. Core
+Animation's renderer chooses other functions for a device of family Mac2: with the claim, the test program's
+compositor part ended in `CA::OGL::MetalContext::create_pipeline_state`, which ends the process when a pipeline
+state is refused; the function was `Tc33Xh_Isrc`, which the translator cannot translate ("cannot reinterpret
+load ... to Vector(Half, 4)": a half4 read through a pointer to a struct of other types). Until that is fixed
+in the translator and the compositor part has run with the claim, WindowServer, and the three parts of the test
+program that play its part (compositor, server, pipe), keep the old answer. `ARCXE_METAL_FAMILY=common1` in a
+process's environment gives any process that answer, `ARCXE_METAL_FAMILY=mac2` gives WindowServer the new one,
+and `ARCXE_METAL_NO_FAMILY=1` makes the device answer no to Common1 as well, so that what a program does
+differently can be seen.
 
 **What the claim changes, measured.** Nothing in the device's other answers, and nothing in what Apple's
 frameworks draw:

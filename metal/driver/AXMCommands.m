@@ -511,6 +511,25 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
 /* Set by the first command buffer that found the device lost: it is the one that is told so as a timeout. */
 static atomic_bool g_lost_told;
 
+/* The sampler state a set...SamplerState:lodMinClamp:lodMaxClamp: call binds (AXMSamplerState axmClampedMin:max:). */
+static id<MTLSamplerState> axm_clamped(id<MTLSamplerState> sampler, float lodMin, float lodMax)
+{
+    return [(id)sampler isKindOfClass:[AXMSamplerState class]] ? [(AXMSamplerState *)sampler axmClampedMin:lodMin max:lodMax] : sampler;
+}
+
+/* Is this process the one that composites the desktop? (WindowServer: what it draws goes to the display pipe.) */
+static bool axm_is_compositor(void)
+{
+    static _Atomic int answer = -1;
+
+    if (atomic_load(&answer) < 0) {
+        const char *name = getprogname();
+
+        atomic_store(&answer, name && !strcmp(name, "WindowServer"));
+    }
+    return atomic_load(&answer) != 0;
+}
+
 @implementation AXMCommandBuffer {
     NSString *_label;
     NSMutableDictionary *_userDictionary;
@@ -934,8 +953,19 @@ static NSError *axm_lost_error(bool first, const char *when)
      * does the first): so for such a command buffer the scheduled handlers are called, and waitUntilScheduled
      * returns, when the card is done with it. Its status is Scheduled when it is, as for any other.
      */
+    /*
+     * The same goes for a texture a program made on an IOSurface of its own and hands on itself: a browser's GPU
+     * process draws a frame into such a surface, waits until the command buffer is scheduled (ANGLE's
+     * eglWaitUntilWorkScheduledANGLE, Dawn's WaitForCommandsToBeScheduled) and then gives the surface to Core
+     * Animation as a layer's contents. With Apple's drivers the kernel makes whoever reads the surface next wait
+     * for the card; here the frame is in the surface's pages when the card is done, so "scheduled" is told then.
+     * Not in WindowServer: what it writes goes to the display pipe, which waits by the marks above, and its
+     * compositor is not to wait on its own frames.
+     */
     @synchronized(self) {
         for (AXMTexture *t in _linearWritten) {
+            if (t->_surface && !t->_drawable && !axm_is_compositor())
+                _surfacesWritten = true;
             if (!t->_drawable)
                 continue;
             if (!_drawablesWritten)
@@ -965,7 +995,7 @@ static NSError *axm_lost_error(bool first, const char *when)
 {
     [_cond lock];
     _status = MTLCommandBufferStatusScheduled;
-    NSArray *handlers = _drawablesWritten.count || !_scheduled.count ? nil : [_scheduled copy];
+    NSArray *handlers = _drawablesWritten.count || _surfacesWritten || !_scheduled.count ? nil : [_scheduled copy];
     if (handlers)
         [_scheduled removeAllObjects];
     [_cond broadcast];
@@ -1232,7 +1262,7 @@ static void plan_wait(void *ctx_, uint32_t index, uint64_t value, uint32_t timeo
     [_cond lock];
     /* (one that draws into a drawable: until the card is done, so that a program that presents the drawable itself
      * after this wait presents the frame; commit says why) */
-    while (_committed && (_status < MTLCommandBufferStatusScheduled || (_drawablesWritten.count && !_cardDone)))
+    while (_committed && (_status < MTLCommandBufferStatusScheduled || ((_drawablesWritten.count || _surfacesWritten) && !_cardDone)))
         [_cond wait];
     [_cond unlock];
 }
@@ -1411,7 +1441,15 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     memset(out, 0, sizeof(*out));
     if (![t isKindOfClass:[AXMTexture class]])
         return false;
-    out->view = [t axmAttachmentViewOfLevel:a.level slice:a.slice plane:a.depthPlane];
+    if (_passLayers) {
+        /* a layered pass: every attachment with as many layers as all of them have (the fewest), from its slice on */
+        uint32_t n = _passLayers;
+
+        out->view = [t axmLayeredViewOfLevel:a.level first:t->_type == MTLTextureType3D ? a.depthPlane : a.slice count:&n];
+        _passLayers = MIN(_passLayers, MAX(n, 1u));
+    } else {
+        out->view = [t axmAttachmentViewOfLevel:a.level slice:a.slice plane:a.depthPlane];
+    }
     if (!out->view)
         return false;
     [self hold:t];
@@ -1429,10 +1467,15 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
                                                                                                VK_ATTACHMENT_STORE_OP_STORE;
     if ((store == MTLStoreActionMultisampleResolve || store == MTLStoreActionStoreAndMultisampleResolve || *late) &&
         [resolve isKindOfClass:[AXMTexture class]]) {
-        const VkImageView view = [resolve axmAttachmentViewOfLevel:a.resolveLevel slice:a.resolveSlice plane:a.resolveDepthPlane];
+        uint32_t n = _passLayers;
+        const VkImageView view = _passLayers ?
+            [resolve axmLayeredViewOfLevel:a.resolveLevel first:resolve->_type == MTLTextureType3D ? a.resolveDepthPlane : a.resolveSlice count:&n] :
+            [resolve axmAttachmentViewOfLevel:a.resolveLevel slice:a.resolveSlice plane:a.resolveDepthPlane];
 
         if (!view)
             return false;
+        if (_passLayers)
+            _passLayers = MIN(_passLayers, MAX(n, 1u));
         [self hold:resolve];
         [self axmWrites:resolve];
         if (*late)
@@ -1462,6 +1505,8 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         why = "another encoder of this command buffer is still open";
     else if (![self record])
         why = "the command buffer takes no more commands";
+    /* Layered rendering: the pass draws into that many layers of each attachment at once (axmAttach) */
+    _passLayers = (uint32_t)MIN(d.renderTargetArrayLength, (NSUInteger)2048);
     for (NSUInteger i = 0; !why && i < AXM_MAX_COLOR; i++) {
         MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
         AXMTexture *t = (AXMTexture *)c.texture;
@@ -1551,7 +1596,8 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     }
     r.width = size[0];
     r.height = size[1];
-    r.layers = 1;
+    r.layers = _passLayers ? _passLayers : 1;
+    _passLayers = 0;
     AXMRenderEncoder *e = [AXMRenderEncoder new];
     e->_cb = self;
     e->_width = r.width;
@@ -1832,8 +1878,13 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setVertexSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index
 {
-    axm_error_once("set...SamplerState:lodMinClamp:lodMaxClamp:atIndex: the two clamps given with the call are not in this driver yet");
-    [self setVertexSamplerState:sampler atIndex:index];
+    [self setVertexSamplerState:axm_clamped(sampler, lodMin, lodMax) atIndex:index];
+}
+- (void)setVertexSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers lodMinClamps:(const float [])lodMins
+                lodMaxClamps:(const float [])lodMaxs withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setVertexSamplerState:axm_clamped(samplers[i], lodMins[i], lodMaxs[i]) atIndex:range.location + i];
 }
 
 /* fragment stage */
@@ -1873,8 +1924,13 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index
 {
-    axm_error_once("set...SamplerState:lodMinClamp:lodMaxClamp:atIndex: the two clamps given with the call are not in this driver yet");
-    [self setFragmentSamplerState:sampler atIndex:index];
+    [self setFragmentSamplerState:axm_clamped(sampler, lodMin, lodMax) atIndex:index];
+}
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers lodMinClamps:(const float [])lodMins
+                lodMaxClamps:(const float [])lodMaxs withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setFragmentSamplerState:axm_clamped(samplers[i], lodMins[i], lodMaxs[i]) atIndex:range.location + i];
 }
 
 /* state */
@@ -1883,12 +1939,20 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     if (!_ended)
         axm_cmd_viewport(&_cb->_c, v.originX, v.originY, v.width, v.height, v.znear, v.zfar);
 }
+/* Several viewports: the vertex function says which one a primitive goes to ([[viewport_array_index]]). */
 - (void)setViewports:(const MTLViewport [])viewports count:(NSUInteger)count
 {
-    if (count > 1)
-        axm_error_once("setViewports:count: one viewport is in this driver; the first is used");
-    if (count)
-        [self setViewport:viewports[0]];
+    double v[AXM_MAX_VIEWPORTS][6];
+    const uint32_t n = (uint32_t)MIN(count, (NSUInteger)AXM_MAX_VIEWPORTS);
+
+    if (count > AXM_MAX_VIEWPORTS)
+        axm_error_once("setViewports:count: more than %d viewports; the first %d are used", AXM_MAX_VIEWPORTS, AXM_MAX_VIEWPORTS);
+    for (uint32_t i = 0; i < n; i++) {
+        v[i][0] = viewports[i].originX, v[i][1] = viewports[i].originY, v[i][2] = viewports[i].width;
+        v[i][3] = viewports[i].height, v[i][4] = viewports[i].znear, v[i][5] = viewports[i].zfar;
+    }
+    if (!_ended && n)
+        axm_cmd_viewports(&_cb->_c, n, v);
 }
 - (void)setScissorRect:(MTLScissorRect)r
 {
@@ -1898,8 +1962,13 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setScissorRects:(const MTLScissorRect [])rects count:(NSUInteger)count
 {
-    if (count)
-        [self setScissorRect:rects[0]];
+    uint32_t r[AXM_MAX_VIEWPORTS][4];
+    const uint32_t n = (uint32_t)MIN(count, (NSUInteger)AXM_MAX_VIEWPORTS);
+
+    for (uint32_t i = 0; i < n; i++)
+        r[i][0] = (uint32_t)rects[i].x, r[i][1] = (uint32_t)rects[i].y, r[i][2] = (uint32_t)rects[i].width, r[i][3] = (uint32_t)rects[i].height;
+    if (!_ended && n)
+        axm_cmd_scissors(&_cb->_c, n, r);
 }
 
 - (void)axmCull
@@ -2345,8 +2414,13 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setSamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index
 {
-    axm_error_once("setSamplerState:lodMinClamp:lodMaxClamp:atIndex: the two clamps given with the call are not in this driver yet");
-    [self setSamplerState:sampler atIndex:index];
+    [self setSamplerState:axm_clamped(sampler, lodMin, lodMax) atIndex:index];
+}
+- (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers lodMinClamps:(const float [])lodMins
+            lodMaxClamps:(const float [])lodMaxs withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setSamplerState:axm_clamped(samplers[i], lodMins[i], lodMaxs[i]) atIndex:range.location + i];
 }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index
 {

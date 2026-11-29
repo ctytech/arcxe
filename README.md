@@ -17,7 +17,8 @@ also under macOS 26.7.3 (25G342):
 |---|---|
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
-| Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Common1 and of no other |
+| Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; two things those families name are not there yet (tessellation, indirect command buffers) |
+| Programs | **Google Chrome draws on the card** (branch `chrome-gpu`): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list; nothing but what is on it is touched |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
@@ -42,8 +43,15 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.
 - **Every frame is copied.** The compositor draws into a surface, the kernel copies it to the screen's memory.
   Fine for a desktop, not what the card can do.
-- **One GPU family.** Programs that ask for Metal features beyond Common1 (tessellation, ray tracing, Metal 3's
-  set, most games) get a "no". No video decode or encode engines, no compute-only queues.
+- **GPU family Mac2 and no more.** Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a
+  "no", and of what Mac2 names, tessellation and indirect command buffers are not there: a program that uses
+  them is told so at the call. No video decode or encode engines (a browser decodes video on the processor), no
+  compute-only queues.
+- **Programs are new.** One browser was tried (Google Chrome 158) and nothing else. Each program that is given
+  a device finds what the driver has not; that is why there is a list and not a switch for everything. Safari's
+  GPU process cannot load the driver at all (its sandbox names the driver bundles it may map, and this is none
+  of them). WindowServer is still told GPU family Common1: Core Animation chooses other shaders for Mac2, one of
+  which the shader translator cannot translate yet.
 - **Not hardened by time.** The longest desktop session so far is about an hour. Two private Metal methods that
   WindowServer needs were found the hard way, by WindowServer ending; there may be more
   (`tools/arcxe-regid.m --inherited` lists the candidates).
@@ -62,6 +70,10 @@ It needs a machine set up in a way you would not want for daily use, and you sho
   [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), "The security question", says what that means.
 - The kext hands the card physical addresses of host memory and lets processes (root's by default) submit their
   own GPU commands. It was written to find out how the card works, not to withstand a hostile program.
+- **With programs on the card (`--apps`): every user's processes may open the card**, not root's alone
+  (`client-any-user=1`). The list of process names decides who is *given* a Metal device by the driver bundle; it
+  is not a lock. A process that wants the card can open the kext's user client itself, whatever its name, and a
+  browser's GPU process draws what web pages send it.
 
 Use a machine or a virtual machine kept for this.
 
@@ -124,6 +136,47 @@ boot-settle-ms=2000
 a Metal device and the display pipe. Without it (`sudo package/install.sh` alone) the kext is installed and waits:
 it does nothing at boot beyond what `level` and `auto` say, and the desktop stays on Apple's software compositor.
 
+### Programs on the card
+
+With the desktop alone, WindowServer is the only process that has a Metal device: every other program is told
+"no device" by the driver bundle and goes on as on a Mac without a GPU (in Chrome, `chrome://gpu` lists every
+feature as disabled or software only, and WebGL is not available). To let programs draw on the card:
+
+```bash
+sudo package/install.sh --desktop --apps
+```
+
+It does what `--desktop` does and two things more: the line `client-any-user=1` in `/Library/ArcXe/config`, which
+lets processes that are not root's open the card, and a list of the processes that are given a Metal device,
+`/Library/GPUBundles/ArcXeMTLDriver.allow`, with the one program that was tried:
+
+```
+Google Chrome Helper*
+```
+
+One name to a line; a line that ends in a star stands for every name that begins so (a browser's helpers are
+several programs, and which of them draws has changed between versions); `*` alone is every process, which
+nothing was tried with. Add a program with `--allow '<name>'` (the name of its executable, as Activity Monitor
+shows the process), or by hand: the file is root's, and a process is asked once, when it first uses Metal, so
+restart the program after a change. The config is read when the card is brought up: `client-any-user=1` needs a
+restart of the machine. On a machine that has the desktop already, the same without reinstalling the kexts:
+
+```bash
+sudo package/install_metal.sh --bundle out/metal/ArcXeMTLDriver.bundle --allow 'Google Chrome Helper*'
+```
+
+```bash
+echo client-any-user=1 | sudo tee -a /Library/ArcXe/config
+```
+
+and a restart. `tools/arcxe-report.sh` has a section "programs on the card": the list, whether the config lets
+users open the card, which processes have it open, who was given a device in the last half hour, and who was
+refused after that with the reason. In Chrome, `chrome://gpu` then says "Hardware accelerated" for compositing,
+rasterization, WebGL, WebGL2 and WebGPU, with "ANGLE (Intel, ANGLE Metal Renderer: Intel(R) Arc(tm) A750
+Graphics (DG2) ...)" as the renderer. The first seconds of a page that has new shaders are slow: every shader
+goes from Metal's intermediate code to the card's, and what is kept of that on disk a sandboxed process may
+not be allowed to write.
+
 After the restart:
 
 ```bash
@@ -162,6 +215,15 @@ sudo package/uninstall.sh
   `/Library/ArcXe/desktop-guard` is removed.
 - **The pointer is missing or wrong**: boot argument `arcxefbcursor=0` gives the framebuffer back IOFramebuffer's
   own software cursor (which the display pipe paints over: use it to tell the two apart, not to work).
+- **A program draws wrongly, or its window stays empty**: take its line out of
+  `/Library/GPUBundles/ArcXeMTLDriver.allow` and start it again; it is then told "no device" as before.
+  `ARCXE_METAL=0` in a program's environment does the same for one start. What the driver did not have is in the
+  system log (`log show --last 10m --predicate 'eventMessage CONTAINS "ArcXeMTL"'`), a line for each call
+  that "is not in this driver yet".
+- **Chrome still says "Software only"**: `tools/arcxe-report.sh`, the section "programs on the card". The usual
+  reasons: no `client-any-user=1` (or no restart since), a list that is not root's, or Chrome started before the
+  list was written. Chrome also stops using a GPU after its GPU process has ended a few times in a row, until
+  it is started again.
 - **To switch the acceleration off**: `sudo sysctl debug.arcxe_metal=0` ends it for this boot;
   `desktop=0` in `/Library/ArcXe/config` (or `level=0`) for the boots after; boot argument `-arcxeoff` keeps both
   kexts off the card altogether; safe mode (`-x`) loads no third-party kext.

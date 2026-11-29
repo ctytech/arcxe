@@ -91,7 +91,80 @@ diff -ruN -x build -x arcxe a/src/intel/dev/meson.build b/src/intel/dev/meson.bu
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
-@@ -1902,7 +1902,15 @@
+@@ -132,9 +132,24 @@
+     * with pages until we either map and fault on one of them or we use
+     * userptr and send a chunk of it off to the GPU.
+     */
++#ifdef HAVE_INTEL_ARCXE
++   /* No file: the whole range is reserved once as memory of the process itself, which the kernel backs with
++    * pages as they are touched, as it does a file that nothing was written to. A file needs a place it may be
++    * made in, and a process in a sandbox (a browser's GPU process) has none: there the device could not be
++    * created at all. Nothing is mapped twice then, so a table that grows keeps its one address.
++    */
++   table->fd = -1;
++   table->map = mmap(NULL, BLOCK_POOL_MEMFD_SIZE, PROT_READ | PROT_WRITE,
++                     MAP_ANON | MAP_PRIVATE, -1, 0);
++   if (table->map == MAP_FAILED) {
++      table->map = NULL;
++      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
++   }
++#else
+    table->fd = os_create_anonymous_file(BLOCK_POOL_MEMFD_SIZE, "state table");
+    if (table->fd == -1)
+       return vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
++#endif
+ 
+    if (!u_vector_init(&table->cleanups, 8,
+                       sizeof(struct anv_state_table_cleanup))) {
+@@ -156,7 +171,12 @@
+  fail_cleanups:
+    u_vector_finish(&table->cleanups);
+  fail_fd:
++#ifdef HAVE_INTEL_ARCXE
++   munmap(table->map, BLOCK_POOL_MEMFD_SIZE);
++   table->map = NULL;
++#else
+    close(table->fd);
++#endif
+ 
+    return result;
+ }
+@@ -174,6 +194,13 @@
+    if (size > BLOCK_POOL_MEMFD_SIZE)
+       return vk_error(table->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+ 
++#ifdef HAVE_INTEL_ARCXE
++   /* (the range is there since init: growing is saying that more of it is in use) */
++   (void)map;
++   (void)cleanup;
++   table->size = size;
++   return VK_SUCCESS;
++#else
+    cleanup = u_vector_add(&table->cleanups);
+    if (!cleanup)
+       return vk_error(table->device, VK_ERROR_OUT_OF_HOST_MEMORY);
+@@ -200,6 +227,7 @@
+    table->size = size;
+ 
+    return VK_SUCCESS;
++#endif
+ }
+ 
+ static VkResult
+@@ -249,7 +277,12 @@
+ 
+    u_vector_finish(&table->cleanups);
+ 
++#ifdef HAVE_INTEL_ARCXE
++   if (table->map)
++      munmap(table->map, BLOCK_POOL_MEMFD_SIZE);
++#else
+    close(table->fd);
++#endif
+ }
+ 
+ VkResult
+@@ -1902,7 +1935,15 @@
        }
     } else {
        VG(VALGRIND_FREELIKE_BLOCK(map, 0));

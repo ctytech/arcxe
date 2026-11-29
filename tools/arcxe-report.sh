@@ -74,6 +74,35 @@ desktop() {
     echo "  WindowServer: ${bootset:-no BootSet line found} (BootSet=M: composites with Metal; BootSet=S: in software)"
     if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args, and boot-args listed under NVRAM > Delete of the same GUID, or OpenCore keeps the stored value); restart after changing them"; fi
 }
+# Programs on the card (README.md, "Programs on the card"): who may open it, who is on the list, who has it open.
+programs() {
+    local cfg list=/Library/GPUBundles/ArcXeMTLDriver.allow old=/Library/ArcXe/metal-allow names any=0 holders gates
+    echo "== programs on the card"
+    cfg=$(tr '\n' ' ' < /Library/ArcXe/config 2>/dev/null)
+    case " $cfg " in *" client-any-user=1 "*) any=1 ;; esac
+    if [ -f "$list" ]; then
+        names=$(grep -v '^#' "$list" | grep . | tr '\n' ';' | sed 's/;$//; s/;/; /g')
+        echo "  the list ($list): ${names:-empty}"
+        [ "$(stat -f %u "$list" 2>/dev/null)" = 0 ] && [ $(( 0$(stat -f %Lp "$list" 2>/dev/null) & 022 )) -eq 0 ] \
+            || echo "  NOT READY: $list must be root's and writable by nobody else, or it is not believed: sudo chown root:wheel $list; sudo chmod 644 $list"
+    else
+        echo "  the list ($list): none. Only WindowServer and processes with ARCXE_METAL=1 in their environment get a Metal device"
+        names=""
+    fi
+    [ -f "$old" ] && echo "  note: $old is where the list was before; nothing reads it now (sudo package/install_metal.sh moves its names over)"
+    if [ -n "$names" ] && [ $any -eq 0 ]; then
+        echo "  NOT READY: /Library/ArcXe/config has no client-any-user=1: a listed program gets the driver loaded and then \"no card\", unless it runs as root. Add the line (sudo package/install.sh --desktop --apps writes it) and restart"
+    elif [ $any -eq 1 ]; then
+        echo "  client-any-user=1: every user's processes may open the card (read at the bring-up: a change needs a restart)"
+    fi
+    holders=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | sed -n 's/.*"IOUserClientCreator" = "pid \([0-9]*\), \(.*\)"$/\2 (\1)/p' | sort | uniq -c | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "%s x%d; ", $0, n }')
+    echo "  connections open now: ${holders:-none}"
+    gates=$(log show --last 30m --style compact --predicate 'eventMessage CONTAINS "ArcXeMTL gate:" AND eventMessage CONTAINS ": a device"' 2>/dev/null \
+        | sed -n 's/.*ArcXeMTL gate: \(.*\)$/\1/p' | tail -6)
+    [ -n "$gates" ] && { echo "  given a device in the last half hour (the newest six):"; printf '%s\n' "$gates" | sed 's/^/    /'; }
+    gates=$(log show --last 30m --style compact --predicate 'eventMessage CONTAINS "ArcXeMTL: no Metal device"' 2>/dev/null | sed -n 's/.*\(ArcXeMTL: no Metal device in .*\)$/\1/p' | sort | uniq -c | tail -4)
+    [ -n "$gates" ] && { echo "  refused after the gate said yes:"; printf '%s\n' "$gates" | sed 's/^/    /'; }
+}
 report() {
     # (the pipe's counters in the registry are those of the end of the bring-up until this is read: ArcXe 0.16.0)
     sysctl -n debug.arcxe_agdc >/dev/null 2>&1
@@ -83,6 +112,8 @@ report() {
     echo "level file (/Library/ArcXe/config): $(cat /Library/ArcXe/config 2>/dev/null | tr '\n' ' ' || true)"
     echo
     desktop
+    echo
+    programs
     echo
     echo "== kexts loaded"
     kmutil showloaded --list-only 2>/dev/null | grep -i "arcxe" || echo "(none: not installed, not allowed in System Settings, or -arcxeoff)"

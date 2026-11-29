@@ -465,6 +465,22 @@ pub(in crate::passes) fn rewrite_return(
                     .to_string(),
             );
         }
+        // ArcXe (2026-11-29): a function that returns nothing and has an argument in a raster order group: the interlock ends
+        // before each of its returns
+        if ctx.uses_raster_order_interlock {
+            for blk in ctx.module.functions[entry_idx].blocks.iter_mut() {
+                if let Some(at) = blk
+                    .instructions
+                    .iter()
+                    .position(|inst| inst.class.opcode == Op::Return)
+                {
+                    blk.instructions.insert(
+                        at,
+                        Instruction::new(Op::EndInvocationInterlockEXT, None, None, vec![]),
+                    );
+                }
+            }
+        }
         return Ok(());
     }
 
@@ -1041,7 +1057,7 @@ pub(in crate::passes) fn rewrite_return(
         for output in &outputs {
             replacement.extend(output.stores(ctx, retval, declared_outputs_must_be_written));
         }
-        if ctx.uses_fragment_imageblock {
+        if ctx.uses_fragment_imageblock || ctx.uses_raster_order_interlock {
             replacement.push(Instruction::new(
                 Op::EndInvocationInterlockEXT,
                 None,

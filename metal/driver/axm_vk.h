@@ -36,6 +36,7 @@ struct axm_vk_info {
     bool host_pointers;             /* VK_EXT_external_memory_host: a buffer on a program's own pages */
     uint64_t host_pointer_align;
     bool sample_locations;          /* VK_EXT_sample_locations, with the switch for it in the encoder's hands */
+    bool raster_order;              /* VK_EXT_fragment_shader_interlock, per pixel: Metal's raster order groups */
     uint32_t sample_location_bits;  /* how finely a sample can be placed in a pixel: 2^bits steps each way */
     uint32_t sample_location_counts;    /* the sample counts whose places can be chosen, a bit each */
     uint32_t heap_textures, heap_samplers;  /* how many of each one set may hold that is written while it is bound */
@@ -166,6 +167,7 @@ void axm_heap_write_sampler(uint32_t slot, VkSampler sampler);
 VkDescriptorSetLayout axm_empty_layout(void);
 
 /* --- command buffers: one pool each, so that two can be recorded on two threads ------------------------------ */
+#define AXM_MAX_VIEWPORTS 16
 struct axm_cmd {
     VkCommandPool pool;
     VkCommandBuffer cb;
@@ -177,6 +179,10 @@ struct axm_cmd {
     uint32_t nqueries;
     VkCommandBuffer pre;            /* its prelude, if it has one: commands the card runs before everything in cb */
     bool pre_recording;
+    /* the viewports and scissors of the pass that is being recorded (axm_cmd_viewports) */
+    uint32_t nvp, nsc, area_w, area_h;
+    VkViewport vp[AXM_MAX_VIEWPORTS];
+    VkRect2D sc[AXM_MAX_VIEWPORTS];
 };
 int  axm_cmd_begin(struct axm_cmd *c);
 /*
@@ -240,6 +246,11 @@ void axm_cmd_copy_query(struct axm_cmd *c, VkQueryPool pool, uint32_t query, VkB
 /* Metal's viewport: origin at the top left, y down in the picture, y up in clip space */
 void axm_cmd_viewport(struct axm_cmd *c, double x, double y, double w, double h, double znear, double zfar);
 void axm_cmd_scissor(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h);
+/* Several: a vertex function names the one a primitive goes to ([[viewport_array_index]]). v: n times x, y,
+ * width, height, near, far, as Metal has them; r: n times x, y, width, height. More than AXM_MAX_VIEWPORTS, or
+ * than the card has, are not taken. */
+void axm_cmd_viewports(struct axm_cmd *c, uint32_t n, const double (*v)[6]);
+void axm_cmd_scissors(struct axm_cmd *c, uint32_t n, const uint32_t (*r)[4]);
 void axm_cmd_cull(struct axm_cmd *c, VkCullModeFlags cull, VkFrontFace front);
 void axm_cmd_depth(struct axm_cmd *c, bool test, bool write, VkCompareOp op);
 struct axm_stencil_face {

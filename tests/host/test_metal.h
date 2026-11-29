@@ -265,7 +265,35 @@ static void test_metal_gate(void)
     CHECK(D("metal", NULL, list) == ARCXE_GATE_NOT_ASKED);
     CHECK(D("# processes that may have an ArcXe Metal device", NULL, list) == ARCXE_GATE_NOT_ASKED);
     CHECK(D("processes", NULL, list) == ARCXE_GATE_NOT_ASKED);
-    CHECK(D("*", NULL, "*\n") == ARCXE_GATE_LISTED && D("Finder", NULL, "*\n") == ARCXE_GATE_NOT_ASKED);    /* no patterns */
+    /* a line that ends in a star: every name that begins with what stands before it, and no other pattern */
+    {
+        static const char stars[] = "# browsers\nGoogle Chrome Helper*\n  Chromium Helper (GPU)* \r\nexact\n";
+
+        CHECK(D("Google Chrome Helper", NULL, stars) == ARCXE_GATE_LISTED);
+        CHECK(D("Google Chrome Helper (GPU)", NULL, stars) == ARCXE_GATE_LISTED);
+        CHECK(D("Google Chrome Helper (Renderer)", NULL, stars) == ARCXE_GATE_LISTED);
+        CHECK(D("Google Chrome", NULL, stars) == ARCXE_GATE_NOT_ASKED);        /* shorter than the prefix */
+        CHECK(D("Google Chrome Helpe", NULL, stars) == ARCXE_GATE_NOT_ASKED);
+        CHECK(D("xGoogle Chrome Helper", NULL, stars) == ARCXE_GATE_NOT_ASKED); /* a prefix, not a part */
+        CHECK(D("google chrome helper", NULL, stars) == ARCXE_GATE_NOT_ASKED);  /* by the letter */
+        CHECK(D("Chromium Helper (GPU)", NULL, stars) == ARCXE_GATE_LISTED);    /* blanks around the line dropped */
+        CHECK(D("Chromium Helper", NULL, stars) == ARCXE_GATE_NOT_ASKED);
+        CHECK(D("exact", NULL, stars) == ARCXE_GATE_LISTED && D("exactly", NULL, stars) == ARCXE_GATE_NOT_ASKED);
+        CHECK(D("Google Chrome Helper*", NULL, stars) == ARCXE_GATE_LISTED);    /* (a name with a star in it begins so too) */
+        CHECK(D("Finder", NULL, "Fin*er\n") == ARCXE_GATE_NOT_ASKED);           /* a star in the middle is a letter */
+        CHECK(D("Fin*er", NULL, "Fin*er\n") == ARCXE_GATE_LISTED);
+        CHECK(D("Finder", NULL, "#Fin*\n") == ARCXE_GATE_NOT_ASKED);            /* a comment is a comment */
+        CHECK(D("Finder", "0", "Fin*\n") == ARCXE_GATE_ENV_OFF);                /* 0 beats a starred line too */
+        CHECK(D("WindowServer", NULL, "Window*\n") == ARCXE_GATE_WINDOWSERVER); /* and WindowServer is never on a list */
+        CHECK(D("WindowServer", NULL, "*\n") == ARCXE_GATE_WINDOWSERVER);
+        /* a star alone: every process that has a name */
+        CHECK(D("Finder", NULL, "*\n") == ARCXE_GATE_LISTED && D("*", NULL, "*\n") == ARCXE_GATE_LISTED);
+        CHECK(D("", NULL, "*\n") == ARCXE_GATE_NO_NAME && D(NULL, NULL, "*\n") == ARCXE_GATE_NO_NAME);
+        /* only what the length covers: a star beyond it is not there, and a prefix cut short is a name */
+        CHECK(arcxe_gate_decide("Finder", NULL, "Fin*\n", 3) == ARCXE_GATE_NOT_ASKED);
+        CHECK(arcxe_gate_decide("Fin", NULL, "Fin*\n", 3) == ARCXE_GATE_LISTED);
+        CHECK(arcxe_gate_decide("Finder", NULL, "Fin*\n", 4) == ARCXE_GATE_LISTED);
+    }
     /* a list that is shorter than its text says: only what the length covers */
     CHECK(arcxe_gate_decide("arcxe-metal", NULL, "arcxe-metal\n", 5) == ARCXE_GATE_NOT_ASKED);
     CHECK(arcxe_gate_decide("arcxe", NULL, "arcxe-metal\n", 5) == ARCXE_GATE_LISTED);

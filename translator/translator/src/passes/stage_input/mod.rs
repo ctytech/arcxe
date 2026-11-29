@@ -2252,6 +2252,24 @@ pub(super) fn build_stage_input(
             Instruction::new(Op::BeginInvocationInterlockEXT, None, None, vec![]),
         );
     }
+    // ArcXe (2026-11-29): raster order groups on a texture or a buffer argument: the interlock begins with the function.
+    // (the end is rewrite_return's, the capability and the execution mode finalize's)
+    if !ctx.uses_fragment_imageblock && frag.is_some_and(|meta| meta.raster_ordered_arguments) {
+        ctx.uses_raster_order_interlock = true;
+        let block = ctx.module.functions[entry_idx]
+            .blocks
+            .first_mut()
+            .ok_or_else(|| "fragment entry with a raster order group has no block".to_string())?;
+        let insert_at = block
+            .instructions
+            .iter()
+            .position(|instruction| instruction.class.opcode != Op::Variable)
+            .unwrap_or(block.instructions.len());
+        block.instructions.insert(
+            insert_at,
+            Instruction::new(Op::BeginInvocationInterlockEXT, None, None, vec![]),
+        );
+    }
     lower_patch_control_point_calls(ctx, entry_idx, vert, &all_defs)?;
     lower_buffer_address_facts(ctx, entry_idx, BufferAddressRoles { kern, vert, frag })?;
 

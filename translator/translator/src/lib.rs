@@ -1205,7 +1205,12 @@ fn finish_module(
     native::construct_physical_atomic_pointer_lvalues_module(&mut out);
     native::construct_composite_atomic_pointer_lvalues_module(&mut out);
     native::split_mismatched_copy_memory_module(&mut out);
-    native::lower_stencil_export_module(&mut out);
+    // ArcXe (2026-11-29): A driver whose Vulkan driver has VK_EXT_shader_stencil_export says so (NVMTL_STENCIL_EXPORT_NATIVE=1)
+    // and gets the export as it is; the lowering is for hardware that cannot write a stencil reference at all, and
+    // asks a driver to draw everything once more for each bit of the stencil.
+    if !matches!(std::env::var("NVMTL_STENCIL_EXPORT_NATIVE").as_deref(), Ok("1")) {
+        native::lower_stencil_export_module(&mut out);
+    }
     passes::drop_unreferenced_global_variables(&mut out);
     native::prune_unused_null_and_undef_constants_module(&mut out);
     if construction == FinishConstruction::RawRelooper {

@@ -26,7 +26,7 @@
     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
     X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkDestroyPipeline) \
     X(vkCmdPipelineBarrier) X(vkCmdBeginRendering) X(vkCmdEndRendering) X(vkCmdBindPipeline) \
-    X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) \
+    X(vkCmdSetViewportWithCount) X(vkCmdSetScissorWithCount) X(vkCmdSetCullMode) X(vkCmdSetFrontFace) \
     X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBiasEnable) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
@@ -108,11 +108,36 @@ static bool has_extension(const VkExtensionProperties *list, uint32_t n, const c
     return false;
 }
 
+/*
+ * ARCXE_METAL_VK_ERRORS=1: what Mesa's driver says when a call fails (file, line and its own words; a release
+ * build of Mesa says nothing by itself) goes to the driver's log. For finding out why a device could not be made
+ * in a process that is not ours: a result code alone does not say which of some twenty steps it was.
+ */
+extern void axm_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+static VkBool32 VKAPI_CALL vk_said(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
+                                   const VkDebugUtilsMessengerCallbackDataEXT *data, void *user)
+{
+    if (data && data->pMessage)
+        axm_error("Mesa: %s%s%s", data->pMessageIdName ? data->pMessageIdName : "", data->pMessageIdName ? ": " : "", data->pMessage);
+    return VK_FALSE;
+}
+
 static int up_locked(const char *driver_path, char *err, size_t errlen)
 {
     const VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO, .pApplicationName = "ArcXeMTLDriver",
                                     .apiVersion = VK_API_VERSION_1_4 };
-    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
+    const char *says = getenv("ARCXE_METAL_VK_ERRORS");
+    const bool said = says && says[0] == '1' && !says[1];
+    static const char *const instance_extensions[] = { VK_EXT_DEBUG_UTILS_EXTENSION_NAME };
+    const VkDebugUtilsMessengerCreateInfoEXT messenger = {
+        .sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
+        .messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT,
+        .messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT,
+        .pfnUserCallback = vk_said };
+    const VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app,
+                                       .pNext = said ? &messenger : NULL, .enabledExtensionCount = said ? 1 : 0,
+                                       .ppEnabledExtensionNames = said ? instance_extensions : NULL };
     /* Everything the card has is switched on, as a Metal device has no switches. Two are not: bounds checks on
      * every buffer access (Metal does not promise them, and they cost), and protected memory (not offered). */
     VkPhysicalDeviceExtendedDynamicState3FeaturesEXT eds3 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT };
@@ -124,8 +149,9 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
     const float priority = 1.0f;
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                     .pQueuePriorities = &priority };
-    const char *extensions[12];
-    bool has_locations = false, has_eds3 = false;
+    const char *extensions[16];
+    bool has_locations = false, has_eds3 = false, has_interlock = false;
+    VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1,
                                .pQueueCreateInfos = &qci, .ppEnabledExtensionNames = extensions };
     VkResult (*negotiate)(uint32_t *);
@@ -160,6 +186,13 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
     if (missing) {
         snprintf(err, errlen, "the Vulkan driver has no %s", missing);
         return -1;
+    }
+    if (said) {
+        PFN_vkCreateDebugUtilsMessengerEXT listen = (PFN_vkCreateDebugUtilsMessengerEXT)vk.get(vk.instance, "vkCreateDebugUtilsMessengerEXT");
+        VkDebugUtilsMessengerEXT kept;      /* for the life of the process, as the instance is */
+
+        if (listen)
+            listen(vk.instance, &messenger, NULL, &kept);
     }
     /* No card here means the kext is not serving processes, or this user may not open it (client-any-user). */
     r = vk.vkEnumeratePhysicalDevices(vk.instance, &n, devices);
@@ -199,14 +232,30 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
             extensions[next++] = VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME;
             vk.info.stencil_export = true;
         }
+        has_interlock = has_extension(ext, n, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
         has_locations = has_extension(ext, n, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
         has_eds3 = has_extension(ext, n, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
         free(ext);
     }
     if (has_eds3)
         f14.pNext = &eds3;
+    if (has_interlock) {
+        interlock.pNext = f2.pNext;
+        f2.pNext = &interlock;
+    }
     vk.vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
     f2.features.robustBufferAccess = VK_FALSE;
+    /* Metal's raster order groups: fragments that cover the same pixel go through the part of a fragment function
+     * that reads and writes a texture or a buffer one after the other, in the order of their primitives. Vulkan's
+     * word for it is the pixel interlock, which the translator puts around such a function (translator/, finalize). */
+    if (has_interlock && interlock.fragmentShaderPixelInterlock) {
+        interlock.fragmentShaderSampleInterlock = VK_FALSE;
+        interlock.fragmentShaderShadingRateInterlock = VK_FALSE;
+        extensions[next++] = VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME;
+        vk.info.raster_order = true;
+    } else if (has_interlock) {
+        f2.pNext = interlock.pNext;
+    }
     /* Where the samples of a pixel lie (Metal's programmable sample positions): only with the switch for it as
      * dynamic state, so that one pipeline serves passes with and without. Nothing else of that extension is asked for. */
     {
@@ -1239,6 +1288,10 @@ void axm_cmd_begin_rendering(struct axm_cmd *c, const struct axm_rendering *r)
     axm_cmd_barrier(c);
     vk.vkCmdBeginRendering(c->cb, &ri);
     c->rendering = true;
+    /* (a pass begins with no viewport and no scissor of its own: the encoder sets the first of each) */
+    c->nvp = c->nsc = 0;
+    c->area_w = r->width;
+    c->area_h = r->height;
 }
 
 void axm_cmd_end_rendering(struct axm_cmd *c)
@@ -1307,20 +1360,64 @@ void axm_cmd_copy_query(struct axm_cmd *c, VkQueryPool pool, uint32_t query, VkB
 /*
  * Metal's clip space has y up and its picture has the origin at the top left; Vulkan's clip space has y down.
  * A viewport of negative height, starting at its lower edge, makes the one the other.
+ *
+ * How many there are is the encoder's to say in Metal (setViewports:count:), so it is dynamic here too (Vulkan
+ * 1.3: "with count"). Vulkan wants as many scissors as viewports at every draw, and Metal's two calls are apart:
+ * a viewport that was given no scissor of its own is cut to the pass's area, which is what Metal's is before a
+ * program sets one, and a scissor beyond the last viewport is kept and not used.
  */
+static void viewports_out(struct axm_cmd *c)
+{
+    VkRect2D sc[AXM_MAX_VIEWPORTS];
+    const uint32_t n = c->nvp ? c->nvp : 1;
+
+    for (uint32_t i = 0; i < n; i++)
+        sc[i] = i < c->nsc ? c->sc[i] : (VkRect2D){ { 0, 0 }, { c->area_w, c->area_h } };
+    if (c->nvp)
+        vk.vkCmdSetViewportWithCount(c->cb, n, c->vp);
+    vk.vkCmdSetScissorWithCount(c->cb, n, sc);
+}
+
+static uint32_t viewports_most(void)
+{
+    const uint32_t card = vk.info.features.multiViewport ? vk.info.limits.maxViewports : 1;
+
+    return card < AXM_MAX_VIEWPORTS ? card : AXM_MAX_VIEWPORTS;
+}
+
+void axm_cmd_viewports(struct axm_cmd *c, uint32_t n, const double (*v)[6])
+{
+    if (!n)
+        return;
+    c->nvp = n < viewports_most() ? n : viewports_most();
+    for (uint32_t i = 0; i < c->nvp; i++)
+        c->vp[i] = (VkViewport){ .x = (float)v[i][0], .y = (float)(v[i][1] + v[i][3]), .width = (float)v[i][2],
+                                 .height = (float)-v[i][3], .minDepth = (float)v[i][4], .maxDepth = (float)v[i][5] };
+    viewports_out(c);
+}
+
+void axm_cmd_scissors(struct axm_cmd *c, uint32_t n, const uint32_t (*r)[4])
+{
+    if (!n)
+        return;
+    c->nsc = n < viewports_most() ? n : viewports_most();
+    for (uint32_t i = 0; i < c->nsc; i++)
+        c->sc[i] = (VkRect2D){ { (int32_t)r[i][0], (int32_t)r[i][1] }, { r[i][2], r[i][3] } };
+    viewports_out(c);
+}
+
 void axm_cmd_viewport(struct axm_cmd *c, double x, double y, double w, double h, double znear, double zfar)
 {
-    const VkViewport vp = { .x = (float)x, .y = (float)(y + h), .width = (float)w, .height = (float)-h,
-                            .minDepth = (float)znear, .maxDepth = (float)zfar };
+    const double v[1][6] = { { x, y, w, h, znear, zfar } };
 
-    vk.vkCmdSetViewport(c->cb, 0, 1, &vp);
+    axm_cmd_viewports(c, 1, v);
 }
 
 void axm_cmd_scissor(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t w, uint32_t h)
 {
-    const VkRect2D sc = { { (int32_t)x, (int32_t)y }, { w, h } };
+    const uint32_t r[1][4] = { { x, y, w, h } };
 
-    vk.vkCmdSetScissor(c->cb, 0, 1, &sc);
+    axm_cmd_scissors(c, 1, r);
 }
 
 void axm_cmd_cull(struct axm_cmd *c, VkCullModeFlags cull, VkFrontFace front)
@@ -1480,8 +1577,8 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
     const bool strip = d->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || d->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     const VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                         .topology = d->topology, .primitiveRestartEnable = strip };
-    const VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
-                                                   .viewportCount = 1, .scissorCount = 1 };
+    /* (how many viewports and scissors there are is the encoder's: axm_cmd_viewports) */
+    const VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
     /* Culling, winding and depth bias are the encoder's (dynamic). With the viewport turned over, what is clockwise
      * in Metal's picture is clockwise in Vulkan's. */
     const VkPipelineRasterizationStateCreateInfo rs = { .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
@@ -1501,7 +1598,7 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
                                                      .attachmentCount = d->ncolor, .pAttachments = att };
     /* (the last two only where the driver has them: where a pixel's samples lie is the pass's in Metal) */
     static const VkDynamicState dyn[] = {
-        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT, VK_DYNAMIC_STATE_SCISSOR_WITH_COUNT, VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
         VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK, VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE,
         VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,

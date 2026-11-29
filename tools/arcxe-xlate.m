@@ -45,6 +45,8 @@ NSString *axm_trusted_library(NSString *name) { (void)name; return g_translator;
 
 int main(int argc, char **argv)
 {
+    /* (as the driver says on the card, whose Vulkan driver exports stencil: metal/driver/AXMDevice.m) */
+    setenv("NVMTL_STENCIL_EXPORT_NATIVE", "1", 0);
     @autoreleasepool {
         /* a kernel's stage input, as the driver gives it to the translator (axm_translate.h): numbers with commas */
         static uint32_t stage_in[256];

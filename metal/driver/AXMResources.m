@@ -555,6 +555,23 @@ static bool axm_seeds_trusted(void)
                         levels:1 layer:layer layers:1 swizzled:false];
 }
 
+/*
+ * Several layers of one level as the attachment of a layered pass (renderTargetArrayLength): the slices of an
+ * array, the faces of a cube, the depth planes of a 3D texture, from `first` on. A vertex function says which one
+ * a primitive goes to ([[render_target_array_index]]). *count: how many are asked for, and how many there are.
+ */
+- (VkImageView)axmLayeredViewOfLevel:(NSUInteger)level first:(NSUInteger)first count:(uint32_t *)count
+{
+    const uint32_t limit = _type == MTLTextureType3D ? axm_mip_size(_depth, (uint32_t)level) : _layers;
+
+    if (level >= _levels || first >= limit || !*count)
+        return VK_NULL_HANDLE;
+    if (*count > limit - (uint32_t)first)
+        *count = limit - (uint32_t)first;
+    return [self axmCachedView:1ull << 60 | (uint64_t)level | (uint64_t)first << 8 | (uint64_t)*count << 32 type:VK_IMAGE_VIEW_TYPE_2D_ARRAY
+                       aspects:_aspects level:(uint32_t)level levels:1 layer:(uint32_t)first layers:*count swizzled:false];
+}
+
 /* One aspect (depth, or stencil) of one level and slice, as a shader of the driver's own reads it. */
 - (VkImageView)axmSampleView:(VkImageAspectFlags)aspect level:(NSUInteger)level slice:(NSUInteger)slice
 {
@@ -870,7 +887,9 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
         id.usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     else if (!ds && !(f->flags & AXM_F_COMPRESSED) && (can & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT))
         id.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
-    if ((usage & MTLTextureUsageShaderWrite) && (can & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+    /* (not a multisampled one: Metal's shading language has no write to such a texture, the card makes no such
+     * image, and programs name the usage all the same: ANGLE gives every texture of a WebGL context all three) */
+    if ((usage & MTLTextureUsageShaderWrite) && (can & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) && !ms)
         id.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (cube)
         id.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
@@ -888,7 +907,7 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
         return "the card cannot draw into this pixel format";
     /* (a usage of "shader write" for a format with depth or stencil is taken and means nothing: no function can
      * write such a texture, and programs name the usage all the same; Apple's device makes the texture too) */
-    if (!unknown && (d.usage & MTLTextureUsageShaderWrite) && !(id.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !ds)
+    if (!unknown && (d.usage & MTLTextureUsageShaderWrite) && !(id.usage & VK_IMAGE_USAGE_STORAGE_BIT) && !ds && !ms)
         return "the card cannot write this pixel format from a shader";
     if (!id.width || !id.height || !id.depth || id.levels > axm_mip_levels(id.width, id.height, id.depth))
         return "a size of nothing, or more levels than the size has";
@@ -1325,6 +1344,43 @@ int axm_make_sampler(const struct axm_sampler_state *s, VkSampler *out)
 - (NSString *)label { return _label; }
 /* The number an argument buffer holds of it: its state's slot among the heap's samplers (AXMArgument.m). */
 - (MTLResourceID)gpuResourceID { return (MTLResourceID){ _number }; }
+/*
+ * The clamps that come with the call that binds a sampler stand in place of the descriptor's: Vulkan has them in
+ * the sampler and nowhere else, so each pair a program gives makes a state of its own, once, kept by the state it
+ * was made from. (ANGLE binds every sampler this way, with the range OpenGL's TEXTURE_MIN_LOD and TEXTURE_MAX_LOD
+ * give: the whole range unless a page sets them.) A program that walks through many pairs gets the kept ones
+ * thrown away at 64 and made again.
+ */
+- (AXMSamplerState *)axmClampedMin:(float)lodMin max:(float)lodMax
+{
+    if (!(lodMin == lodMin) || !(lodMax == lodMax))     /* (not a number: the state as it is) */
+        return self;
+    if (lodMin < 0.0f)
+        lodMin = 0.0f;
+    if (lodMax < lodMin)
+        lodMax = lodMin;
+    if ((lodMin == _state.lod_min && lodMax == _state.lod_max) ||
+        (lodMin == _state.lod_min && lodMax > 1000.0f && _state.lod_max > 1000.0f))
+        return self;
+    NSArray *key = @[ @(lodMin), @(lodMax) ];
+    @synchronized(self) {
+        AXMSamplerState *state = _clamped[key];
+
+        if (state)
+            return state;
+        struct axm_sampler_state s = _state;
+        s.lod_min = lodMin;
+        s.lod_max = lodMax;
+        if (!(state = [_dev axmSamplerOfState:&s label:_label]))
+            return self;
+        if (!_clamped)
+            _clamped = [NSMutableDictionary new];
+        else if (_clamped.count >= 64)
+            [_clamped removeAllObjects];
+        _clamped[key] = state;
+        return state;
+    }
+}
 @end
 
 @implementation AXMDevice (Samplers)
@@ -1365,6 +1421,13 @@ static uint8_t axm_address_of(MTLSamplerAddressMode m)
         .lod_min = d.lodMinClamp,
         .lod_max = d.lodMaxClamp,
     };
+    return [self axmSamplerOfState:&s label:d.label];
+}
+
+/* A sampler state object for a state: a descriptor's, or another state's with other clamps (axmClampedMin:max:). */
+- (AXMSamplerState *)axmSamplerOfState:(const struct axm_sampler_state *)given label:(NSString *)label
+{
+    const struct axm_sampler_state s = *given;
     AXMSamplerState *state = [AXMSamplerState new];
 
     /*
@@ -1384,7 +1447,7 @@ static uint8_t axm_address_of(MTLSamplerAddressMode m)
         return nil;
     }
     state->_dev = self;
-    state->_label = [d.label copy];
+    state->_label = [label copy];
     /* (Metal wants a program to say with the descriptor that a sampler will be named in an argument buffer,
      * supportArgumentBuffers, and only its validation layer holds a program to it: Apple's own device gives every
      * sampler a number. So does this: the samplers of one state share a slot, so the ones never named cost none.) */

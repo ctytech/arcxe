@@ -5,14 +5,19 @@
 # Usage: sudo package/install_metal.sh [--bundle <ArcXeMTLDriver.bundle>] [--allow <process name>]... [--dry]
 #        sudo package/install_metal.sh --remove
 #   --bundle <dir>    the bundle to install (default: out/metal/ArcXeMTLDriver.bundle, where build/build_metal.sh puts it)
-#   --allow <name>    add this process name to /Library/ArcXe/metal-allow (a process not on it, and without
-#                     ARCXE_METAL=1 in its environment, gets no device; WindowServer never does)
+#   --allow <name>    add this process name to the list of processes that may have a Metal device (a process not
+#                     on it, and without ARCXE_METAL=1 in its environment, gets none; WindowServer gets its own
+#                     from the kext's boot session and is never on the list). A name that ends in a star stands
+#                     for every name that begins so: --allow 'Google Chrome Helper*'. A star alone is every process.
 #   --dry             check everything and change nothing
 #   --remove          take the bundle and the list away again
 #
 # What goes where:
 #   /Library/GPUBundles/ArcXeMTLDriver.bundle     owned by root, readable by everyone, writable by nobody else
-#   /Library/ArcXe/metal-allow                    one process name per line, owned by root
+#   /Library/GPUBundles/ArcXeMTLDriver.allow      one process name per line, owned by root. Beside the bundle since
+#                                                 2026-11-29, because a sandboxed process (a browser's GPU process) may
+#                                                 read /Library/GPUBundles and nothing of /Library/ArcXe; the lines
+#                                                 of a list at the old place, /Library/ArcXe/metal-allow, are moved over
 # Metal loads the bundle only while ArcXe's accelerator service is in the registry (README.md, "Metal"): installing
 # it changes nothing by itself.
 #
@@ -24,7 +29,8 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC="$ROOT/out/metal/ArcXeMTLDriver.bundle"; DRY=0; REMOVE=0; ALLOW=()
 DIR=/Library/GPUBundles
 DST=$DIR/ArcXeMTLDriver.bundle
-LIST=/Library/ArcXe/metal-allow
+LIST=$DIR/ArcXeMTLDriver.allow
+OLDLIST=/Library/ArcXe/metal-allow
 while [ $# -gt 0 ]; do
     case "$1" in
         --bundle) SRC=${2:?}; shift 2 ;;
@@ -40,7 +46,7 @@ say() { echo "install_metal: $*"; }
 
 if [ $REMOVE -eq 1 ]; then
     [ $DRY -eq 1 ] && { say "dry run: would remove $DST and $LIST"; exit 0; }
-    rm -rf "$DST" "$LIST" || die "could not remove $DST or $LIST"
+    rm -rf "$DST" "$LIST" "$OLDLIST" || die "could not remove $DST or $LIST"
     say "removed $DST and $LIST"
     exit 0
 fi
@@ -55,7 +61,9 @@ done
 codesign --verify --strict "$SRC" 2>/dev/null || die "the bundle's signature does not verify; run build/build_metal.sh again"
 [ -d "$DIR" ] || die "$DIR is not there"
 for n in ${ALLOW[@]+"${ALLOW[@]}"}; do
-    case "$n" in *[!A-Za-z0-9._-]*|"") die "not a process name: '$n'" ;; WindowServer) die "WindowServer gets no device at this stage" ;; esac
+    # (letters, digits, blanks and . _ - + ( ) as programs are named, and one star at the end)
+    case "${n%\*}" in *[!A-Za-z0-9._\ \(\)+-]*) die "not a process name: '$n'" ;; esac
+    case "$n" in ""|" "*|*" ") die "not a process name: '$n'" ;; WindowServer) die "WindowServer is never on the list: its device comes from the kext's boot session (desktop=1)" ;; esac
 done
 if [ $DRY -eq 1 ]; then
     say "dry run: would install $SRC as $DST${ALLOW[0]+ and add to $LIST: ${ALLOW[*]}}; nothing was changed"
@@ -76,12 +84,14 @@ mv "$NEW" "$DST" || { [ -e "$OLD" ] && mv "$OLD" "$DST"; die "could not put the 
 rm -rf "$OLD"
 say "installed $DST ($(du -sh "$DST" | cut -f1))"
 
-if [ ${#ALLOW[@]} -gt 0 ]; then
-    mkdir -p "$(dirname "$LIST")" || die "no $(dirname "$LIST")"
-    T="$LIST.new.$$"
-    { [ -f "$LIST" ] && cat "$LIST" || echo "# processes that may have a Metal device from ArcXeMTLDriver.bundle, one name per line"
-      for n in "${ALLOW[@]}"; do echo "$n"; done; } | awk '!seen[$0]++' > "$T" || die "could not write $T"
+# A list from the old place is carried over, whether or not a name is added now.
+if [ ${#ALLOW[@]} -gt 0 ] || [ -f "$OLDLIST" ]; then
+    T="$DIR/.ArcXeMTLDriver.allow.new.$$"
+    { [ -f "$LIST" ] && cat "$LIST" || echo "# processes that may have a Metal device from ArcXeMTLDriver.bundle, one name per line; a line that ends in * is a prefix"
+      [ -f "$OLDLIST" ] && grep -v '^#' "$OLDLIST"
+      for n in ${ALLOW[@]+"${ALLOW[@]}"}; do echo "$n"; done; } | awk 'NF && !seen[$0]++' > "$T" || die "could not write $T"
     chown root:wheel "$T" && chmod 644 "$T" && mv "$T" "$LIST" || die "could not put $LIST in place"
+    [ -f "$OLDLIST" ] && { rm -f "$OLDLIST"; say "the names of $OLDLIST are in $LIST now"; }
     say "$LIST: $(grep -v '^#' "$LIST" | grep -c .) name(s)"
 fi
 say "to remove: sudo package/install_metal.sh --remove"

@@ -279,6 +279,7 @@ void axm_argument_hooks(void);
 - (void)axmSurfaceWritten;                  /* this driver wrote the surface: its seed moves on, the image's is forgotten */
 /* A view of one level and one layer (or of one depth plane of a 3D texture), as a render pass attaches it. */
 - (VkImageView)axmAttachmentViewOfLevel:(NSUInteger)level slice:(NSUInteger)slice plane:(NSUInteger)plane;
+- (VkImageView)axmLayeredViewOfLevel:(NSUInteger)level first:(NSUInteger)first count:(uint32_t *)count;
 /* The view a shader's argument of this dimension takes: the texture's own if it fits, else one made for it. */
 /* one aspect (depth, or stencil) of one level and slice, for a shader of the driver's own to read */
 - (VkImageView)axmSampleView:(VkImageAspectFlags)aspect level:(NSUInteger)level slice:(NSUInteger)slice;
@@ -297,7 +298,14 @@ void axm_argument_hooks(void);
     uint8_t _pixel;                     /* 0, or the number of this state among those with coordinates in pixels
                                          * (AXMDevice axmPixelState:): what a shader's translation then depends on */
     uint64_t _number;                   /* its gpuResourceID: its slot among the heap's samplers, marked */
+    NSMutableDictionary *_clamped;      /* the states that are this one with other LOD clamps (axmClampedMin:max:) */
 }
+/* This state with the two LOD clamps a set...SamplerState:lodMinClamp:lodMaxClamp: call gives: itself if they are
+ * its own, else a state made for them once and kept. */
+- (AXMSamplerState *)axmClampedMin:(float)lodMin max:(float)lodMax;
+@end
+@interface AXMDevice (Samplers)
+- (AXMSamplerState *)axmSamplerOfState:(const struct axm_sampler_state *)state label:(NSString *)label;
 @end
 /* The Vulkan sampler of a state as this driver keeps it (a Metal descriptor's, or a shader's own). */
 int axm_make_sampler(const struct axm_sampler_state *s, VkSampler *out);
@@ -494,6 +502,9 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
     NSMutableArray<AXMTexture *> *_linearWritten;   /* textures on a buffer's memory that its commands write */
     NSMutableArray *_presents;          /* presentDrawable: and its forms: what is told the drawables when it has completed */
     NSMutableArray<AXMTexture *> *_drawablesWritten;    /* the drawables' textures its commands write (commit) */
+    bool _surfacesWritten;              /* its commands write a texture on an IOSurface that is no drawable's (commit) */
+    uint32_t _passLayers;               /* while a pass is being set up: its renderTargetArrayLength, then how many
+                                         * of them every attachment has (0: not a layered pass) */
     NSMutableArray<NSNumber *> *_pipeMarked;    /* the surfaces it marked for the kext's display pipe (axm_pipe.h) */
     /* Events (axm_events.h): the command buffer is cut where one stands. _c is always the run of commands that is
      * being recorded, and at commit the last one. */

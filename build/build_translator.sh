@@ -56,6 +56,11 @@ ln -s "$STD/rust-std-$TARGET/lib/rustlib/$TARGET" "$SYS/lib/rustlib/$TARGET"
 # --- the build --------------------------------------------------------------------------------------------------
 export CARGO_HOME="$RUST/cargo"
 export MACOSX_DEPLOYMENT_TARGET=15.0
+# cargo's release profile has rustc strip what it links, which it does with the system's strip, and that goes for
+# the procedural-macro libraries of this machine too, which the compiler then loads. On macOS 27 with the Command
+# Line Tools 21 the loader refuses such a stripped library ("mis-aligned LINKEDIT string pool"), and the build
+# ends at the first crate that uses one (serde). Nothing is lost: the library that is the product is stripped below.
+export CARGO_PROFILE_RELEASE_STRIP=none
 export RUSTFLAGS="--sysroot=$SYS --remap-path-prefix=$ROOT=arcxe --remap-path-prefix=$RUST=rust --remap-path-prefix=$HOME=/build"
 NET=(--offline); [ "$FETCH" = fetch ] && NET=()
 "$CARGO" build --release --locked ${NET[@]+"${NET[@]}"} --target "$TARGET" --manifest-path "$ROOT/translator/wrapper/Cargo.toml" \

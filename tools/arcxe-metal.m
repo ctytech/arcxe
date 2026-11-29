@@ -496,7 +496,7 @@ static bool part_triangle(struct run *r, int frame, bool report)
 
 enum { PART_ALL, PART_DEVICES, PART_RESOURCES, PART_CLEAR, PART_TRIANGLE, PART_EVERYTHING, PART_BIND, PART_TEXTURE,
        PART_RASTER, PART_COMPUTE, PART_BLIT, PART_GAPS, PART_EVERY, PART_ARGBUF, PART_CAPS, PART_FRAMEWORKS, PART_BROAD, PART_LAYER,
-       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST };
+       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST, PART_FAMILY };
 
 /* resources, clear, triangle: as before the parts of tools/metal/ existed */
 static bool run_old(struct run *r, int part, double t0)
@@ -533,6 +533,7 @@ static bool run_parts(struct run *r, int part)
         { PART_BLIT, "blit", amt_part_blit },       { PART_GAPS, "gaps", amt_part_gaps },
         { PART_EVERY, "every", amt_part_every },    { PART_ARGBUF, "argbuf", amt_part_argbuf },
         { PART_CAPS, "caps", amt_part_caps },
+        { PART_FAMILY, "family", amt_part_family },
         { PART_FRAMEWORKS, "frameworks", amt_part_frameworks },
         { PART_BROAD, "broad", amt_part_broad },
         { PART_LAYER, "layer", amt_part_layer },
@@ -623,7 +624,7 @@ int main(int argc, char **argv)
                    !strcmp(p, "gaps") ? PART_GAPS : !strcmp(p, "every") ? PART_EVERY : !strcmp(p, "argbuf") ? PART_ARGBUF :
                    !strcmp(p, "frameworks") ? PART_FRAMEWORKS : !strcmp(p, "broad") ? PART_BROAD : !strcmp(p, "layer") ? PART_LAYER :
                    !strcmp(p, "compositor") ? PART_COMPOSITOR : !strcmp(p, "server") ? PART_SERVER : !strcmp(p, "pipe") ? PART_PIPE :
-                   !strcmp(p, "lost") ? PART_LOST : -1;
+                   !strcmp(p, "lost") ? PART_LOST : !strcmp(p, "family") ? PART_FAMILY : -1;
         } else if (!strcmp(argv[i], "--all"))
             part = PART_EVERYTHING;
         else if (!strcmp(argv[i], "--ref"))
@@ -666,7 +667,7 @@ int main(int argc, char **argv)
     }
     if (part < 0 || g_frames < 1 || loops < 1) {
         fprintf(stderr, "usage: arcxe-metal [-v] [--only devices|resources|clear|triangle|bind|texture|raster|compute|blit|gaps|every|argbuf|\n"
-                        "                                    caps|frameworks|broad|layer|compositor|server|pipe|lost]\n"
+                        "                                    caps|family|frameworks|broad|layer|compositor|server|pipe|lost]\n"
                         "                   [--all] [--sub text] [--ref] [--unannounced] [--record file] [--frames n] [--loop n]\n"
                         "                   [--die-mid]\n"
                         "                   [--ppm file] [--bundle <ArcXeMTLDriver.bundle>]\n"
@@ -674,6 +675,16 @@ int main(int argc, char **argv)
                         "                             [--script resize,move,cover,minimize] [--fbonly] [--capture file.png]]\n");
         return 2;
     }
+    /*
+     * The parts that play WindowServer's part (Core Animation's renderer on a desktop's layer trees, what a
+     * compositor asks beyond it, the display pipe) are told what WindowServer is told: GPU family Common1 and no
+     * other (metal/driver/AXMDevice.m, supportsFamily:). Core Animation chooses other functions for a device of
+     * family Mac2, one of which the translator cannot translate yet (Tc33Xh_Isrc: a load of half4 through a
+     * pointer to a struct of other types), and its renderer ends the process when a pipeline state is refused.
+     * ARCXE_METAL_FAMILY=mac2 in the environment runs them with the answer every other process gets.
+     */
+    if (part == PART_COMPOSITOR || part == PART_SERVER || part == PART_PIPE)
+        setenv("ARCXE_METAL_FAMILY", "common1", 0);
     const double t0 = now_ms();
     if (g_window.view) {
         @autoreleasepool {

@@ -65,6 +65,21 @@ static bool own_dir(const char *path)
     return !lstat(path, &st) && axm_store_dir_ok(S_ISDIR(st.st_mode), st.st_uid, st.st_mode & 07777, geteuid());
 }
 
+/* Can a file be made in this folder? (Its mode says yes to its owner; a sandbox may say no all the same.) */
+static bool can_write_in(const char *dir)
+{
+    char probe[PATH_MAX];
+    int fd;
+
+    if (snprintf(probe, sizeof(probe), "%s/.probe-%d", dir, (int)getpid()) >= (int)sizeof(probe))
+        return false;
+    if ((fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
+        return false;
+    close(fd);
+    unlink(probe);
+    return true;
+}
+
 /* Takes away what is under a folder of an old build and the folder itself: regular files and directories of this
  * user's own, a few levels deep, and nothing else (a link is not followed and stops the removal of what holds it). */
 static bool remove_tree(const char *path, int depth)
@@ -186,10 +201,26 @@ static bool store_root(char *root, size_t cap, bool *named)
     for (int i = 0; i < AXM_STORE_PLACES; i++)
         place_of(paths[i], &places[i]);
     const int pick = axm_store_pick(places, geteuid());
-    if (pick < 0 || strlen(paths[pick]) > cap - 96)
+    if (pick < 0)
         return false;
-    snprintf(root, cap, "%s/ArcXe", paths[pick]);
-    return own_dir(root);
+    /*
+     * The place that was picked, if this process can write there; else the system's own cache folder for the
+     * user, if that is the user's and can be written. A process in a sandbox has a home folder it may look at and
+     * not write to: a browser's GPU process is refused ~/Library/Caches and, in some configurations, allowed its
+     * folder under /var/folders. Where it is allowed neither there is no store, and every start of that program
+     * translates its shaders anew.
+     */
+    for (int place = pick; place < AXM_STORE_PLACES; place++) {
+        if (place != pick && !(places[place].exists &&
+                               axm_store_dir_ok(places[place].is_dir, places[place].owner, places[place].mode, geteuid())))
+            continue;
+        if (!paths[place] || !paths[place][0] || strlen(paths[place]) > cap - 96)
+            continue;
+        snprintf(root, cap, "%s/ArcXe", paths[place]);
+        if (own_dir(root) && can_write_in(root))
+            return true;
+    }
+    return false;
 }
 
 static int by_name(const void *a, const void *b)
