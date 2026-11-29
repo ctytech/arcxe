@@ -1,4 +1,82 @@
-# ArcXe development handoff — 2026-11-29: the driver lights a DisplayPort monitor itself (branch `mode-setting`); on `main`, an accelerated desktop with a pointer on a physical PC's own display
+# ArcXe development handoff — 2026-11-29: on a physical PC the driver takes the firmware's picture over and macOS sets the monitor's modes through it (branch `mode-setting`, 0.18.0); on `main`, an accelerated desktop with a pointer on a physical PC's own display
+
+## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (branch `mode-setting`, ArcXe 0.18.0, ArcXeFB 0.5.0; not merged, not pushed, not released)
+
+The owner asked for the last part of mode setting, developed and tested on the second physical PC (`<physical-pc>`)
+because the Proxmox host is out of order for reasons of its own. The owner switched passwordless `sudo` on there for
+the testing (`/etc/sudoers.d/arcxe-dev`; theirs to remove) and allowed restarts. What follows was run there, on
+macOS 26.7.3, the monitor "G25H4" on the card's DisplayPort B; the design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md),
+section 3a, "On a PC". The records are in `out/readings/modeset-pc-2026-11-29/` (not in the repository).
+
+- **What exists now.** In the core: a mode set whose framebuffer lives in a place the caller names (`fb_fixed`),
+  modes by their number, `arcxe_core_display_boot_place`, the EDID and full timings handed out. In ArcXe:
+  `display-takeover=1` and `display-modes=1` (sysctl words `takeover`, `modes`), `displaySetModeForFb`. In ArcXeFB
+  0.5.0: the monitor's modes, DDC, the connection-change interrupt, `setDisplayMode` through ArcXe
+  (`arcxefb_modes.h`). `tools/arcxe-modes.c` lists and sets modes through WindowServer from a shell (it works
+  over SSH as the logged-in user, and with `sudo` at the login window). Both settings are off unless asked for:
+  an install with `--desktop` behaves as 0.16.3 did, and that was the first boot of 0.18.0 there.
+- **Detection beside the firmware's picture** (`sysctl debug.arcxe_display=detect`): engine up at the core clock
+  the firmware runs (163.2 MHz), the table read (all four ports lane-reversed, as on the card in the VM), port B:
+  15 modes, 33 AUX transfers. The picture stayed and the pipe went on copying frames.
+- **The take-over in place, at the first attempt** (`on takeover`, at the login window): "pipe A was lit by
+  somebody else: switched off", port B lit 60 ms later at 2560 x 1440 at 60 Hz, 2.7 Gbit/s x 4, framebuffer at
+  video memory 0 "(the place it was given)" behind GTT 0xfa0d0000, check passed, WindowServer the same process.
+  Then five more by hand in place, each with a passing check: 144 Hz (5.4 x 4), 250 Hz (8.1 x 4), 1920 x 1080
+  with the 2560 x 1440 desktop scaled into it, 120 Hz at 10 bits, and back.
+- **The join** (`modes`): AppleDisplay got the EDID (vendor 0x2163, product 0x2521), `system_profiler` names the
+  display "G25H4" with "2560 x 1440 @ 60.00Hz", and macOS lists the 15 modes (542 x 310 mm). WindowServer the same
+  process.
+- **Modes set by macOS** (through `arcxe-modes`, which asks WindowServer as System Settings does): eleven in two
+  boots, none failed, each followed by a passing check: 2560 x 1440 at 144, 250, 120 and 60 Hz, 1920 x 1080,
+  1280 x 720 at 50, 1024 x 768, 640 x 480 (one lane of 1.62 Gbit/s). On a change of size the pipe's next frames
+  have the new size (a frame of 1920 x 1080 is copied in 2.7 ms, of 640 x 480 in 0.4 ms), one transaction of
+  the old size is refused each time ("FailedRectangle"), and about nineteen transactions per change set bit 6
+  (`UnknownSetBits` = 64, the colour matrix this pipe says it has not: WindowServer's fade around a mode
+  change), which fail as they always did.
+- **At boot, the first try: WindowServer aborted at every start.** With the join made inside the bring-up
+  (12.3 s, before WindowServer had built its displays), CoreDisplay's `build_mode_list_if_needed` asserted
+  "ModeInfoCount is < 1 ... ioModeIDCount: 1": it still held the adopted mode's number, asked the framebuffer
+  about it, and the framebuffer no longer knew it. Four crash reports in 25 s and no login window; put right
+  over SSH by taking the three lines out of the config and restarting. Two changes since: **the adopted mode's
+  number stays answered after the join** (it stands for the mode lit at the join and is not listed), and **the
+  join at boot waits** for five seconds after the display pipe's first frame (or a minute without one), so that
+  it reaches a WindowServer that is running, as a monitor being plugged in does. ArcXeFB also waits until a
+  WindowServer has had its connection open for five seconds; that connection is opened 8.5 s into the boot,
+  three seconds before the pipe is ready, so by itself it is no measure of WindowServer's displays being built.
+- **At boot, as it is now, three boots alike**: take-over at 11.4 s (inside the traced attempt), pipe ready
+  "lit by this driver in the firmware's framebuffer" at 11.6 to 11.8 s, WindowServer's grant right after, the
+  framebuffer told at 19.1 to 19.2 s, the monitor named and its modes listed at login, mode sets working, no
+  crash report.
+- **A WindowServer that starts while the monitor's modes are in place** (killed on purpose, as a log-out or a
+  crash would end it): the new one came up at once with the 15 modes ("Setting mode 0x1001"), no crash. It
+  composites in software, as every WindowServer after the boot session's does; that is older than this work.
+- **Found by reading before any of it ran**: detection would have switched a port's AUX power off after
+  looking at it, and on this display engine a lit DisplayPort link holds that power (now left as found); the
+  two calls IOGraphics makes for the list of modes could have been answered from two different lists (now the
+  list the count spoke of). An independent review of the diff found no panic or deadlock and four smaller
+  things, all changed: registry properties read without a reference, `detect` allowed under the framebuffer's
+  list, mode sets refused while the bring-up's last lines were written, one try fewer on the framebuffer's path.
+- **Not seen by this session: the screen.** Everything above is what the pipe counts, what the monitor's own
+  registers say (`check`: frames, no underrun, lanes locked, "in sync") and what macOS reports. Whether the
+  picture is right at each mode, how long the dark is, and whether the pointer sits right after a change of size
+  is the owner's to say.
+- **What the PC is left as.** ArcXe 0.18.0 and ArcXeFB 0.5.0 installed (what they replaced is in
+  `/Library/ArcXe/backup/20261129-*`), `/Library/ArcXe/config` = `level=8 auto=1 desktop=1 boot-settle-ms=2000
+  display=1 display-takeover=1 display-modes=1` (without the last three lines: `config.pre-display-20261129`
+  beside it; copy it back and restart to have the firmware's picture adopted as before). Running since 18:11
+  with the desktop composited on the card on the driver's own picture. `~/arcxe-modes` and `~/ArcXe-0.18.0` are
+  in the owner's home folder. OpenCore and the boot arguments: untouched.
+- **Open, in the order they matter**: nothing ran for more than minutes; a first mode set of a take-over that
+  fails twice leaves the screen dark until a restart (the firmware's configuration cannot be put back), which
+  has not happened and has no remedy yet; nothing was tried with another monitor, another firmware resolution,
+  or two monitors; hot-plug is not an event and a link that drops is not retrained; sleep; the VM's side
+  ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left", item 7). The trace has no line of ArcXe's for a mode the
+  framebuffer set (that call runs on WindowServer's thread, which may not write the file); ArcXeFB's line
+  "mode 0x... asked for: set" is the record.
+- **The checks to repeat after any change here:** `tests/run.sh` (102,302 checks); on the PC
+  `sudo sysctl debug.arcxe_display=check`, `~/arcxe-modes` and a mode of another size set and set back; a boot
+  with the three settings, and `sudo killall -9 WindowServer` once (it ends the login session).
+
 
 ## 0c. 2026-11-29, later: mode setting (branch `mode-setting`, ArcXe 0.17.0; not merged, not pushed, not released)
 

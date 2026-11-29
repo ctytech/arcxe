@@ -122,6 +122,12 @@ static int mgr_reserve(struct xe_device *xe, struct xe_vram_mgr *m, u64 start, u
     return 0;
 }
 
+/* Where the range kept for a firmware's plane ends: the plane, rounded up, and 16 MiB more. */
+u64 xe_ttm_vram_mgr_boot_fb_end(const struct xe_pipe_state *p)
+{
+    return p->lmem_offset + ALIGN((u64)p->stride_bytes * p->plane_h, (u64)SZ_2M) + 16 * (u64)SZ_1M;
+}
+
 int xe_ttm_vram_mgr_init(struct xe_device *xe)
 {
     struct xe_vram_mgr *m = &xe->vram_mgr;
@@ -154,8 +160,7 @@ int xe_ttm_vram_mgr_init(struct xe_device *xe)
         if (!p->enabled || !p->plane_enabled || !p->pte_present || !p->pte_lmem)
             continue;
         /* the plane, and a generous margin for whatever the firmware keeps next to it (cursor, a second buffer) */
-        ret = mgr_reserve(xe, m, ALIGN_DOWN(p->lmem_offset, (u64)SZ_2M),
-                          p->lmem_offset + ALIGN((u64)p->stride_bytes * p->plane_h, (u64)SZ_2M) + 16 * (u64)SZ_1M);
+        ret = mgr_reserve(xe, m, ALIGN_DOWN(p->lmem_offset, (u64)SZ_2M), xe_ttm_vram_mgr_boot_fb_end(p));
     }
     if (!ret && v->stolen_base && v->stolen_base < m->size)
         ret = mgr_reserve(xe, m, ALIGN_DOWN(v->stolen_base, (u64)SZ_64K), m->size);

@@ -1169,6 +1169,7 @@ int  xe_ttm_vram_mgr_init(struct xe_device *xe);
 void xe_ttm_vram_mgr_fini(struct xe_device *xe);
 int  xe_ttm_vram_mgr_alloc(struct xe_device *xe, u64 size, u64 align, u32 flags, u64 *offset);
 void xe_ttm_vram_mgr_free(struct xe_device *xe, u64 offset, u64 size);
+u64  xe_ttm_vram_mgr_boot_fb_end(const struct xe_pipe_state *p);
 bool xe_ttm_vram_mgr_check(const struct xe_device *xe);
 
 /* xe_bo.c */

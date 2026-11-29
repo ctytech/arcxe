@@ -25,15 +25,18 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## What does not
 
-- **Mode setting is new, narrow, and not yet what the desktop runs on** (branch `mode-setting`, ArcXe 0.17.0).
-  The driver can light one DisplayPort monitor itself: it reads the card's configuration table and the
-  monitor's EDID, trains the link and runs a pipe on a framebuffer of its own, in any mode the monitor lists
-  that the link carries (`display=1` in the config, or `sudo sysctl debug.arcxe_display=2560x1440@144`). In a
-  virtual machine it can also show the desktop there, by copying the emulated screen (`display-mirror=1`). What
-  it does not do: HDMI, a second display, hot-plug, sleep and wake, the card's cursor plane; and macOS itself
-  does not know about any of it: the framebuffer macOS sees still offers the one mode it adopted (the
-  firmware's picture on a PC, the emulated adapter's screen in a virtual machine), so nothing in System
-  Settings changes a resolution. Tried on one card with one monitor, for minutes.
+- **Mode setting is new and narrow** (branch `mode-setting`, ArcXe 0.17.0 and 0.18.0). The driver can light
+  one DisplayPort monitor itself: it reads the card's configuration table and the monitor's EDID, trains the
+  link and runs a pipe on a framebuffer of its own, in any mode the monitor lists that the link carries
+  (`display=1` in the config, or `sudo sysctl debug.arcxe_display=2560x1440@144`). On a PC whose firmware lit
+  the card it can take that picture over with the desktop left on it (`display-takeover=1`), and then give
+  macOS the monitor's name, resolutions and refresh rates, so that System Settings changes them
+  (`display-modes=1`): run on one PC with one monitor (2560 x 1440, 60 to 250 Hz, and its smaller modes), over a few boots and
+  for minutes each; the picture itself was judged by counters and the monitor's own status, not by eye. In a
+  virtual machine macOS still sees the emulated adapter's one
+  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI, a second
+  display, hot-plug, sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
+  the memory the firmware's picture left. Both settings are off unless asked for.
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.

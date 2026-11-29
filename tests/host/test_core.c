@@ -4085,6 +4085,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_pipe.h"
 #include "test_boot.h"
 #include "test_cursor.h"
+#include "arcxefb_modes.h"
 #include "test_display.h"
 
 #define RUN(t)                                              \
@@ -4241,6 +4242,8 @@ int main(int argc, char **argv)
     RUN(test_display_failures());
     RUN(test_display_lane_reversal());
     RUN(test_display_takeover());
+    RUN(test_display_inplace());
+    RUN(test_fb_modes());
     RUN(test_pipe_clients());
     RUN(test_boot_session());
     RUN(test_real_firmware(real_fw));

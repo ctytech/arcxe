@@ -547,6 +547,7 @@ struct arcxe_pipe_client {
     int index_set, notify_set, closed;
     uint32_t next_id;
     uint32_t destination;           /* the surface transactions are copied to; 0: none */
+    uint64_t unknown_sets;          /* every bit a transaction set that this pipe does not know, so far */
     struct arcxe_pipe_txn open;     /* begun and not ended */
     struct arcxe_pipe_txn q[ARCXE_PIPE_QUEUE];  /* ended, in order; q[0] is the oldest */
     uint32_t queued;
@@ -714,9 +715,10 @@ static inline uint32_t arcxe_pipe_end(struct arcxe_pipe_client *c, const void *b
     arcxe_pipe_block_rect(p0, 0x30, &t->dirty);
     t->has_dirty = t->dirty.w > 0 && t->dirty.h > 0;
     t->why = ARCXE_PIPE_WHY_NONE;
-    if (t->set & ~ARCXE_PIPE_SET_KNOWN)
+    if (t->set & ~ARCXE_PIPE_SET_KNOWN) {
         t->why = ARCXE_PIPE_WHY_UNKNOWN_SET;
-    else if ((t->set & ARCXE_PIPE_SET_PLANE1) && arcxe_rd32(p0, 0x40) != ARCXE_PIPE_PLANE_EMPTY)
+        c->unknown_sets |= t->set & ~ARCXE_PIPE_SET_KNOWN;      /* (which bits, for the report) */
+    } else if ((t->set & ARCXE_PIPE_SET_PLANE1) && arcxe_rd32(p0, 0x40) != ARCXE_PIPE_PLANE_EMPTY)
         t->why = ARCXE_PIPE_WHY_PLANE;
     else if ((t->set & ARCXE_PIPE_SET_PLANE0) && t->kind == ARCXE_PIPE_PLANE_ACCEL)
         t->why = ARCXE_PIPE_WHY_PLANE;

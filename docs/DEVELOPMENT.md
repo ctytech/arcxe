@@ -1298,19 +1298,21 @@ In the order they depend on each other:
    VM. WindowServer chooses its compositor at start and its end ends the login session, so each of these is
    still a boot. An IOAcceleratorFamily2 implementation is still large and unnecessary for a copying-pipe
    desktop.
-7. **Display.** `ArcXeFB` adopts a picture somebody else lit (the firmware's on the PC, the emulated adapter's
-   in the VM) and that is still what macOS's desktop is on. Since 0.17.0 (branch `mode-setting`) the driver can
-   light the card's own DisplayPort output itself ([HANDOFF.md](HANDOFF.md), section 0c;
-   [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a), but beside the desktop: a test picture, or in the VM a copy
-   of the emulated screen. What is missing, in the order it would be built: (a) **the framebuffer macOS sees on
-   top of it**: `ArcXeFB` offering the monitor's modes (`getDisplayModeCount`, `getInformationForDisplayMode`,
-   the EDID as `IODisplayEDID`), `setDisplayMode` reaching `xe_display_modeset`, and its aperture being the
-   framebuffer that call made, so that System Settings changes the resolution and, in the VM, the desktop lives
-   on the card's output instead of being copied to it; (b) taking a firmware's picture over on a PC without a
-   visible break (the same mode, the framebuffer where the firmware's was); (c) hot-plug as an interrupt, and a
-   link that is retrained when the monitor asks; (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines,
-   and DDC over GMBUS); (e) the cursor plane, a flip instead of a copy, the vertical blank interrupt; (f) a
-   second head; (g) sleep and wake, and holding the card's power state, which nothing does yet.
+7. **Display.** `ArcXeFB` adopts a picture somebody else lit (the firmware's on a PC, the emulated adapter's in
+   a virtual machine). Since 0.17.0 (branch `mode-setting`) the driver can light the card's own DisplayPort
+   output itself ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a), and since 0.18.0, on a PC, under the desktop:
+   it takes the firmware's picture over with its framebuffer in the firmware's own memory, hands `ArcXeFB` the
+   monitor's modes and EDID, and sets the mode macOS chooses ([HANDOFF.md](HANDOFF.md), section 0d, for what of
+   that has run on a card). What is missing, in the order it would be built: (a) **the same in a virtual
+   machine**, where the framebuffer macOS sees is the emulated adapter's memory and would have to move to the
+   card's (there the desktop is still copied to the card's output, `display-mirror=1`); (b) a take-over without
+   the dark second (adopting the firmware's link as it is, as Linux's fast boot does), and a way back when the
+   first mode set of a take-over fails; (c) hot-plug as an interrupt, and a link that is retrained when the
+   monitor asks; (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines, and DDC over GMBUS); (e) the
+   cursor plane, a flip instead of a copy, the vertical blank interrupt (the framebuffer's vertical blank is a
+   timer at the mode's rate, not the pipe's); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
+   colour from macOS, a second head; (g) sleep and wake, and holding the card's power state, which nothing does
+   yet.
 
 ## Licence and credits
 

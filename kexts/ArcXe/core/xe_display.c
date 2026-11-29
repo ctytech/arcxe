@@ -277,6 +277,23 @@ static unsigned int link_choices(const struct xe_display_port *port, const struc
     return n;
 }
 
+/*
+ * Can this mode of the monitor on `port` be lit at all, at 8 bits a colour: does some link to it carry the mode,
+ * and has the core clock a frequency for it? What a framebuffer driver offers of the monitor's list.
+ */
+bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, const struct xe_mode *mode)
+{
+    static const struct xe_display_request none = { .port = -1 };
+    struct link_choice choices[12];
+
+    if (port >= XE_PORT_COUNT || !mode->clock || !mode->htotal || !mode->vtotal || (mode->flags & XE_MODE_INTERLACE))
+        return false;
+    if (mode->hdisplay < 64 || mode->vdisplay < 64 || mode->hdisplay > 5120 || mode->vdisplay > 4320)
+        return false;
+    return link_choices(&xe->display.ports[port], &none, mode->clock, 24, choices, ARRAY_SIZE(choices)) > 0 &&
+           xe_display_cdclk_for(mode->clock, NULL) != 0;
+}
+
 /* --- detection --------------------------------------------------------------------------------------------------- */
 static void aux_power(struct xe_device *xe, enum xe_port_id port, bool on)
 {
@@ -301,7 +318,7 @@ int xe_display_detect(struct xe_device *xe)
     for (p = 0; p < XE_PORT_COUNT; p++) {
         struct xe_display_port *port = &d->ports[p];
         const struct xe_port_desc *pd = &xe_port_descs[p];
-        const bool keep_aux = d->active && d->port == p;
+        bool keep_aux = d->active && d->port == p;
         int ret;
 
         /* (a pin of a port the board does not have floats: only the table's ports count) */
@@ -319,6 +336,13 @@ int xe_display_detect(struct xe_device *xe)
         if (d->phy_failed & (1u << pd->phy))
             continue;
 
+        /*
+         * A port whose AUX channel has power already keeps it: on this display engine a DisplayPort output's main
+         * link holds that power for as long as it is lit (Linux: intel_ddi_main_link_aux_domain, display versions
+         * below 14), so on a port a firmware lit, switching it off after the look could take the picture with it.
+         */
+        if (rd(xe, XD_ICL_PWR_WELL_CTL_AUX2) & XD_PWR_WELL_REQ(port->vbt.aux_ch))
+            keep_aux = true;
         if (!keep_aux)
             aux_power(xe, (enum xe_port_id)p, true);
         ret = xe_dp_read_sink(xe, port->vbt.aux_ch, &port->sink);
@@ -362,16 +386,39 @@ static void fb_release(struct xe_device *xe)
     if (!fb->bytes)
         return;
     xe_ggtt_unmap_range(xe, xe->display.ggtt_base, (u32)(fb->bytes >> XE_PAGE_SHIFT));
-    xe_ttm_vram_mgr_free(xe, fb->vram_offset, fb->bytes);
+    if (!fb->fixed)
+        xe_ttm_vram_mgr_free(xe, fb->vram_offset, fb->bytes);
     memset(fb, 0, sizeof(*fb));
 }
 
-/* Video memory the CPU reaches, for width x height in 32 bits, behind the display's range of the global GTT. */
-static int fb_create(struct xe_device *xe, u32 width, u32 height)
+/* What a framebuffer of width x height takes: rows of a multiple of 64 bytes (the plane's unit), whole 64 KiB. */
+u64 xe_display_fb_bytes(u32 width, u32 height, u32 *stride)
+{
+    const u32 row = ALIGN(width * 4, 64u);
+
+    if (stride)
+        *stride = row;
+    return ALIGN((u64)row * height, FB_ALIGN);
+}
+
+/* May a framebuffer of that size live in the place the request names? */
+static bool fb_fixed_fits(const struct xe_device *xe, const struct xe_display_request *req, u32 width, u32 height)
+{
+    const u64 bytes = xe_display_fb_bytes(width, height, NULL);
+
+    return !(req->fb_vram_offset & (XE_PAGE_SIZE - 1)) && bytes <= req->fb_capacity && bytes <= FB_GGTT_BYTES &&
+           req->fb_vram_offset < xe->vram.cpu_visible && req->fb_capacity <= xe->vram.cpu_visible - req->fb_vram_offset;
+}
+
+/*
+ * Video memory the CPU reaches, for width x height in 32 bits, behind the display's range of the global GTT:
+ * allocated here, or the place the request names (checked by the caller with fb_fixed_fits).
+ */
+static int fb_create(struct xe_device *xe, u32 width, u32 height, const struct xe_display_request *req)
 {
     struct xe_display *d = &xe->display;
-    const u32 stride = ALIGN(width * 4, 64u);
-    const u64 bytes = ALIGN((u64)stride * height, FB_ALIGN);
+    u32 stride;
+    const u64 bytes = xe_display_fb_bytes(width, height, &stride);
     u64 offset;
     int ret;
 
@@ -385,17 +432,23 @@ static int fb_create(struct xe_device *xe, u32 width, u32 height)
     }
     if (bytes > d->ggtt_bytes)
         return -XE_E2BIG;
-    ret = xe_ttm_vram_mgr_alloc(xe, bytes, FB_ALIGN, XE_VRAM_ALLOC_VISIBLE, &offset);
-    if (ret) {
-        xe_err(xe, "display: no %llu KiB of CPU-reachable video memory for a %ux%u framebuffer (error %d)",
-               (unsigned long long)(bytes >> 10), width, height, -ret);
-        return ret;
+    if (req->fb_fixed) {
+        offset = req->fb_vram_offset;
+    } else {
+        ret = xe_ttm_vram_mgr_alloc(xe, bytes, FB_ALIGN, XE_VRAM_ALLOC_VISIBLE, &offset);
+        if (ret) {
+            xe_err(xe, "display: no %llu KiB of CPU-reachable video memory for a %ux%u framebuffer (error %d)",
+                   (unsigned long long)(bytes >> 10), width, height, -ret);
+            return ret;
+        }
     }
     ret = xe_ggtt_map_vram(xe, d->ggtt_base, offset, bytes);
     if (ret) {
-        xe_ttm_vram_mgr_free(xe, offset, bytes);
+        if (!req->fb_fixed)
+            xe_ttm_vram_mgr_free(xe, offset, bytes);
         return ret;
     }
+    d->fb.fixed = req->fb_fixed;
     d->fb.vram_offset = offset;
     d->fb.bytes = bytes;
     d->fb.ggtt = d->ggtt_base;
@@ -729,7 +782,10 @@ int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *re
         goto fail;
     }
     port = &d->ports[port_id];
-    mode = xe_display_pick_mode(&port->info, req->width, req->height, req->refresh_hz);
+    if (req->mode_index)
+        mode = req->mode_index <= port->info.nmodes ? &port->info.modes[req->mode_index - 1] : NULL;
+    else
+        mode = xe_display_pick_mode(&port->info, req->width, req->height, req->refresh_hz);
     if (!mode) {
         ret = -XE_EINVAL;
         xe_err(xe, "display: \"%s\" lists no %ux%u mode%s", port->info.name, req->width, req->height,
@@ -747,6 +803,12 @@ int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *re
         xe_err(xe, "display: a %ux%u framebuffer cannot be shown in %ux%u", fb_w, fb_h, mode->hdisplay, mode->vdisplay);
         goto fail;
     }
+    if (req->fb_fixed && !fb_fixed_fits(xe, req, fb_w, fb_h)) {
+        ret = -XE_ENOSPC;
+        xe_err(xe, "display: a %ux%u framebuffer does not fit the %llu KiB of video memory at %#llx it was to live in",
+               fb_w, fb_h, (unsigned long long)(req->fb_capacity >> 10), (unsigned long long)req->fb_vram_offset);
+        goto fail;
+    }
     nchoices = link_choices(port, req, mode->clock, bpc * 3, choices, ARRAY_SIZE(choices));
     cdclk = xe_display_cdclk_for(pipe_pixel_rate(mode, fb_w, fb_h), NULL);
     if (!nchoices || !cdclk) {
@@ -759,7 +821,7 @@ int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *re
     xe_display_disable(xe);
 
     xe_os_checkpoint(xe->os, "display: framebuffer, core clock, pipe power");
-    ret = fb_create(xe, fb_w, fb_h);
+    ret = fb_create(xe, fb_w, fb_h, req);
     if (ret)
         goto fail;
     ret = xe_display_set_cdclk(xe, cdclk);
@@ -796,12 +858,12 @@ int xe_display_modeset(struct xe_device *xe, const struct xe_display_request *re
         goto fail_dark;
 
     xe_info(xe, "display: port %s lit: %ux%u at %u.%03u Hz (%u kHz), %u bits a colour, link %u kHz x %u lanes "
-            "(TPS%u, swing %u, pre-emphasis %u, %u+%u tries); framebuffer %ux%u stride %u at video memory %#llx, "
+            "(TPS%u, swing %u, pre-emphasis %u, %u+%u tries); framebuffer %ux%u stride %u at video memory %#llx%s, "
             "GTT %#x%s; core clock %u kHz", xe_port_descs[port_id].name, mode->hdisplay, mode->vdisplay,
             xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock, bpc, d->link.rate,
             d->link.lanes, d->link.pattern, d->link.vswing[0], d->link.preemph[0], d->link.cr_tries,
-            d->link.eq_tries, fb_w, fb_h, d->fb.stride, (unsigned long long)d->fb.vram_offset, d->fb.ggtt,
-            d->scaled ? ", scaled by the pipe" : "", d->cdclk);
+            d->link.eq_tries, fb_w, fb_h, d->fb.stride, (unsigned long long)d->fb.vram_offset,
+            d->fb.fixed ? " (the place it was given)" : "", d->fb.ggtt, d->scaled ? ", scaled by the pipe" : "", d->cdclk);
     d->last_error = 0;
     return 0;
 

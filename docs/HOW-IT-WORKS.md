@@ -944,10 +944,11 @@ checking the range against the other adapter's memory itself (`ArcXe::bootPipeMa
 
 Once started it offers one mode (the firmware's), a 60 Hz timer for vblank, a software cursor, and accepts and
 drops colour tables. It has no EDID, so macOS sees an unknown display. Sleep is not supported: after wake nothing
-re-lights the panel. It writes nothing to the display engine. Mode setting is ArcXe's (section 3a), and is not
-yet joined to this framebuffer: macOS still sees the one mode adopted here.
+re-lights the panel. It writes nothing to the display engine. Mode setting is ArcXe's (section 3a). Since 0.5.0
+this framebuffer takes the monitor's modes and EDID from ArcXe once ArcXe has lit the monitor itself in the
+adopted picture's memory, and has ArcXe set the mode macOS chooses (section 3a, "On a PC").
 
-## 3a. Mode setting (ArcXe 0.17.0): the card's own output, lit by the driver
+## 3a. Mode setting (ArcXe 0.17.0, 0.18.0): the card's own output, lit by the driver
 
 Until 0.17.0 nothing in this project wrote a register of the display engine: a picture was adopted, never made.
 In a virtual machine nobody makes one (the card's firmware never runs), so its outputs stayed dark. The code
@@ -1006,6 +1007,49 @@ display pipe writes the screen (the software compositor tells nobody). A copy of
 there. It is a second copy of every frame and a stop-gap: the end state is the framebuffer macOS sees being the
 card's own ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left", item 7a).
 
+**On a PC: the firmware's picture taken over in place, and the framebuffer's modes (ArcXe 0.18.0, ArcXeFB
+0.5.0).** Where a firmware lit the card, its framebuffer is the picture `ArcXeFB` adopted: IOFramebuffer,
+WindowServer, the pointer and the display pipe all have that memory mapped. So this driver's own picture goes
+*there*:
+
+- *The place.* `arcxe_core_display_boot_place` gives where the firmware's plane scans out from (on the A750 PCs:
+  video memory 0) and how much the memory manager kept out of use with it (the plane rounded up to 2 MiB, and
+  16 MiB more: 32 MiB for 2560 x 1440). A mode set with `fb_fixed` maps the display's range of the global GTT onto
+  that memory instead of allocating any, and never frees it. A framebuffer that does not fit is refused before
+  anything is touched.
+- *The take-over* (`display-takeover=1` with `display=1`, or the sysctl's word `takeover`): the engine is brought
+  up beside the running pipe as Linux does it, the monitor's EDID is read, the firmware's pipe is switched off in
+  order and the monitor lit again at the desktop's size (the monitor's mode of that size; its preferred mode with
+  the pipe's scaler where it has none), with the framebuffer's rows where they were. Nothing is painted; the
+  desktop is on the screen again after the dark of one mode set. A port whose AUX channel had power keeps it at
+  detection: on this display engine a DisplayPort link holds that power while it is lit. At boot it is done only
+  in place; if the mode set fails it is tried once more, and after that the screen stays dark until a restart
+  (the firmware's own configuration cannot be put back), which is the risk of this setting.
+- *The join* (`display-modes=1`, or the word `modes`). ArcXe calls `ArcXeFBDisplay` on the framebuffer with the
+  monitor's list of modes (timings included), its EDID and the place (`arcxe_bridge.h`). `ArcXeFB` checks that it
+  is the picture it has (`arcxefb_display_check`), and from then on offers the monitor's modes instead of its one
+  (`arcxefb_modes.h`: those ArcXe says can be lit, whose framebuffer fits the place, each timing once; display
+  mode `0x1000 + n` is the monitor's mode n), answers DDC with the EDID (`hasDDCConnect`, `getDDCBlock`), and
+  calls the connection-change interrupt IOGraphics registered. macOS then reads the display anew, as after a
+  hot-plug: a named monitor with its sizes and refresh rates.
+- *When macOS is told.* A WindowServer that starts while the list changes under it aborts: CoreDisplay still
+  holds the adopted mode's number, asks about it, and asserts when the framebuffer has no such mode
+  (`build_mode_list_if_needed`, macOS 26.7.3; seen at every start of one boot). So the adopted mode's number
+  stays answered after the change (as the mode that was lit then; it is not listed), and at boot ArcXe tells
+  the framebuffer only five seconds after the display pipe's first frame, when WindowServer composites and its
+  displays are built (a minute after the bring-up where no frame comes). The change then reaches it as a
+  monitor being plugged in does. A WindowServer that starts later, with the monitor's modes in place, finds a
+  consistent list.
+- *A mode set by macOS.* `setDisplayMode` goes to ArcXe (`ArcXeDisplaySetMode`), which sets the monitor's mode of
+  that number with a framebuffer of the mode's own size at the same first byte. When the size changes, the plane
+  stays off until the display pipe has the new size, the AGDC object answers with it and the memory is black.
+  A mode that does not light is answered with an error after the mode before it was lit again. IOFramebuffer
+  asks for the aperture after every mode set and maps it anew; its address never changes. The pointer is taken
+  off the screen for the length of the mode set. The vertical blank timer runs at the lit mode's rate.
+- *What it is not.* The framebuffer never moves, so in a virtual machine (the console on the emulated adapter)
+  none of this applies and the mirror remains. No mode larger than the place holds. A bring-up by hand is refused
+  while the desktop is on such a picture, and `off` is too. Sleep is still not handled.
+
 **Tests** (`tests/host/test_display.h`, model in `tests/host/mock_display.c`). The model has the display
 engine's registers behave (wells that come up, PLLs that lock, the flash, hot-plug pins) and a monitor behind an
 AUX channel: its DPCD, its EDID (the real monitor's 384 bytes), and a training state machine that wants the
@@ -1016,7 +1060,9 @@ damaged and random input; the arithmetic against Linux's numbers (link ratios 70
 ones Linux left on the card; other modes and links, the scaler, a receiver that asks for more swing, a rate that
 never locks (the next link is taken), late and garbled AUX replies, a PLL or power well or pipe that does not
 come up (everything dark and given back each time), no table on a board with crossed lanes (nothing trains, and
-that is said), and a firmware's pipe taken over.
+that is said), a firmware's pipe taken over, the same in place (the framebuffer where the firmware's was, mode
+after mode, nothing of it ever given to the allocator, an AUX channel's power left as found), and the
+framebuffer driver's list of modes built from what the core hands over.
 
 ## 4. Testing without a card
 

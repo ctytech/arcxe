@@ -53,6 +53,22 @@
 // Nothing of the display engine is involved, so ArcXe is not asked about a plane. arcxefb=1 never looks beyond the
 // card's own BARs.
 //
+// The monitor's modes (0.5.0). The picture adopted has one mode, the firmware's. When ArcXe has lit the monitor
+// itself, with its framebuffer in the same memory (ArcXe 0.18.0, display-takeover=1), it says so (arcxe_bridge.h,
+// ARCXEFB_FN_DISPLAY) and hands over the monitor's list of modes and its EDID. From then on this framebuffer
+// offers those modes (arcxefb_modes.h), answers DDC with the EDID, and tells IOGraphics that the connection
+// changed, so that macOS reads the display anew: a named monitor with its resolutions and refresh rates in System
+// Settings. A mode macOS sets goes to ArcXe (ARCXE_FN_DISPLAY_SET_MODE), which lights it; every mode's
+// framebuffer begins at the address of the adopted one, with its own size and row length, so the aperture's
+// address never changes and IOFramebuffer maps it anew after each mode set as it always does. The pointer is
+// taken off the screen for the length of a mode set. Still nothing here writes the display engine.
+// Two things about when and how the list changes, both learned from a WindowServer that aborted at every start
+// (CoreDisplay's build_mode_list_if_needed, "ModeInfoCount is < 1", macOS 26.7.3) when the change had been made at
+// boot before it ran: a WindowServer that starts still asks about the adopted mode by its number, so that number
+// stays answered after the change (it stands for the mode that was lit at the change, and is not listed); and the
+// change itself waits until a WindowServer has had its connection open for five seconds, so that it comes to a
+// running WindowServer as a monitor plugged in does, which is the case that was seen to work.
+//
 // The approach (adopt the firmware framebuffer after checking it; a 60 Hz timer for vblank; never fail once
 // started) is that of nullmoth/nvidia-macos-driver's NMGopFB, which credits PrimeBridge
 // (https://github.com/myvoow/PrimeBridge, MIT) for the idea. No code is taken from either.
@@ -78,8 +94,9 @@
 #include "arcxe_bridge.h"
 #include "arcxefb_geom.h"
 #include "arcxe_cursor.h"
+#include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.4.1"
+#define ARCXEFB_VERSION "0.5.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -239,7 +256,7 @@ unsigned deviceBars(IOPCIDevice *pci, arcxefb_bar *bars, unsigned max)
     return n;
 }
 
-const IODisplayModeID kModeID = 1;
+const IODisplayModeID kModeID = ARCXEFB_MODE_ADOPTED;
 // The firmware does not say the refresh rate and reading it needs the PLL state, which this stage does not decode.
 const uint64_t kFrameNs = 16666667ull;
 
@@ -292,6 +309,30 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     uint64_t fCursorReported = ~0ull;
     uint32_t fCursorTicks = 0;
     uint32_t fCursorWatchRow = 0;
+    // The monitor's modes (arcxefb_modes.h), once ArcXe has lit the monitor itself and said so. fModeLock: fDisp,
+    // fJoined, fCurIndex and the size in fGeom, for the short time one of them is read or changed. Never held
+    // across a call into ArcXe or IOGraphics.
+    IOLock *fModeLock = nullptr;
+    ArcXeFBDisplay *fDisp = nullptr;        // what ArcXe said: the monitor's modes, its EDID, the memory for them
+    volatile bool fJoined = false;          // the lists are the monitor's (fDisp is there some time before: "armed")
+    uint32_t fAliasIndex = 0;               // the monitor's mode the adopted mode's number stands for since then
+    volatile uint64_t fServerAt = 0;        // when a WindowServer last opened its connection (0: none has)
+    thread_call_t fJoinCall = nullptr;      // makes the change once WindowServer has been there long enough
+    static void joinWork(thread_call_param_t p0, thread_call_param_t p1);
+    void joinSchedule();
+    const ArcXeDisplayMode *monitorMode(IODisplayModeID mode, uint32_t *index);
+    bool fListMonitor = false;              // which list the last getDisplayModeCount counted (see getDisplayModes)
+    uint32_t fCurIndex = 0;                 // which of the monitor's modes is lit, from 1
+    volatile uint64_t fFrameNs = 0;         // the vblank timer's period: the lit mode's (0: 60 Hz)
+    uint32_t fModeSets = 0, fModeSetFailures = 0;
+    uint8_t *fCursorBase = nullptr;         // the pointer's mapping of the screen (fCursorScreen.base while it draws)
+    IOReturn displayJoined(const ArcXeFBDisplay *in);
+    IOReturn setMonitorMode(IODisplayModeID mode);
+    void cursorSuspend();
+    void cursorResume(uint32_t width, uint32_t height, uint32_t rowBytes);
+    void publishScreen();
+    IOService *copyArcXe();
+
     bool cursorSetUp();
     void cursorTearDown();
     void cursorTick();
@@ -315,27 +356,23 @@ public:
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override { return getApertureRange(kIOFBSystemAperture); }
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = kModeID; return kIOReturnSuccess; }
+    IOItemCount getDisplayModeCount() override;
+    IOReturn getDisplayModes(IODisplayModeID *modes) override;
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                  IOPixelInformation *info) override;
-    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
-        *mode = kModeID; *depth = 0; return kIOReturnSuccess;
-    }
+    IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override;
     IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
         return getCurrentDisplayMode(mode, depth);
     }
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
-    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
-        return (mode == kModeID && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupportedMode;
-    }
+    IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override;
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override;
-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
-        return kIOReturnSuccess;
-    }
+    IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID mode, IOOptionBits *flags) override;
+    bool hasDDCConnect(IOIndex connectIndex) override;
+    IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options, UInt8 *data,
+                         IOByteCount *length) override;
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn setApertureEnable(IOPixelAperture, IOOptionBits) override { return kIOReturnSuccess; }
     // Colour tables are accepted and dropped: the firmware's identity ramp stays in the pipe.
@@ -357,6 +394,7 @@ public:
     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override;
     IOReturn callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *p1, void *p2, void *p3,
                                   void *p4) override;
+    IOReturn newUserClient(task_t owningTask, void *security_id, UInt32 type, IOUserClient **handler) override;
     void free() override;
 };
 
@@ -566,6 +604,9 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     setProperty(ARCXEFB_PROP_WIDTH, (unsigned long long)fGeom.width, 32);
     setProperty(ARCXEFB_PROP_HEIGHT, (unsigned long long)fGeom.height, 32);
     setProperty(ARCXEFB_PROP_ROWBYTES, (unsigned long long)fGeom.rowBytes, 32);
+    fModeLock = IOLockAlloc();
+    fJoinCall = thread_call_allocate(&ArcXeIntelFramebuffer::joinWork, this);
+    if (!fModeLock || !fJoinCall) return false;
     // (before IOFramebuffer's start: its open() asks kIOHardwareCursorAttribute once, and may do so at once)
     const bool pointer = cursorSetUp();
     if (!IOFramebuffer::start(provider)) {
@@ -593,6 +634,7 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
         fVblNext = mach_absolute_time() + period;
         thread_call_enter_delayed(fVblCall, fVblNext);
     }
+    setProperty("ArcXeFBMonitorModes", kOSBooleanFalse);
     FBLOG("%s: %ux%u published, vblank %s", ARCXEFB_VERSION, fGeom.width, fGeom.height,
           fVblCall ? "timer at 60 Hz" : "NOT available");
     return true;
@@ -647,6 +689,14 @@ void ArcXeIntelFramebuffer::stop(IOService *provider)
         }
         fCursorCall = nullptr;
     }
+    if (fJoinCall) {
+        thread_call_cancel(fJoinCall);
+        while (!thread_call_free(fJoinCall)) {
+            thread_call_cancel(fJoinCall);
+            IOSleep(5);
+        }
+        fJoinCall = nullptr;
+    }
     IOFramebuffer::stop(provider);
     gFbState = kFbDeclined;
     OSSafeReleaseNULL(fConsoleAdapter);
@@ -687,7 +737,8 @@ bool ArcXeIntelFramebuffer::cursorSetUp()
         return false;
     }
     bzero(fCursor, sizeof(arcxe_cursor));
-    fCursorScreen.base = (uint8_t *)fCursorMap->getVirtualAddress();
+    fCursorBase = (uint8_t *)fCursorMap->getVirtualAddress();
+    fCursorScreen.base = fCursorBase;
     fCursorScreen.width = fGeom.width;
     fCursorScreen.height = fGeom.height;
     fCursorScreen.bytes_per_row = fGeom.rowBytes;
@@ -707,6 +758,7 @@ void ArcXeIntelFramebuffer::cursorTearDown()
         fCursorCall = nullptr;
     }
     bzero(&fCursorScreen, sizeof(fCursorScreen));
+    fCursorBase = nullptr;
     OSSafeReleaseNULL(fCursorMap);
     if (fCursor) { IOFreeAligned(fCursor, sizeof(arcxe_cursor)); fCursor = nullptr; }
     if (fCursorConv) { IOFreeAligned(fCursorConv, 2 * pixels); fCursorConv = nullptr; }
@@ -720,6 +772,13 @@ void ArcXeIntelFramebuffer::free()
 {
     fStopping = true;
     cursorTearDown();
+    if (fJoinCall) {                        // (a start that failed before stop() could run)
+        thread_call_cancel(fJoinCall);
+        thread_call_free(fJoinCall);
+        fJoinCall = nullptr;
+    }
+    if (fDisp) { IOFree(fDisp, sizeof(ArcXeFBDisplay)); fDisp = nullptr; }
+    if (fModeLock) { IOLockFree(fModeLock); fModeLock = nullptr; }
     IOFramebuffer::free();
 }
 
@@ -858,7 +917,334 @@ IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionNam
               "has stopped writing frames");
         return kIOReturnSuccess;
     }
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_DISPLAY)) return displayJoined((const ArcXeFBDisplay *)p1);
     return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, p1, p2, p3, p4);
+}
+
+// --- The monitor's modes -----------------------------------------------------------------------------------------
+
+IOService *ArcXeIntelFramebuffer::copyArcXe()
+{
+    IOService *arcxe = nullptr;
+    IOService *pci = getProvider();
+    if (OSIterator *it = pci ? pci->getClientIterator() : nullptr) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *s = OSDynamicCast(IOService, o);
+            if (s && !arcxe && s->metaCast("ArcXe")) { arcxe = s; arcxe->retain(); }
+        }
+        it->release();
+    }
+    return arcxe;
+}
+
+// The screen as it is now, for whoever reads the registry (ArcXe reads these once, before it lights anything).
+void ArcXeIntelFramebuffer::publishScreen()
+{
+    setProperty(ARCXEFB_PROP_WIDTH, (unsigned long long)fGeom.width, 32);
+    setProperty(ARCXEFB_PROP_HEIGHT, (unsigned long long)fGeom.height, 32);
+    setProperty(ARCXEFB_PROP_ROWBYTES, (unsigned long long)fGeom.rowBytes, 32);
+}
+
+// The pointer comes off the screen and nothing draws it until cursorResume: the screen's rows are about to have
+// another length. (The display pipe, which writes frames under the same lock, then finds no pointer to keep.)
+void ArcXeIntelFramebuffer::cursorSuspend()
+{
+    if (!fCursor) return;
+    IOLockLock(fCursorLock);
+    arcxe_cursor_erase(fCursor, &fCursorScreen);
+    fbSfence();
+    fCursorScreen.base = nullptr;
+    IOLockUnlock(fCursorLock);
+}
+
+void ArcXeIntelFramebuffer::cursorResume(uint32_t width, uint32_t height, uint32_t rowBytes)
+{
+    if (!fCursor) return;
+    IOLockLock(fCursorLock);
+    fCursorScreen.base = fCursorBase;
+    fCursorScreen.width = width;
+    fCursorScreen.height = height;
+    fCursorScreen.bytes_per_row = rowBytes;
+    IOLockUnlock(fCursorLock);
+    if (fCursorCall && !fStopping) thread_call_enter(fCursorCall);
+}
+
+// ArcXe has lit the monitor itself, in the memory of the picture adopted here, and says what the monitor is.
+// Checked (arcxefb_display_check); then the modes are the monitor's, the EDID is there for DDC, and IOGraphics is
+// told that the connection changed: WindowServer reads the display anew. Called on a thread of ArcXe's.
+IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
+{
+    if (!in || in->version != ARCXE_DISPLAY_LINK_VERSION) return kIOReturnBadArgument;
+    if (fStopping || !fModeLock) return kIOReturnNotReady;
+    if (fJoined) return kIOReturnSuccess;
+    const char *why = arcxefb_display_check(in, &fGeom);
+    if (why) {
+        FBLOG("the monitor's modes from ArcXe are not taken: %s", why);
+        return kIOReturnNotPermitted;
+    }
+    ArcXeFBDisplay *copy = (ArcXeFBDisplay *)IOMalloc(sizeof(ArcXeFBDisplay));
+    if (!copy) return kIOReturnNoMemory;
+    memcpy(copy, in, sizeof(*copy));
+    copy->monitor[sizeof(copy->monitor) - 1] = 0;
+    // The pointer's own mapping of the screen must hold any mode's framebuffer.
+    if (fCursor && fCursorMap && fCursorMap->getLength() < copy->screen.capacity) {
+        IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)copy->screen.physical,
+                                                                         (IOByteCount)copy->screen.capacity, kIODirectionInOut);
+        IOMemoryMap *map = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+        OSSafeReleaseNULL(md);
+        if (!map || !map->getVirtualAddress() || map->getLength() < copy->screen.capacity) {
+            OSSafeReleaseNULL(map);
+            IOFree(copy, sizeof(ArcXeFBDisplay));
+            FBLOG("the monitor's modes from ArcXe are not taken: the screen could not be mapped for every mode");
+            return kIOReturnNoMemory;
+        }
+        IOLockLock(fCursorLock);
+        arcxe_cursor_erase(fCursor, &fCursorScreen);
+        fbSfence();
+        IOMemoryMap *old = fCursorMap;
+        fCursorMap = map;
+        fCursorBase = (uint8_t *)map->getVirtualAddress();
+        fCursorScreen.base = fCursorBase;
+        IOLockUnlock(fCursorLock);
+        old->release();
+        if (fCursorCall && !fStopping) thread_call_enter(fCursorCall);
+    }
+    IOLockLock(fModeLock);
+    const bool had = fDisp != nullptr;
+    if (!had) {
+        fDisp = copy;
+        fCurIndex = copy->screen.modeIndex;
+        fAliasIndex = copy->screen.modeIndex;
+    }
+    IOLockUnlock(fModeLock);
+    if (had) {                                                  // (told twice at once: the first word stands)
+        IOFree(copy, sizeof(ArcXeFBDisplay));
+        return kIOReturnSuccess;
+    }
+    FBLOG("the monitor is ArcXe's now: \"%s\", %u modes, %u bytes of EDID, %llu KiB for a framebuffer; lit %ux%u at "
+          "%u.%03u Hz. macOS is told %s", copy->monitor, copy->nmodes, copy->edidBytes,
+          (unsigned long long)(copy->screen.capacity >> 10), copy->screen.width, copy->screen.height,
+          copy->screen.refreshMilliHz / 1000, copy->screen.refreshMilliHz % 1000,
+          fServerAt ? "once WindowServer has been connected for five seconds" : "once a WindowServer has connected");
+    joinSchedule();
+    return kIOReturnSuccess;
+}
+
+// The change is due five seconds after a WindowServer opened its connection: now, if that is past.
+void ArcXeIntelFramebuffer::joinSchedule()
+{
+    const uint64_t at = fServerAt;
+    if (!at || !fJoinCall || fStopping || fJoined) return;
+    uint64_t wait;
+    nanoseconds_to_absolutetime(5ull * 1000 * 1000 * 1000, &wait);
+    thread_call_enter_delayed(fJoinCall, at + wait);            // (a deadline that is past runs at once)
+}
+
+// The lists become the monitor's and IOGraphics is told that the connection changed.
+void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXeIntelFramebuffer *me = (ArcXeIntelFramebuffer *)p0;
+    if (me->fStopping || !me->fModeLock) return;
+    IOLockLock(me->fModeLock);
+    const ArcXeFBDisplay *d = me->fDisp;
+    const bool now = d && !me->fJoined;
+    uint32_t offered = 0, current = 0;
+    if (now) {
+        offered = arcxefb_mode_ids(d, nullptr, 0);
+        current = arcxefb_mode_id_of(d, me->fCurIndex);
+        me->fFrameNs = arcxefb_frame_ns(d->screen.refreshMilliHz);
+        me->fJoined = true;
+    }
+    IOLockUnlock(me->fModeLock);
+    if (!now) return;
+    me->setProperty("ArcXeFBMonitorModes", kOSBooleanTrue);
+    me->setProperty("ArcXeFBMonitor", d->monitor);
+    me->setProperty("ArcXeFBModesOffered", (unsigned long long)offered, 32);
+    me->setProperty("ArcXeFBCurrentMode", (unsigned long long)current, 32);
+    // (each read once: unregisterInterrupt may clear them meanwhile)
+    const IOFBInterruptProc proc = me->fConnect.proc;
+    OSObject *const target = me->fConnect.target;
+    void *const ref = me->fConnect.ref;
+    const bool tell = proc && me->fConnect.on;
+    FBLOG("the modes are the monitor's from here: %u of %u offered, mode %#x lit, the adopted mode's number stands for "
+          "it; %s", offered, d->nmodes, current, tell ? "telling IOGraphics that the connection changed" :
+          "no connection interrupt is registered, so nobody is told");
+    if (tell) proc(target, ref);
+}
+
+// A WindowServer opening its connection (CoreDisplay does at its start, and builds its list of modes then).
+IOReturn ArcXeIntelFramebuffer::newUserClient(task_t owningTask, void *security_id, UInt32 type, IOUserClient **handler)
+{
+    const IOReturn r = IOFramebuffer::newUserClient(owningTask, security_id, type, handler);
+    if (r == kIOReturnSuccess && type == kIOFBServerConnectType && !fStopping) {
+        fServerAt = mach_absolute_time();
+        FBLOG("a WindowServer opened its connection%s", fJoined ? "" : fDisp ? ": the monitor's modes follow in five seconds" : "");
+        joinSchedule();
+    }
+    return r;
+}
+
+// One of the monitor's modes by its display mode number, once the lists are the monitor's (fModeLock held). The
+// adopted mode's number is none of the list and still answers: as the mode that was lit when the lists changed.
+const ArcXeDisplayMode *ArcXeIntelFramebuffer::monitorMode(IODisplayModeID mode, uint32_t *index)
+{
+    if (!fJoined || !fDisp) return nullptr;
+    if (mode == kModeID) {
+        if (!arcxefb_mode_id_of(fDisp, fAliasIndex)) return nullptr;
+        if (index) *index = fAliasIndex;
+        return &fDisp->modes[fAliasIndex - 1];
+    }
+    return arcxefb_mode_by_id(fDisp, (uint32_t)mode, index);
+}
+
+// The two calls come as a pair: the caller sizes its buffer by the count and then asks for the modes. ArcXe's
+// word that the monitor is its own can come between the two, on another thread; the modes written are therefore
+// those of the list the count spoke of, never more than it said.
+IOItemCount ArcXeIntelFramebuffer::getDisplayModeCount()
+{
+    IOItemCount n = 1;
+    if (!fModeLock) return n;
+    IOLockLock(fModeLock);
+    fListMonitor = fJoined && fDisp;
+    if (fListMonitor) n = arcxefb_mode_ids(fDisp, nullptr, 0);
+    IOLockUnlock(fModeLock);
+    return n;
+}
+
+IOReturn ArcXeIntelFramebuffer::getDisplayModes(IODisplayModeID *modes)
+{
+    if (!modes) return kIOReturnBadArgument;
+    bool monitor = false;
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fListMonitor && fDisp) {
+            uint32_t ids[ARCXE_DISPLAY_MAX_MODES];
+            const uint32_t n = arcxefb_mode_ids(fDisp, ids, ARCXE_DISPLAY_MAX_MODES);
+            for (uint32_t i = 0; i < n && i < ARCXE_DISPLAY_MAX_MODES; i++) modes[i] = (IODisplayModeID)ids[i];
+            monitor = true;
+        }
+        IOLockUnlock(fModeLock);
+    }
+    if (!monitor) modes[0] = kModeID;
+    return kIOReturnSuccess;
+}
+
+IOReturn ArcXeIntelFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth)
+{
+    IODisplayModeID now = kModeID;
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fJoined && fDisp) now = (IODisplayModeID)arcxefb_mode_id_of(fDisp, fCurIndex);
+        IOLockUnlock(fModeLock);
+    }
+    if (mode) *mode = now;
+    if (depth) *depth = 0;
+    return kIOReturnSuccess;
+}
+
+IOReturn ArcXeIntelFramebuffer::connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags)
+{
+    IOOptionBits f = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fJoined && fDisp) {
+            const ArcXeDisplayMode *m = monitorMode(mode, nullptr);
+            f = m ? (kDisplayModeValidFlag | kDisplayModeSafeFlag | ((m->flags & ARCXE_MODE_PREFERRED) ? kDisplayModeDefaultFlag : 0)) : 0;
+        }
+        IOLockUnlock(fModeLock);
+    }
+    if (flags) *flags = f;
+    return kIOReturnSuccess;
+}
+
+bool ArcXeIntelFramebuffer::hasDDCConnect(IOIndex connectIndex)
+{
+    if (connectIndex != 0 || !fModeLock) return false;
+    IOLockLock(fModeLock);
+    const bool has = fJoined && fDisp && fDisp->edidBytes >= 128;
+    IOLockUnlock(fModeLock);
+    return has;
+}
+
+// The monitor's EDID as ArcXe read it over the AUX channel, a block of 128 bytes at a time, from 1 (IODisplay
+// asks for the first, then for as many more as the first says there are).
+IOReturn ArcXeIntelFramebuffer::getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits,
+                                            UInt8 *data, IOByteCount *length)
+{
+    if (connectIndex != 0 || blockType != kIODDCBlockTypeEDID || !data || !length || *length < 128 || !fModeLock)
+        return kIOReturnBadArgument;
+    IOLockLock(fModeLock);
+    const bool got = fJoined && fDisp && arcxefb_edid_block(fDisp, blockNumber, data);
+    IOLockUnlock(fModeLock);
+    if (!got) return kIOReturnUnsupported;
+    *length = 128;
+    return kIOReturnSuccess;
+}
+
+IOReturn ArcXeIntelFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex depth)
+{
+    if (depth != 0) return kIOReturnUnsupportedMode;
+    if (!fJoined) return mode == kModeID ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    return setMonitorMode(mode);
+}
+
+// One of the monitor's modes, set by ArcXe (which lights it, or lights the old one again). Called by IOFramebuffer
+// with its locks held, between its "will change" and "did change"; afterwards it asks this driver for the mode's
+// pixel information and the aperture and maps the screen anew.
+IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
+{
+    uint32_t index = 0, current = 0, wanted = 0;
+    IOLockLock(fModeLock);
+    const bool known = monitorMode(mode, &index) != nullptr;
+    if (known) {                                                // (by the numbers of the list: the adopted mode's
+        wanted = arcxefb_mode_id_of(fDisp, index);              // number and a second copy of a timing have one there)
+        current = arcxefb_mode_id_of(fDisp, fCurIndex);
+    }
+    IOLockUnlock(fModeLock);
+    if (!known) return kIOReturnUnsupportedMode;
+    if (wanted == current) return kIOReturnSuccess;             // (what is lit already)
+    IOService *arcxe = copyArcXe();
+    const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_DISPLAY_SET_MODE);
+    if (!arcxe || !fn) {
+        OSSafeReleaseNULL(arcxe);
+        OSSafeReleaseNULL(fn);
+        FBLOG("mode %#x asked for, and ArcXe is not there to set it", (unsigned)mode);
+        return kIOReturnNotReady;
+    }
+    ArcXeDisplaySetMode io;
+    bzero(&io, sizeof(io));
+    io.version = ARCXE_DISPLAY_LINK_VERSION;
+    io.modeIndex = index;
+    cursorSuspend();
+    const IOReturn r = arcxe->callPlatformFunction(fn, false, &io, nullptr, nullptr, nullptr);
+    fn->release();
+    arcxe->release();
+    // Whatever came of it, ArcXe's answer says what the screen is now (the old mode again after a failure). An
+    // answer without a screen came from before anything was touched: the screen is as it was.
+    const bool answered = io.screen.width && io.screen.height && io.screen.rowBytes >= io.screen.width * 4 &&
+                          io.screen.physical == fGeom.phys && (uint64_t)io.screen.rowBytes * io.screen.height <= io.screen.capacity;
+    IOLockLock(fModeLock);
+    if (answered) {
+        fGeom.width = io.screen.width;
+        fGeom.height = io.screen.height;
+        fGeom.rowBytes = io.screen.rowBytes;
+        fGeom.bytes = (uint64_t)io.screen.rowBytes * io.screen.height;
+        if (io.screen.modeIndex) fCurIndex = io.screen.modeIndex;
+        fFrameNs = arcxefb_frame_ns(io.screen.refreshMilliHz);
+    }
+    if (r == kIOReturnSuccess) fModeSets++; else fModeSetFailures++;
+    const uint32_t sets = fModeSets, failures = fModeSetFailures;
+    const uint32_t nowId = fDisp ? arcxefb_mode_id_of(fDisp, fCurIndex) : 0;
+    IOLockUnlock(fModeLock);
+    cursorResume(fGeom.width, fGeom.height, fGeom.rowBytes);
+    publishScreen();
+    setProperty("ArcXeFBCurrentMode", (unsigned long long)nowId, 32);
+    setProperty("ArcXeFBModeSets", (unsigned long long)sets, 32);
+    setProperty("ArcXeFBModeSetFailures", (unsigned long long)failures, 32);
+    FBLOG("mode %#x asked for: %s (%#x); the screen is %ux%u, rows of %u, at %u.%03u Hz (mode %#x)", (unsigned)mode,
+          r == kIOReturnSuccess ? "set" : "NOT set", r, fGeom.width, fGeom.height, fGeom.rowBytes,
+          io.screen.refreshMilliHz / 1000, io.screen.refreshMilliHz % 1000, nowId);
+    return r;
 }
 
 // --- ArcXeConsoleHolder ------------------------------------------------------------------------------------------
@@ -952,7 +1338,8 @@ void ArcXeIntelFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
     me->cursorTick();
 
     uint64_t period;
-    nanoseconds_to_absolutetime(kFrameNs, &period);
+    const uint64_t frameNs = me->fFrameNs;                      // (the lit mode's, once the monitor's modes are set here)
+    nanoseconds_to_absolutetime(frameNs ? frameNs : kFrameNs, &period);
     const uint64_t now = mach_absolute_time();
     uint64_t next = me->fVblNext + period;
     if (next <= now) next = now + period;       // fell behind: restart the cadence instead of firing a burst
@@ -968,22 +1355,62 @@ IODeviceMemory *ArcXeIntelFramebuffer::getApertureRange(IOPixelAperture aperture
 
 IOReturn ArcXeIntelFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
-    if (mode != kModeID || !info) return kIOReturnBadArgument;
+    if (!info) return kIOReturnBadArgument;
+    bool monitor = false, found = false;
+    ArcXeDisplayMode m {};
+    uint32_t mmW = 0, mmH = 0;
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fJoined && fDisp) {
+            monitor = true;
+            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) { m = *p; found = true; }
+            mmW = fDisp->widthMm;
+            mmH = fDisp->heightMm;
+        }
+        IOLockUnlock(fModeLock);
+    }
+    if (monitor ? !found : mode != kModeID) return kIOReturnBadArgument;
     bzero(info, sizeof(*info));
-    info->nominalWidth = fGeom.width;
-    info->nominalHeight = fGeom.height;
-    info->refreshRate = 60 << 16;
     info->maxDepthIndex = 0;
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    if (!monitor) {
+        info->nominalWidth = fGeom.width;
+        info->nominalHeight = fGeom.height;
+        info->refreshRate = 60 << 16;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+        return kIOReturnSuccess;
+    }
+    info->nominalWidth = m.width;
+    info->nominalHeight = m.height;
+    info->refreshRate = (IOFixed1616)arcxefb_refresh_fixed(m.refreshMilliHz);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((m.flags & ARCXE_MODE_PREFERRED) ? kDisplayModeDefaultFlag : 0);
+    info->imageWidth = (UInt16)(mmW > 0xffff ? 0 : mmW);
+    info->imageHeight = (UInt16)(mmH > 0xffff ? 0 : mmH);
     return kIOReturnSuccess;
 }
 
 IOReturn ArcXeIntelFramebuffer::getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
                                       IOPixelInformation *info)
 {
-    if (mode != kModeID || depth != 0 || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
+    if (depth != 0 || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
+    // The adopted mode: the picture's size. One of the monitor's: its own size, with rows as ArcXe makes them.
+    uint32_t width = fGeom.width, height = fGeom.height, rowBytes = fGeom.rowBytes;
+    bool monitor = false, found = false;
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fJoined && fDisp) {
+            monitor = true;
+            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) {
+                width = p->width;
+                height = p->height;
+                rowBytes = arcxe_display_row_bytes(p->width);
+                found = true;
+            }
+        }
+        IOLockUnlock(fModeLock);
+    }
+    if (monitor ? !found : mode != kModeID) return kIOReturnUnsupportedMode;
     bzero(info, sizeof(*info));
-    info->bytesPerRow = fGeom.rowBytes;
+    info->bytesPerRow = rowBytes;
     info->bitsPerPixel = 32;
     info->pixelType = kIORGBDirectPixels;
     info->componentCount = 3;
@@ -992,16 +1419,48 @@ IOReturn ArcXeIntelFramebuffer::getPixelInformation(IODisplayModeID mode, IOInde
     info->componentMasks[1] = 0x0000FF00;
     info->componentMasks[2] = 0x000000FF;
     strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
-    info->activeWidth = fGeom.width;
-    info->activeHeight = fGeom.height;
+    info->activeWidth = width;
+    info->activeHeight = height;
     return kIOReturnSuccess;
 }
 
 IOReturn ArcXeIntelFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info)
 {
-    if (mode != kModeID || !info) return kIOReturnUnsupportedMode;
+    if (!info) return kIOReturnUnsupportedMode;
+    bool monitor = false, found = false;
+    ArcXeDisplayMode m {};
+    if (fModeLock) {
+        IOLockLock(fModeLock);
+        if (fJoined && fDisp) {
+            monitor = true;
+            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) { m = *p; found = true; }
+        }
+        IOLockUnlock(fModeLock);
+    }
+    if (monitor ? !found : mode != kModeID) return kIOReturnUnsupportedMode;
     bzero(info, sizeof(*info));
-    info->appleTimingID = kIOTimingIDInvalid;   // the firmware's timing, which this stage does not read
+    info->appleTimingID = kIOTimingIDInvalid;
+    if (!monitor) return kIOReturnSuccess;      // the firmware's timing, which was never read
+    // The monitor's own timing, as its EDID gives it and as ArcXe programs it.
+    IODetailedTimingInformationV2 *t = &info->detailedInfo.v2;
+    info->flags = kIODetailedTimingValid;
+    t->signalConfig = kIODigitalSignal;
+    t->pixelClock = t->minPixelClock = t->maxPixelClock = (UInt64)m.clock * 1000ull;
+    t->horizontalActive = m.width;
+    t->horizontalBlanking = m.htotal - m.width;
+    t->verticalActive = m.height;
+    t->verticalBlanking = m.vtotal - m.height;
+    if (m.hsyncStart >= m.width && m.hsyncEnd > m.hsyncStart && m.hsyncEnd <= m.htotal) {
+        t->horizontalSyncOffset = m.hsyncStart - m.width;
+        t->horizontalSyncPulseWidth = m.hsyncEnd - m.hsyncStart;
+    }
+    if (m.vsyncStart >= m.height && m.vsyncEnd > m.vsyncStart && m.vsyncEnd <= m.vtotal) {
+        t->verticalSyncOffset = m.vsyncStart - m.height;
+        t->verticalSyncPulseWidth = m.vsyncEnd - m.vsyncStart;
+    }
+    t->horizontalSyncConfig = (m.flags & ARCXE_MODE_PHSYNC) ? kIOSyncPositivePolarity : 0;
+    t->verticalSyncConfig = (m.flags & ARCXE_MODE_PVSYNC) ? kIOSyncPositivePolarity : 0;
+    t->numLinks = 1;
     return kIOReturnSuccess;
 }
 
@@ -1089,10 +1548,14 @@ IOReturn ArcXeIntelFramebuffer::getAttributeForConnection(IOIndex index, IOSelec
     case kConnectionFlags:
         if (value) *value = 0;
         return kIOReturnSuccess;
+    case kConnectionChanged:
+        return kIOReturnSuccess;
     case kConnectionSupportsHLDDCSense:
+        // (the monitor's EDID, once ArcXe has read it and handed it over: hasDDCConnect, getDDCBlock)
+        return hasDDCConnect(index) ? kIOReturnSuccess : kIOReturnUnsupported;
     case kConnectionSupportsAppleSense:
     case kConnectionSupportsLLDDCSense:
-        return kIOReturnUnsupported;            // no EDID yet: macOS treats it as an unknown display
+        return kIOReturnUnsupported;            // without an EDID macOS treats it as an unknown display
     default:
         return IOFramebuffer::getAttributeForConnection(index, attribute, value);
     }

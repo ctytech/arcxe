@@ -559,6 +559,28 @@ static bool display_possible(const struct xe_device *xe)
     return xe->reached >= XE_STAGE_MEM_OBJECTS && xe->vram_mgr.ready && !xe->wedged;
 }
 
+int arcxe_core_display_boot_place(const void *core, uint64_t *vramOffset, uint64_t *capacity)
+{
+    const struct xe_device *xe = core;
+    const struct xe_pipe_state *pipe = xe_display_boot_pipe(xe, NULL);
+    u64 end, limit;
+
+    if (!pipe || !display_possible(xe) || !pipe->plane_linear || !pipe->plane_xrgb8888 || !pipe->pte_lmem || !pipe->phys)
+        return -XE_ENODEV;
+    /* what the memory manager kept for it (xe_ttm_vram_mgr_init), as far as the CPU reaches and short of stolen memory */
+    end = xe_ttm_vram_mgr_boot_fb_end(pipe);
+    limit = xe->vram_mgr.visible_size;
+    if (xe->vram.stolen_base && xe->vram.stolen_base < limit)
+        limit = xe->vram.stolen_base;
+    if (end > limit)
+        end = limit;
+    if ((pipe->lmem_offset & (XE_PAGE_SIZE - 1)) || end <= pipe->lmem_offset)
+        return -XE_ENODEV;
+    *vramOffset = pipe->lmem_offset;
+    *capacity = ALIGN_DOWN(end - pipe->lmem_offset, (u64)SZ_64K);
+    return *capacity ? 0 : -XE_ENODEV;
+}
+
 int arcxe_core_display_up(void *core)
 {
     struct xe_device *xe = core;
@@ -578,7 +600,8 @@ int arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req
     const struct xe_display_request r = {
         .port = req->port, .width = req->width, .height = req->height, .refresh_hz = req->refreshHz,
         .fb_width = req->fbWidth, .fb_height = req->fbHeight, .bpc = (u8)req->bpc, .max_rate = req->maxRate,
-        .max_lanes = (u8)req->maxLanes, .plane_off = req->planeOff != 0,
+        .max_lanes = (u8)req->maxLanes, .plane_off = req->planeOff != 0, .mode_index = req->modeIndex,
+        .fb_fixed = req->fbFixed != 0, .fb_vram_offset = req->fbVramOffset, .fb_capacity = req->fbCapacity,
     };
 
     if (!display_possible(xe) || !xe->display.hw_ready)
@@ -612,7 +635,34 @@ static void fill_mode(const struct xe_mode *m, struct ArcXeDisplayMode *out)
     out->height = m->vdisplay;
     out->refreshMilliHz = xe_mode_refresh_mhz(m);
     out->clock = m->clock;
-    out->flags = (m->flags & XE_MODE_PREFERRED) ? 1 : 0;
+    out->flags = ((m->flags & XE_MODE_PREFERRED) ? ARCXE_MODE_PREFERRED : 0) |
+                 ((m->flags & XE_MODE_PHSYNC) ? ARCXE_MODE_PHSYNC : 0) |
+                 ((m->flags & XE_MODE_PVSYNC) ? ARCXE_MODE_PVSYNC : 0);
+    out->htotal = m->htotal;
+    out->hsyncStart = m->hsync_start;
+    out->hsyncEnd = m->hsync_end;
+    out->vtotal = m->vtotal;
+    out->vsyncStart = m->vsync_start;
+    out->vsyncEnd = m->vsync_end;
+}
+
+uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, uint32_t cap)
+{
+    const struct xe_device *xe = core;
+    const struct xe_display_port *p;
+
+    if (port >= XE_PORT_COUNT || !out)
+        return 0;
+    p = &xe->display.ports[port];
+    if (!p->dp_sink || !p->info.nmodes || !p->edid_len || p->edid_len > cap || p->edid_len > sizeof(p->edid))
+        return 0;
+    memcpy(out, p->edid, p->edid_len);
+    return p->edid_len;
+}
+
+uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *rowBytes)
+{
+    return xe_display_fb_bytes(width, height, rowBytes);
 }
 
 void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
@@ -662,6 +712,7 @@ void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
     out->fbGgtt = d->fb.ggtt;
     out->fbVramOffset = d->fb.vram_offset;
     out->fbBytes = d->fb.bytes;
+    out->fbFixed = d->fb.fixed;
     out->modesets = d->modesets;
     out->failures = d->modeset_failures;
     out->trainFailures = d->train_failures;
@@ -677,7 +728,18 @@ void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
         out->nmodes = mon->info.nmodes < ARCXE_DISPLAY_MAX_MODES ? mon->info.nmodes : ARCXE_DISPLAY_MAX_MODES;
         for (i = 0; i < sizeof(out->monitor) - 1 && mon->info.name[i]; i++)
             out->monitor[i] = mon->info.name[i];
-        for (i = 0; i < out->nmodes; i++)
-            fill_mode(&mon->info.modes[i], &out->modes[i]);
+        out->widthMm = mon->info.width_cm * 10u;
+        out->heightMm = mon->info.height_cm * 10u;
+        for (i = 0; i < out->nmodes; i++) {
+            const struct xe_mode *m = &mon->info.modes[i];
+
+            fill_mode(m, &out->modes[i]);
+            if (xe_display_mode_possible(xe, out->monitorPort, m))
+                out->modes[i].flags |= ARCXE_MODE_POSSIBLE;
+            if (d->active && d->port == out->monitorPort && !out->modeIndex && m->clock == d->mode.clock &&
+                m->hdisplay == d->mode.hdisplay && m->vdisplay == d->mode.vdisplay && m->htotal == d->mode.htotal &&
+                m->vtotal == d->mode.vtotal)
+                out->modeIndex = i + 1;
+        }
     }
 }

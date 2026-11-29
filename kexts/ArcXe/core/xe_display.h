@@ -375,6 +375,7 @@ struct xe_display_fb {
     u64 bytes;                  /* whole pages */
     u32 ggtt;                   /* where the display engine finds it */
     u32 width, height, stride;
+    bool fixed;                 /* video memory the caller named (a firmware's framebuffer): not this code's to free */
 };
 
 struct xe_display_wm {
@@ -422,6 +423,15 @@ struct xe_display_request {
     u32  max_rate;              /* 0: no limit beyond the sink's and the table's; else kHz */
     u8   max_lanes;             /* 0: no limit */
     bool plane_off;             /* leave the plane off: the caller paints the framebuffer, then xe_display_plane_on */
+    u32  mode_index;            /* 0: choose by size and refresh; else the monitor's mode of this number, from 1 */
+    /*
+     * The framebuffer in a place the caller names instead of one allocated here: fb_capacity bytes of video memory
+     * at fb_vram_offset that are kept out of the allocator (the range a firmware's picture was reserved with). The
+     * picture a framebuffer driver adopted there, and everybody's mappings of it, then stay where they are over a
+     * mode set. A mode whose framebuffer does not fit is refused before anything is touched.
+     */
+    bool fb_fixed;
+    u64  fb_vram_offset, fb_capacity;
 };
 
 /* xe_display.c */
@@ -433,6 +443,8 @@ void xe_display_fini(struct xe_device *xe);
 int  xe_display_plane_on(struct xe_device *xe);
 int  xe_display_check(struct xe_device *xe, u32 wait_ms);
 const struct xe_mode *xe_display_pick_mode(const struct xe_edid_info *info, u32 width, u32 height, u32 refresh_hz);
+bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, const struct xe_mode *mode);
+u64  xe_display_fb_bytes(u32 width, u32 height, u32 *stride);
 bool xe_display_mode_fits(u32 clock, u32 bpp, u32 rate, u32 lanes);
 void xe_display_compute_m_n(u32 bpp, u32 lanes, u32 pixel_clock, u32 link_clock, u32 *data_m, u32 *data_n,
                             u32 *link_m, u32 *link_n);

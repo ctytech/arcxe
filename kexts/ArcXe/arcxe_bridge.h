@@ -191,10 +191,21 @@ struct ArcXeDisplayRequest {
     uint32_t bpc;                   /* 0 or 8, or 10 */
     uint32_t maxRate, maxLanes;     /* 0: no limit */
     uint32_t planeOff;              /* the framebuffer is painted before arcxe_core_display_plane_on shows it */
+    uint32_t modeIndex;             /* 0: by size and refresh; else the monitor's mode of this number, from 1 */
+    /* the framebuffer in a place the caller names (core/xe_display.h, fb_fixed): where a firmware's was */
+    uint32_t fbFixed;
+    uint64_t fbVramOffset, fbCapacity;
 };
 
+/* flags: bit 0 the preferred mode, bits 1 and 2 positive horizontal and vertical sync, bit 3 it can be lit (a
+ * link to the monitor carries it at 8 bits a colour and the core clock has a frequency for it) */
+#define ARCXE_MODE_PREFERRED    1u
+#define ARCXE_MODE_PHSYNC       2u
+#define ARCXE_MODE_PVSYNC       4u
+#define ARCXE_MODE_POSSIBLE     8u
 struct ArcXeDisplayMode {
-    uint32_t width, height, refreshMilliHz, clock, flags;       /* flags: bit 0 = the preferred mode */
+    uint32_t width, height, refreshMilliHz, clock, flags;       /* clock: kHz */
+    uint32_t htotal, hsyncStart, hsyncEnd, vtotal, vsyncStart, vsyncEnd;
 };
 
 struct ArcXeDisplayState {
@@ -207,6 +218,9 @@ struct ArcXeDisplayState {
     uint32_t linkRate, lanes, pattern, vswing, preemph, crTries, eqTries;
     uint32_t fbWidth, fbHeight, fbRowBytes, fbGgtt;
     uint64_t fbVramOffset, fbBytes;
+    uint32_t fbFixed;               /* the framebuffer is in a place the request named */
+    uint32_t modeIndex;             /* which of modes[] is lit, from 1; 0: none of them (or nothing lit) */
+    uint32_t widthMm, heightMm;     /* the monitor's picture, as its EDID says (0: it does not) */
     uint32_t modesets, failures, trainFailures, auxTransfers, auxRetries, auxFailures, frameCount;
     int32_t  lastError;
     /* the monitor on `port` when active, else on the first port with one */
@@ -222,6 +236,65 @@ int  arcxe_core_display_check(void *core, uint32_t waitMs);
 void arcxe_core_display_off(void *core);
 void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out);
 const char *arcxe_core_display_port_name(uint32_t port);
+/* The EDID of the monitor on a port as it was read at the last detection: how many bytes were copied (0: none). */
+uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, uint32_t cap);
+/* What a framebuffer of this size takes in video memory, and its row length (core/xe_display.c). */
+uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *rowBytes);
+
+/*
+ * A firmware's framebuffer as a place for this driver's own (ArcXe 0.18.0): where in video memory the plane the
+ * firmware lit scans out from, and how many bytes from there were kept out of the allocator with it. 0, or a
+ * negative error when no firmware lit a plain 32-bit plane the CPU reaches.
+ */
+int arcxe_core_display_boot_place(const void *core, uint64_t *vramOffset, uint64_t *capacity);
+
+/*
+ * Mode setting joined to the framebuffer macOS sees (ArcXe 0.18.0, ArcXeFB 0.5.0).
+ *
+ * ArcXeFB adopts the picture a firmware lit and offers its one mode. When ArcXe has lit the monitor itself with its
+ * framebuffer in that same memory (a take-over in place), it tells ArcXeFB so:
+ * callPlatformFunction(ARCXEFB_FN_DISPLAY, false, &ArcXeFBDisplay, 0, 0, 0) on the framebuffer. From then on the
+ * framebuffer offers the monitor's modes and its EDID, tells IOGraphics that the connection changed, and sets a
+ * mode by asking ArcXe: callPlatformFunction(ARCXE_FN_DISPLAY_SET_MODE, false, &ArcXeDisplaySetMode, 0, 0, 0) on
+ * the ArcXe service, which answers with the screen as it then is (also when it failed and lit the old mode again).
+ * Every mode's framebuffer begins at the same physical address; only its size and row length change, and all of
+ * them fit in `capacity` bytes there, which both sides keep mapped.
+ */
+#define ARCXEFB_FN_DISPLAY              "ArcXeFBDisplay"
+#define ARCXE_FN_DISPLAY_SET_MODE       "ArcXeDisplaySetMode"
+#define ARCXE_DISPLAY_LINK_VERSION      1u
+#define ARCXE_EDID_MAX                  512u
+
+/* A framebuffer's row length for a width: a multiple of 64 bytes, the plane's unit. Both kexts and the core
+ * (xe_display_fb_bytes) must say the same; the host tests hold them to it. */
+static inline uint32_t arcxe_display_row_bytes(uint32_t width) { return (width * 4u + 63u) & ~63u; }
+
+struct ArcXeScreen {
+    uint64_t physical;              /* the first pixel, a CPU physical address in the card's BAR 2 */
+    uint64_t capacity;              /* bytes there that any mode's framebuffer may use */
+    uint32_t width, height, rowBytes;
+    uint32_t modeIndex;             /* which of the monitor's modes is lit, from 1 */
+    uint32_t refreshMilliHz;
+    uint32_t scaled;                /* the mode lit is not the framebuffer's size: the pipe's scaler fits it */
+};
+
+struct ArcXeFBDisplay {
+    uint32_t version;               /* in: ARCXE_DISPLAY_LINK_VERSION */
+    uint32_t port;
+    struct ArcXeScreen screen;
+    uint32_t widthMm, heightMm;
+    char monitor[16];
+    uint32_t nmodes;
+    struct ArcXeDisplayMode modes[ARCXE_DISPLAY_MAX_MODES];     /* the monitor's list, in its order */
+    uint32_t edidBytes;             /* whole 128-byte blocks, 0: none */
+    uint8_t edid[ARCXE_EDID_MAX];
+};
+
+struct ArcXeDisplaySetMode {
+    uint32_t version;               /* in: ARCXE_DISPLAY_LINK_VERSION */
+    uint32_t modeIndex;             /* in: the mode wanted, from 1 */
+    struct ArcXeScreen screen;      /* out */
+};
 
 /*
  * What ArcXeFB says of the picture it adopted, as properties of its framebuffer (ArcXeIntelFramebuffer), set before

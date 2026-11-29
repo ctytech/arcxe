@@ -645,4 +645,292 @@ static void test_display_takeover(void)
     disp_down(&xe, os);
 }
 
+/* As a firmware leaves port A lit, on a card whose monitor sits on port B (the model's firmware plane is behind it). */
+static struct xe_os *disp_firmware_up(struct xe_device *xe, u8 *vbt)
+{
+    struct xe_os *os = up_to_stage(xe, XE_STAGE_MEM_REBIND, NULL);
+
+    if (!os)
+        return NULL;
+    mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, true, 249));
+    os->disp.board_lanes_reversed = true;
+    os->disp.need_vswing = 1;
+    mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
+    xe_os_write32(os, 0x45404, 0x80a);
+    xe_os_write32(os, 0x45454, 0x2);
+    mock_poke32(os, 0x46070, 0xc0000022);
+    mock_poke32(os, 0x46008, 0x8f008888);
+    xe_os_write32(os, 0x168004, 0x80000000);
+    xe_os_write32(os, 0x46010, 0x80000000);
+    mock_poke32(os, 0x64000, 0x80010006);
+    mock_poke32(os, 0x46140, 0x10000000);
+    mock_poke32(os, 0x60400, 0x88000000 | (1u << 24));
+    mock_poke32(os, 0x60044, 0x80000);
+    mock_poke32(os, 0x60034, 0x800000);
+    os->disp.plane_on = true;
+    return os;
+}
+
+/*
+ * The firmware's picture taken over in place (ArcXe 0.18.0): this driver's framebuffer in the video memory the
+ * firmware's was in, which is kept out of the allocator; modes by their number; one framebuffer after another at
+ * the same place; and what does not fit refused with the picture left alone.
+ */
+static void test_display_inplace(void)
+{
+    struct xe_display_request req = { .port = -1 };
+    struct ArcXeDisplayState st;
+    struct xe_device xe;
+    u8 vbt[DISP_VBT_MAX], edid[ARCXE_EDID_MAX];
+    struct xe_os *os = disp_firmware_up(&xe, vbt);
+    struct xe_display *d = &xe.display;
+    const struct xe_pipe_state *boot;
+    u64 place = ~0ull, capacity = 0;
+    u32 live0, row = 0, i, idx1080 = 0, idx144 = 0, n_possible = 0, pages;
+
+    if (!os)
+        return;
+    boot = xe_display_boot_pipe(&xe, NULL);
+    CHECK(boot != NULL);
+    if (!boot) {
+        disp_down(&xe, os);
+        return;
+    }
+    live0 = xe.vram_mgr.live;
+    /* the place: where the plane scans out from, and what was reserved with it, in whole 64 KiB */
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == 0);
+    CHECK(place == boot->lmem_offset && capacity >= (u64)boot->stride_bytes * boot->plane_h + 16 * (u64)SZ_1M);
+    CHECK(!(capacity & 0xffff) && place + capacity <= xe.vram.cpu_visible);
+    /* the two kexts and the core agree on a framebuffer's rows */
+    for (i = 640; i <= 5120; i += 37)
+        CHECK(xe_display_fb_bytes(i, 1, &row) && row == arcxe_display_row_bytes(i) && row >= i * 4 && !(row & 63));
+    CHECK(arcxe_core_display_fb_bytes(2560, 1440, &row) == 10240ull * 1440 + 0 && row == 10240);
+
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
+    CHECK(mock_peek32(os, 0x45444) == 0);                       /* an AUX channel that had no power has none again */
+    /* ... and one that had it (a DisplayPort output a firmware lit holds it for its main link) keeps it */
+    xe_os_write32(os, 0x45444, XD_PWR_WELL_REQ(1));
+    CHECK(xe_display_detect(&xe) == 1 && (mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(1)));
+    xe_os_write32(os, 0x45444, 0);
+    /* the monitor's list as the framebuffer driver gets it: timings, which can be lit, nothing lit yet */
+    arcxe_core_display_state(&xe, &st);
+    CHECK(st.nmodes >= 10 && st.modeIndex == 0 && !st.active && st.widthMm == 540 && st.heightMm == 310);
+    for (i = 0; i < st.nmodes; i++) {
+        const struct ArcXeDisplayMode *m = &st.modes[i];
+
+        CHECK(m->htotal > m->width && m->vtotal > m->height && m->hsyncStart >= m->width && m->hsyncEnd > m->hsyncStart);
+        CHECK(m->hsyncEnd <= m->htotal && m->vsyncStart >= m->height && m->vsyncEnd > m->vsyncStart && m->vsyncEnd <= m->vtotal);
+        if (m->flags & ARCXE_MODE_POSSIBLE)
+            n_possible++;
+        if (m->width == 1920 && m->height == 1080 && !idx1080 && (m->flags & ARCXE_MODE_POSSIBLE))
+            idx1080 = i + 1;
+        if (m->width == 2560 && m->height == 1440 && m->clock == 580080)
+            idx144 = i + 1;
+    }
+    CHECK(n_possible == st.nmodes && idx1080 && idx144 && (st.modes[0].flags & ARCXE_MODE_PREFERRED));
+    CHECK(arcxe_core_display_edid(&xe, XE_PORT_B, edid, sizeof(edid)) == 384 && !memcmp(edid, disp_edid, 384));
+    CHECK(arcxe_core_display_edid(&xe, XE_PORT_A, edid, sizeof(edid)) == 0);
+    CHECK(arcxe_core_display_edid(&xe, XE_PORT_B, edid, 256) == 0);
+
+    /* a framebuffer that does not fit the place: refused before anything is touched, the firmware's picture stays */
+    req.fb_fixed = true; req.fb_vram_offset = place; req.fb_capacity = 4 * (u64)SZ_1M;
+    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active && !d->took_over);
+    CHECK((mock_peek32(os, 0x70008) >> 31) && (mock_peek32(os, 0x64000) >> 31) && os->disp.pipe_disables == 0);
+    /* a place that is no whole page, one beyond what the CPU reaches */
+    req.fb_capacity = capacity; req.fb_vram_offset = place + 0x800;
+    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active);
+    req.fb_vram_offset = xe.vram.cpu_visible;
+    CHECK(xe_display_modeset(&xe, &req) == -XE_ENOSPC && !d->active && os->disp.pipe_disables == 0);
+    req.fb_vram_offset = place;
+
+    /* taken over in place: the firmware's pipe off, the monitor's port lit, the framebuffer where the firmware's was */
+    CHECK(xe_display_modeset(&xe, &req) == 0 && d->took_over && d->active && d->port == XE_PORT_B);
+    CHECK(d->fb.fixed && d->fb.vram_offset == place && d->fb.width == 2560 && d->fb.height == 1440 && d->fb.stride == 10240);
+    CHECK(xe.vram_mgr.live == live0 && os->disp.plane_on && os->disp.scan_vram == place);
+    CHECK(d->fb.ggtt == d->ggtt_base && d->fb.ggtt != boot->plane_surf);
+    pages = (u32)(d->fb.bytes >> 12);
+    CHECK((mock_peek_pte(os, d->fb.ggtt) & ~0xfffull) == place);
+    CHECK((mock_peek_pte(os, d->fb.ggtt + ((u64)(pages - 1) << 12)) & ~0xfffull) == place + ((u64)(pages - 1) << 12));
+    CHECK(!(mock_peek32(os, 0x64000) >> 31) && xe_display_check(&xe, 50) == 0 && os->disp.pipe_disables == 1);
+    arcxe_core_display_state(&xe, &st);
+    CHECK(st.active && st.fbFixed && st.modeIndex == 1 && st.fbVramOffset == place && st.fbRowBytes == 10240);
+
+    /* another mode of the same size by its number: the same framebuffer in the same place */
+    req.mode_index = idx144;
+    CHECK(xe_display_modeset(&xe, &req) == 0 && d->mode.clock == 580080 && d->fb.vram_offset == place && d->fb.stride == 10240);
+    arcxe_core_display_state(&xe, &st);
+    CHECK(st.modeIndex == idx144 && st.linkRate == 540000 && xe.vram_mgr.live == live0 && xe_display_check(&xe, 50) == 0);
+    /* a smaller one: shorter rows from the same first byte, the plane left off until the caller has cleared them */
+    req.mode_index = idx1080; req.plane_off = true;
+    CHECK(xe_display_modeset(&xe, &req) == 0 && d->fb.width == 1920 && d->fb.stride == 7680 && d->fb.vram_offset == place);
+    CHECK(!os->disp.plane_on && xe_display_plane_on(&xe) == 0 && os->disp.plane_on && os->disp.scan_vram == place);
+    CHECK(mock_peek32(os, 0x70188) == 7680 / 64 && mock_peek32(os, 0x70190) == ((1079u << 16) | 1919) && !d->scaled);
+    CHECK(xe_display_check(&xe, 50) == 0);
+    req.plane_off = false;
+    /* a number the monitor does not have: refused, the picture stays */
+    req.mode_index = st.nmodes + 1;
+    CHECK(xe_display_modeset(&xe, &req) == -XE_EINVAL && d->active && d->fb.width == 1920);
+    /* the desktop's size kept while another mode is lit: the pipe's scaler, still in place */
+    req.mode_index = idx1080; req.fb_width = 2560; req.fb_height = 1440;
+    CHECK(xe_display_modeset(&xe, &req) == 0 && d->scaled && d->fb.stride == 10240 && d->fb.vram_offset == place);
+    arcxe_core_display_state(&xe, &st);
+    CHECK(st.scaled && st.fbWidth == 2560 && st.mode.width == 1920);
+    req.fb_width = req.fb_height = 0;
+
+    /* a mode set that fails on the way leaves the place alone: nothing of it goes back to the allocator */
+    req.mode_index = 1;
+    os->disp.pll_never_locks = true;
+    CHECK(xe_display_modeset(&xe, &req) == -XE_ETIMEDOUT && !d->active && disp_all_dark(os) && xe.vram_mgr.live == live0);
+    os->disp.pll_never_locks = false;
+    CHECK(mock_peek_pte(os, d->ggtt_base) == 0);
+    CHECK(xe_display_modeset(&xe, &req) == 0 && d->fb.vram_offset == place && xe_display_check(&xe, 50) == 0);
+    /* off: the addresses given back, the memory not (it was never the allocator's), and an allocation of every
+     * free byte the CPU reaches still does not get it */
+    xe_display_disable(&xe);
+    CHECK(!d->active && d->fb.bytes == 0 && xe.vram_mgr.live == live0 && mock_peek_pte(os, d->ggtt_base) == 0);
+    {
+        u64 got = 0;
+
+        CHECK(xe_ttm_vram_mgr_alloc(&xe, 2 * (u64)SZ_1M, SZ_64K, XE_VRAM_ALLOC_VISIBLE, &got) == 0);
+        CHECK(got >= place + capacity || got + 2 * (u64)SZ_1M <= place);
+        xe_ttm_vram_mgr_free(&xe, got, 2 * (u64)SZ_1M);
+    }
+    /* without a place of its own it is an ordinary framebuffer again, elsewhere */
+    req.fb_fixed = false;
+    CHECK(xe_display_modeset(&xe, &req) == 0 && !d->fb.fixed && d->fb.vram_offset >= place + capacity);
+    CHECK(xe.vram_mgr.live == live0 + 1);
+    disp_down(&xe, os);
+
+    /* a card no firmware lit has no such place; nor has one whose firmware's plane is not a plain 32-bit raster */
+    os = disp_firmware_up(&xe, vbt);
+    if (!os)
+        return;
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == 0);
+    xe.pipe[0].plane_linear = false;
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == -XE_ENODEV);
+    xe.pipe[0].plane_linear = true;
+    xe.pipe[0].plane_enabled = false;
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == -XE_ENODEV);
+    xe.pipe[0].plane_enabled = true;
+    disp_down(&xe, os);
+}
+
+/* What ArcXeFB makes of the monitor ArcXe hands it (arcxefb_modes.h): the modes offered, their numbers, the checks. */
+static void test_fb_modes(void)
+{
+    static struct ArcXeFBDisplay disp, bad;
+    struct ArcXeDisplayState st;
+    struct arcxefb_geom geom = { 0 };
+    struct xe_device xe;
+    u8 vbt[DISP_VBT_MAX], block[128];
+    struct xe_os *os = disp_firmware_up(&xe, vbt);
+    struct xe_display_request req = { .port = -1 };
+    u64 place = 0, capacity = 0;
+    u32 ids[ARCXE_DISPLAY_MAX_MODES], n, i, j, index = 0;
+
+    if (!os)
+        return;
+    CHECK(arcxe_core_display_boot_place(&xe, &place, &capacity) == 0);
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
+    req.fb_fixed = true; req.fb_vram_offset = place; req.fb_capacity = capacity;
+    CHECK(xe_display_modeset(&xe, &req) == 0);
+    arcxe_core_display_state(&xe, &st);
+    /* as ArcXe::displayJoin fills it */
+    memset(&disp, 0, sizeof(disp));
+    disp.version = ARCXE_DISPLAY_LINK_VERSION;
+    disp.port = st.port;
+    disp.screen.physical = 0x4000000000ull + place;
+    disp.screen.capacity = capacity;
+    disp.screen.width = st.fbWidth; disp.screen.height = st.fbHeight; disp.screen.rowBytes = st.fbRowBytes;
+    disp.screen.modeIndex = st.modeIndex;
+    disp.screen.refreshMilliHz = st.mode.refreshMilliHz;
+    disp.nmodes = st.nmodes;
+    memcpy(disp.modes, st.modes, sizeof(disp.modes));
+    disp.edidBytes = arcxe_core_display_edid(&xe, st.port, disp.edid, sizeof(disp.edid));
+    /* the picture ArcXeFB adopted from the firmware */
+    geom.phys = disp.screen.physical; geom.width = 2560; geom.height = 1440; geom.rowBytes = 10240;
+    geom.bytes = 10240ull * 1440; geom.resolved = 1;
+    CHECK(arcxefb_display_check(&disp, &geom) == NULL);
+
+    /* every mode that is offered has a number of its own, is found again by it, and no timing is offered twice */
+    n = arcxefb_mode_ids(&disp, ids, ARCXE_DISPLAY_MAX_MODES);
+    CHECK(n >= 8 && n <= st.nmodes && arcxefb_mode_ids(&disp, NULL, 0) == n);
+    for (i = 0; i < n; i++) {
+        const struct ArcXeDisplayMode *m = arcxefb_mode_by_id(&disp, ids[i], &index);
+
+        CHECK(m && index == ids[i] - ARCXEFB_MODE_BASE && m == &disp.modes[index - 1]);
+        CHECK(arcxefb_mode_id_of(&disp, index) == ids[i]);
+        for (j = 0; m && j < i; j++) {
+            const struct ArcXeDisplayMode *o = arcxefb_mode_by_id(&disp, ids[j], NULL);
+
+            CHECK(o && !(o->width == m->width && o->height == m->height && o->clock == m->clock && o->htotal == m->htotal));
+        }
+    }
+    CHECK(ids[0] == ARCXEFB_MODE_BASE + 1 && arcxefb_mode_id_of(&disp, st.modeIndex) == ARCXEFB_MODE_BASE + 1);
+    CHECK(!arcxefb_mode_by_id(&disp, ARCXEFB_MODE_ADOPTED, NULL) && !arcxefb_mode_by_id(&disp, ARCXEFB_MODE_BASE, NULL));
+    CHECK(!arcxefb_mode_by_id(&disp, ARCXEFB_MODE_BASE + st.nmodes + 1, NULL) && !arcxefb_mode_by_id(&disp, 0xffffffffu, NULL));
+    CHECK(!arcxefb_mode_id_of(&disp, 0) && !arcxefb_mode_id_of(&disp, st.nmodes + 1));
+    /* a second copy of a timing answers with the first one's number and is not offered itself */
+    bad = disp;
+    bad.modes[bad.nmodes] = bad.modes[0];
+    bad.nmodes++;
+    CHECK(arcxefb_mode_ids(&bad, NULL, 0) == n && !arcxefb_mode_offered(&bad, bad.nmodes - 1));
+    CHECK(arcxefb_mode_id_of(&bad, bad.nmodes) == ARCXEFB_MODE_BASE + 1);
+    /* a mode that cannot be lit, one whose framebuffer does not fit the memory, a timing that is none */
+    bad = disp;
+    bad.modes[0].flags &= ~ARCXE_MODE_POSSIBLE;
+    CHECK(arcxefb_mode_ids(&bad, NULL, 0) == n - 1 && arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp;
+    bad.screen.capacity = 10240ull * 1440;
+    CHECK(arcxefb_display_check(&bad, &geom) == NULL && arcxefb_mode_offered(&bad, 0));
+    bad.screen.capacity = 10240ull * 1440 - 1;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL && !arcxefb_mode_offered(&bad, 0));
+    bad = disp;
+    bad.modes[1].htotal = bad.modes[1].width;
+    CHECK(!arcxefb_mode_offered(&bad, 1));
+    bad.modes[1] = disp.modes[1];
+    bad.modes[1].clock = 0;
+    CHECK(!arcxefb_mode_offered(&bad, 1));
+
+    /* what is not this framebuffer's picture is not taken */
+    bad = disp; bad.version = 2;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.screen.physical += 0x1000;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.screen.rowBytes = 10304;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.screen.scaled = 1;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.screen.modeIndex = 0;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.nmodes = ARCXE_DISPLAY_MAX_MODES + 1;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.edidBytes = 200;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    bad = disp; bad.edidBytes = ARCXE_EDID_MAX + 128;
+    CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+    /* (a mode of another size than the picture cannot be the one that is lit) */
+    for (i = 0; i < disp.nmodes; i++) {
+        if (disp.modes[i].width == 1920 && arcxefb_mode_offered(&disp, i)) {
+            bad = disp; bad.screen.modeIndex = i + 1;
+            CHECK(arcxefb_display_check(&bad, &geom) != NULL);
+            break;
+        }
+    }
+    CHECK(i < disp.nmodes);
+    geom.foreign = 1;
+    CHECK(arcxefb_display_check(&disp, &geom) != NULL);
+    geom.foreign = 0;
+
+    /* the EDID, a block at a time from 1, as IODisplay asks for it */
+    CHECK(disp.edidBytes == 384 && arcxefb_edid_block(&disp, 1, block) && !memcmp(block, disp_edid, 128));
+    CHECK(block[126] == 2 && arcxefb_edid_block(&disp, 3, block) && !memcmp(block, disp_edid + 256, 128));
+    CHECK(!arcxefb_edid_block(&disp, 0, block) && !arcxefb_edid_block(&disp, 4, block));
+    /* refresh rates as IOKit wants them, and the vertical blank timer's period */
+    CHECK(arcxefb_refresh_fixed(60000) == 60u << 16 && arcxefb_refresh_fixed(59940) == 3928227);
+    CHECK(arcxefb_frame_ns(60000) == 16666666 && arcxefb_frame_ns(144000) == 6944444 && arcxefb_frame_ns(0) == 16666667);
+    CHECK(arcxefb_frame_ns(249999) == 4000016 && arcxefb_frame_ns(5000000) == 16666667);
+    disp_down(&xe, os);
+}
+
 #endif
