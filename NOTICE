@@ -12,6 +12,15 @@ Linux xe and i915 drivers (MIT)
   - kexts/ArcXe/core/*.c are ports of the bring-up logic of the xe driver; each file names the functions it follows.
     Register offsets in xe_display_ro.c are those of the i915 display headers, and the three fault registers
     xe_gt.c reads for its failure report are those of i915's gt/intel_gt_regs.h.
+  - kexts/ArcXe/core/xe_display.c, xe_display_hw.c, xe_dp.c and xe_vbt.c (mode setting) are ports of i915's
+    display code (drivers/gpu/drm/i915/display: intel_display.c, intel_ddi.c, intel_dp.c, intel_dp_aux.c,
+    intel_dp_link_training.c, intel_snps_phy.c, intel_ddi_buf_trans.c, intel_cdclk.c, intel_display_power.c,
+    intel_display_power_well.c, intel_hotplug_irq.c, intel_bios.c, skl_universal_plane.c, skl_watermark.c,
+    skl_scaler.c), each file naming the functions it follows; xe_display.h writes out the register offsets and
+    bit names of i915_reg.h and the display headers beside it (those headers are not vendored: they do not
+    compile outside Linux). The AUX and EDID transfer logic follows drivers/gpu/drm/display/drm_dp_helper.c
+    and drivers/gpu/drm/drm_edid.c (MIT, Copyright (c) the DRM authors); the fixed timings named by number in
+    xe_edid.c are those of drm_edid.c's tables.
   - kexts/ArcXe/core/xe_wa.c, xe_tuning.c and xe_reg_whitelist.c hold the entries of the xe driver's tables that a
     DG2 can match, in Intel's wording; the out-of-band table in xe_wa.c is written out from xe_wa_oob.rules, from
     which Linux generates it.

@@ -177,6 +177,53 @@ struct ArcXeBootDisplay {
 int arcxe_core_boot_display(const void *core, struct ArcXeBootDisplay *out);
 
 /*
+ * Mode setting (core/xe_display.h): what the IOKit side asks for and what it is told. The calls are made in the
+ * core, like every other; a mode set sleeps for tens of milliseconds in there.
+ */
+#define ARCXE_DISPLAY_MAX_MODES 32
+#define ARCXE_DISPLAY_PORTS     5
+
+struct ArcXeDisplayRequest {
+    int32_t  port;                  /* 0..4 = A, B, C, D, TC1; -1: the first DisplayPort monitor found */
+    uint32_t width, height;         /* 0: the monitor's preferred mode */
+    uint32_t refreshHz;             /* 0: up to 60 Hz of that size */
+    uint32_t fbWidth, fbHeight;     /* 0: the mode's size; else scaled by the pipe */
+    uint32_t bpc;                   /* 0 or 8, or 10 */
+    uint32_t maxRate, maxLanes;     /* 0: no limit */
+    uint32_t planeOff;              /* the framebuffer is painted before arcxe_core_display_plane_on shows it */
+};
+
+struct ArcXeDisplayMode {
+    uint32_t width, height, refreshMilliHz, clock, flags;       /* flags: bit 0 = the preferred mode */
+};
+
+struct ArcXeDisplayState {
+    uint32_t ready, vbtValid, tookOver, cdclk;
+    uint32_t connected, sinks;      /* a bit per port: something plugged in; a DisplayPort monitor with an EDID */
+    uint32_t reversed;              /* a bit per port whose lanes the configuration table says are reversed */
+    uint32_t active, port, bpc, scaled;
+    struct ArcXeDisplayMode mode;
+    uint32_t htotal, vtotal;
+    uint32_t linkRate, lanes, pattern, vswing, preemph, crTries, eqTries;
+    uint32_t fbWidth, fbHeight, fbRowBytes, fbGgtt;
+    uint64_t fbVramOffset, fbBytes;
+    uint32_t modesets, failures, trainFailures, auxTransfers, auxRetries, auxFailures, frameCount;
+    int32_t  lastError;
+    /* the monitor on `port` when active, else on the first port with one */
+    uint32_t monitorPort, sinkMaxRate, sinkMaxLanes, dpcdRev, nmodes;
+    char monitor[16];
+    struct ArcXeDisplayMode modes[ARCXE_DISPLAY_MAX_MODES];
+};
+
+int  arcxe_core_display_up(void *core);                 /* the engine, then a look at every port: monitors found */
+int  arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req);
+int  arcxe_core_display_plane_on(void *core);
+int  arcxe_core_display_check(void *core, uint32_t waitMs);
+void arcxe_core_display_off(void *core);
+void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out);
+const char *arcxe_core_display_port_name(uint32_t port);
+
+/*
  * What ArcXeFB says of the picture it adopted, as properties of its framebuffer (ArcXeIntelFramebuffer), set before
  * the framebuffer is registered. ArcXe reads them for the boot session's display pipe: when the console is another
  * display adapter's (a virtual machine: ARCXEFB_PROP_FOREIGN true) the display engine shows no plane to take the

@@ -944,7 +944,79 @@ checking the range against the other adapter's memory itself (`ArcXe::bootPipeMa
 
 Once started it offers one mode (the firmware's), a 60 Hz timer for vblank, a software cursor, and accepts and
 drops colour tables. It has no EDID, so macOS sees an unknown display. Sleep is not supported: after wake nothing
-re-lights the panel. It writes nothing to the display engine; mode setting is later work.
+re-lights the panel. It writes nothing to the display engine. Mode setting is ArcXe's (section 3a), and is not
+yet joined to this framebuffer: macOS still sees the one mode adopted here.
+
+## 3a. Mode setting (ArcXe 0.17.0): the card's own output, lit by the driver
+
+Until 0.17.0 nothing in this project wrote a register of the display engine: a picture was adopted, never made.
+In a virtual machine nobody makes one (the card's firmware never runs), so its outputs stayed dark. The code
+under `kexts/ArcXe/core/` named `xe_display*.c`, `xe_dp.c`, `xe_edid.c` and `xe_vbt.c` is the display engine's
+driver for one case: **pipe A, one DisplayPort output (single stream, 8b/10b, up to HBR3), one linear XRGB8888
+plane, the pipe's scaler when the framebuffer is not the mode's size.** It is ported from Linux v6.12's i915
+display code; each file names the functions it follows. The register offsets are written out in `xe_display.h`
+(i915's display headers do not compile outside Linux and are not vendored).
+
+**How it was written.** The same card and monitor were first run under Linux (the reference VM of
+[TEST-VM.md](TEST-VM.md)) and read out: every non-zero display register (`/dev/mem` on BAR 0, 4,454 of them),
+i915's debug log of the output being switched off and on, its power domain and watermark state, the
+configuration table and the EDID. The port was then written against that: the model's tests compare the
+registers a mode set leaves with the ones Linux left (below), and the first run on the card under macOS lit the
+monitor.
+
+**The pieces, in the order a mode set uses them:**
+
+| File | What it does |
+|---|---|
+| `xe_display_hw.c` | The engine below a mode (`icl_display_core_init`): the reset handshake, power well 1 with its fuse waits, the core display clock (one 1305.6 MHz PLL whose output is "squashed" to one of thirteen frequencies, `dg2_cdclk_table`), the data buffer's slices, the memory bus credits, the wait for the PHYs' calibration, two workarounds, power well 2, hot-plug detection. And the configuration table, read through the card's SPI registers (`spi_oprom_get_vbt`): in a virtual machine the option ROM is hidden, the flash is not |
+| `xe_vbt.c` | That table's general definitions block: which ports are wired, DisplayPort or HDMI, the AUX channel, the lane count, and **lane reversal**. On the A750 this was written with, every port's lanes are reversed; a port programmed without that bit sends training patterns the monitor never locks to. Without a table the ports are assumed straight, and the log says so |
+| `xe_dp.c` | The AUX channel (`intel_dp_aux_xfer`: a message in five data registers, the hardware's own time-out, retries on a deferred or garbled reply), DPCD reads and writes, the receiver's capabilities (with the extended field a DisplayPort 1.4 monitor hides its real rates in), the EDID over I2C-over-AUX with the segment pointer for blocks beyond the second; the port's PLL in the Synopsys PHY from i915's four tables (`dg2_dp_*_100`); link training as the specification orders it (clock recovery with pattern 1, equalisation with pattern 4, 3 or 2, the receiver's requests for more swing and pre-emphasis followed through `_dg2_snps_trans`) |
+| `xe_edid.c` | The base block's detailed timings and name, a CTA-861 extension's detailed timings and a few numbered ones, a DisplayID extension's type I and VII timings. Not standard timings (they need the CVT formulas) |
+| `xe_display.c` | Detection; the choice of mode and of link (the lowest rate and fewest lanes that carry it, as Linux chooses; the next ones if that does not train); the framebuffer (video memory the CPU reaches, mapped into one fixed 64 MiB range of the global GTT that is re-pointed at each new framebuffer); the sequence (`hsw_crtc_enable`, `tgl_ddi_pre_enable_dp`): PLL, the port's lane power, transcoder clock, DDI function, training, link ratios, timings, scaler, pipe workarounds, watermark level 0 and the plane's share of the data buffer, transcoder on, plane on; and the way back in Linux's order, which also takes a pipe over that a firmware lit |
+
+**What is deliberately less than Linux.** No reference counting of power domains (one output, known needs).
+No DMC firmware, so no DC power states; only watermark level 0 (the deeper levels serve those states). The
+core clock is changed only with every pipe off. Every mode set is a full one: dark, then lit (about 0.1 s of
+register work; the monitor takes its own time to show a picture again). No interrupts: the vertical blank is not
+taken, hot-plug is looked at when somebody asks. No gamma or colour matrix. 8 bits a colour unless 10 is asked
+for.
+
+**The kext's side** (`ArcXe.cpp`, "mode setting"). `display=1` in `/Library/ArcXe/config` lights the first
+DisplayPort monitor at its preferred mode after a bring-up that reached level 4 (a framebuffer needs the video
+memory manager), inside the traced attempt, so that the boot guard covers it. It does this only where no
+firmware lit the card: a firmware's pipe is the picture `ArcXeFB` adopted, and it is taken over only by the
+sysctl's word `takeover`. `sudo sysctl debug.arcxe_display=<words>` does the same by hand: `on`, a size with an
+optional rate (`2560x1440@144`), `off`, `detect`, `check`, and with a mode `port=B`, `bpc=10`, `fb=2560x1600`,
+`lanes=2`, `rate=540000`, `mirror`. The framebuffer is painted (bars, a ramp, a white edge on all four sides)
+through a write-combining mapping of its own before the plane is switched on. `ioreg -r -c ArcXe -d 1` has the
+state under `ArcXeDisplay` (the monitor, its modes, the link as trained, the framebuffer, counts), and
+`tools/arcxe-report.sh` prints it.
+
+`check` is what stands in for eyes: over half a second it asks whether the pipe counted frames, whether it
+reported an underrun, and what the monitor says in its own registers (every lane's clock recovered, equalised
+and symbol-locked, the lanes aligned, and "receiving a stream in sync"). It is run after every mode set.
+
+**The mirror** (`display-mirror=1`, or the word `mirror`). In a virtual machine the desktop is on the emulated
+adapter's screen, where `ArcXeFB` adopted it. With the mirror the framebuffer has that screen's size (the
+pipe's scaler fits it into the monitor's mode with its shape kept: 2560 x 1600 becomes 2304 x 1440 in the
+middle of 2560 x 1440), and a 60 Hz thread call copies the screen to it when it has changed: all of it after
+the display pipe wrote a frame, the pointer's rows when only the pointer moved (the pointer is `ArcXeFB`'s,
+composited in the screen's memory), all of it twice a second regardless, and fifteen times a second when no
+display pipe writes the screen (the software compositor tells nobody). A copy of 2560 x 1600 takes about 2 ms
+there. It is a second copy of every frame and a stop-gap: the end state is the framebuffer macOS sees being the
+card's own ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left", item 7a).
+
+**Tests** (`tests/host/test_display.h`, model in `tests/host/mock_display.c`). The model has the display
+engine's registers behave (wells that come up, PLLs that lock, the flash, hot-plug pins) and a monitor behind an
+AUX channel: its DPCD, its EDID (the real monitor's 384 bytes), and a training state machine that wants the
+board's lane order, the rate and lane count it was told, the pattern the port is really sending, and levels the
+test chooses. The model counts what hardware does not forgive. The tests: the EDID and table parsers with
+damaged and random input; the arithmetic against Linux's numbers (link ratios 7040022/8388608 and
+469334/524288, watermark 21 blocks and 1 line, core clock 204 MHz); a mode set whose 51 registers must be the
+ones Linux left on the card; other modes and links, the scaler, a receiver that asks for more swing, a rate that
+never locks (the next link is taken), late and garbled AUX replies, a PLL or power well or pipe that does not
+come up (everything dark and given back each time), no table on a board with crossed lanes (nothing trains, and
+that is said), and a firmware's pipe taken over.
 
 ## 4. Testing without a card
 

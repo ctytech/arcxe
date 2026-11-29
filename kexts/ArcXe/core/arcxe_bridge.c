@@ -551,3 +551,133 @@ uint32_t arcxe_core_client_call_size(uint32_t nr)
 {
     return xe_file_ioctl_size(nr);
 }
+
+/* --- mode setting ------------------------------------------------------------------------------------------- */
+/* A framebuffer is video memory: nothing can be lit before the manager of it is up (level 4). */
+static bool display_possible(const struct xe_device *xe)
+{
+    return xe->reached >= XE_STAGE_MEM_OBJECTS && xe->vram_mgr.ready && !xe->wedged;
+}
+
+int arcxe_core_display_up(void *core)
+{
+    struct xe_device *xe = core;
+    int ret;
+
+    if (!display_possible(xe))
+        return -XE_ENODEV;
+    ret = xe_display_init(xe);
+    if (ret)
+        return ret;
+    return xe_display_detect(xe);
+}
+
+int arcxe_core_display_modeset(void *core, const struct ArcXeDisplayRequest *req)
+{
+    struct xe_device *xe = core;
+    const struct xe_display_request r = {
+        .port = req->port, .width = req->width, .height = req->height, .refresh_hz = req->refreshHz,
+        .fb_width = req->fbWidth, .fb_height = req->fbHeight, .bpc = (u8)req->bpc, .max_rate = req->maxRate,
+        .max_lanes = (u8)req->maxLanes, .plane_off = req->planeOff != 0,
+    };
+
+    if (!display_possible(xe) || !xe->display.hw_ready)
+        return -XE_ENODEV;
+    return xe_display_modeset(xe, &r);
+}
+
+int arcxe_core_display_plane_on(void *core)
+{
+    return xe_display_plane_on(core);
+}
+
+int arcxe_core_display_check(void *core, uint32_t waitMs)
+{
+    return xe_display_check(core, waitMs);
+}
+
+void arcxe_core_display_off(void *core)
+{
+    xe_display_disable(core);
+}
+
+const char *arcxe_core_display_port_name(uint32_t port)
+{
+    return port < XE_PORT_COUNT ? xe_port_descs[port].name : "?";
+}
+
+static void fill_mode(const struct xe_mode *m, struct ArcXeDisplayMode *out)
+{
+    out->width = m->hdisplay;
+    out->height = m->vdisplay;
+    out->refreshMilliHz = xe_mode_refresh_mhz(m);
+    out->clock = m->clock;
+    out->flags = (m->flags & XE_MODE_PREFERRED) ? 1 : 0;
+}
+
+void arcxe_core_display_state(const void *core, struct ArcXeDisplayState *out)
+{
+    const struct xe_device *xe = core;
+    const struct xe_display *d = &xe->display;
+    const struct xe_display_port *mon = NULL;
+    unsigned int p, i;
+
+    memset(out, 0, sizeof(*out));
+    out->ready = d->hw_ready;
+    out->vbtValid = d->vbt_valid;
+    out->tookOver = d->took_over;
+    out->cdclk = d->cdclk;
+    for (p = 0; p < XE_PORT_COUNT; p++) {
+        if (d->ports[p].connected)
+            out->connected |= 1u << p;
+        if (d->ports[p].dp_sink && d->ports[p].info.nmodes) {
+            out->sinks |= 1u << p;
+            if (!mon || (d->active && d->port == p)) {
+                mon = &d->ports[p];
+                out->monitorPort = p;
+            }
+        }
+        if (d->ports[p].vbt.present && d->ports[p].vbt.lane_reversal)
+            out->reversed |= 1u << p;
+    }
+    out->active = d->active;
+    out->port = d->port;
+    out->bpc = d->bpc;
+    out->scaled = d->scaled;
+    if (d->active) {
+        fill_mode(&d->mode, &out->mode);
+        out->htotal = d->mode.htotal;
+        out->vtotal = d->mode.vtotal;
+    }
+    out->linkRate = d->link.rate;
+    out->lanes = d->link.lanes;
+    out->pattern = d->link.pattern;
+    out->vswing = d->link.vswing[0];
+    out->preemph = d->link.preemph[0];
+    out->crTries = d->link.cr_tries;
+    out->eqTries = d->link.eq_tries;
+    out->fbWidth = d->fb.width;
+    out->fbHeight = d->fb.height;
+    out->fbRowBytes = d->fb.stride;
+    out->fbGgtt = d->fb.ggtt;
+    out->fbVramOffset = d->fb.vram_offset;
+    out->fbBytes = d->fb.bytes;
+    out->modesets = d->modesets;
+    out->failures = d->modeset_failures;
+    out->trainFailures = d->train_failures;
+    out->auxTransfers = d->aux_transfers;
+    out->auxRetries = d->aux_retries;
+    out->auxFailures = d->aux_failures;
+    out->frameCount = d->last_frame_count;
+    out->lastError = d->last_error;
+    if (mon) {
+        out->sinkMaxRate = mon->sink.max_rate;
+        out->sinkMaxLanes = mon->sink.max_lanes;
+        out->dpcdRev = mon->sink.dpcd[0];
+        out->nmodes = mon->info.nmodes < ARCXE_DISPLAY_MAX_MODES ? mon->info.nmodes : ARCXE_DISPLAY_MAX_MODES;
+        for (i = 0; i < sizeof(out->monitor) - 1 && mon->info.name[i]; i++)
+            out->monitor[i] = mon->info.name[i];
+        for (i = 0; i < out->nmodes; i++)
+            fill_mode(&mon->info.modes[i], &out->modes[i]);
+    }
+}

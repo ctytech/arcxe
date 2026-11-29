@@ -29,6 +29,12 @@ static int pcode_mailbox_rw(struct xe_device *xe, u32 mbox, u32 *data0, u32 time
     return err ? -XE_EPROTO : 0;
 }
 
+/* One read through the mailbox: *val goes in as the request's data and comes back as the answer. */
+int xe_pcode_read(struct xe_device *xe, u32 mbox, u32 *val)
+{
+    return pcode_mailbox_rw(xe, mbox, val, 1);
+}
+
 int xe_pcode_ready(struct xe_device *xe, u32 timeout_us)
 {
     const u64 end = xe_os_time_us() + timeout_us;

@@ -1,4 +1,89 @@
-# ArcXe development handoff — 2026-11-29: an accelerated desktop with a pointer on a physical PC's own display, 5 ms a frame
+# ArcXe development handoff — 2026-11-29: the driver lights a DisplayPort monitor itself (branch `mode-setting`); on `main`, an accelerated desktop with a pointer on a physical PC's own display
+
+## 0c. 2026-11-29, later: mode setting (branch `mode-setting`, ArcXe 0.17.0; not merged, not pushed, not released)
+
+The owner asked for "the mode setting function", on a branch of its own, tested in the VM. What follows was
+run; where something is inferred it says so. The design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a.
+
+- **What exists now.** `kexts/ArcXe/core/xe_display.c`, `xe_display_hw.c`, `xe_dp.c`, `xe_edid.c`, `xe_vbt.c`
+  and `xe_display.h` (about 2,600 lines): the card's display engine for pipe A, one DisplayPort output, one
+  plane, the pipe's scaler; ported from Linux v6.12's i915 display code. In the kext: `display=1` (light the
+  monitor after the bring-up, where no firmware lit the card), `display-mirror=1` (show the console's screen
+  on it), `sysctl debug.arcxe_display` (by hand: `on`, `2560x1440@144`, `off`, `detect`, `check`, options),
+  the registry's `ArcXeDisplay`. ArcXeFB is unchanged (0.4.1, as on `main`).
+- **How it was got right before it touched the card.** The Linux reference VM (100) was started on the card
+  (VM 101 stopped meanwhile; never both). It found the monitor on `DP-2` (port B) and lit it, and was read out:
+  4,454 non-zero display registers through `/dev/mem`, i915's debug log of a display off and on, its debugfs
+  state, the configuration table (8,701 bytes; all four ports lane-reversed) and the EDID. They are in
+  `out/readings/modeset-2026-11-29/` (not in the repository). The model's tests then held the port to those
+  registers: `test_display_modeset` compares 51 of them, and passed on its first run except for one counter the
+  test itself had wrong. The first Linux numbers that turned out to differ from v6.12's source: the data M/N
+  denominator (6.18 programs a fixed 0x800000) and the line-time watermark (rounded up); the port follows what
+  was on the card.
+- **On the card, under macOS 26.6.1 in the VM, at the first attempt of each step** (10:43, ArcXe 0.17.0 with the
+  desktop session running at the login window):
+  - `detect`: the engine up (core clock 163.2 MHz), the table read from the flash, port B: "G25H4",
+    DisplayPort 1.4, up to 8.1 Gbit/s x 4 lanes, TPS4, 15 modes, 33 AUX transfers, no retry; 0.11 s.
+  - `on`: lit at 2560 x 1440 at 60 Hz in 0.41 s: link 2.7 Gbit/s x 4 lanes, pattern 4, swing 2, pre-emphasis 1
+    (3 + 2 tries; under Linux the same monitor settled on swing 1; a later mode set here did too), framebuffer
+    at video memory 0xefc0000 behind GTT 0xfa0f0000, core clock 204 MHz; the check passed.
+  - Frames counted: 333 in 5.543 s and 332 in 5.541 s (60.07 and 59.92 a second).
+  - Eight more mode sets in a row, each followed by a passing check: 2560 x 1440 at 144 Hz (5.4 Gbit/s x 4),
+    1920 x 1080 at 60 (1.62 x 4), 2560 x 1440 at 250 (8.1 x 4, core clock 530.4 MHz), at 120 with 10 bits
+    (5.4 x 4), 1280 x 720 (1.62 x 2), a 2560 x 1600 framebuffer scaled into 2560 x 1440, 640 x 480 (1.62 x 1),
+    and back. So all four PLL tables, 1, 2 and 4 lanes, both depths and the scaler have run on hardware.
+  - `off`, then on again; a `debug.arcxe_run=1` beside it was refused as before (WindowServer has the device).
+- **At boot** (`display=1`, `display-mirror=1`, 10:52): lit and mirroring 17.5 s after the start, inside the
+  attempt (the trace's `== end` comes after it), then serving, the pipe ready, and WindowServer's Metal
+  compositor a minute later as on every boot there. After four more minutes: frame 14,581 (60.0 a second),
+  check passed, 12,504 pipe transactions completed (7 `FailedUnknownSet`, as always), 8,745 full mirror copies
+  (17.9 s of copying in 243 s; 1.6 to 2.1 ms each, the longest 10.3 ms), 32 of 32 sampled rows the same in the
+  console's screen and in the framebuffer the card scans out. The host's capture of the console at that moment
+  is the login window (`out/readings/modeset-2026-11-29/screen-1054-console-while-mirrored.png`).
+- **Not seen: the monitor.** No session and no camera looked at it. What says a picture is there: the pipe
+  counts frames at the mode's rate, reports no underrun, and the monitor's DPCD says every lane is locked, the
+  lanes aligned, and a stream "in sync"; and the framebuffer's rows are the console's. Whether it looks right
+  (colours, the scaler's 2304 x 1440 window in the middle, the pointer) is the owner's to say.
+- **The Proxmox host then reset twice, and why is not known.** At about 11:00:25, some eight minutes into the
+  boot above (display lit and mirroring since 17 s, WindowServer compositing, the last check passed at 10:58),
+  the host went away without a shutdown: its journal ends in the middle of ordinary lines, `last` says
+  "crash", the guest's serial log has ordinary chatter up to 11:00:24 and no panic. It came back by itself at
+  11:02. **At about 11:04:30 it did so again, with both VMs stopped and nothing of this project running**, and
+  came back at 11:05. Read on the host afterwards: no machine check, no AER line in either boot's kernel log,
+  nothing in pstore, the uncorrectable and correctable error status of the root port and of the card's own
+  switch all clear (the card's switch ports show `CorrErr+ UnsupReq+` in their device status, as they do after
+  any enumeration), 42 degrees. So: one reset while this driver drove the display and copied about 590 MB a
+  second into BAR 2 (the mirror; nothing in the VM had written the card's memory at that rate before), and one
+  with the card idle under `vfio-pci`. The second speaks against the driver as the cause and for the machine
+  (or somebody at its power button); it does not clear the first. The card is the one that dropped off the bus
+  in the first PC (section 0b). **Until this is understood, treat a host reset during display work as a
+  possible consequence of it**: the experiment that would tell is the same boot with `display=1` and without
+  the mirror, then with it, each for half an hour, with the owner's yes (a reset is a power cut for the guest's
+  disk). macOS was running when the host died under it the first time; its volume has not been checked since.
+- **What the VM is left as.** Stopped (the host's resets stopped it; `onboot` is 0), and not started again by
+  this session. Guest: ArcXe 0.17.0 and ArcXeFB 0.4.1 installed (`/Library/ArcXe/backup/20261129-*`
+  hold what they replaced: 0.16.0 and 0.3.0), `/Library/ArcXe/config` = `level=8 auto=1 desktop=1
+  boot-settle-ms=2000 display=1 display-mirror=1` (before: `config.pre-display-20261129` beside it; remove the
+  last two lines and restart to have the outputs dark again). **So the next start of VM 101 lights the monitor
+  and mirrors, 17 s in**, unless the config is put back first (it is read about 15 s into the boot; SSH answers
+  at 10 s). Host: nothing changed but a helper script in
+  `/tmp`. VM 100 stopped. OpenCore, boot arguments, the VMs' definitions: untouched.
+- **ArcXeFB 0.4.1 ran in the VM for the first time** (it came with the build; on `main` since the morning, run
+  until now only on the second PC): the pointer's code, the pipe's 64-bit stores: the session starts, the
+  pipe's speed test says a MiB of the emulated screen is written in 139 us by `memcpy` and 98 us by 64-bit
+  stores, nothing new in the logs.
+- **Found on the way.** Port TC1's hot-plug pin reads "plugged in" on this board, which has no such port
+  (only the table's ports are believed). A `shutdown_stall` report is written at every restart of the guest,
+  before this work too (10:00, with 0.16.0).
+- **Open, in the order they matter** ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left", item 7): the framebuffer
+  macOS sees is not the one lit here (so no resolution change from System Settings, and in the VM a second copy
+  of every frame); a PC whose firmware lit the card has not been tried (`takeover` exists and is model-tested
+  only, and would take the picture from under ArcXeFB); hot-plug is not an event; nothing retrains a link that
+  drops; HDMI; sleep. The longest it has run is the eight minutes above, which ended with the host's reset.
+- **The checks to repeat after any change here:** `tests/run.sh` (101,925 checks); on the guest
+  `sudo sysctl debug.arcxe_display=check` (0 and "checked: ..." in `ArcXeDisplay`'s Note), and the mode list
+  walked as above.
+
 
 ## 0a. 2026-11-29: a second physical PC: why its desktop stayed in software, and the first accelerated desktop on a card's own display
 
@@ -171,7 +256,8 @@ password**, so this session could only look. What it saw (three boots in the tra
     (its `IOAFResourceTest`), a probe at the compositor's start. Not the pointer, and answered nil as before.
   - The host tests under `ARCXE_ASAN=1` stop at `test_level4_failures` (`test_core.c:2475` reads a block the
     line before freed: the test's own, older than this). Not fixed here.
-- "Let the driver light a display": it cannot. There is no mode setting (section 6); on this PC the picture is
+- "Let the driver light a display": it could not on that morning (since then: section 0c, DisplayPort only,
+  not yet under the desktop). There was no mode setting (section 6); on this PC the picture is
   the firmware's and ArcXeFB adopts it. An untested thought for the AMFI argument: AMFIPass is said to let
   OpenCore Legacy Patcher's re-signed system bundles load with AMFI on; how it recognises them was not found.
 

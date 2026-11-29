@@ -105,6 +105,10 @@ report() {
         echo "(ArcXe is not running)"
     fi
     echo
+    echo "== mode setting (ArcXeDisplay; sysctl debug.arcxe_display: $(sysctl -n debug.arcxe_display 2>/dev/null || echo "not there"))"
+    ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplay"' | sed -e 's/^ *"ArcXeDisplay" = {//' -e 's/}$//' -e 's/,"/\
+  "/g' -e 's/^"/  "/'
+    echo
     echo "== ArcXe log"
     ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXeLog" = ' \
         | sed -e 's/^.*"ArcXeLog" = (//' -e 's/)$//' -e 's/^"//' -e 's/"$//' | awk '{ gsub(/","/, "\n"); print }' || true

@@ -27,6 +27,7 @@
 #include "xe_step_types.h"
 
 #include "xe_os.h"
+#include "xe_display.h"
 
 /* Errors are negative; the numbers are Darwin's errno values so a log line reads the same on both sides. */
 #define XE_EPERM      1
@@ -1067,6 +1068,7 @@ struct xe_device {
     struct xe_vram vram;
     struct xe_ggtt ggtt;
     struct xe_pipe_state pipe[XE_MAX_PIPES];
+    struct xe_display display;      /* mode setting (xe_display.c): what this driver itself lit */
     struct xe_guc guc;
 
     struct xe_gt gt;
@@ -1157,6 +1159,7 @@ static inline bool xe_force_wake_held(const struct xe_device *xe, enum xe_fw_dom
 /* xe_pcode.c */
 int  xe_pcode_ready(struct xe_device *xe, u32 timeout_us);
 int  xe_wait_for_lmem_ready(struct xe_device *xe, u32 timeout_us);
+int  xe_pcode_read(struct xe_device *xe, u32 mbox, u32 *val);
 
 /* xe_vram.c */
 int  xe_vram_probe(struct xe_device *xe);
@@ -1193,6 +1196,9 @@ u64  xe_ggtt_read_pte(struct xe_device *xe, u64 addr);
 int  xe_ggtt_reserve(struct xe_device *xe, u64 start, u64 size);
 int  xe_ggtt_insert_dma(struct xe_device *xe, const struct xe_dma *dma, u32 *ggtt_addr);
 void xe_ggtt_remove(struct xe_device *xe, u32 ggtt_addr, u32 npages);
+int  xe_ggtt_alloc_range(struct xe_device *xe, u32 size, u32 *ggtt_addr);
+int  xe_ggtt_map_vram(struct xe_device *xe, u32 ggtt_addr, u64 vram_offset, u64 size);
+void xe_ggtt_unmap_range(struct xe_device *xe, u32 ggtt_addr, u32 npages);
 void xe_ggtt_invalidate(struct xe_device *xe);
 
 /* host pages mapped in the global GTT, the way every buffer the GuC or an engine reads is made (xe_ggtt.c) */

@@ -4085,6 +4085,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_pipe.h"
 #include "test_boot.h"
 #include "test_cursor.h"
+#include "test_display.h"
 
 #define RUN(t)                                              \
     do {                                                    \
@@ -4232,6 +4233,14 @@ int main(int argc, char **argv)
     RUN(test_pipe_transactions());
     RUN(test_pipe_marks());
     RUN(test_cursor());
+    RUN(test_edid());
+    RUN(test_vbt());
+    RUN(test_display_math());
+    RUN(test_display_modeset());
+    RUN(test_display_modes());
+    RUN(test_display_failures());
+    RUN(test_display_lane_reversal());
+    RUN(test_display_takeover());
     RUN(test_pipe_clients());
     RUN(test_boot_session());
     RUN(test_real_firmware(real_fw));

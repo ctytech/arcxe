@@ -154,6 +154,62 @@ int xe_ggtt_insert_dma(struct xe_device *xe, const struct xe_dma *dma, u32 *ggtt
     return 0;
 }
 
+/*
+ * A range of addresses with nothing behind it yet, for somebody who will point it at different memory over time
+ * (the display's framebuffer). Taken from the top like every mapping, and like them never given back.
+ */
+int xe_ggtt_alloc_range(struct xe_device *xe, u32 size, u32 *ggtt_addr)
+{
+    struct xe_ggtt *g = &xe->ggtt;
+    const u64 bytes = ALIGN((u64)size, (u64)SZ_64K);
+    u64 top = ALIGN_DOWN(g->next_top, (u64)SZ_64K), start;
+
+    if (!bytes)
+        return -XE_EINVAL;
+    for (;;) {
+        u64 blocker;
+
+        if (top < g->floor + bytes)
+            return -XE_ENOSPC;
+        start = top - bytes;
+        blocker = ggtt_reserved_below(g, start, top);
+        if (blocker == U64_MAX)
+            break;
+        top = ALIGN_DOWN(blocker, (u64)SZ_64K);
+    }
+    g->next_top = start;
+    *ggtt_addr = (u32)start;
+    return 0;
+}
+
+/* Points `size` bytes of addresses from ggtt_addr on at video memory: what the display engine scans out from. */
+int xe_ggtt_map_vram(struct xe_device *xe, u32 ggtt_addr, u64 vram_offset, u64 size)
+{
+    const u32 npages = (u32)(size >> XE_PAGE_SHIFT);
+    u64 pte = 0;
+    u32 i;
+
+    if (!npages || (size & (XE_PAGE_SIZE - 1)) || (vram_offset & (XE_PAGE_SIZE - 1)) ||
+        vram_offset + size > xe->vram.usable_size)
+        return -XE_EINVAL;
+    for (i = 0; i < npages; i++) {
+        pte = (xe->vram.tile_offset + vram_offset + (u64)i * XE_PAGE_SIZE) | XE_GGTT_PTE_DM | XE_PAGE_PRESENT;
+        ggtt_set_pte(xe, (u64)ggtt_addr + (u64)i * XE_PAGE_SIZE, pte);
+    }
+    if (xe_ggtt_read_pte(xe, (u64)ggtt_addr + (u64)(npages - 1) * XE_PAGE_SIZE) != pte) {
+        xe_err(xe, "global GTT entries at %#x did not hold what was written", ggtt_addr);
+        xe_ggtt_unmap_range(xe, ggtt_addr, npages);
+        return -XE_EIO;
+    }
+    xe_ggtt_invalidate(xe);
+    return 0;
+}
+
+void xe_ggtt_unmap_range(struct xe_device *xe, u32 ggtt_addr, u32 npages)
+{
+    xe_ggtt_remove(xe, ggtt_addr, npages);
+}
+
 void xe_ggtt_remove(struct xe_device *xe, u32 ggtt_addr, u32 npages)
 {
     u32 i;

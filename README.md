@@ -25,11 +25,15 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## What does not
 
-- **No mode setting.** The driver cannot light a display. It adopts a picture that something else lit and
-  offers that one mode: the firmware's (GOP) picture on a PC whose firmware drives the card, or, in a virtual
-  machine, the emulated adapter's screen. No resolution change, no second display, no hot-plug, no sleep and
-  wake. The pointer is drawn by the driver into the screen's memory (it answers macOS as a hardware cursor; the
-  card's own cursor plane is not used). **In a virtual machine the card's own outputs stay dark.**
+- **Mode setting is new, narrow, and not yet what the desktop runs on** (branch `mode-setting`, ArcXe 0.17.0).
+  The driver can light one DisplayPort monitor itself: it reads the card's configuration table and the
+  monitor's EDID, trains the link and runs a pipe on a framebuffer of its own, in any mode the monitor lists
+  that the link carries (`display=1` in the config, or `sudo sysctl debug.arcxe_display=2560x1440@144`). In a
+  virtual machine it can also show the desktop there, by copying the emulated screen (`display-mirror=1`). What
+  it does not do: HDMI, a second display, hot-plug, sleep and wake, the card's cursor plane; and macOS itself
+  does not know about any of it: the framebuffer macOS sees still offers the one mode it adopted (the
+  firmware's picture on a PC, the emulated adapter's screen in a virtual machine), so nothing in System
+  Settings changes a resolution. Tried on one card with one monitor, for minutes.
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.

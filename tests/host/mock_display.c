@@ -1,0 +1,595 @@
+// SPDX-License-Identifier: MIT
+/*
+ * The model's display engine, and a DisplayPort monitor on one of its ports.
+ *
+ * It answers what a DG2's display registers answer to the sequence xe_display.c runs: power wells that come up
+ * when asked, PLLs that lock, a data buffer, the flash with the configuration table, hot-plug pins, an AUX
+ * channel with a receiver behind it (its capability registers, its EDID over I2C, and a link-training state
+ * machine that wants the lanes the way the board has them and the voltage levels the test names), a pipe that
+ * counts frames at the rate its timings and its link ratio give, and a plane that must be armed on mapped memory.
+ *
+ * And it keeps count of what real hardware punishes without saying so: a port buffer enabled before its PLL has
+ * locked, a transcoder enabled without power, a clock changed under a running pipe, a plane armed on addresses
+ * with nothing behind them. A test checks that count stayed zero.
+ */
+#include <stdio.h>
+#include <string.h>
+#include "xe_core.h"
+#include "mock_os.h"
+
+#define D(os) (&(os)->disp)
+
+static void violation(struct xe_os *os, const char *what)
+{
+    struct mock_display *d = D(os);
+
+    if (!d->violations++)
+        snprintf(d->first_violation, sizeof(d->first_violation), "%s", what);
+}
+
+/* --- small readings of the model's own registers -------------------------------------------------------------- */
+static bool main_well(struct xe_os *os, unsigned int idx) { return mock_peek32(os, 0x45404) & XD_PWR_WELL_STATE(idx); }
+static bool ddi_well(struct xe_os *os, unsigned int idx) { return mock_peek32(os, 0x45454) & XD_PWR_WELL_STATE(idx); }
+static bool aux_well(struct xe_os *os, unsigned int idx) { return mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(idx); }
+static bool cdclk_locked(struct xe_os *os) { return mock_peek32(os, 0x46070) & XD_DE_PLL_LOCK; }
+
+static int phy_of_pll_reg(u32 off)
+{
+    switch (off) {
+    case 0x46010: return 0;
+    case 0x46014: return 1;
+    case 0x46018: return 2;
+    case 0x4601c: return 3;
+    case 0x46030: return 4;
+    default:      return -1;
+    }
+}
+
+/* A port's PLL runs once it is enabled and forced; it stops when both are taken away. */
+static bool pll_locked(struct xe_os *os, unsigned int phy)
+{
+    const bool enable = mock_peek32(os, XD_DG2_PLL_ENABLE(phy)) & XD_PLL_ENABLE;
+    const bool force = mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV(phy)) & XD_SNPS_PHY_MPLLB_FORCE_EN;
+
+    if (D(os)->pll_never_locks)
+        return false;
+    return enable && force;
+}
+
+/* The link rate a PHY's PLL registers give, from the multiplier and the divider after it (kHz, 0: unknown). */
+static u32 pll_rate(struct xe_os *os, unsigned int phy)
+{
+    const u32 mult = mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV2(phy)) & 0xfff;
+    const u32 tx_div = (mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV(phy)) >> 5) & 7;
+
+    if (mult == 226 && tx_div == 2)
+        return 162000;
+    if (mult == 184 && tx_div == 1)
+        return 270000;
+    if (mult == 184 && tx_div == 0)
+        return 540000;
+    if (mult == 292 && tx_div == 0)
+        return 810000;
+    return 0;
+}
+
+static const struct xe_port_desc *desc_by_ddi(int ddi)
+{
+    unsigned int p;
+
+    for (p = 0; p < XE_PORT_COUNT; p++)
+        if (xe_port_descs[p].ddi == ddi)
+            return &xe_port_descs[p];
+    return NULL;
+}
+
+static bool transcoder_running(struct xe_os *os, unsigned int t)
+{
+    return mock_peek32(os, XD_TRANSCONF(t)) & XD_TRANSCONF_ENABLE;
+}
+
+/* --- the monitor ------------------------------------------------------------------------------------------------- */
+/* The pattern the port is sending, in the receiver's numbering (0: the picture or idle). */
+static u8 wire_pattern(struct xe_os *os)
+{
+    const u32 tp = mock_peek32(os, XD_DP_TP_CTL(0));
+
+    if (!(tp & XD_DP_TP_CTL_ENABLE))
+        return 0xff;
+    switch (tp & XD_DP_TP_CTL_LINK_TRAIN_MASK) {
+    case XD_DP_TP_CTL_LINK_TRAIN_PAT1: return 1;
+    case XD_DP_TP_CTL_LINK_TRAIN_PAT2: return 2;
+    case XD_DP_TP_CTL_LINK_TRAIN_PAT3: return 3;
+    case XD_DP_TP_CTL_LINK_TRAIN_PAT4: return 7;
+    default:                           return 0;
+    }
+}
+
+/* Is anything arriving at the receiver that it could lock to, at the rate and lane count it was told? */
+static bool link_physical(struct xe_os *os)
+{
+    struct mock_display *d = D(os);
+    const struct xe_port_desc *pd = desc_by_ddi(d->sink_ddi);
+    const u32 buf = pd ? mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) : 0;
+    const u32 lanes = d->dpcd[0x101] & 0x1f, rate = (u32)d->dpcd[0x100] * 27000;
+
+    if (!pd || !(buf & XD_DDI_BUF_CTL_ENABLE) || !ddi_well(os, pd->ddi) || !pll_locked(os, pd->phy))
+        return false;
+    if (!!(buf & XD_DDI_BUF_PORT_REVERSAL) != d->board_lanes_reversed)
+        return false;
+    if (((buf >> 1) & 7) + 1 != lanes || !lanes || pll_rate(os, pd->phy) != rate || !rate)
+        return false;
+    if (XD_TRANS_CLK_SEL_OF(mock_peek32(os, XD_TRANS_CLK_SEL(0))) != pd->phy)
+        return false;
+    if (d->fail_rate && rate == d->fail_rate)
+        return false;
+    if (d->dpcd[0x108] != 0x01)             /* it was not told 8b/10b */
+        return false;
+    return true;
+}
+
+/* A lane's levels as the receiver was told them, valid only if the PHY's registers hold that table row. */
+static bool lane_levels(struct xe_os *os, unsigned int lane, unsigned int *vs, unsigned int *pe)
+{
+    static const struct { u8 vswing, pre, post; } trans[] = {
+        { 25, 0, 0 }, { 32, 0, 6 }, { 35, 0, 10 }, { 43, 0, 17 }, { 35, 0, 0 },
+        { 45, 0, 8 }, { 48, 0, 14 }, { 47, 0, 0 }, { 55, 0, 7 }, { 62, 0, 0 },
+    };
+    static const u8 first[4] = { 0, 4, 7, 9 };
+    const struct xe_port_desc *pd = desc_by_ddi(D(os)->sink_ddi);
+    const u8 set = D(os)->dpcd[0x103 + lane];
+    u32 eq;
+    unsigned int level;
+
+    *vs = set & 3;
+    *pe = (set >> 3) & 3;
+    if (!pd || *vs + *pe > 3)
+        return false;
+    level = first[*vs] + *pe;
+    eq = mock_peek32(os, XD_SNPS_PHY_TX_EQ(lane, pd->phy));
+    return eq == (XD_SNPS_PHY_TX_EQ_MAIN(trans[level].vswing) | XD_SNPS_PHY_TX_EQ_PRE(trans[level].pre) |
+                  XD_SNPS_PHY_TX_EQ_POST(trans[level].post));
+}
+
+/* DPCD 0x202..0x207 as the receiver would give them now. */
+static void sink_status(struct xe_os *os, u8 st[6])
+{
+    struct mock_display *d = D(os);
+    const u8 pattern = d->dpcd[0x102] & 0x0f, wire = wire_pattern(os);
+    const unsigned int lanes = d->dpcd[0x101] & 0x1f;
+    const bool phys = link_physical(os);
+    unsigned int l;
+    bool cr_all = lanes > 0, eq_all = lanes > 0;
+
+    memset(st, 0, 6);
+    for (l = 0; l < 4; l++) {
+        unsigned int vs, pe;
+        const bool levels = lane_levels(os, l, &vs, &pe);
+        u8 lane = 0;
+
+        if (l < lanes) {
+            if (pattern == 0) {
+                if (d->trained && phys)
+                    lane = 0x7;
+            } else if (phys && levels && wire == pattern) {
+                if (vs >= d->need_vswing)
+                    lane |= 0x1;
+                if (pattern != 1 && (lane & 1) && pe >= d->need_preemph && (pattern != 7 || (d->dpcd[3] & 0x80)))
+                    lane |= 0x6;
+            }
+            if (!(lane & 1))
+                cr_all = false;
+            if ((lane & 7) != 7)
+                eq_all = false;
+        }
+        st[l >> 1] |= (u8)(lane << ((l & 1) * 4));
+        st[4 + (l >> 1)] |= (u8)((d->need_vswing | (d->need_preemph << 2)) << ((l & 1) * 4));
+    }
+    if (pattern == 1) {
+        d->trained = false;
+        if (cr_all)
+            d->cr_reached++;
+    } else if (pattern != 0 && eq_all) {
+        d->trained = true;
+    }
+    if (eq_all)
+        st[2] |= 0x01;                      /* the lanes are aligned with each other */
+    /* the stream: the link trained, the port sending the picture, and a transcoder feeding it */
+    if (pattern == 0 && d->trained && phys && wire == 0 && transcoder_running(os, 0) &&
+        (mock_peek32(os, XD_DP_TP_CTL(0)) & XD_DP_TP_CTL_LINK_TRAIN_MASK) == XD_DP_TP_CTL_LINK_TRAIN_NORMAL)
+        st[3] |= 0x01;
+}
+
+static u8 dpcd_read(struct xe_os *os, u32 addr)
+{
+    struct mock_display *d = D(os);
+
+    if (addr >= 0x2200 && addr < 0x2210)
+        return d->dpcd_ext[addr - 0x2200];
+    if (addr >= 0x202 && addr <= 0x207) {
+        u8 st[6];
+
+        sink_status(os, st);
+        return st[addr - 0x202];
+    }
+    return addr < sizeof(d->dpcd) ? d->dpcd[addr] : 0;
+}
+
+static void dpcd_write(struct xe_os *os, u32 addr, u8 v)
+{
+    struct mock_display *d = D(os);
+
+    if (addr >= 0x100 && addr < sizeof(d->dpcd))
+        d->dpcd[addr] = v;
+    if (addr == 0x102) {
+        d->pattern_writes++;
+        if ((v & 0x0f) == 1)
+            d->trained = false;
+    }
+}
+
+static u32 pack(const u8 *b, int n)
+{
+    u32 v = 0;
+    int i;
+
+    for (i = 0; i < n && i < 4; i++)
+        v |= (u32)b[i] << ((3 - i) * 8);
+    return v;
+}
+
+/* One AUX transaction on channel `ch`: the request is in the data registers, `n` bytes of it. */
+static void aux_transaction(struct xe_os *os, unsigned int ch, unsigned int n)
+{
+    struct mock_display *d = D(os);
+    const u32 ctl = XD_DP_AUX_CH_CTL(ch);
+    u8 tx[20], rx[20];
+    unsigned int i, len, rn = 1;
+    u32 addr;
+    u8 req;
+
+    d->aux_transactions++;
+    for (i = 0; i < 20; i++)
+        tx[i] = (u8)(mock_peek32(os, XD_DP_AUX_CH_DATA(ch, i >> 2)) >> ((3 - (i & 3)) * 8));
+    if (!aux_well(os, ch))
+        violation(os, "an AUX transaction on a channel whose power well is off");
+    if (d->sink_ddi < 0 || (int)ch != d->sink_aux || !aux_well(os, ch) || n < 3) {
+        d->aux_timeouts++;
+        mock_poke32(os, ctl, XD_AUX_DONE | XD_AUX_TIME_OUT_ERROR);
+        return;
+    }
+    if (d->aux_garble) {                    /* a reply that did not decode, once */
+        d->aux_garble--;
+        mock_poke32(os, ctl, XD_AUX_DONE | XD_AUX_RECEIVE_ERROR);
+        return;
+    }
+    memset(rx, 0, sizeof(rx));
+    req = tx[0] >> 4;
+    addr = ((u32)(tx[0] & 0xf) << 16) | ((u32)tx[1] << 8) | tx[2];
+    len = n > 3 ? tx[3] + 1u : 0;
+    if (d->aux_defer_every && ++d->aux_defer_count % d->aux_defer_every == 0) {
+        rx[0] = (req & 0x8) ? 0x20 : 0x80;  /* native: AUX defer; I2C: the bus is still busy */
+        d->aux_defers++;
+    } else if (req == 0x9) {                /* native read */
+        for (i = 0; i < len && i < 16; i++)
+            rx[1 + i] = dpcd_read(os, addr + i);
+        rn = 1 + i;
+    } else if (req == 0x8) {                /* native write */
+        for (i = 0; i < len && 4 + i < n; i++)
+            dpcd_write(os, addr + i, tx[4 + i]);
+    } else if ((req & 0x3) == 0x0) {        /* I2C write: the segment pointer or the EDID's word offset */
+        if (tx[2] == 0x30 && len == 1)
+            d->edid_segment = tx[4];
+        else if (tx[2] == 0x50 && len == 1)
+            d->edid_offset = tx[4];
+        else if (tx[2] != 0x50 && tx[2] != 0x30)
+            rx[0] = 0x40;                   /* nobody at that I2C address */
+    } else if ((req & 0x3) == 0x1) {        /* I2C read */
+        if (tx[2] != 0x50 || !d->edid) {
+            rx[0] = 0x40;
+        } else if (len) {
+            unsigned int give = d->edid_chunk && d->edid_chunk < len ? d->edid_chunk : len;
+
+            for (i = 0; i < give; i++) {
+                const u32 at = (u32)d->edid_segment * 256 + d->edid_offset;
+
+                rx[1 + i] = at < d->edid_len ? d->edid[at] : 0;
+                if (d->edid_corrupt_once && at == 127) {
+                    rx[1 + i] ^= 0x55;
+                    d->edid_corrupt_once = false;
+                }
+                d->edid_offset++;
+            }
+            rn = 1 + give;
+        } else if (!(req & 0x4)) {
+            d->edid_segment = 0;            /* the stop: the segment pointer falls back */
+            d->edid_stops++;
+        }
+    }
+    for (i = 0; i < rn; i += 4)
+        mock_poke32(os, XD_DP_AUX_CH_DATA(ch, i >> 2), pack(rx + i, (int)(rn - i)));
+    mock_poke32(os, ctl, XD_AUX_DONE | XD_AUX_MESSAGE_SIZE(rn));
+}
+
+/* --- the pipe ------------------------------------------------------------------------------------------------------ */
+/* Frames since the transcoder was enabled, at the rate its timings and its link ratio give. */
+static u32 frame_count(struct xe_os *os)
+{
+    struct mock_display *d = D(os);
+    const struct xe_port_desc *pd = desc_by_ddi((int)XD_TRANS_DDI_PORT_OF(mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(0))));
+    const u32 ht = (mock_peek32(os, XD_TRANS_HTOTAL(0)) >> 16) + 1, vt = (mock_peek32(os, XD_TRANS_VTOTAL(0)) >> 16) + 1;
+    const u32 link_m = mock_peek32(os, XD_PIPE_LINK_M1(0)), link_n = mock_peek32(os, XD_PIPE_LINK_N1(0));
+    u64 clock_khz, elapsed;
+
+    if (!transcoder_running(os, 0) || d->pipe_frozen)
+        return d->frames_at_stop;
+    if (!pd || !link_n)
+        return d->frames_at_stop;
+    clock_khz = (u64)link_m * pll_rate(os, pd->phy) / link_n;
+    elapsed = xe_os_time_us() - d->pipe_start_us;
+    return d->frames_at_stop + (u32)(elapsed * clock_khz / ((u64)ht * vt * 1000));
+}
+
+static void arm_plane(struct xe_os *os, u32 surf)
+{
+    struct mock_display *d = D(os);
+    const u32 ctl = mock_peek32(os, XD_PLANE_CTL(0));
+    const u32 stride = mock_peek32(os, XD_PLANE_STRIDE(0)) * 64, size = mock_peek32(os, XD_PLANE_SIZE(0));
+    const u32 w = (size & 0xffff) + 1, h = (size >> 16) + 1;
+    const u32 wm0 = mock_peek32(os, XD_PLANE_WM(0, 0)), cfg = mock_peek32(os, XD_PLANE_BUF_CFG(0));
+    const u32 ddb = ((cfg >> 16) & 0xfff) + 1 - (cfg & 0xfff);
+    u64 a;
+
+    if (!(ctl & XD_PLANE_CTL_ENABLE)) {
+        d->plane_on = false;
+        return;
+    }
+    d->plane_on = true;
+    d->plane_arms++;
+    if (!main_well(os, XD_PW_IDX_PW_A))
+        violation(os, "a plane armed on a pipe without power");
+    if (stride < w * 4)
+        violation(os, "a plane whose stride is shorter than its width");
+    for (a = surf; a < (u64)surf + (u64)stride * h; a += 0x1000) {
+        const u64 pte = mock_peek_pte(os, a);
+
+        if (!(pte & XE_PAGE_PRESENT) || !(pte & XE_GGTT_PTE_DM)) {
+            violation(os, "a plane armed on global GTT addresses with no video memory behind them");
+            break;
+        }
+    }
+    d->scan_vram = mock_peek_pte(os, surf) & ~0xfffull;
+    /* a watermark the buffer cannot hold, or none, or too few slices: the pipe starves */
+    if (!(wm0 & XD_PLANE_WM_EN) || (wm0 & 0xfff) >= ddb || !(mock_peek32(os, XD_DBUF_CTL_S(0)) & XD_DBUF_POWER_STATE) ||
+        (ddb > 1024 && !(mock_peek32(os, XD_DBUF_CTL_S(1)) & XD_DBUF_POWER_STATE)))
+        d->pipe_status |= XD_PIPE_STATUS_UNDERRUN;
+}
+
+/* --- the two hooks of the register model --------------------------------------------------------------------------- */
+static void follow_wells(struct xe_os *os, u32 off, u32 value)
+{
+    struct mock_display *d = D(os);
+    unsigned int idx;
+    u32 v = 0;
+
+    for (idx = 0; idx < 16; idx++) {
+        if (!(value & XD_PWR_WELL_REQ(idx)))
+            continue;
+        v |= XD_PWR_WELL_REQ(idx);
+        if (!(off == 0x45404 && d->stuck_well == idx + 1))
+            v |= XD_PWR_WELL_STATE(idx);
+    }
+    if (off == 0x45404 && !(v & XD_PWR_WELL_STATE(XD_PW_IDX_PW_A)) && transcoder_running(os, 0) && d->model_pipe)
+        violation(os, "pipe A's power well switched off under a running transcoder");
+    mock_poke32(os, off, v);
+}
+
+bool mock_display_read(struct xe_os *os, u32 off, u32 *v)
+{
+    struct mock_display *d = D(os);
+    const u32 raw = off < (16u << 20) ? mock_peek32(os, off) : 0;
+    unsigned int p, idx;
+    int phy;
+
+    d->reads++;
+    switch (off) {
+    case 0x42000:
+        *v = XD_FUSE_DOWNLOAD_STATUS | XD_FUSE_PG_DIST_STATUS(0);
+        for (idx = 0; idx < 9; idx++)
+            if (main_well(os, idx))
+                *v |= XD_FUSE_PG_DIST_STATUS(idx + 1);
+        return true;
+    case 0x102040: {
+        const u32 at = d->spi_addr - d->vbt_flash_at;
+        u32 w = 0;
+
+        d->spi_reads++;
+        if (d->vbt && d->spi_addr >= d->vbt_flash_at && at < d->vbt_len)
+            memcpy(&w, d->vbt + at, d->vbt_len - at >= 4 ? 4 : d->vbt_len - at);
+        *v = w;
+        return true;
+    }
+    case 0x1020c0:
+        *v = d->orom_offset;
+        return true;
+    case 0xc4000:
+        *v = 0;
+        if (d->sink_ddi >= 0) {
+            for (p = 0; p < XE_PORT_COUNT; p++) {
+                const struct xe_port_desc *pd = &xe_port_descs[p];
+
+                if ((int)pd->ddi != d->sink_ddi)
+                    continue;
+                if (pd->hpd_ddi == 0xff) {
+                    if (mock_peek32(os, 0xc4034) & XD_ICP_TC_HPD_ENABLE(0))
+                        *v |= XD_SDE_TC_HOTPLUG_DG2(0);
+                } else if (mock_peek32(os, 0xc4030) & XD_SHOTPLUG_CTL_DDI_HPD_ENABLE(pd->hpd_ddi)) {
+                    *v |= XD_SDE_DDI_HOTPLUG(pd->hpd_ddi);
+                }
+            }
+        }
+        return true;
+    case 0x60544:                           /* DP_TP_STATUS of transcoder A */
+        *v = (mock_peek32(os, XD_DP_TP_CTL(0)) & XD_DP_TP_CTL_LINK_TRAIN_MASK) == XD_DP_TP_CTL_LINK_TRAIN_IDLE &&
+             !d->no_idle_done ? XD_DP_TP_STATUS_IDLE_DONE : 0;
+        return true;
+    case 0x70008:
+        if (!d->model_pipe)
+            return false;
+        *v = raw | ((raw & XD_TRANSCONF_ENABLE) && !d->pipe_never_starts ? XD_TRANSCONF_STATE_ENABLE : 0);
+        return true;
+    case 0x70040:
+        if (!d->model_pipe)
+            return false;
+        *v = frame_count(os);
+        return true;
+    case 0x70058:
+        *v = d->pipe_status;
+        return true;
+    default:
+        break;
+    }
+    phy = phy_of_pll_reg(off);
+    if (phy >= 0) {
+        *v = (raw & ~XD_PLL_LOCK) | (pll_locked(os, (unsigned int)phy) ? XD_PLL_LOCK : 0);
+        return true;
+    }
+    if (off >= 0x64000 && off < 0x64900 && (off & 0xff) == 0) {
+        *v = (raw & ~XD_DDI_BUF_IS_IDLE) | ((raw & XD_DDI_BUF_CTL_ENABLE) ? 0 : XD_DDI_BUF_IS_IDLE);
+        return true;
+    }
+    return false;
+}
+
+bool mock_display_write(struct xe_os *os, u32 off, u32 value)
+{
+    struct mock_display *d = D(os);
+    unsigned int s;
+
+    switch (off) {
+    case 0x45404:
+    case 0x45444:
+    case 0x45454:
+        follow_wells(os, off, value);
+        return true;
+    case 0x46070:
+        if (transcoder_running(os, 0) && d->model_pipe && !(value & XD_DE_PLL_PLL_ENABLE))
+            violation(os, "the core clock's PLL switched off under a running pipe");
+        mock_poke32(os, off, (value & ~XD_DE_PLL_LOCK) |
+                    ((value & XD_DE_PLL_PLL_ENABLE) && !d->cdclk_never_locks ? XD_DE_PLL_LOCK : 0));
+        return true;
+    case 0x46000:
+    case 0x46008:
+        if (transcoder_running(os, 0) && d->model_pipe)
+            violation(os, "the core clock changed under a running pipe");
+        return false;
+    case 0x102080:
+        d->spi_addr = value;
+        return false;
+    case 0x70008:
+        if (!d->model_pipe)
+            return false;
+        if ((value & XD_TRANSCONF_ENABLE) && !transcoder_running(os, 0)) {
+            const u32 func = mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(0));
+            const struct xe_port_desc *pd = desc_by_ddi((int)XD_TRANS_DDI_PORT_OF(func));
+
+            if (!main_well(os, XD_PW_IDX_PW_A))
+                violation(os, "transcoder A enabled with pipe A's power well off");
+            if (!cdclk_locked(os))
+                violation(os, "transcoder A enabled without a core clock");
+            if (!(func & XD_TRANS_DDI_FUNC_ENABLE) || !pd)
+                violation(os, "transcoder A enabled before its DDI function");
+            else if (!(mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) & XD_DDI_BUF_CTL_ENABLE) || !pll_locked(os, pd->phy))
+                violation(os, "transcoder A enabled on a port that is not running");
+            if (mock_peek32(os, XD_PLANE_CTL(0)) & XD_PLANE_CTL_ENABLE)
+                violation(os, "transcoder A enabled with its plane already on");
+            if (!mock_peek32(os, XD_PIPE_LINK_N1(0)) || !mock_peek32(os, XD_PIPE_DATA_N1(0)))
+                violation(os, "transcoder A enabled without its link ratios");
+            d->pipe_start_us = xe_os_time_us();
+            d->pipe_enables++;
+        } else if (!(value & XD_TRANSCONF_ENABLE) && transcoder_running(os, 0)) {
+            d->frames_at_stop = frame_count(os);
+            d->pipe_disables++;
+        }
+        return false;
+    case 0x70180:
+        if (d->model_pipe && !(value & XD_PLANE_CTL_ENABLE))
+            d->plane_on = false;
+        return false;
+    case 0x7019c:
+        if (d->model_pipe) {
+            mock_poke32(os, off, value);
+            arm_plane(os, value);
+            return true;
+        }
+        return false;
+    case 0x70058:
+        d->pipe_status &= ~value;
+        return true;
+    default:
+        break;
+    }
+    for (s = 0; s < 4; s++) {
+        if (off == (u32)XD_DBUF_CTL_S(s)) {
+            mock_poke32(os, off, (value & ~XD_DBUF_POWER_STATE) | ((value & XD_DBUF_POWER_REQUEST) ? XD_DBUF_POWER_STATE : 0));
+            return true;
+        }
+    }
+    if (off >= 0x64000 && off < 0x64900) {
+        const unsigned int ddi = (off - 0x64000) >> 8;
+
+        if ((off & 0xff) == 0x10) {         /* DP_AUX_CH_CTL */
+            if (value & XD_AUX_SEND_BUSY)
+                aux_transaction(os, ddi, (value & XD_AUX_MESSAGE_SIZE_MASK) >> 20);
+            else                            /* done and the errors are cleared by writing them */
+                mock_poke32(os, off, mock_peek32(os, off) &
+                            ~(value & (XD_AUX_DONE | XD_AUX_TIME_OUT_ERROR | XD_AUX_RECEIVE_ERROR)));
+            return true;
+        }
+        if ((off & 0xff) == 0 && (value & XD_DDI_BUF_CTL_ENABLE)) {
+            const struct xe_port_desc *pd = desc_by_ddi((int)ddi);
+
+            if (pd && !pll_locked(os, pd->phy))
+                violation(os, "a port's buffer enabled before its PLL locked");
+            if (pd && !ddi_well(os, pd->ddi))
+                violation(os, "a port's buffer enabled without its lanes' power");
+        }
+    }
+    return false;
+}
+
+/* --- for the tests --------------------------------------------------------------------------------------------------- */
+void mock_display_reset(struct xe_os *os)
+{
+    struct mock_display *d = D(os);
+    /* what the G25H4 this was written against reports: DisplayPort 1.2 to old sources, 1.4 and HBR3 in the
+     * extended field, four lanes, enhanced framing, TPS3 and TPS4, 4 ms between equalisation reads */
+    static const u8 base[16] = { 0x12, 0x14, 0xc4, 0x81, 0x01, 0x00, 0x01, 0xc0, 0x02, 0x02, 0x06, 0x00, 0x00, 0x00, 0x81, 0x00 };
+    static const u8 ext[16] = { 0x14, 0x1e, 0xc4, 0x81, 0x01, 0x00, 0x01, 0xc0, 0x02, 0x02, 0x06, 0x00, 0x00, 0x00, 0x81, 0x00 };
+
+    memset(d, 0, sizeof(*d));
+    d->sink_ddi = -1;
+    d->sink_aux = -1;
+    memcpy(d->dpcd, base, sizeof(base));
+    memcpy(d->dpcd_ext, ext, sizeof(ext));
+    d->orom_offset = 0x00030000;
+    d->vbt_flash_at = 0x00030000 + 0x4a20;
+}
+
+/* A monitor on the port with that DDI index, answering on that AUX channel. */
+void mock_display_plug(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len)
+{
+    struct mock_display *d = D(os);
+
+    d->sink_ddi = ddi;
+    d->sink_aux = aux_ch;
+    d->edid = edid;
+    d->edid_len = edid_len;
+    d->model_pipe = true;
+}
+
+void mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len)
+{
+    D(os)->vbt = vbt;
+    D(os)->vbt_len = len;
+}

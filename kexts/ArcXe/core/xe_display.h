@@ -1,0 +1,462 @@
+/* SPDX-License-Identifier: MIT */
+/*
+ * Mode setting: the card's display engine, driven by this driver instead of adopted from a firmware.
+ *
+ * What is here is one head: pipe A and transcoder A, one DisplayPort output (single stream, 8b/10b, up to HBR3),
+ * its primary plane on a linear XRGB8888 framebuffer in video memory, and pipe scaler 1 when the framebuffer is
+ * not the mode's size. No HDMI, no second head, no hardware cursor plane, no DSC, no MST, no power saving.
+ *
+ * Ported from Linux v6.12 drivers/gpu/drm/i915/display (Copyright (c) Intel Corporation, MIT); each file names
+ * the functions it follows. The register offsets and bit names below are those of i915_reg.h and of the display
+ * headers beside it (intel_display_power_well.h, intel_dp_aux_regs.h, intel_snps_phy_regs.h,
+ * skl_universal_plane_regs.h, skl_watermark_regs.h, intel_vbt_defs.h); they are written out here because those
+ * headers do not compile outside Linux.
+ */
+#ifndef XE_DISPLAY_H
+#define XE_DISPLAY_H
+
+#include <linux/types.h>
+
+struct xe_device;
+
+/* --- registers ------------------------------------------------------------------------------------------------ */
+/* power */
+#define XD_SKL_FUSE_STATUS              0x42000
+#define   XD_FUSE_DOWNLOAD_STATUS       (1u << 31)
+#define   XD_FUSE_PG_DIST_STATUS(pg)    (1u << (27 - (pg)))
+#define XD_HSW_PWR_WELL_CTL2            0x45404         /* the driver's request register */
+#define XD_ICL_PWR_WELL_CTL_AUX2        0x45444
+#define XD_ICL_PWR_WELL_CTL_DDI2        0x45454
+#define   XD_PWR_WELL_REQ(idx)          (0x2u << ((idx) * 2))
+#define   XD_PWR_WELL_STATE(idx)        (0x1u << ((idx) * 2))
+#define   XD_PW_IDX_PW_1                0
+#define   XD_PW_IDX_PW_2                1
+#define   XD_PW_IDX_PW_A                5               /* pipe A's well on display version 13 */
+#define XD_DC_STATE_EN                  0x45504
+#define XD_HSW_NDE_RSTWRN_OPT           0x46408
+#define   XD_RESET_PCH_HANDSHAKE_ENABLE (1u << 4)
+#define XD_GEN11_CHICKEN_DCPR_2         0x46434
+#define   XD_DCPR_MASK_MAXLATENCY_MEMUP_CLR (1u << 27)
+#define   XD_DCPR_MASK_LPMODE           (1u << 26)
+#define   XD_DCPR_SEND_RESP_IMM         (1u << 25)
+#define   XD_DCPR_CLEAR_MEMSTAT_DIS     (1u << 24)
+#define XD_DISPLAY_ERR_FATAL_MASK       0x4421c
+/* core display clock */
+#define XD_CDCLK_CTL                    0x46000
+#define   XD_CDCLK_CD2X_PIPE_NONE       (7u << 19)
+#define   XD_CDCLK_FREQ_DECIMAL_MASK    0x7ffu
+#define XD_CDCLK_SQUASH_CTL             0x46008
+#define   XD_CDCLK_SQUASH_ENABLE        (1u << 31)
+#define   XD_CDCLK_SQUASH_WINDOW_SIZE(x) ((u32)(x) << 24)
+#define   XD_CDCLK_SQUASH_WAVEFORM_MASK 0xffffu
+#define XD_DE_PLL_ENABLE                0x46070
+#define   XD_DE_PLL_PLL_ENABLE          (1u << 31)
+#define   XD_DE_PLL_LOCK                (1u << 30)
+#define   XD_DE_PLL_RATIO_MASK          0xffu
+/* data buffer, memory bus */
+#define XD_DBUF_CTL_S(slice)            ((slice) == 0 ? 0x45008 : (slice) == 1 ? 0x44fe8 : (slice) == 2 ? 0x44300 : 0x44304)
+#define   XD_DBUF_POWER_REQUEST         (1u << 31)
+#define   XD_DBUF_POWER_STATE           (1u << 30)
+#define   XD_DBUF_TRACKER_STATE_SERVICE_MASK (0x1fu << 19)
+#define   XD_DBUF_TRACKER_STATE_SERVICE(x) ((u32)(x) << 19)
+#define XD_MBUS_ABOX_CTL(i)             ((i) == 0 ? 0x45038 : (i) == 1 ? 0x45048 : 0x4504c)
+#define   XD_MBUS_ABOX_BW_CREDIT_MASK   (3u << 20)
+#define   XD_MBUS_ABOX_BW_CREDIT(x)     ((u32)(x) << 20)
+#define   XD_MBUS_ABOX_B_CREDIT_MASK    (0xfu << 16)
+#define   XD_MBUS_ABOX_B_CREDIT(x)      ((u32)(x) << 16)
+#define   XD_MBUS_ABOX_BT_CREDIT_POOL2_MASK (0x1fu << 8)
+#define   XD_MBUS_ABOX_BT_CREDIT_POOL2(x) ((u32)(x) << 8)
+#define   XD_MBUS_ABOX_BT_CREDIT_POOL1_MASK 0x1fu
+#define   XD_MBUS_ABOX_BT_CREDIT_POOL1(x) ((u32)(x))
+#define XD_MBUS_CTL                     0x4438c
+#define   XD_MBUS_JOIN                  (1u << 31)
+#define   XD_MBUS_HASHING_MODE_MASK     (1u << 30)
+#define   XD_MBUS_JOIN_PIPE_SELECT_MASK (7u << 26)
+#define   XD_MBUS_JOIN_PIPE_SELECT_NONE (7u << 26)
+#define XD_PIPE_MBUS_DBOX_CTL(p)        (0x7003c + (p) * 0x1000)
+#define   XD_MBUS_DBOX_B2B_TRANSACTIONS_MAX_MASK (0x1fu << 20)
+#define   XD_MBUS_DBOX_B2B_TRANSACTIONS_MAX(x) ((u32)(x) << 20)
+#define   XD_MBUS_DBOX_B2B_TRANSACTIONS_DELAY_MASK (7u << 17)
+#define   XD_MBUS_DBOX_B2B_TRANSACTIONS_DELAY(x) ((u32)(x) << 17)
+#define   XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN (1u << 16)
+#define   XD_MBUS_DBOX_BW_CREDIT_MASK   (3u << 14)
+#define   XD_MBUS_DBOX_BW_CREDIT(x)     ((u32)(x) << 14)
+#define   XD_MBUS_DBOX_B_CREDIT_MASK    (0x1fu << 8)
+#define   XD_MBUS_DBOX_B_CREDIT(x)      ((u32)(x) << 8)
+#define   XD_MBUS_DBOX_A_CREDIT_MASK    0xfu
+#define   XD_MBUS_DBOX_A_CREDIT(x)      ((u32)(x))
+/* the card's own flash, where its configuration table (VBT) is */
+#define XD_PRIMARY_SPI_TRIGGER          0x102040
+#define XD_PRIMARY_SPI_ADDRESS          0x102080
+#define XD_PRIMARY_SPI_REGIONID         0x102084
+#define XD_SPI_STATIC_REGIONS           0x102090
+#define   XD_OPTIONROM_SPI_REGIONID_MASK 0xffu
+#define XD_OROM_OFFSET                  0x1020c0
+#define   XD_OROM_OFFSET_MASK           (0x1fu << 16)
+/* hot-plug (the card's "south" side) */
+#define XD_SDEISR                       0xc4000
+#define   XD_SDE_DDI_HOTPLUG(pin)       (1u << (16 + (pin)))
+#define   XD_SDE_TC_HOTPLUG_DG2(tc)     (1u << (25 + (tc)))
+#define XD_SHOTPLUG_CTL_DDI             0xc4030
+#define   XD_SHOTPLUG_CTL_DDI_HPD_ENABLE(pin) (0x8u << ((pin) * 4))
+#define XD_SHOTPLUG_CTL_TC              0xc4034
+#define   XD_ICP_TC_HPD_ENABLE(tc)      (0x8u << ((tc) * 4))
+#define XD_SHPD_FILTER_CNT              0xc4038
+#define   XD_SHPD_FILTER_CNT_250        0x000f8
+/* port */
+#define XD_DDI_BUF_CTL(port)            (0x64000 + (port) * 0x100)
+#define   XD_DDI_BUF_CTL_ENABLE         (1u << 31)
+#define   XD_DDI_BUF_PORT_REVERSAL      (1u << 16)
+#define   XD_DDI_BUF_IS_IDLE            (1u << 7)
+#define   XD_DDI_PORT_WIDTH(lanes)      (((u32)(lanes) - 1) << 1)
+#define XD_DP_AUX_CH_CTL(ch)            (0x64010 + (ch) * 0x100)
+#define   XD_AUX_SEND_BUSY              (1u << 31)
+#define   XD_AUX_DONE                   (1u << 30)
+#define   XD_AUX_INTERRUPT              (1u << 29)
+#define   XD_AUX_TIME_OUT_ERROR         (1u << 28)
+#define   XD_AUX_TIME_OUT_MAX           (3u << 26)
+#define   XD_AUX_RECEIVE_ERROR          (1u << 25)
+#define   XD_AUX_MESSAGE_SIZE_MASK      (0x1fu << 20)
+#define   XD_AUX_MESSAGE_SIZE(x)        ((u32)(x) << 20)
+#define   XD_AUX_FW_SYNC_PULSE(c)       (((u32)(c) - 1) << 5)
+#define   XD_AUX_SYNC_PULSE(c)          ((u32)(c) - 1)
+#define XD_DP_AUX_CH_DATA(ch, i)        (0x64014 + (ch) * 0x100 + (i) * 4)
+#define XD_DG2_PHY_MISC(phy)            ((phy) == 4 ? 0x64c14 : 0x64c00 + (phy) * 4)
+#define   XD_DG2_PHY_DP_TX_ACK_MASK     (0xfu << 20)
+#define XD_DG2_PLL_ENABLE(phy)          ((phy) == 4 ? 0x46030 : 0x46010 + (phy) * 4)
+#define   XD_PLL_ENABLE                 (1u << 31)
+#define   XD_PLL_LOCK                   (1u << 30)
+/* Synopsys PHY */
+#define XD_SNPS_PHY(phy, reg)           ((reg) + (phy) * 0x1000)
+#define XD_SNPS_PHY_MPLLB_CP(phy)       XD_SNPS_PHY(phy, 0x168000)
+#define XD_SNPS_PHY_MPLLB_DIV(phy)      XD_SNPS_PHY(phy, 0x168004)
+#define   XD_SNPS_PHY_MPLLB_FORCE_EN    (1u << 31)
+#define XD_SNPS_PHY_MPLLB_FRACN1(phy)   XD_SNPS_PHY(phy, 0x168008)
+#define XD_SNPS_PHY_MPLLB_FRACN2(phy)   XD_SNPS_PHY(phy, 0x16800c)
+#define XD_SNPS_PHY_MPLLB_SSCEN(phy)    XD_SNPS_PHY(phy, 0x168014)
+#define XD_SNPS_PHY_MPLLB_SSCSTEP(phy)  XD_SNPS_PHY(phy, 0x168018)
+#define XD_SNPS_PHY_MPLLB_DIV2(phy)     XD_SNPS_PHY(phy, 0x16801c)
+#define XD_SNPS_PHY_REF_CONTROL(phy)    XD_SNPS_PHY(phy, 0x168188)
+#define   XD_SNPS_PHY_REF_CONTROL_REF_RANGE (0x1fu << 27)
+#define XD_SNPS_PHY_TX_EQ(ln, phy)      XD_SNPS_PHY(phy, 0x168300 + (ln) * 0x10)
+#define   XD_SNPS_PHY_TX_EQ_MAIN(x)     ((u32)(x) << 18)
+#define   XD_SNPS_PHY_TX_EQ_POST(x)     ((u32)(x) << 10)
+#define   XD_SNPS_PHY_TX_EQ_PRE(x)      ((u32)(x) << 2)
+/* transcoder */
+#define XD_TRANS(t, reg)                ((reg) + (t) * 0x1000)
+#define XD_TRANS_HTOTAL(t)              XD_TRANS(t, 0x60000)
+#define XD_TRANS_HBLANK(t)              XD_TRANS(t, 0x60004)
+#define XD_TRANS_HSYNC(t)               XD_TRANS(t, 0x60008)
+#define XD_TRANS_VTOTAL(t)              XD_TRANS(t, 0x6000c)
+#define XD_TRANS_VBLANK(t)              XD_TRANS(t, 0x60010)
+#define XD_TRANS_VSYNC(t)               XD_TRANS(t, 0x60014)
+#define XD_PIPESRC(p)                   XD_TRANS(p, 0x6001c)
+#define XD_TRANS_VSYNCSHIFT(t)          XD_TRANS(t, 0x60028)
+#define XD_TRANS_MULT(t)                XD_TRANS(t, 0x6002c)
+#define XD_PIPE_DATA_M1(t)              XD_TRANS(t, 0x60030)
+#define   XD_TU_SIZE(x)                 (((u32)(x) - 1) << 25)
+#define XD_PIPE_DATA_N1(t)              XD_TRANS(t, 0x60034)
+#define XD_PIPE_LINK_M1(t)              XD_TRANS(t, 0x60040)
+#define XD_PIPE_LINK_N1(t)              XD_TRANS(t, 0x60044)
+#define XD_PIPE_CRC_CTL(p)              XD_TRANS(p, 0x60050)
+#define   XD_PIPE_CRC_ENABLE            (1u << 31)
+#define   XD_PIPE_CRC_SOURCE_DMUX       (4u << 28)
+#define XD_PIPE_CRC_RES(p)              XD_TRANS(p, 0x60064)
+#define XD_TRANS_SET_CONTEXT_LATENCY(t) XD_TRANS(t, 0x6007c)
+#define XD_TRANS_DP2_CTL(t)             XD_TRANS(t, 0x600a0)
+#define XD_TRANS_DDI_FUNC_CTL(t)        XD_TRANS(t, 0x60400)
+#define   XD_TRANS_DDI_FUNC_ENABLE      (1u << 31)
+#define   XD_TRANS_DDI_SELECT_PORT(port) (((u32)(port) + 1) << 27)
+#define   XD_TRANS_DDI_PORT_MASK        (0xfu << 27)
+#define   XD_TRANS_DDI_PORT_OF(v)       ((((v) >> 27) & 0xf) - 1)
+#define   XD_TRANS_DDI_MODE_SELECT_MASK (7u << 24)
+#define   XD_TRANS_DDI_MODE_SELECT_DP_SST (2u << 24)
+#define   XD_TRANS_DDI_BPC_8            (0u << 20)
+#define   XD_TRANS_DDI_BPC_10           (1u << 20)
+#define   XD_TRANS_DDI_PVSYNC           (1u << 17)
+#define   XD_TRANS_DDI_PHSYNC           (1u << 16)
+#define XD_TRANS_DDI_FUNC_CTL2(t)       XD_TRANS(t, 0x60404)
+#define XD_TRANS_MSA_MISC(t)            XD_TRANS(t, 0x60410)
+#define   XD_MSA_MISC_SYNC_CLOCK        (1u << 0)
+#define   XD_MSA_MISC_8_BPC             (1u << 5)
+#define   XD_MSA_MISC_10_BPC            (2u << 5)
+#define XD_TRANS_VRR_CTL(t)             XD_TRANS(t, 0x60420)
+#define XD_DP_TP_CTL(t)                 XD_TRANS(t, 0x60540)
+#define   XD_DP_TP_CTL_ENABLE           (1u << 31)
+#define   XD_DP_TP_CTL_ENHANCED_FRAME_ENABLE (1u << 18)
+#define   XD_DP_TP_CTL_LINK_TRAIN_MASK  (7u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_PAT1  (0u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_PAT2  (1u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_IDLE  (2u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_NORMAL (3u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_PAT3  (4u << 8)
+#define   XD_DP_TP_CTL_LINK_TRAIN_PAT4  (5u << 8)
+#define XD_DP_TP_STATUS(t)              XD_TRANS(t, 0x60544)
+#define   XD_DP_TP_STATUS_IDLE_DONE     (1u << 25)
+#define XD_TRANS_CLK_SEL(t)             (0x46140 + (t) * 4)
+#define   XD_TRANS_CLK_SEL_PORT(phy)    (((u32)(phy) + 1) << 28)
+#define   XD_TRANS_CLK_SEL_OF(v)        (((v) >> 28) - 1)
+#define XD_CHICKEN_TRANS(t)             ((t) == 0 ? 0x420c0 : (t) == 1 ? 0x420c4 : (t) == 2 ? 0x420c8 : 0x420d8)
+#define   XD_HSW_FRAME_START_DELAY_MASK (3u << 27)
+#define   XD_FECSTALL_DIS_DPTSTREAM_DPTTG (1u << 23)
+#define XD_TRANSCONF(t)                 XD_TRANS(t, 0x70008)
+#define   XD_TRANSCONF_ENABLE           (1u << 31)
+#define   XD_TRANSCONF_STATE_ENABLE     (1u << 30)
+/* pipe */
+#define XD_PIPE(p, reg)                 ((reg) + (p) * 0x1000)
+#define XD_PIPEDSL(p)                   XD_PIPE(p, 0x70000)
+#define   XD_PIPEDSL_LINE_MASK          0xfffffu
+#define XD_PIPE_ARB_CTL(p)              XD_PIPE(p, 0x70028)
+#define   XD_PIPE_ARB_USE_PROG_SLOTS    (1u << 13)
+#define XD_PIPE_MISC(p)                 XD_PIPE(p, 0x70030)
+#define   XD_PIPE_MISC_PIXEL_ROUNDING_TRUNC (1u << 8)
+#define   XD_PIPE_MISC_BPC_8            (0u << 5)
+#define   XD_PIPE_MISC_BPC_10           (1u << 5)
+#define XD_SKL_BOTTOM_COLOR(p)          XD_PIPE(p, 0x70034)
+#define XD_PIPE_CHICKEN(p)              XD_PIPE(p, 0x70038)
+#define   XD_UNDERRUN_RECOVERY_ENABLE_DG2 (1u << 30)
+#define   XD_PIXEL_ROUNDING_TRUNC_FB_PASSTHRU (1u << 15)
+#define   XD_DG2_RENDER_CCSTAG_4_3_EN   (1u << 12)
+#define   XD_PER_PIXEL_ALPHA_BYPASS_EN  (1u << 7)
+#define XD_PIPE_FRMCOUNT(p)             XD_PIPE(p, 0x70040)
+#define XD_PIPE_STATUS(p)               XD_PIPE(p, 0x70058)
+#define   XD_PIPE_STATUS_UNDERRUN       (1u << 31)
+#define   XD_PIPE_STATUS_SOFT_UNDERRUN  (1u << 28)
+#define   XD_PIPE_STATUS_HARD_UNDERRUN  (1u << 27)
+#define   XD_PIPE_STATUS_PORT_UNDERRUN  (1u << 26)
+#define XD_WM_LINETIME(p)               (0x45270 + (p) * 4)
+#define XD_GAMMA_MODE(p)                (0x4a480 + (p) * 0x800)
+#define XD_PIPE_CSC_MODE(p)             (0x49028 + (p) * 0x100)
+/* pipe scaler 1 */
+#define XD_PS_PWR_GATE(p)               (0x68160 + (p) * 0x800)
+#define XD_PS_WIN_POS(p)                (0x68170 + (p) * 0x800)
+#define XD_PS_WIN_SZ(p)                 (0x68174 + (p) * 0x800)
+#define XD_PS_CTRL(p)                   (0x68180 + (p) * 0x800)
+#define   XD_PS_SCALER_EN               (1u << 31)
+#define XD_PS_VPHASE(p)                 (0x68188 + (p) * 0x800)
+#define XD_PS_HPHASE(p)                 (0x68194 + (p) * 0x800)
+#define   XD_PS_Y_PHASE(x)              ((u32)(x) << 16)
+#define   XD_PS_UV_RGB_PHASE(x)         ((u32)(x))
+#define   XD_PS_PHASE_TRIP              1u
+/* primary plane, cursor */
+#define XD_CURCNTR(p)                   XD_PIPE(p, 0x70080)
+#define XD_CURBASE(p)                   XD_PIPE(p, 0x70084)
+#define XD_CUR_WM(p, level)             XD_PIPE(p, 0x70140 + (level) * 4)
+#define XD_CUR_WM_TRANS(p)              XD_PIPE(p, 0x70168)
+#define XD_CUR_BUF_CFG(p)               XD_PIPE(p, 0x7017c)
+#define XD_PLANE_CTL(p)                 XD_PIPE(p, 0x70180)
+#define   XD_PLANE_CTL_ENABLE           (1u << 31)
+#define   XD_PLANE_CTL_ARB_SLOTS(x)     ((u32)(x) << 28)
+#define   XD_PLANE_CTL_FORMAT_XRGB_8888 (4u << 24)
+#define XD_PLANE_STRIDE(p)              XD_PIPE(p, 0x70188)
+#define XD_PLANE_POS(p)                 XD_PIPE(p, 0x7018c)
+#define XD_PLANE_SIZE(p)                XD_PIPE(p, 0x70190)
+#define XD_PLANE_KEYVAL(p)              XD_PIPE(p, 0x70194)
+#define XD_PLANE_KEYMSK(p)              XD_PIPE(p, 0x70198)
+#define XD_PLANE_SURF(p)                XD_PIPE(p, 0x7019c)
+#define XD_PLANE_KEYMAX(p)              XD_PIPE(p, 0x701a0)
+#define   XD_PLANE_KEYMAX_ALPHA(a)      ((u32)(a) << 24)
+#define XD_PLANE_OFFSET(p)              XD_PIPE(p, 0x701a4)
+#define XD_PLANE_AUX_DIST(p)            XD_PIPE(p, 0x701c0)
+#define XD_PLANE_COLOR_CTL(p)           XD_PIPE(p, 0x701cc)
+#define   XD_PLANE_COLOR_PLANE_GAMMA_DISABLE (1u << 13)
+#define XD_PLANE_WM(p, level)           XD_PIPE(p, 0x70240 + (level) * 4)
+#define   XD_PLANE_WM_EN                (1u << 31)
+#define   XD_PLANE_WM_LINES(x)          ((u32)(x) << 14)
+#define XD_PLANE_WM_TRANS(p)            XD_PIPE(p, 0x70268)
+#define XD_PLANE_BUF_CFG(p)             XD_PIPE(p, 0x7027c)
+#define   XD_PLANE_BUF_END(x)           ((u32)(x) << 16)
+#define   XD_PLANE_BUF_START(x)         ((u32)(x))
+#define XD_PLANE_CTL_N(p, n)            (XD_PLANE_CTL(p) + (n) * 0x100)    /* planes 2 and up: n = 1.. */
+#define XD_PLANE_SURF_N(p, n)           (XD_PLANE_SURF(p) + (n) * 0x100)
+
+/* --- the card's ports ------------------------------------------------------------------------------------------ */
+/*
+ * A DG2 has five: A, B, C, D and one Type-C style port (TC1). The display engine numbers D as its eighth port
+ * (the register blocks of ports 3 to 6 are the Type-C ports of other chips), while its PHY is the fourth.
+ */
+enum xe_port_id { XE_PORT_A, XE_PORT_B, XE_PORT_C, XE_PORT_D, XE_PORT_TC1, XE_PORT_COUNT };
+
+struct xe_port_desc {
+    char name[4];
+    u8 ddi;                     /* index of DDI_BUF_CTL, of TRANS_DDI_FUNC_CTL's port select, of the AUX channel
+                                   and of the port's two power wells */
+    u8 phy;                     /* index of the Synopsys PHY, of its PLL and of TRANS_CLK_SEL's select */
+    u8 hpd_ddi;                 /* hot-plug pin on the DDI register, or 0xff: the pin is TC pin 0 */
+    u8 vbt_dp, vbt_hdmi;        /* the configuration table's names for it (DVO_PORT_DPx, DVO_PORT_HDMIx) */
+};
+extern const struct xe_port_desc xe_port_descs[XE_PORT_COUNT];
+
+/* --- modes ----------------------------------------------------------------------------------------------------- */
+#define XE_MODE_PHSYNC      (1u << 0)
+#define XE_MODE_PVSYNC      (1u << 1)
+#define XE_MODE_INTERLACE   (1u << 2)   /* such modes are parsed and never offered */
+#define XE_MODE_PREFERRED   (1u << 3)   /* the first detailed timing of the EDID */
+
+struct xe_mode {
+    u32 clock;                  /* pixel clock, kHz */
+    u16 hdisplay, hsync_start, hsync_end, htotal;
+    u16 vdisplay, vsync_start, vsync_end, vtotal;
+    u32 flags;
+};
+
+static inline u32 xe_mode_refresh_mhz(const struct xe_mode *m)
+{
+    const u64 px = (u64)m->htotal * m->vtotal;
+
+    return px ? (u32)(((u64)m->clock * 1000000ull + px / 2) / px) : 0;
+}
+
+#define XE_EDID_BLOCK       128
+#define XE_EDID_MAX_BLOCKS  4
+#define XE_MAX_MODES        32
+
+struct xe_edid_info {
+    char name[14];              /* the monitor's name, "" when it gives none */
+    u16 manufacturer, product;
+    u8  width_cm, height_cm;
+    u8  bpc;                    /* bits a colour the panel says it takes (0: it does not say) */
+    u8  extensions;             /* blocks the base block announces */
+    struct xe_mode modes[XE_MAX_MODES];
+    u32 nmodes;
+};
+
+/* xe_edid.c: plain parsing, no card */
+bool xe_edid_block_valid(const u8 *block);
+int  xe_edid_parse(const u8 *edid, size_t len, struct xe_edid_info *out);
+
+/* --- what the configuration table says about a port ------------------------------------------------------------ */
+struct xe_vbt_port {
+    bool present;
+    bool dp, hdmi;
+    bool lane_reversal;
+    u8   aux_ch;                /* AUX channel register index */
+    u8   max_lanes;             /* 0: no limit given */
+    u32  max_rate;              /* kHz of the link, 0: no limit given */
+};
+
+/* xe_vbt.c */
+int  xe_vbt_parse(const u8 *vbt, size_t len, struct xe_vbt_port ports[XE_PORT_COUNT], char *why, size_t why_len);
+
+/* --- DisplayPort ----------------------------------------------------------------------------------------------- */
+#define XE_DP_MAX_LANES     4
+#define XE_DPCD_RECEIVER_CAP 16
+
+struct xe_dp_sink {
+    u8  dpcd[XE_DPCD_RECEIVER_CAP];
+    u32 max_rate;               /* kHz: 162000, 270000, 540000 or 810000 */
+    u8  max_lanes;
+    bool enhanced_framing, tps3, tps4, downspread;
+};
+
+struct xe_dp_link {
+    u32 rate;                   /* kHz */
+    u8  lanes;
+    u8  vswing[XE_DP_MAX_LANES], preemph[XE_DP_MAX_LANES];     /* what the training ended on */
+    u8  pattern;                /* the equalisation pattern used: 2, 3 or 4 */
+    u8  cr_tries, eq_tries;
+    u8  status[6];              /* DPCD 0x202..0x207 as last read */
+    bool trained;
+};
+
+/* --- the state ------------------------------------------------------------------------------------------------- */
+struct xe_display_port {
+    struct xe_vbt_port vbt;
+    bool connected;             /* hot-plug pin live */
+    bool dp_sink;               /* a DisplayPort receiver answered on the AUX channel */
+    struct xe_dp_sink sink;
+    u8   edid[XE_EDID_BLOCK * XE_EDID_MAX_BLOCKS];
+    u32  edid_len;
+    struct xe_edid_info info;
+};
+
+struct xe_display_fb {
+    u64 vram_offset;            /* where in video memory */
+    u64 bytes;                  /* whole pages */
+    u32 ggtt;                   /* where the display engine finds it */
+    u32 width, height, stride;
+};
+
+struct xe_display_wm {
+    u16 blocks, lines, min_ddb;
+    u16 ddb_start, ddb_end;     /* the plane's share of the data buffer, end exclusive */
+};
+
+struct xe_display {
+    bool supported;             /* the PCI ID's display engine is one this code knows */
+    bool hw_ready;              /* power well 1, the core clock and the data buffer are up */
+    bool took_over;             /* a pipe somebody else had lit was switched off first */
+    bool vbt_valid;
+    u16  vbt_size;
+    u32  cdclk;                 /* kHz, 0: the core clock's PLL is off */
+    u32  phy_failed;            /* a bit per PHY whose calibration did not finish */
+    struct xe_display_port ports[XE_PORT_COUNT];
+
+    /* what is lit */
+    bool active;
+    u8   port;                  /* enum xe_port_id */
+    u8   bpc;                   /* 8 or 10 */
+    struct xe_mode mode;
+    struct xe_dp_link link;
+    struct xe_display_fb fb;
+    struct xe_display_wm wm;
+    bool scaled;                /* the framebuffer is not the mode's size: pipe scaler 1 fits it */
+    u32  data_m, data_n, link_m, link_n;
+
+    /* the framebuffer's place in the global GTT: one range, kept for good and re-pointed at each framebuffer */
+    u32  ggtt_base, ggtt_bytes;
+
+    /* counts, for the report */
+    u32  modesets, modeset_failures, aux_transfers, aux_retries, aux_failures, train_failures;
+    u32  last_frame_count;      /* PIPE_FRMCOUNT when last looked at */
+    int  last_error;
+};
+
+/* what to light */
+struct xe_display_request {
+    int  port;                  /* enum xe_port_id, or -1: the first connected DisplayPort output */
+    u32  width, height;         /* 0: the monitor's preferred mode; else the mode of that size (and refresh) */
+    u32  refresh_hz;            /* 0: the highest the list has for that size, up to 60 Hz if there is one */
+    u32  fb_width, fb_height;   /* 0: the mode's size; else a framebuffer of this size, scaled to the mode */
+    u8   bpc;                   /* 0 or 8: 8 bits a colour; 10 */
+    u32  max_rate;              /* 0: no limit beyond the sink's and the table's; else kHz */
+    u8   max_lanes;             /* 0: no limit */
+    bool plane_off;             /* leave the plane off: the caller paints the framebuffer, then xe_display_plane_on */
+};
+
+/* xe_display.c */
+int  xe_display_init(struct xe_device *xe);
+int  xe_display_detect(struct xe_device *xe);
+int  xe_display_modeset(struct xe_device *xe, const struct xe_display_request *req);
+void xe_display_disable(struct xe_device *xe);
+void xe_display_fini(struct xe_device *xe);
+int  xe_display_plane_on(struct xe_device *xe);
+int  xe_display_check(struct xe_device *xe, u32 wait_ms);
+const struct xe_mode *xe_display_pick_mode(const struct xe_edid_info *info, u32 width, u32 height, u32 refresh_hz);
+bool xe_display_mode_fits(u32 clock, u32 bpp, u32 rate, u32 lanes);
+void xe_display_compute_m_n(u32 bpp, u32 lanes, u32 pixel_clock, u32 link_clock, u32 *data_m, u32 *data_n,
+                            u32 *link_m, u32 *link_n);
+int  xe_display_compute_wm(const struct xe_mode *mode, u32 fb_width, u32 ddb_blocks, struct xe_display_wm *wm);
+u32  xe_display_cdclk_for(u32 pixel_rate_khz, u16 *waveform);
+
+/* xe_display_hw.c: power, clocks, data buffer, hot-plug, the configuration table */
+int  xe_display_hw_init(struct xe_device *xe);
+void xe_display_hw_fini(struct xe_device *xe);
+int  xe_display_power_well(struct xe_device *xe, u32 reg, unsigned int idx, bool on, bool fixed_delay, const char *name);
+int  xe_display_set_cdclk(struct xe_device *xe, u32 cdclk);
+int  xe_display_dbuf_slices(struct xe_device *xe, u32 mask);
+u32  xe_display_hpd_live(struct xe_device *xe);
+int  xe_display_read_vbt(struct xe_device *xe);
+
+/* xe_dp.c: the AUX channel, the receiver's capabilities, EDID, link training, the PHY */
+int  xe_dp_aux_native_read(struct xe_device *xe, unsigned int aux_ch, u32 addr, u8 *buf, unsigned int len);
+int  xe_dp_aux_native_write(struct xe_device *xe, unsigned int aux_ch, u32 addr, const u8 *buf, unsigned int len);
+int  xe_dp_read_sink(struct xe_device *xe, unsigned int aux_ch, struct xe_dp_sink *sink);
+int  xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max, u32 *len);
+int  xe_dp_mpllb_enable(struct xe_device *xe, unsigned int phy, u32 rate);
+void xe_dp_mpllb_disable(struct xe_device *xe, unsigned int phy);
+int  xe_dp_link_train(struct xe_device *xe, enum xe_port_id port, unsigned int transcoder,
+                      const struct xe_dp_sink *sink, struct xe_dp_link *link);
+void xe_dp_link_stop(struct xe_device *xe, enum xe_port_id port, unsigned int transcoder);
+
+#endif

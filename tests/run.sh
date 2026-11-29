@@ -15,5 +15,5 @@ SAN="-fsanitize=undefined -fno-sanitize-recover=undefined"
 clang -std=gnu11 -O1 -g $SAN \
     -Wall -Wextra -Werror -Wno-unused-parameter \
     -Ikexts/ArcXe -Imetal -Imetal/driver -Ikexts/ArcXe/compat -Ikexts/ArcXe/os -Ikexts/ArcXe/core -Ikexts/ArcXeFB -Ivendor/linux/drivers/gpu/drm/xe -Ivendor/linux/include/uapi/drm -Itests/host \
-    kexts/ArcXe/core/*.c tests/host/mock_os.c tests/host/test_core.c -o "$OUT/test_core"
+    kexts/ArcXe/core/*.c tests/host/mock_os.c tests/host/mock_display.c tests/host/test_core.c -o "$OUT/test_core"
 "$OUT/test_core" "$@"

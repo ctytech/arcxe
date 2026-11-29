@@ -3033,6 +3033,8 @@ u32 xe_os_read32(struct xe_os *os, u32 offset)
         return rd(os, offset);
     if (irq_reg_read(os, offset, &v))
         return v;
+    if (mock_display_read(os, offset, &v))
+        return v;
     if (offset == 0x1381b4)
         return mock_perf_status(os);
     if (well_asleep(os, offset)) {
@@ -3075,6 +3077,8 @@ void xe_os_write32(struct xe_os *os, u32 offset, u32 value)
     if (os->irq_in_handler && (offset < 0x190000 || offset >= 0x190200) && (offset < 0x444e0 || offset >= 0x44500))
         os->irq_handler_stray_writes++;
 
+    if (offset < GSM_OFFSET && mock_display_write(os, offset, value))
+        return;
     if (os->nonpriv_sticky_slot && offset == os->eng[MOCK_RCS].base + 0x4d0 + 4 * (os->nonpriv_sticky_slot - 1)) {
         const u32 old = rd(os, offset);
 
@@ -3967,6 +3971,7 @@ struct xe_os *mock_create(void)
     u32 i;
 
     os->bar0 = calloc(1, SZ_16M);
+    mock_display_reset(os);
     os->heap_set = calloc(HEAP_SET_SIZE, sizeof(os->heap_set[0]));
     os->ctx = calloc(MOCK_MAX_CTX, sizeof(os->ctx[0]));
     os->eng[MOCK_RCS] = (struct mock_engine){ .name = "rcs0", .base = 0x2000, .guc_class = GUC_RENDER_CLASS };

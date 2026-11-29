@@ -55,6 +55,15 @@ loaded; NootedRed was removed by the owner.
 functions passed through with the card's ROM. It is the reference: i915 initialises there, GuC and HuC load and
 authenticate, `/dev/dri/card0` and `renderD128` appear. Stopped unless it is being used.
 
+How it is driven *(project)*: with VM 101 stopped, `qm start 100`; its serial console is the socket
+`/var/run/qemu-server/100.serial0` on the host (a few lines of Python that connect, send a line and print what
+comes back are enough; log in as `root`, no password). i915 lights the monitor at boot (fbcon), so the display
+engine can be read as Linux programs it: `/sys/kernel/debug/dri/0/i915_display_info`, `i915_vbt`,
+`/sys/class/drm/card0-DP-2/edid`, and the registers themselves through `/dev/mem` at BAR 0
+(`dd if=/dev/mem bs=4 skip=$(( (0x80000000 + 0x60000) / 4 )) count=8 | hexdump`), which this kernel allows.
+`echo 0x1e > /sys/module/drm/parameters/debug` and blanking `fb0` gives i915's own account of a mode set.
+`poweroff` on the console stops it. The readings of 2026-11-29 are in `out/readings/modeset-2026-11-29/`.
+
 ## On the host
 
 - The card's functions are bound to `vfio-pci` (`/etc/modprobe.d/vfio.conf`, in the initramfs); the host's own
@@ -123,6 +132,13 @@ time limit. `df` and `ioreg` work. KDP is configured (`kdp=1`) and has not been 
   publishes that raster and `ArcXeConsoleHolder` holds the adapter; the login window then appears about 75 s after
   a start, because WindowServer waits 60 s for the GPU wrangler to publish the emulated adapter, which it never
   does (HANDOFF.md, section 0).
-- Whether a monitor is connected to the card is not known; nothing has driven its outputs under macOS.
+- **A monitor is on the card's DisplayPort B** *(project, 2026-11-29)*: a 2560 x 1440 panel, up to 250 Hz,
+  DisplayPort 1.4, on the board's second port (Linux's `DP-2`). The board's configuration table has every
+  port's lanes reversed. Since ArcXe 0.17.0 the driver lights it itself ([HANDOFF.md](HANDOFF.md), section 0c):
+  the guest's `/Library/ArcXe/config` has `display=1` and `display-mirror=1`, so from 17 s into a boot the
+  monitor shows the emulated adapter's screen (the configuration before is `config.pre-display-20261129`
+  beside it). Nobody has yet said what that monitor shows; the driver's own check says the stream arrives.
+  **The host reset itself twice that morning** (11:00 with that running, 11:04 with both VMs stopped; no cause
+  in any log): HANDOFF.md, section 0c, before repeating it.
 
 What ran there on 2026-11-28 is in [HANDOFF.md](HANDOFF.md), section 0.

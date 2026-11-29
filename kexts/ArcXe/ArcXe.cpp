@@ -75,6 +75,21 @@
 //                      device, none is offered until /Library/ArcXe/desktop-guard is removed (arcxe_guard.h).
 //   boot-rehearsal=1   with metal=1 and pipe=1, after a bring-up by hand: the same session at once, bound to the
 //                      test program arcxe-rehearse instead of WindowServer (tests/metal/run_lifecycle.sh)
+//   display=1          mode setting (core/xe_display.h): after a bring-up that got as far as level 4, bring the
+//                      card's display engine up, look for a DisplayPort monitor and light it, with a test picture,
+//                      at its preferred mode. Only on a card no firmware lit (a virtual machine): a pipe a firmware
+//                      left running is the framebuffer driver's picture and is not taken by this setting
+//   display-width=<n>, display-height=<n>, display-hz=<n>, display-bpc=10, display-port=<1..5 for A, B, C, D, TC1>
+//                      the mode display=1 lights instead of the preferred one, and where
+//   display-mirror=1   with display=1, where the boot console is on another display adapter (a virtual machine):
+//                      no test picture; the framebuffer has the console's size (the pipe's scaler fits it to the
+//                      monitor) and the console's screen is copied to it, sixty times a second at most and only
+//                      when it changed: the desktop, on the card's own output. The sysctl's word is "mirror"
+//   `sudo sysctl debug.arcxe_display=<words>` does the same by hand at any time after such a bring-up:
+//                      "on" (the preferred mode), "2560x1440" or "2560x1440@144", "off", "detect", "check"; and with
+//                      a mode: "port=B", "bpc=10", "fb=2560x1600" (a framebuffer of that size, scaled by the pipe),
+//                      "lanes=2", "rate=540000", "takeover" (also switch off a pipe a firmware lit). Reading it
+//                      gives what is lit; `ioreg -r -c ArcXe -d 1` has the whole of it under ArcXeDisplay
 //
 // Why a run at boot waits: this kext and Apple's firmware framebuffer driver (IONDRVFramebuffer) are matched on the
 // card in the same instant, when macOS loads its System and Auxiliary kernel collections about 14 s into boot. On
@@ -126,7 +141,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.16.3"
+#define ARCXE_VERSION "0.17.0"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -441,6 +456,39 @@ private:
     static void beatEntry(thread_call_param_t p0, thread_call_param_t p1);
     void beatStart(uint32_t seconds);
 
+    // mode setting (core/xe_display.h): what this driver itself lit on the card's own outputs
+    IOLock *fDisplayLock = nullptr;                 // one request at a time; nothing else is taken under it but the core
+    IOMemoryMap *fDisplayMap = nullptr;             // the framebuffer, write-combining, for the test picture
+    bool fDisplaySysctl = false;
+    int fDisplayCfg = 0;                            // config: display=
+    ArcXeDisplayRequest fDisplayCfgReq {};          // config: display-width= and the others
+    char fDisplayStatus[160] {};                    // what the sysctl reads (under fDisplayLock)
+    void displayReport(const ArcXeDisplayState &st, const char *note);
+    void displayPaint(const ArcXeDisplayState &st);
+    void displayUnmap();
+    int displayLight(const ArcXeDisplayRequest &req, bool takeover, bool mirror, const char *who);
+    // The mirror (display-mirror=1): the boot console's screen, which is another display adapter's memory, copied
+    // to the framebuffer this driver lit. Everything of it is under fDisplayLock.
+    thread_call_t fMirrorCall = nullptr;
+    IOMemoryMap *fMirrorSrcMap = nullptr;           // the console's memory
+    bool fMirrorOn = false, fDisplayCfgMirror = false;
+    uint32_t fMirrorWidth = 0, fMirrorHeight = 0, fMirrorSrcRow = 0, fMirrorDstRow = 0;
+    uint64_t fMirrorSeenPasses = 0, fMirrorSeenPaints = 0;
+    int64_t fMirrorCurY0 = 0, fMirrorCurY1 = 0;     // the rows the pointer was on when last looked at
+    uint32_t fMirrorSinceFull = 0;
+    uint64_t fMirrorFull = 0, fMirrorPartial = 0, fMirrorNs = 0, fMirrorLastNs = 0, fMirrorMaxNs = 0;
+    uint32_t fMirrorRowsCompared = 0, fMirrorRowsEqual = 0;     // the last check's sample of rows, both screens
+    void mirrorCompare();
+    static void mirrorEntry(thread_call_param_t p0, thread_call_param_t p1);
+    void mirrorTick();
+    bool mirrorConsole(uint32_t *width, uint32_t *height, uint32_t *rowBytes, IOMemoryMap **map, char *why, size_t whyLen);
+    void mirrorStart(const ArcXeDisplayState &st, IOMemoryMap *src, uint32_t rowBytes);
+    void mirrorStop();
+public:
+    int displayRequest(const char *text);
+    void displayStatus(char *out, size_t cap);
+private:
+
     void stayOff(const char *why);
     void coreEnter();
     void coreLeave();
@@ -590,6 +638,22 @@ static int arcxe_sysctl_agdc SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, arcxe_agdc, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_agdc,
             "I", "seconds for which the ArcXe display pipe's AGDC object exists; write 0 to take it away");
 
+// debug.arcxe_display: mode setting by hand (the words are at the top of this file). Reading says what is lit.
+static int arcxe_sysctl_display SYSCTL_HANDLER_ARGS
+{
+    char words[160] = "";
+    ArcXe *me = gArcXe;
+    if (me) me->displayStatus(words, sizeof(words));
+    const int err = sysctl_handle_string(oidp, words, sizeof(words), req);
+    if (err || !req->newptr) return err;
+    me = gArcXe;
+    if (!me) return ENXIO;
+    return me->displayRequest(words);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_display, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
+            &arcxe_sysctl_display, "A", "ArcXe mode setting: on, off, detect, check, or <width>x<height>[@<hz>] with options");
+
 // One thread at a time is in the core. It may sleep in there (xe_os_irq_wait lets go of the lock, so that the
 // interrupt's thread can run the core's handler); the flag keeps every other caller out meanwhile.
 void ArcXe::coreEnter()
@@ -683,7 +747,10 @@ bool ArcXe::start(IOService *provider)
     fAgdcCall = thread_call_allocate(&ArcXe::agdcTimerEntry, (thread_call_param_t)this);
     fPipeCall = thread_call_allocate(&ArcXe::pipeWorkEntry, (thread_call_param_t)this);
     fBootLock = IOLockAlloc();
-    if (!fCoreMem || !fLogMem || !fOS.logLock || !fOS.coreLock || !fMetalLock || !fPipeLock || !fBootLock) {
+    fDisplayLock = IOLockAlloc();
+    fMirrorCall = thread_call_allocate(&ArcXe::mirrorEntry, (thread_call_param_t)this);
+    if (!fCoreMem || !fLogMem || !fOS.logLock || !fOS.coreLock || !fMetalLock || !fPipeLock || !fBootLock ||
+        !fDisplayLock) {
         stop(provider);
         return false;
     }
@@ -713,6 +780,8 @@ bool ArcXe::start(IOService *provider)
     fMetalSysctl = true;
     sysctl_register_oid(&sysctl__debug_arcxe_agdc);
     fAgdcSysctl = true;
+    sysctl_register_oid(&sysctl__debug_arcxe_display);
+    fDisplaySysctl = true;
     registerService();
 
     // start() itself touches neither the card nor anything persistent: all of that is the thread's, after the trace
@@ -800,7 +869,9 @@ void ArcXe::bringUp()
     unsigned unfinished = 0;
     int autoRun = 1, busMaster = 0, watchMs = 0, watchStepMs = 50, watchMmio = 0, bootSettleMs = 20000, metal = 0, pipe = 0;
     int metalAtBoot = -1, windowServerAtBoot = -1, pipeAtBoot = -1, rehearsal = 0, heartbeatS = 0, bootAer = 0;
-    int desktop = 0;
+    int desktop = 0, displayCfg = 0, displayMirror = 0;
+    ArcXeDisplayRequest displayReq = {};
+    displayReq.port = -1;
     bool bootMetal = false;
     ArcXeOptions opt = {};
     fLevel = fBootLevel;
@@ -870,6 +941,13 @@ void ArcXe::bringUp()
             windowServerAtBoot = arcxe_config_int(text, len, "windowserver-at-boot=", -1);
             pipeAtBoot = arcxe_config_int(text, len, "pipe-at-boot=", -1);
             desktop = arcxe_config_int(text, len, "desktop=", 0);
+            displayCfg = arcxe_config_int(text, len, "display=", 0);
+            displayReq.width = (uint32_t)arcxe_config_int(text, len, "display-width=", 0);
+            displayReq.height = (uint32_t)arcxe_config_int(text, len, "display-height=", 0);
+            displayReq.refreshHz = (uint32_t)arcxe_config_int(text, len, "display-hz=", 0);
+            displayReq.bpc = (uint32_t)arcxe_config_int(text, len, "display-bpc=", 0);
+            displayReq.port = arcxe_config_int(text, len, "display-port=", 0) - 1;
+            displayMirror = arcxe_config_int(text, len, "display-mirror=", 0);
             if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
                 len = arcxe_config_without(text, len, "metal-at-boot=");
                 len = arcxe_config_without(text, len, "windowserver-at-boot=");
@@ -1021,6 +1099,16 @@ void ArcXe::bringUp()
                       opt.irqNoEngine, opt.waNoGt, opt.waNoWhitelist, opt.waNoLrc, opt.noMocs, opt.pcNoStart,
                       opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs, metal, pipe);
     setProperty("ArcXeState", "running");
+    // What an earlier run lit goes dark with that run's core (xe_device_remove): its framebuffer is video memory
+    // the next run hands out anew.
+    IOLockLock(fDisplayLock);
+    displayUnmap();
+    fDisplayCfg = displayCfg;
+    fDisplayCfgReq = displayReq;
+    fDisplayCfgMirror = displayMirror == 1;
+    strlcpy(fDisplayStatus, "off (a bring-up is running)", sizeof(fDisplayStatus));
+    IOLockUnlock(fDisplayLock);
+    removeProperty("ArcXeDisplay");
     if (fCoreUsed) {
         coreEnter();
         xe_os_checkpoint(&fOS, "release what the previous run held");
@@ -1111,6 +1199,16 @@ void ArcXe::bringUp()
     coreEnter();
     arcxe_core_info(fCore, &info);
     coreLeave();
+    // display=1: the card's own output, where no firmware lit one. Inside the attempt, before its end is written:
+    // a machine that froze in here would have the boot guard keep the driver off at its next boot.
+    IOLockLock(fDisplayLock);
+    strlcpy(fDisplayStatus, "off", sizeof(fDisplayStatus));
+    IOLockUnlock(fDisplayLock);
+    if (displayCfg >= 1 && !info.failed && !fOS.stopping) {
+        xe_os_checkpoint(&fOS, "display=1: light the card's own output");
+        const int derr = displayLight(displayReq, false, displayMirror == 1, "display=1");
+        arcxe_trace_write(&fOS, "== display: display=1: %s (error %d)", derr ? "nothing lit" : "lit", derr);
+    }
     arcxe_trace_write(&fOS, ARCXE_TRACE_END " reached=%s%s%s%s", info.reachedName, info.failed ? " stopped-at=" : "",
                       info.failed ? info.failedName : "",
                       info.serving ? (fServeClients ? " serving" : " not-serving(clients=0)") : "");
@@ -1189,6 +1287,494 @@ void ArcXe::bringUp()
     pipeReport();
     fManual = false;
     OSCompareAndSwap(1, 2, &fThread);
+}
+
+// --- mode setting (core/xe_display.h) --------------------------------------------------------------------------------
+
+void ArcXe::displayUnmap()
+{
+    mirrorStop();
+    OSSafeReleaseNULL(fDisplayMap);
+}
+
+// --- the mirror -----------------------------------------------------------------------------------------------------
+
+// The boot console as ArcXeFB adopted it, if it is another display adapter's memory: its size, and a mapping of it.
+bool ArcXe::mirrorConsole(uint32_t *width, uint32_t *height, uint32_t *rowBytes, IOMemoryMap **map, char *why, size_t whyLen)
+{
+    IOService *fb = nullptr;
+    if (OSIterator *it = fPCI ? fPCI->getChildIterator(gIOServicePlane) : nullptr) {
+        while (OSObject *o = it->getNextObject()) {
+            IOService *f = OSDynamicCast(IOService, o);
+            if (f && !fb && f->metaCast(ARCXEFB_CLASS_NAME)) { fb = f; fb->retain(); }
+        }
+        it->release();
+    }
+    if (!fb) { strlcpy(why, "ArcXeFB is not on the card: there is no console of its to mirror", whyLen); return false; }
+    OSNumber *wN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_WIDTH));
+    OSNumber *hN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_HEIGHT));
+    OSNumber *rbN = OSDynamicCast(OSNumber, fb->getProperty(ARCXEFB_PROP_ROWBYTES));
+    bool ok = false;
+    if (fb->getProperty(ARCXEFB_PROP_FOREIGN) != kOSBooleanTrue || !wN || !hN || !rbN) {
+        strlcpy(why, "the console is not on another display adapter: there is nothing to mirror", whyLen);
+    } else {
+        *width = wN->unsigned32BitValue();
+        *height = hN->unsigned32BitValue();
+        *rowBytes = rbN->unsigned32BitValue();
+        if (!map) ok = true;
+        else ok = (*map = bootPipeMapForeign(fb, *width, *height, *rowBytes, why, whyLen)) != nullptr;
+    }
+    fb->release();
+    return ok;
+}
+
+// Called with fDisplayLock held, the framebuffer mapped.
+void ArcXe::mirrorStart(const ArcXeDisplayState &st, IOMemoryMap *src, uint32_t rowBytes)
+{
+    fMirrorSrcMap = src;
+    fMirrorWidth = st.fbWidth;
+    fMirrorHeight = st.fbHeight;
+    fMirrorSrcRow = rowBytes;
+    fMirrorDstRow = st.fbRowBytes;
+    fMirrorSeenPasses = ~0ull;                      // (the first tick copies everything)
+    fMirrorSeenPaints = 0;
+    fMirrorCurY0 = fMirrorCurY1 = 0;
+    fMirrorSinceFull = 0;
+    fMirrorFull = fMirrorPartial = fMirrorNs = fMirrorLastNs = fMirrorMaxNs = 0;
+    fMirrorOn = true;
+    if (fMirrorCall) thread_call_enter(fMirrorCall);
+}
+
+// Called with fDisplayLock held. A tick that is waiting for the lock finds the mirror off and does nothing.
+void ArcXe::mirrorStop()
+{
+    if (fMirrorOn) {
+        fMirrorOn = false;
+        if (fMirrorCall) thread_call_cancel(fMirrorCall);
+    }
+    OSSafeReleaseNULL(fMirrorSrcMap);
+}
+
+// Called with fDisplayLock held: 32 rows spread over the screen, read from the console and from the framebuffer
+// the card scans out, and counted when they are the same. On a screen that is not changing all of them are.
+void ArcXe::mirrorCompare()
+{
+    fMirrorRowsCompared = fMirrorRowsEqual = 0;
+    if (!fMirrorOn || !fMirrorSrcMap || !fDisplayMap || fMirrorHeight < 32) return;
+    const uint8_t *src = (const uint8_t *)fMirrorSrcMap->getVirtualAddress();
+    const uint8_t *dst = (const uint8_t *)fDisplayMap->getVirtualAddress();
+    for (uint32_t i = 0; i < 32; i++) {
+        const size_t y = (size_t)fMirrorHeight * i / 32 + fMirrorHeight / 64;
+        const volatile uint32_t *a = (const volatile uint32_t *)(src + y * fMirrorSrcRow);
+        const volatile uint32_t *b = (const volatile uint32_t *)(dst + y * fMirrorDstRow);
+        bool same = true;
+        for (uint32_t x = 0; x < fMirrorWidth && same; x++) same = a[x] == b[x];
+        fMirrorRowsCompared++;
+        if (same) fMirrorRowsEqual++;
+    }
+}
+
+void ArcXe::mirrorEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ((ArcXe *)p0)->mirrorTick();
+}
+
+// One look, sixty times a second: has the display pipe written a frame to the console's screen, has the pointer
+// moved on it? Then those rows are copied (a frame: all of them). When no pipe writes the screen (the software
+// compositor draws into it without telling anybody) all of it is copied fifteen times a second, and twice a
+// second in any case.
+void ArcXe::mirrorTick()
+{
+    if (fOS.stopping || !fDisplayLock) return;
+    IOLockLock(fDisplayLock);
+    if (!fMirrorOn || !fMirrorSrcMap || !fDisplayMap) { IOLockUnlock(fDisplayLock); return; }
+    uint64_t passes = 0, paints = 0;
+    int64_t curY0 = 0, curY1 = 0;
+    bool pipeWrites = false;
+    IOLockLock(fPipeLock);
+    passes = fPipeCopyPasses;
+    pipeWrites = fPipeReady;
+    if (fCursorFb && fCursorShare.lock && fCursorShare.cursor) {
+        IOLockLock((IOLock *)fCursorShare.lock);
+        const arcxe_cursor *c = fCursorShare.cursor;
+        paints = c->paints + c->erases;
+        if (c->drawn) { curY0 = c->dy; curY1 = (int64_t)c->dy + c->dh; }
+        IOLockUnlock((IOLock *)fCursorShare.lock);
+    }
+    IOLockUnlock(fPipeLock);
+
+    const uint32_t every = pipeWrites ? 30 : 4;
+    int64_t y0 = 0, y1 = 0;
+    if (passes != fMirrorSeenPasses || ++fMirrorSinceFull >= every) {
+        y1 = fMirrorHeight;
+        fMirrorSinceFull = 0;
+        fMirrorFull++;
+    } else if (paints != fMirrorSeenPaints) {
+        // the rows the pointer was on, and the rows it is on now
+        const bool was = fMirrorCurY1 > fMirrorCurY0, is = curY1 > curY0;
+        if (was && is) {
+            y0 = curY0 < fMirrorCurY0 ? curY0 : fMirrorCurY0;
+            y1 = curY1 > fMirrorCurY1 ? curY1 : fMirrorCurY1;
+        } else if (was) {
+            y0 = fMirrorCurY0; y1 = fMirrorCurY1;
+        } else if (is) {
+            y0 = curY0; y1 = curY1;
+        }
+        if (y0 < 0) y0 = 0;
+        if (y1 > (int64_t)fMirrorHeight) y1 = fMirrorHeight;
+        if (y1 > y0) fMirrorPartial++;
+    }
+    fMirrorSeenPasses = passes;
+    fMirrorSeenPaints = paints;
+    fMirrorCurY0 = curY0;
+    fMirrorCurY1 = curY1;
+    if (y1 > y0) {
+        const uint8_t *src = (const uint8_t *)fMirrorSrcMap->getVirtualAddress();
+        uint8_t *dst = (uint8_t *)fDisplayMap->getVirtualAddress();
+        const uint64_t t0 = mach_absolute_time();
+        for (int64_t y = y0; y < y1; y++)
+            arcxe_screen_copy(dst + (size_t)y * fMirrorDstRow, src + (size_t)y * fMirrorSrcRow, (size_t)fMirrorWidth * 4);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        fMirrorNs += ns;
+        fMirrorLastNs = ns;
+        if (ns > fMirrorMaxNs) fMirrorMaxNs = ns;
+    }
+    if (fMirrorOn && fMirrorCall && !fOS.stopping) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(16667, kMicrosecondScale, &deadline);
+        thread_call_enter_delayed(fMirrorCall, deadline);
+    }
+    IOLockUnlock(fDisplayLock);
+}
+
+// A picture that says the whole raster is there and the right way round: a one-pixel white edge on all four
+// sides, eight colour bars, a grey ramp under them, and a cross through the middle.
+void ArcXe::displayPaint(const ArcXeDisplayState &st)
+{
+    static const uint32_t bars[8] = { 0xffffffff, 0xffffff00, 0xff00ffff, 0xff00ff00, 0xffff00ff, 0xffff0000,
+                                      0xff0000ff, 0xff101010 };
+    const uint32_t w = st.fbWidth, h = st.fbHeight, row = st.fbRowBytes;
+    if (!fDisplayMap || !w || !h || row < w * 4 || fDisplayMap->getLength() < (uint64_t)row * h) return;
+    volatile uint32_t *base = (volatile uint32_t *)fDisplayMap->getVirtualAddress();
+    const uint32_t rampTop = h * 2 / 3, rampEnd = h * 5 / 6;
+    for (uint32_t y = 0; y < h; y++) {
+        volatile uint32_t *px = (volatile uint32_t *)((volatile uint8_t *)base + (size_t)y * row);
+        for (uint32_t x = 0; x < w; x++) {
+            uint32_t c;
+            if (x == 0 || y == 0 || x == w - 1 || y == h - 1) c = 0xffffffff;
+            else if (x == w / 2 || y == h / 2) c = 0xffffffff;
+            else if (y < rampTop) c = bars[(uint64_t)x * 8 / w];
+            else if (y < rampEnd) { const uint32_t g = (uint32_t)((uint64_t)x * 255 / (w - 1)); c = 0xff000000 | g << 16 | g << 8 | g; }
+            else c = ((x / 32 + y / 32) & 1) ? 0xff404040 : 0xff202020;
+            px[x] = c;
+        }
+    }
+}
+
+void ArcXe::displayReport(const ArcXeDisplayState &st, const char *note)
+{
+    OSDictionary *d = OSDictionary::withCapacity(40);
+    if (!d) return;
+    auto num = [&](const char *key, uint64_t v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 64)) { d->setObject(key, n); n->release(); }
+    };
+    auto str = [&](const char *key, const char *v) {
+        if (OSString *o = OSString::withCString(v)) { d->setObject(key, o); o->release(); }
+    };
+    auto ports = [&](const char *key, uint32_t mask) {
+        char words[32] = "";
+        for (uint32_t p = 0; p < ARCXE_DISPLAY_PORTS; p++) {
+            if (!(mask & (1u << p))) continue;
+            if (words[0]) strlcat(words, " ", sizeof(words));
+            strlcat(words, arcxe_core_display_port_name(p), sizeof(words));
+        }
+        str(key, words[0] ? words : "none");
+    };
+    char words[96];
+    str("State", st.active ? "lit" : st.ready ? "dark" : "off");
+    if (note && note[0]) str("Note", note);
+    d->setObject("EngineUp", st.ready ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("ConfigurationTable", st.vbtValid ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("TookOverFirmwarePipe", st.tookOver ? kOSBooleanTrue : kOSBooleanFalse);
+    num("CoreClockKHz", st.cdclk);
+    ports("PluggedIn", st.connected);
+    ports("DisplayPortMonitors", st.sinks);
+    ports("LanesReversed", st.reversed);
+    if (st.sinks) {
+        str("Monitor", st.monitor);
+        str("MonitorPort", arcxe_core_display_port_name(st.monitorPort));
+        snprintf(words, sizeof(words), "DisplayPort %u.%u, up to %u kHz x %u lanes", st.dpcdRev >> 4, st.dpcdRev & 0xf,
+                 st.sinkMaxRate, st.sinkMaxLanes);
+        str("MonitorLink", words);
+        if (OSArray *modes = OSArray::withCapacity(st.nmodes ? st.nmodes : 1)) {
+            for (uint32_t i = 0; i < st.nmodes; i++) {
+                snprintf(words, sizeof(words), "%ux%u@%u.%03u (%u kHz)%s", st.modes[i].width, st.modes[i].height,
+                         st.modes[i].refreshMilliHz / 1000, st.modes[i].refreshMilliHz % 1000, st.modes[i].clock,
+                         (st.modes[i].flags & 1) ? " preferred" : "");
+                if (OSString *o = OSString::withCString(words)) { modes->setObject(o); o->release(); }
+            }
+            d->setObject("Modes", modes);
+            modes->release();
+        }
+    }
+    if (st.active) {
+        str("Port", arcxe_core_display_port_name(st.port));
+        snprintf(words, sizeof(words), "%ux%u@%u.%03u", st.mode.width, st.mode.height, st.mode.refreshMilliHz / 1000,
+                 st.mode.refreshMilliHz % 1000);
+        str("Mode", words);
+        num("PixelClockKHz", st.mode.clock);
+        num("BitsPerColour", st.bpc);
+        num("LinkRateKHz", st.linkRate);
+        num("Lanes", st.lanes);
+        num("TrainingPattern", st.pattern);
+        num("VoltageSwing", st.vswing);
+        num("PreEmphasis", st.preemph);
+        num("ClockRecoveryTries", st.crTries);
+        num("EqualisationTries", st.eqTries);
+        num("FramebufferWidth", st.fbWidth);
+        num("FramebufferHeight", st.fbHeight);
+        num("FramebufferRowBytes", st.fbRowBytes);
+        num("FramebufferVideoMemoryOffset", st.fbVramOffset);
+        num("FramebufferGTT", st.fbGgtt);
+        d->setObject("ScaledByThePipe", st.scaled ? kOSBooleanTrue : kOSBooleanFalse);
+        num("FrameCount", st.frameCount);
+    }
+    d->setObject("Mirror", fMirrorOn ? kOSBooleanTrue : kOSBooleanFalse);
+    if (fMirrorOn || fMirrorFull) {
+        num("MirrorFullCopies", fMirrorFull);
+        num("MirrorPointerCopies", fMirrorPartial);
+        num("MirrorCopyMicroseconds", fMirrorNs / 1000);
+        num("MirrorCopyLastMicroseconds", fMirrorLastNs / 1000);
+        num("MirrorCopyMaxMicroseconds", fMirrorMaxNs / 1000);
+        if (fMirrorRowsCompared) {
+            num("MirrorRowsCompared", fMirrorRowsCompared);
+            num("MirrorRowsEqual", fMirrorRowsEqual);
+        }
+    }
+    num("ModeSets", st.modesets);
+    num("ModeSetFailures", st.failures);
+    num("TrainingFailures", st.trainFailures);
+    num("AUXTransfers", st.auxTransfers);
+    num("AUXRetries", st.auxRetries);
+    num("AUXFailures", st.auxFailures);
+    num("LastError", (uint64_t)(uint32_t)(st.lastError < 0 ? -st.lastError : st.lastError));
+    setProperty("ArcXeDisplay", d);
+    d->release();
+}
+
+// Lights what `req` asks for, with the test picture. The answer is an errno value; why is in the log and in
+// ArcXeDisplay's Note.
+int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mirror, const char *who)
+{
+    if (!fDisplayLock || fOS.stopping) return ENXIO;
+    ArcXeDisplayRequest req = reqIn;
+    ArcXeDisplayState st = {};
+    ArcXeBootDisplay boot = {};
+    char note[120] = "";
+    int err = 0, found = 0, check = 0;
+    uint32_t mirrorRow = 0;
+    IOMemoryMap *mirrorSrc = nullptr;
+    req.planeOff = 1;
+    boot.version = ARCXE_BOOT_DISPLAY_VERSION;
+
+    IOLockLock(fDisplayLock);
+    displayUnmap();                         // (a mode set gives the old framebuffer back)
+    if (mirror) {
+        // the framebuffer is the console's size, whatever the mode: the pipe's scaler fits the one to the other
+        uint32_t w = 0, h = 0;
+        if (!mirrorConsole(&w, &h, &mirrorRow, &mirrorSrc, note, sizeof(note))) {
+            snprintf(fDisplayStatus, sizeof(fDisplayStatus), "not lit: %s", note);
+            IOLockUnlock(fDisplayLock);
+            IOLog("ArcXe: display (%s): %s\n", who, fDisplayStatus);
+            return ENODEV;
+        }
+        req.fbWidth = w;
+        req.fbHeight = h;
+    }
+    coreEnter();
+    if (!fCoreUsed) {
+        err = ENXIO;
+        strlcpy(note, "no bring-up has run", sizeof(note));
+    } else {
+        arcxe_core_display_state(fCore, &st);
+        arcxe_core_boot_display(fCore, &boot);
+        // A pipe a firmware lit is the picture the framebuffer driver adopted and the desktop is on: taking it
+        // away is asked for in so many words.
+        if (boot.state == kArcXeBootDisplayValid && !st.active && !st.tookOver && !takeover) {
+            err = EBUSY;
+            strlcpy(note, "a firmware lit this card's display; it is taken over only when asked (\"takeover\")", sizeof(note));
+        } else {
+            found = arcxe_core_display_up(fCore);
+            if (found < 0) {
+                err = found == -ENODEV ? ENODEV : EIO;
+                snprintf(note, sizeof(note), "the display engine did not come up, or the bring-up did not reach level 4 (error %d)", -found);
+            } else if (found == 0) {
+                err = ENODEV;
+                strlcpy(note, "no DisplayPort monitor with a readable EDID is plugged in", sizeof(note));
+            } else {
+                const int r = arcxe_core_display_modeset(fCore, &req);
+                if (r) {
+                    err = r == -ENODEV ? ENODEV : r == -EINVAL ? EINVAL : EIO;
+                    snprintf(note, sizeof(note), "the mode was not set (error %d): see the log", -r);
+                }
+            }
+        }
+        arcxe_core_display_state(fCore, &st);
+    }
+    coreLeave();
+
+    if (!err && st.active) {
+        // The framebuffer as IOFramebuffer maps a screen: write-combining, from a descriptor of its own.
+        const uint64_t at = fOS.barStart[2] + st.fbVramOffset;
+        IOMemoryDescriptor *md = fOS.barStart[2] && st.fbVramOffset + st.fbBytes <= fOS.barLen[2] ?
+            IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress)at, (IOByteCount)st.fbBytes, kIODirectionInOut) : nullptr;
+        fDisplayMap = md ? md->map(kIOMapWriteCombineCache) : nullptr;
+        OSSafeReleaseNULL(md);
+        if (fDisplayMap && !mirror) displayPaint(st);
+        else if (!fDisplayMap) strlcpy(note, "the framebuffer could not be mapped: it is shown as it was found", sizeof(note));
+        if (fDisplayMap && mirror && mirrorSrc) {
+            mirrorStart(st, mirrorSrc, mirrorRow);
+            mirrorSrc = nullptr;
+            IOLockUnlock(fDisplayLock);
+            IOSleep(40);                    // (the first copy, before the plane shows what video memory held)
+            IOLockLock(fDisplayLock);
+        }
+        coreEnter();
+        if (fCoreUsed) {
+            arcxe_core_display_plane_on(fCore);
+            check = arcxe_core_display_check(fCore, 300);
+            arcxe_core_display_state(fCore, &st);
+        }
+        coreLeave();
+        if (check) strlcpy(note, "lit, and the check afterwards found a fault: see the log", sizeof(note));
+    }
+    OSSafeReleaseNULL(mirrorSrc);
+    if (st.active)
+        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "lit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u%s%s",
+                 arcxe_core_display_port_name(st.port), st.monitor, st.mode.width, st.mode.height,
+                 st.mode.refreshMilliHz / 1000, st.mode.refreshMilliHz % 1000, st.linkRate, st.lanes, st.frameCount,
+                 fMirrorOn ? ", mirroring the console" : "", check ? " (check failed)" : "");
+    else
+        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "%s%s%s", st.ready ? "dark" : "off", note[0] ? ": " : "", note);
+    displayReport(st, note);
+    IOLockUnlock(fDisplayLock);
+
+    IOLog("ArcXe: display (%s): %s\n", who, fDisplayStatus);
+    arcxe_trace_write(&fOS, "== display (%s): %s", who, fDisplayStatus);
+    return err ? err : check ? EIO : 0;
+}
+
+void ArcXe::displayStatus(char *out, size_t cap)
+{
+    if (!fDisplayLock || !cap) return;
+    IOLockLock(fDisplayLock);
+    strlcpy(out, fDisplayStatus[0] ? fDisplayStatus : "off", cap);
+    IOLockUnlock(fDisplayLock);
+}
+
+static bool arcxe_parse_uint(const char **p, uint32_t *out)
+{
+    const char *s = *p;
+    uint64_t v = 0;
+    if (*s < '0' || *s > '9') return false;
+    while (*s >= '0' && *s <= '9' && v < 100000000ull) v = v * 10 + (uint64_t)(*s++ - '0');
+    *p = s;
+    *out = (uint32_t)v;
+    return true;
+}
+
+// "<w>x<h>" with an optional "@<hz>"
+static bool arcxe_parse_size(const char *s, uint32_t *w, uint32_t *h, uint32_t *hz)
+{
+    if (!arcxe_parse_uint(&s, w) || (*s != 'x' && *s != 'X')) return false;
+    s++;
+    if (!arcxe_parse_uint(&s, h)) return false;
+    if (*s == '@') {
+        s++;
+        if (!hz || !arcxe_parse_uint(&s, hz)) return false;
+    }
+    return *s == 0 && *w && *h;
+}
+
+// What the sysctl was told. The answer is an errno value.
+int ArcXe::displayRequest(const char *text)
+{
+    if (!fDisplayLock || fOS.stopping) return ENXIO;
+    if (fThread == 1) return EBUSY;                             // a bring-up is running
+    ArcXeDisplayRequest req = {};
+    req.port = -1;
+    bool on = false, off = false, detect = false, checkOnly = false, takeover = false, mirror = false;
+    char buf[160];
+    strlcpy(buf, text ? text : "", sizeof(buf));
+    for (char *word = buf; *word; ) {
+        while (*word == ' ' || *word == ',' || *word == '\n' || *word == '\t') word++;
+        char *end = word;
+        while (*end && *end != ' ' && *end != ',' && *end != '\n' && *end != '\t') end++;
+        const bool last = *end == 0;
+        *end = 0;
+        uint32_t a = 0, b = 0, c = 0;
+        const char *value = word;
+        if (!*word) { }
+        else if (!strcmp(word, "on") || !strcmp(word, "preferred")) on = true;
+        else if (!strcmp(word, "off")) off = true;
+        else if (!strcmp(word, "detect")) detect = true;
+        else if (!strcmp(word, "check")) checkOnly = true;
+        else if (!strcmp(word, "takeover")) takeover = true;
+        else if (!strcmp(word, "mirror")) { mirror = true; on = true; }
+        else if (!strncmp(word, "port=", 5)) {
+            int found = -1;
+            for (uint32_t p = 0; p < ARCXE_DISPLAY_PORTS; p++)
+                if (!strcmp(word + 5, arcxe_core_display_port_name(p))) found = (int)p;
+            if (found < 0) return EINVAL;
+            req.port = found;
+        }
+        else if (!strncmp(word, "bpc=", 4)) { value = word + 4; if (!arcxe_parse_uint(&value, &a) || *value || (a != 8 && a != 10)) return EINVAL; req.bpc = a; }
+        else if (!strncmp(word, "lanes=", 6)) { value = word + 6; if (!arcxe_parse_uint(&value, &a) || *value || (a != 1 && a != 2 && a != 4)) return EINVAL; req.maxLanes = a; }
+        else if (!strncmp(word, "rate=", 5)) { value = word + 5; if (!arcxe_parse_uint(&value, &a) || *value) return EINVAL; req.maxRate = a; }
+        else if (!strncmp(word, "fb=", 3)) { if (!arcxe_parse_size(word + 3, &a, &b, nullptr)) return EINVAL; req.fbWidth = a; req.fbHeight = b; }
+        else if (arcxe_parse_size(word, &a, &b, &c)) { req.width = a; req.height = b; req.refreshHz = c; on = true; }
+        else return EINVAL;
+        if (last) break;
+        word = end + 1;
+    }
+    if (off + detect + checkOnly + on != 1) return EINVAL;
+    if (on) return displayLight(req, takeover, mirror, "sysctl");
+
+    ArcXeDisplayState st = {};
+    char note[120] = "";
+    int err = 0;
+    IOLockLock(fDisplayLock);
+    if (off) displayUnmap();
+    coreEnter();
+    if (!fCoreUsed) {
+        err = ENXIO;
+    } else if (off) {
+        arcxe_core_display_off(fCore);
+        strlcpy(note, "switched off through the sysctl", sizeof(note));
+    } else if (detect) {
+        const int found = arcxe_core_display_up(fCore);
+        if (found < 0) { err = found == -ENODEV ? ENODEV : EIO; snprintf(note, sizeof(note), "the display engine did not come up (error %d)", -found); }
+        else snprintf(note, sizeof(note), "%d DisplayPort monitor(s) found", found);
+    } else {
+        const int r = arcxe_core_display_check(fCore, 500);
+        if (r) { err = r == -ENODEV ? ENODEV : EIO; snprintf(note, sizeof(note), "the check found a fault (error %d): see the log", -r); }
+        else strlcpy(note, "checked: frames counted, no underrun, the monitor has the stream", sizeof(note));
+        mirrorCompare();
+    }
+    if (fCoreUsed) arcxe_core_display_state(fCore, &st);
+    coreLeave();
+    if (st.active)
+        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "lit: port %s \"%s\" %ux%u@%u.%03u, link %u kHz x %u, frame %u%s",
+                 arcxe_core_display_port_name(st.port), st.monitor, st.mode.width, st.mode.height,
+                 st.mode.refreshMilliHz / 1000, st.mode.refreshMilliHz % 1000, st.linkRate, st.lanes, st.frameCount,
+                 err ? " (check failed)" : "");
+    else
+        snprintf(fDisplayStatus, sizeof(fDisplayStatus), "%s%s%s", st.ready ? "dark" : "off", note[0] ? ": " : "", note);
+    if (!err || st.ready) displayReport(st, note);
+    IOLockUnlock(fDisplayLock);
+    IOLog("ArcXe: display (sysctl %s): %s\n", off ? "off" : detect ? "detect" : "check", fDisplayStatus);
+    return err;
 }
 
 // --- the service Metal looks for (arcxe_metal.h) ---------------------------------------------------------------------
@@ -3340,8 +3926,26 @@ void ArcXe::stop(IOService *provider)
     if (fSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_run); fSysctl = false; }
     if (fMetalSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_metal); fMetalSysctl = false; }
     if (fAgdcSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_agdc); fAgdcSysctl = false; }
+    if (fDisplaySysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_display); fDisplaySysctl = false; }
     if (gArcXe == this) gArcXe = nullptr;
     while (fThread == 1) IOSleep(50);
+    // A request for a mode that is in progress ends first; what is lit goes dark with the core, below.
+    if (fDisplayLock) {
+        IOLockLock(fDisplayLock);
+        displayUnmap();
+        IOLockUnlock(fDisplayLock);
+    }
+    if (fMirrorCall) {
+        thread_call_t call = fMirrorCall;
+        bool freed = false;
+        fMirrorCall = nullptr;
+        thread_call_cancel(call);
+        for (int tries = 0; tries < 1000 && !(freed = thread_call_free(call)); tries++) {
+            thread_call_cancel(call);
+            IOSleep(1);
+        }
+        if (!freed && fDisplayLock) fDisplayLock = nullptr;     // (a call that could not be freed keeps its lock)
+    }
     // A boot session ends; the AGDC object and the service Metal looks for go before anything they stand for
     // does, and their timers with them.
     bootWithdraw("the driver stops");
@@ -3376,6 +3980,7 @@ void ArcXe::stop(IOService *provider)
     if (fCore && fCoreUsed) arcxe_core_remove(fCore);           // gives the interrupt back, stops the GuC, frees
     fCoreUsed = false;
     if (fOS.coreLock) coreLeave();
+    if (fDisplayLock) { IOLockFree(fDisplayLock); fDisplayLock = nullptr; }
     arcxe_timer_teardown(&fOS);                                 // (without the lock: see os-xnu.cpp)
     arcxe_irq_teardown(&fOS);
     fThread = 0;

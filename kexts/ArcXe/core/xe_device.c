@@ -361,6 +361,8 @@ void xe_device_remove(struct xe_device *xe)
      */
     xe_job_timer_uninstall(xe);
     xe_irq_uninstall(xe);
+    /* what this driver lit goes dark before the video memory its framebuffer is in is given up */
+    xe_display_fini(xe);
     xe_gt_fini(xe);
     xe_pt_pool_fini(xe);
     xe_ttm_vram_mgr_fini(xe);
