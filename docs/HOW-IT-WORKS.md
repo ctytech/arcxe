@@ -4128,7 +4128,8 @@ with a circle, a gradient and text, read back exactly; a page captured by the br
 scripts. The WebGL Aquarium with 500 fish: about 100 frames a second from two and a half seconds after it was
 loaded, the slowest frame of half a minute 42 ms. The driver's own log had no line of a missing method from the
 browser. **Not seen by this session: the browser's window on the glass.** What the browser reads back is its
-own frame; that WindowServer shows it is the owner's to say.
+own frame; that WindowServer shows it is the owner's to say, and the owner, asked the same night whether the
+browser's window looks right on the PC's screen, said "Looks right".
 
 **What it is not.** One browser, one version, minutes. The list is a list and no lock: with
 `client-any-user=1` any process of any user can open the kext's user client itself, and a browser's GPU

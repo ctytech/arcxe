@@ -132,7 +132,9 @@ itself and why is "What the device says of itself" there.
 - **Not seen by this session: the glass.** Everything the browser reported is what its own GPU process read
   back. That its window shows it (WindowServer takes the browser's surfaces as textures of its own device) is
   the owner's to say; `screencapture` is refused there for want of the screen-recording permission, for root
-  too.
+  too. **The owner's word, the same night**, asked "Does Chrome's window look right on the PC's screen after
+  you restart Chrome?": **"Looks right"**. (Their own Chrome, with the final build; what they opened in it was
+  not said.)
 - **On the development Mac, for whoever builds next** (macOS 27.2, Command Line Tools 21): the Mesa toolchain's
   Python environment and pkg-config files had the project's old path in them (edited in `out/`, not in the
   repository); Mesa's two host tools no longer link there (LLD 22 cannot read the SDK's `arm64e.x1` entries), so
@@ -142,7 +144,7 @@ itself and why is "What the device says of itself" there.
   `CARGO_PROFILE_RELEASE_STRIP=none` because macOS 27's loader refuses the stripped procedural-macro libraries.
   Four tests of the translator's suite (`declared_capabilities_are_needed`) say "no fixture": the fixtures are
   not in this copy.
-- **Open, in the order they matter**: the owner's eyes on the browser's window; hours instead of minutes, and
+- **Open, in the order they matter**: hours instead of minutes, and
   more than one tab's worth of memory (all clients share 1,024 MiB of wired system memory and the card's 8 GiB);
   tessellation, the one row of Mac2's families that is not there; Core Animation's `Tc33Xh_Isrc`, which the
   translator cannot translate and which keeps WindowServer on Common1; a place for a sandboxed process's
