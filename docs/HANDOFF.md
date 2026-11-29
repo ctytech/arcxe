@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: a second monitor, and a browser on the card (0.19.0, on `main`); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; developed on branch `mode-setting`, merged into `main` the same day)
+## 0f. 2026-11-30: a second monitor (ArcXe 0.19.0, ArcXeFB 0.6.0; developed on branch `mode-setting`, merged into `main` and released the same day)
 
 The owner connected a second monitor ("MAG 273Q X24", on the card's DisplayPort D) to the second physical PC
 (`<physical-pc>`; the first, "G25H4", is on port B) and asked for multiple monitor support, on branch
@@ -78,6 +78,15 @@ monitor". The records are in `out/readings/multihead-2026-11-30/` (not in the re
   eight lines it had plus `display-heads=2` (before: `config.pre-heads-20261130` beside it; copy it back and
   restart for one display as before). Running since 09:05 with two displays. `~/arcxe-dev/mm` holds the kexts
   and the installer that were used. OpenCore and the boot arguments: untouched.
+- **Committed, merged and published the same morning, each on the owner's word** ("commit it and push the
+  branch"; then "merge it into main and publish a release"): `mode-setting` fast-forwarded into `main` and both
+  pushed; release `v0.19.0` (pre-release) with `ArcXe-0.19.0-macos-x86_64.tar.gz`, sha256 `e8aa3d96...308de0`,
+  kept in `out/release/` and, unpacked, in the owner's home folder on the PC. It holds the kexts that run on the
+  PC and **the Metal bundle of section 0e** (`out/chrome-gpu/metal-final2`), which is the one that runs there:
+  rebuilt from the committed source, kexts and bundle come out the same bytes, and the archive's are the
+  installed ones (`cmp`). So this is also the first release with programs on the card (`--apps`); its notes say
+  so, and that both new things are off unless asked for. `install.sh --desktop --apps --dry` passed on the PC
+  from the unpacked archive. Releases 0.16.0, 0.16.3 and 0.18.0 are as they were.
 - **Open, in the order they matter**: nothing ran for more than minutes; hot-plug is still not an event (the
   second monitor must be there at boot; one that is unplugged stays connected to macOS, and a boot with
   `display-heads=2` and one monitor, where the second framebuffer should simply stay offline, was not run);
