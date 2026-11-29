@@ -56,7 +56,8 @@ run gate "the bundle's binary" xcrun clang "${COMMON[@]}" -bundle -I"$ROOT/metal
 run driver "the driver" xcrun clang "${COMMON[@]}" -dynamiclib -Wno-protocol -Wno-objc-protocol-property-synthesis \
     -I"$ROOT/metal" -I"$ROOT/metal/driver" -I"$MESA/include" \
     "$ROOT/metal/driver/AXMDevice.m" "$ROOT/metal/driver/AXMResources.m" "$ROOT/metal/driver/AXMLibrary.m" \
-    "$ROOT/metal/driver/AXMCommands.m" "$ROOT/metal/driver/AXMArgument.m" "$ROOT/metal/driver/axm_translate.m" \
+    "$ROOT/metal/driver/AXMCommands.m" "$ROOT/metal/driver/AXMArgument.m" "$ROOT/metal/driver/AXMIndirect.m" \
+    "$ROOT/metal/driver/axm_translate.m" \
     "$ROOT/metal/driver/axm_store.m" \
     "$ROOT/metal/driver/axm_vk.c" "$ROOT/metal/driver/axm_pipe.c" \
     -framework Foundation -framework Metal -framework IOKit -framework IOSurface -framework QuartzCore \

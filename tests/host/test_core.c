@@ -4212,6 +4212,7 @@ int main(int argc, char **argv)
     RUN(test_metal_push_to_uniform());
     RUN(test_metal_nonuniform());
     RUN(test_metal_bind_arrays());
+    RUN(test_metal_bind_sampler_array());
     RUN(test_metal_heap());
     RUN(test_metal_ids());
     RUN(test_metal_id_bytes());

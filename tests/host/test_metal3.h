@@ -500,6 +500,61 @@ static void m3_array_module(struct spv_made *m, unsigned int sampled, uint32_t l
     spv_op(m, 59, 3, 8u, 9u, 0u);
 }
 
+/*
+ * An array of samplers as an argument of the function itself (2026-11-29): the translator's reflection names it
+ * once, with its first binding and its length, and the module has a sampler for each member at the bindings that
+ * follow (found with a browser's WebGL: docs/HOW-IT-WORKS.md, section 8, "A browser's GPU process on the card").
+ */
+static void test_metal_bind_sampler_array(void)
+{
+    struct axm_spv_info info;
+    struct axm_reflection refl;
+    struct axm_bind_table t;
+    char err[200] = "";
+
+    /* what the translator makes of `array<texture2d<float>, 2> texs [[texture(0)]], array<sampler, 3> samps [[sampler(5)]]` */
+    memset(&info, 0, sizeof(info));
+    info.nvars = 4;
+    info.vars[0] = (struct axm_spv_var){ .set = 0, .binding = 32, .kind = AXM_SPV_SAMPLED_IMAGE, .dim = AXM_DIM_2D, .count = 2 };
+    for (uint32_t i = 0; i < 3; i++)
+        info.vars[1 + i] = (struct axm_spv_var){ .set = 0, .binding = 165 + i, .kind = AXM_SPV_SAMPLER, .count = 1 };
+    memset(&refl, 0, sizeof(refl));
+    refl_add(&refl, AXM_RES_TEXTURE, 0, 32);
+    refl.b[0].count = 2;
+    refl_add(&refl, AXM_RES_SAMPLER, 5, 165);
+    refl.b[1].count = 3;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == 0 && t.n == 4);
+    /* each member is a sampler of its own, fed from the slot of its number */
+    CHECK(bind_at(&t, 165) && bind_at(&t, 165)->res == AXM_RES_SAMPLER && bind_at(&t, 165)->slot == 5 && bind_at(&t, 165)->count == 1);
+    CHECK(bind_at(&t, 166) && bind_at(&t, 166)->res == AXM_RES_SAMPLER && bind_at(&t, 166)->slot == 6);
+    CHECK(bind_at(&t, 167) && bind_at(&t, 167)->res == AXM_RES_SAMPLER && bind_at(&t, 167)->slot == 7);
+    /* a function that uses only the last member has only that one in its module */
+    info.nvars = 2;
+    info.vars[1].binding = 167;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == 0 && t.n == 2 && bind_at(&t, 167) && bind_at(&t, 167)->slot == 7);
+    /* a sampler beyond the array's last member is named by nothing */
+    info.vars[1].binding = 168;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) < 0 && strstr(err, "does not name"));
+    /* nor is one before its first, and a reflection of one sampler is no array */
+    info.vars[1].binding = 164;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) < 0 && strstr(err, "does not name"));
+    info.vars[1].binding = 166;
+    refl.b[1].count = 1;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) < 0 && strstr(err, "does not name"));
+    refl.b[1].count = 3;
+    /* something that is not a sampler at a member's binding: not a member */
+    info.vars[1].kind = AXM_SPV_SAMPLED_IMAGE;
+    info.vars[1].dim = AXM_DIM_2D;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) < 0 && strstr(err, "does not name"));
+    info.vars[1].kind = AXM_SPV_SAMPLER;
+    /* an array whose last members have no sampler slot (Metal has 16): the first that has none is refused */
+    refl.b[1].metal_index = AXM_SLOTS_SAMPLER - 2;
+    info.vars[1].binding = 166;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == 0 && bind_at(&t, 166)->slot == AXM_SLOTS_SAMPLER - 1);
+    info.vars[1].binding = 167;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) < 0 && strstr(err, "beyond what Metal has"));
+}
+
 static void test_metal_bind_arrays(void)
 {
     struct axm_spv_info info;

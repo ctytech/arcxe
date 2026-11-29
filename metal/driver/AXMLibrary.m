@@ -2,6 +2,8 @@
 /* Shaders (what this driver keeps beside Metal's function objects), render and compute pipeline states and what
  * they say of their arguments. See AXMDriver.h. */
 #import "AXMDriver.h"
+
+#include <stdatomic.h>
 #import "axm_translate.h"
 #import "axm_store.h"
 
@@ -412,6 +414,15 @@ static NSData *key_data(const struct axm_module_key *key)
         *why = [NSString stringWithFormat:@"function %@ cannot be used by this driver: %s", _name, err[0] ? err : "its module does not parse"];
         return nil;
     }
+    /* A post-tessellation vertex function ([[patch(quad, 4)]]): the translator makes a tessellation evaluation
+     * stage of it, which wants two stages before it that this driver does not make yet (a vertex stage that hands
+     * the control points on, a control stage that reads the factors). As a vertex stage it is nothing the card's
+     * compiler should be handed. Refused here, by what the module says it is, and not left to a vertex descriptor
+     * that happens to have a patch's step function. (2 is SPIR-V's TessellationEvaluation.) */
+    if (_type == MTLFunctionTypeVertex && m->_info->model == 2) {
+        *why = [NSString stringWithFormat:@"function %@ is a post-tessellation vertex function, and tessellation is not in this driver yet", _name];
+        return nil;
+    }
     /* a function that reads an argument buffer reaches textures and samplers through the heap of all of them */
     if (m->_table->heap && ![_dev axmHeapLayout]) {
         *why = [NSString stringWithFormat:@"function %@ reads textures or samplers of an argument buffer, and the card's driver has "
@@ -705,11 +716,14 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
 @public
     NSString *_label;
     NSUInteger _rasterSampleCount;
+    BOOL _indirect;                     /* the descriptor said supportIndirectCommandBuffers */
 }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
 - (NSUInteger)rasterSampleCount { return _rasterSampleCount; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+/* (every pipeline state can be named by an entry of an indirect command buffer here: an entry is encoded as the
+ * draw it is. The answer is what the program asked for, as on Apple's device.) */
+- (BOOL)supportIndirectCommandBuffers { return _indirect; }
 - (BOOL)threadgroupSizeMatchesTileSize { return NO; }
 - (NSUInteger)imageblockSampleLength { return 0; }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 0; }
@@ -843,6 +857,70 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
     return s;
 }
 
+/* The format of integers in a vertex buffer that a function reads as floats: the "scaled" one of the same layout. */
+static VkFormat axm_scaled_format(VkFormat f)
+{
+    switch (f) {
+    case VK_FORMAT_R8_UINT:             return VK_FORMAT_R8_USCALED;
+    case VK_FORMAT_R8G8_UINT:           return VK_FORMAT_R8G8_USCALED;
+    case VK_FORMAT_R8G8B8_UINT:         return VK_FORMAT_R8G8B8_USCALED;
+    case VK_FORMAT_R8G8B8A8_UINT:       return VK_FORMAT_R8G8B8A8_USCALED;
+    case VK_FORMAT_R8_SINT:             return VK_FORMAT_R8_SSCALED;
+    case VK_FORMAT_R8G8_SINT:           return VK_FORMAT_R8G8_SSCALED;
+    case VK_FORMAT_R8G8B8_SINT:         return VK_FORMAT_R8G8B8_SSCALED;
+    case VK_FORMAT_R8G8B8A8_SINT:       return VK_FORMAT_R8G8B8A8_SSCALED;
+    case VK_FORMAT_R16_UINT:            return VK_FORMAT_R16_USCALED;
+    case VK_FORMAT_R16G16_UINT:         return VK_FORMAT_R16G16_USCALED;
+    case VK_FORMAT_R16G16B16_UINT:      return VK_FORMAT_R16G16B16_USCALED;
+    case VK_FORMAT_R16G16B16A16_UINT:   return VK_FORMAT_R16G16B16A16_USCALED;
+    case VK_FORMAT_R16_SINT:            return VK_FORMAT_R16_SSCALED;
+    case VK_FORMAT_R16G16_SINT:         return VK_FORMAT_R16G16_SSCALED;
+    case VK_FORMAT_R16G16B16_SINT:      return VK_FORMAT_R16G16B16_SSCALED;
+    case VK_FORMAT_R16G16B16A16_SINT:   return VK_FORMAT_R16G16B16A16_SSCALED;
+    default:                            return f;
+    }
+}
+
+/*
+ * A pipeline state that could not be made, in a program that is not ours.
+ *
+ * Metal's answer to a pipeline descriptor that cannot be served is nil and an error, and that is what this driver
+ * gives where the descriptor is at fault, and to whoever asked for the driver by hand. But most refusals here are
+ * the driver's own: a function the shader translator cannot translate yet, or one the card's compiler does not
+ * take. No driver of Apple's refuses a function that compiled, so programs are not written for it: ANGLE, which a
+ * browser draws WebGL with, takes a refused pipeline state for a lost context, the browser ends its GPU process
+ * and starts another, and after a few of those it stops using the GPU until it is started again. One page with
+ * one such shader then costs every page its acceleration (seen with the WebGL conformance test
+ * glsl/bugs/sampler-array-using-loop-index, docs/HOW-IT-WORKS.md, section 8).
+ *
+ * So a program that is on the list of programs gets a state all the same: one that stands for the state that
+ * could not be made, whose draws draw nothing and whose dispatches do nothing. What is missing from the picture is
+ * what that pipeline would have drawn, and the log says which function and why, once for each such state.
+ */
+bool axm_lenient(void)
+{
+    static _Atomic int answer = -1;
+
+    if (atomic_load(&answer) < 0) {
+        const char *e = getenv("ARCXE_METAL_LENIENT"), *name = getprogname();
+
+        atomic_store(&answer, e && e[0] == '1' && !e[1] && !(name && !strcmp(name, "WindowServer")));
+    }
+    return atomic_load(&answer) != 0;
+}
+
+/* Is the reason a pipeline state was refused for this driver's to answer for (and not the descriptor's)? */
+static bool axm_refusal_is_ours(NSString *why)
+{
+    static NSString *const ours[] = { @"was not translated", @"cannot be used by this driver", @"its module", @"did not compile",
+                                      @"the card refused", @"the translator", @"is not in this driver yet" };
+
+    for (unsigned i = 0; i < sizeof(ours) / sizeof(ours[0]); i++)
+        if ([why rangeOfString:ours[i]].location != NSNotFound)
+            return true;
+    return false;
+}
+
 - (id<MTLRenderPipelineState>)axmRenderPipelineOf:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                        reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
 {
@@ -859,6 +937,7 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
         *reflection = nil;
     s->_dev = self;
     s->_label = [d.label copy];
+    s->_indirect = d.supportIndirectCommandBuffers;
     if (!d.vertexFunction)
         why = @"it needs a vertex function";
     else if (!(s->_vs = axm_shader_of(self, d.vertexFunction, &why)) || (d.fragmentFunction && !(s->_fs = axm_shader_of(self, d.fragmentFunction, &why))))
@@ -951,9 +1030,16 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
     for (uint32_t i = 0; !why && i < s->_vertex.nattrs; i++) {
         const struct axm_vertex_format *vf = axm_vertex_format(s->_vertex.attr[i].format);
         VkFormatProperties fp = { 0 };
+        VkFormat format = vf ? (VkFormat)vf->vk : VK_FORMAT_UNDEFINED;
 
+        /* Integers in the buffer that the function reads as floats: Metal converts them (1 is 1.0). Vulkan does so
+         * for a format that says "scaled", and leaves it undefined for one that says "int". (WebGL's attributes
+         * of bytes and shorts that are not normalized are these: ANGLE describes them as UChar3, Short2 and the
+         * like and reads float vectors.) There are no scaled formats of 32 bits: those stay as they are. */
+        if (vf && s->_vertex.attr[i].location < 32 && (s->_plain->_vm->_info->float_inputs & (1u << s->_vertex.attr[i].location)))
+            format = axm_scaled_format(format);
         if (vf)
-            axm_vk_format((VkFormat)vf->vk, &fp);
+            axm_vk_format(format, &fp);
         if (!vf || !(fp.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) {
             why = [NSString stringWithFormat:@"attribute %u has a vertex format the card has not (%u)", s->_vertex.attr[i].location,
                    s->_vertex.attr[i].format];
@@ -962,7 +1048,13 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
         p->attrs[i].location = s->_vertex.attr[i].location;
         p->attrs[i].binding = s->_vertex.attr[i].binding;
         p->attrs[i].offset = s->_vertex.attr[i].offset;
-        p->attrs[i].format = (VkFormat)vf->vk;
+        p->attrs[i].format = format;
+    }
+    if (why && axm_lenient() && axm_refusal_is_ours(why)) {
+        axm_error("render pipeline state %s%s: %s. It is answered with a state that draws nothing (ARCXE_METAL_LENIENT=0: with nil)",
+                  d.label ? "" : "without a label", d.label ? d.label.UTF8String : "", why.UTF8String);
+        s->_broken = true;
+        return s;
     }
     if (why) {
         if (error)
@@ -979,6 +1071,12 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
     }
     /* the pipeline for triangles now, so that shaders the card's compiler does not take are refused here */
     if (![s pipelineOf:s->_plain for:MTLPrimitiveTypeTriangle fill:MTLTriangleFillModeFill clamp:false]) {
+        if (axm_lenient()) {
+            axm_error("render pipeline state %s: the shaders did not compile for the card. It is answered with a state that draws "
+                      "nothing (ARCXE_METAL_LENIENT=0: with nil)", d.label ? d.label.UTF8String : "without a label");
+            s->_broken = true;
+            return s;
+        }
         if (error)
             *error = axm_nserror(AXMErrorDomain, 2, @"no render pipeline: the shaders did not compile for the card (the reason is in the log)");
         return nil;
@@ -1038,10 +1136,11 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
 @implementation AXMComputePipelineState {
 @public
     NSString *_label;
+    BOOL _indirect;
 }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
-- (BOOL)supportIndirectCommandBuffers { return NO; }
+- (BOOL)supportIndirectCommandBuffers { return _indirect; }
 /* What Metal programs size their groups with: a width whose multiples make a group, and the most threads a group may have. */
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return axm_vk_info()->limits.maxComputeWorkGroupInvocations; }
 /* (the threads of a SIMD group: a kernel that uses SIMD-group operations is run that many to a hardware thread,
@@ -1233,6 +1332,13 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
         if (![s pipelineOf:s->_plain localSize:s->_plain->_sized ? one : s->_plain->_m->_refl->local_size])
             why = @"the kernel did not compile for the card (the reason is in the log)";
     }
+    if (why && axm_lenient() && axm_refusal_is_ours(why)) {
+        axm_error("compute pipeline state %s%s: %s. It is answered with a state that does nothing (ARCXE_METAL_LENIENT=0: with nil)",
+                  label ? "" : "without a label", label ? label.UTF8String : "", why.UTF8String);
+        s->_broken = true;
+        s->_plain = nil;
+        return s;
+    }
     if (why) {
         if (error)
             *error = axm_nserror(AXMErrorDomain, 3, @"no compute pipeline: %@", why);
@@ -1264,7 +1370,11 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                                error:(NSError **)error
 {
-    return [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:reflection error:error];
+    id<MTLComputePipelineState> state = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:reflection error:error];
+
+    if ([(id)state isKindOfClass:[AXMComputePipelineState class]])
+        ((AXMComputePipelineState *)state)->_indirect = d.supportIndirectCommandBuffers;
+    return state;
 }
 
 /* Not in the SDK's headers, and the call Core Animation makes for every kernel of its own
@@ -1275,7 +1385,11 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
  * out/readings/vm-2026-11-28). tools/arcxe-kernel.m makes the same call on every kernel of a library. */
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error
 {
-    return [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:error];
+    id<MTLComputePipelineState> state = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:error];
+
+    if ([(id)state isKindOfClass:[AXMComputePipelineState class]])
+        ((AXMComputePipelineState *)state)->_indirect = d.supportIndirectCommandBuffers;
+    return state;
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler

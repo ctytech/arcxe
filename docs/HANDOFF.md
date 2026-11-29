@@ -1,4 +1,113 @@
-# ArcXe development handoff — 2026-11-29: on a physical PC the driver takes the firmware's picture over and macOS sets the monitor's modes through it (0.18.0, released)
+# ArcXe development handoff — 2026-11-29: a browser draws on the card (branch `chrome-gpu`); on `main`, mode setting under the desktop (0.18.0, released)
+
+## 0e. 2026-11-29, night: programs on the card: Google Chrome's GPU process (branch `chrome-gpu`, not merged, not released)
+
+The owner asked: "Complete the gpu features support for this driver project, the physical PC has the latest build
+installed but in its Chrome browser's chrome://gpu/ page it displays it has every features disabled and cannot use
+WebGL, create a seperate branch for this development". What follows was run on the second physical PC
+(`<physical-pc>`, macOS 26.7.3, Google Chrome 158.0.8127.89, ArcXe 0.18.0 and ArcXeFB 0.5.0 as released: **no kext
+was changed**), from the development Mac over SSH. The account of each obstacle is
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "A browser's GPU process on the card"; what the device now says of
+itself and why is "What the device says of itself" there.
+
+- **Why every feature was disabled.** The driver bundle gave a Metal device to WindowServer and to nobody else:
+  the system log had "ArcXeMTL gate: Google Chrome (1342): no device: not asked for". Behind that, in the order
+  they were met: only root's processes may open the kext (`client-any-user=1` was not set); ANGLE asks GPU
+  family Mac2 before anything else and the device said Common1; and the browser's sandbox for its GPU process
+  refused four things the driver did (the list of processes in `/Library/ArcXe`, a user client on the `ArcXe`
+  service instead of on the accelerator, `/dev/null` opened for writing, a temporary file behind Mesa's state
+  tables).
+- **What exists now** (all in the Metal bundle, the installer and the report; `git log main..chrome-gpu`):
+  - the list of processes beside the bundle, `/Library/GPUBundles/ArcXeMTLDriver.allow`, with prefix lines
+    (`Google Chrome Helper*`); `install_metal.sh` carries a list at the old place over; `install.sh --desktop
+    --apps [--allow <name>]` writes the list and `client-any-user=1`; `tools/arcxe-report.sh` has "programs on
+    the card";
+  - Mesa's layer (`anv/arcxe/intel_arcxe.c`, `anv/anv-macos.patch`): the accelerator first for every process,
+    `/dev/null` read-only, state tables as anonymous memory;
+  - the Metal driver: GPU family Mac2 (WindowServer still Common1), several viewports and scissors, layered
+    passes, the LOD clamps of a sampler's binding, stencil feedback, raster order groups, indirect command
+    buffers filled by the processor (`AXMIndirect.m`), integers in a vertex buffer read as floats, an array of
+    samplers as a function's own argument (its member picked by a constant or when the function runs), a
+    multisampled texture with the shader-write usage, "scheduled" told when the card is done for a command
+    buffer that wrote a program's own IOSurface, a pipeline state that draws nothing in place of one whose
+    shader cannot be translated (for a listed program only), the shader store falling back to a folder a
+    sandboxed process can write (Chrome's sandbox allows neither: no store there), no display-pipe marks from
+    an ordinary user's program, `ARCXE_METAL_VK_ERRORS=1`, `ARCXE_METAL_FAMILY`, `ARCXE_METAL_LENIENT`;
+  - the translator (LGPL, `NOTICE`): the stencil export kept when the driver says the card has it; the pixel
+    interlock around a fragment function with an argument in a raster order group; and
+    `native/sampler_index.rs`, which makes a sampler picked from an array at run time into a sample of each
+    member and a choice, and ANGLE's table of pointers to such arrays into the arrays;
+  - `tools/metal/amt_family.m`, the part `family`: 136 checks; `tests/browser/`: the browser driven from the
+    development Mac ([DEVELOPMENT.md](DEVELOPMENT.md), "A browser").
+- **Run on the card, as root through Metal's loader** (the test program, `ARCXE_METAL=1`): `family` 136 checks,
+  none failed (and the same program on the development Mac's M4: none failed); the parts that were there, on
+  the final build: bind 47, texture 785, raster 343, compute 410, blit 490, gaps 188, every 165, argbuf 112,
+  caps 94, frameworks 39, layer 252, and with WindowServer's family answer compositor 223 and server 158: none
+  failed. The translator's own suite on the development Mac: 2,279 pass, and `tests/arcxe_family.rs`. (`lost`, `pipe` and `broad` were not run: the first two reach into a session somebody is using.)
+  - One thing seen and not explained: the compositor part's "transforms: the tree drawn again gives the same
+    bytes" failed in the first two full runs of the evening (some 6,000 of 14.7 million bytes apart by up to 2)
+    and in none of the fourteen runs after them, with either form of Mesa's state table and with the released
+    bundle. It compares a tree's second frame with its last; Core Animation makes pipeline states in the
+    background while the first frames are drawn.
+- **Run in the browser, as the logged-in user, sandboxed, no switches** (after the restart below; a profile of
+  its own in `/tmp`, started over SSH, read through the browser's debugging port):
+  `chrome://gpu`'s list: `2d_canvas`, `gpu_compositing`, `rasterization`, `video_decode`, `webgl`, `webgpu`
+  "enabled", `opengl` and `skia_graphite` "enabled_on", display type `ANGLE_METAL`, renderer "ANGLE (Intel, ANGLE
+  Metal Renderer: Intel(R) Arc(tm) A750 Graphics (DG2), Version 26.7.3 (Build 25G342))", sandboxed. WebGL 1 and
+  WebGL 2 triangles, a WebGPU triangle and a WebGPU kernel, a 2D canvas: read back right. The WebGL Aquarium
+  (500 fish): about 100 frames a second from 2.5 s after loading. A 960 x 540 H.264 video: 150 frames decoded
+  in five seconds, none dropped, the browser's capture of the page shows it, and a frame of it loaded into a
+  WebGL texture reads back.
+- **Khronos's WebGL conformance tests, 1.0.4, in that browser** (`tests/browser/conformance.mjs`, half an hour;
+  the records are in `out/readings/chrome-gpu-2026-11-29/`, not in the repository). The folder `conformance`,
+  all of it: **88,757 of 88,895 checks passed**, 138 failed, in 8 of its pages; then the suite's dEQP shader
+  tests as far as they got before the browser was restarted: 22,746 more checks, none failed. The 8 pages:
+  - four were this driver's, and pass since (each run again alone with the final build): `attribs/
+    gl-vertexattribpointer-offsets` (108 of 406: integers read as floats; now 406 of 406),
+    `glsl/bugs/sampler-array-using-loop-index`, `limits/gl-min-textures` and `uniforms/uniform-default-values`
+    (1, 1 and 12: an array of samplers; now 3 of 3, 3 of 3 and 341 of 341);
+  - three fail the same way in the same browser on the development Mac's own GPU (an Apple M4):
+    `glsl/misc/shader-with-double-underscore` (2), `offscreencanvas/methods` and `methods-worker` (1 each);
+  - one is ANGLE's answer for a GPU that is not Apple's: `misc/shader-precision-format` (12: it reports every
+    float precision as 32 bits).
+  In the first run the test of the sampler array ended the browser's GPU process (a refused pipeline state is a
+  lost context to ANGLE), and every test after it found WebGL switched off for the page: that is what the state
+  that draws nothing is for. In the whole second run the driver's log had lines for that shader and nothing
+  else, and the GPU process was the same process from the first test to the last (746 MiB after half an hour).
+- **The restart.** Asked in a question dialog, "May I add the line and restart the PC now?", the owner chose
+  **"Yes, restart now"**. `/Library/ArcXe/config` got `client-any-user=1` (the file before:
+  `config.pre-apps-20261129` beside it), the PC was restarted at 20:20, came up with the desktop composited on
+  the card by the new bundle (`BootSet=M`, the pipe copying frames, the take-over and the monitor's modes as
+  in section 0d), and the owner logged in.
+- **What the PC is left as.** ArcXe 0.18.0 and ArcXeFB 0.5.0 as before. In `/Library/GPUBundles` the bundle of
+  this branch (built on the development Mac from the branch's source: `libarcxe_metal.dylib` sha256 `2a4842cf...`,
+  `libnvmtl_translate.dylib` `704e6b57...`, `libvulkan_intel.dylib` `2e2cc1d1...`, the bundle's own binary
+  `5737e51f...`; Mesa by `build/build_anv.sh`, which gave the same bytes as an incremental build of the same tree) and `ArcXeMTLDriver.allow` with the one line `Google Chrome Helper*`.
+  `/Library/ArcXe/config` = `level=8 auto=1 desktop=1 boot-settle-ms=2000 display=1 display-takeover=1
+  display-modes=1 client-any-user=1`. The way back: `sudo ~/ArcXe-0.18.0/package/install_metal.sh --bundle
+  ~/ArcXe-0.18.0/out/metal/ArcXeMTLDriver.bundle`, remove the `.allow` file, copy `config.pre-apps-20261129`
+  over the config, restart. `~/arcxe-dev` in the owner's home folder holds the test program and the bundles
+  that were tried.
+- **Not seen by this session: the glass.** Everything the browser reported is what its own GPU process read
+  back. That its window shows it (WindowServer takes the browser's surfaces as textures of its own device) is
+  the owner's to say; `screencapture` is refused there for want of the screen-recording permission, for root
+  too.
+- **On the development Mac, for whoever builds next** (macOS 27.2, Command Line Tools 21): the Mesa toolchain's
+  Python environment and pkg-config files had the project's old path in them (edited in `out/`, not in the
+  repository); Mesa's two host tools no longer link there (LLD 22 cannot read the SDK's `arm64e.x1` entries), so
+  `out/anv-release/host` was copied into the new output directory, which the build script accepts when its
+  `BASE` matches; Apple clang 21 warns 56 times of Mesa's own array designators (`-Wno-c99-designator` in
+  `build_anv.sh`, the ceiling in `anv/WARNINGS` unchanged); `build_translator.sh` sets
+  `CARGO_PROFILE_RELEASE_STRIP=none` because macOS 27's loader refuses the stripped procedural-macro libraries.
+  Four tests of the translator's suite (`declared_capabilities_are_needed`) say "no fixture": the fixtures are
+  not in this copy.
+- **Open, in the order they matter**: the owner's eyes on the browser's window; hours instead of minutes, and
+  more than one tab's worth of memory (all clients share 1,024 MiB of wired system memory and the card's 8 GiB);
+  tessellation, the one row of Mac2's families that is not there; Core Animation's `Tc33Xh_Isrc`, which the
+  translator cannot translate and which keeps WindowServer on Common1; a place for a sandboxed process's
+  translated shaders; other programs, each to be
+  tried before it is put on the list; Safari cannot load the bundle at all. **Nothing of this is merged into
+  `main` or released**: both are the owner's to ask for.
 
 ## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (ArcXe 0.18.0, ArcXeFB 0.5.0; developed on branch `mode-setting`, merged into `main` and released the same evening)
 

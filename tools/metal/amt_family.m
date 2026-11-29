@@ -11,6 +11,14 @@
  *                           a 3D texture at once, the vertex function choosing the layer
  *   family.stencil_feedback a fragment function that gives the stencil reference of its own fragment
  *   family.raster_order     a fragment function that reads and writes a texture inside a raster order group
+ *   family.icb              indirect command buffers filled by the processor: draws and dispatches that an
+ *                           encoder executes by range, with a pipeline state and buffers of each entry's own
+ *   family.int_attributes   bytes and shorts in a vertex buffer that the function reads as floats (not a family's
+ *                           row: every device converts them; found by WebGL's conformance tests in a browser)
+ *   family.sampler_index    a member of an array of samplers picked when the function runs (likewise found there)
+ *   family.tessellation     NOT THERE: the one row of the families that is missing. On the card the test says
+ *                           so and checks that such a pipeline is refused with that reason (and not handed to the
+ *                           card's compiler as a vertex stage); on a device of Apple's it is passed over
  *
  * What the families name and is not here yet says so itself when it is asked for, and is listed in
  * docs/HOW-IT-WORKS.md, section 8, "What the device says of itself".
@@ -85,6 +93,54 @@ static NSString *const k_source =
      "    const uint2 at = uint2(in.pos.xy);\n"
      "    const uint n = counts.read(at).x;\n"
      "    counts.write(uint4(n * 3 + 1, 0, 0, 0), at);\n"
+     "}\n"
+     "struct Quad { float4 rect; float4 color; };\n"
+     "struct QuadOut { float4 pos [[position]]; float4 color; };\n"
+     "vertex QuadOut vs_quad(uint vid [[vertex_id]], const device Quad &q [[buffer(0)]])\n"
+     "{\n"
+     "    QuadOut o;\n"
+     "    o.pos = float4((vid & 1) ? q.rect.z : q.rect.x, (vid & 2) ? q.rect.w : q.rect.y, 0.0, 1.0);\n"
+     "    o.color = q.color;\n"
+     "    return o;\n"
+     "}\n"
+     "fragment float4 fs_quad(QuadOut in [[stage_in]], constant float4 &tint [[buffer(0)]]) { return in.color * tint; }\n"
+     "kernel void k_fill(device uint *out [[buffer(0)]], constant uint &first [[buffer(1)]], uint gid [[thread_position_in_grid]])\n"
+     "{\n"
+     "    out[gid] = first + gid * 3;\n"
+     "}\n"
+     "struct IntIn { float4 a [[attribute(0)]]; float4 b [[attribute(1)]]; float2 c [[attribute(2)]]; float2 d [[attribute(3)]]; };\n"
+     "struct IntOut { float4 pos [[position]]; float4 color; };\n"
+     "vertex IntOut vs_ints(IntIn in [[stage_in]], uint vid [[vertex_id]], uint iid [[instance_id]])\n"
+     "{\n"
+     "    IntOut o;\n"
+     "    o.pos = corner(vid);\n"
+     /* (each instance shows one attribute: what the function was given, as a colour that is exact in eight bits) */
+     "    float4 v = iid == 0 ? in.a : iid == 1 ? in.b + float4(128.0) : iid == 2 ? float4(in.c / 257.0, 0.0, 255.0) : float4(in.d + float2(128.0), 0.0, 255.0);\n"
+     "    o.color = v / 255.0;\n"
+     "    return o;\n"
+     "}\n"
+     "fragment float4 fs_ints(IntOut in [[stage_in]]) { return in.color; }\n"
+     "fragment float4 fs_pick(Plain in [[stage_in]], array<texture2d<float>, 2> texs [[texture(0)]],\n"
+     "                        array<sampler, 2> samps [[sampler(0)]], constant uint &pick [[buffer(0)]])\n"
+     "{\n"
+     "    float4 c = float4(0.0);\n"
+     "    for (uint i = 0; i < 2; i++) {\n"
+     "        if (c.a > 1.5)\n"                    /* (never: it keeps the compiler from unrolling the loop) */
+     "            break;\n"
+     "        const uint m = (i + pick) & 1;\n"
+     "        c += texs[m].sample(samps[m], float2(0.75, 0.25)) * (i == 0 ? 1.0 : 0.0);\n"
+     "    }\n"
+     "    return c;\n"
+     "}\n"
+     "struct PatchPoint { float4 position [[attribute(0)]]; };\n"
+     "struct PatchIn { patch_control_point<PatchPoint> points; };\n"
+     "[[patch(quad, 4)]]\n"
+     "vertex Plain vs_patch(PatchIn in [[stage_in]], float2 uv [[position_in_patch]])\n"
+     "{\n"
+     "    Plain o;\n"
+     "    o.pos = mix(mix(in.points[0].position, in.points[1].position, uv.x), mix(in.points[3].position, in.points[2].position, uv.x), uv.y);\n"
+     "    o.uv = uv;\n"
+     "    return o;\n"
      "}\n"
      "kernel void k_sample(texture2d<float> tex [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],\n"
      "                     sampler s [[sampler(0)]], uint2 gid [[thread_position_in_grid]])\n"
@@ -534,6 +590,327 @@ static bool family_raster_order(struct amt *t)
     return true;
 }
 
+/* --- indirect command buffers ------------------------------------------------------------------------------------ */
+
+/*
+ * Four entries, one for each quarter of a 32 x 32 target: three draws of a strip and one indexed draw, each with
+ * the pipeline state, the vertex buffer (its quad and colour, by an offset of its own) and the fragment buffer it
+ * names itself. Executed whole: four quarters, four colours. With the second entry reset: its quarter keeps the
+ * clear colour. By a range read from a buffer (two entries from the third on): the lower two quarters. And two
+ * entries copied into another indirect command buffer by a blit encoder and executed from there.
+ * Then dispatches: two entries, each a kernel that fills its own part of a buffer with numbers that begin where
+ * the entry's own buffer says.
+ */
+static bool family_icb(struct amt *t)
+{
+    enum { S = 32 };
+    static const uint8_t clear[4] = { 0, 0, 0, 255 };
+    struct quad { float rect[4], color[4]; } quads[4];
+
+    if (!amt_announced(t, [t->dev supportsFamily:MTLGPUFamilyCommon2], "indirect command buffers (GPU family Common2)"))
+        return true;
+    id<MTLLibrary> lib = amt_library(t, k_source, "icb");
+    if (!lib)
+        return false;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    NSError *error = nil;
+    d.vertexFunction = [lib newFunctionWithName:@"vs_quad"];
+    d.fragmentFunction = [lib newFunctionWithName:@"fs_quad"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    d.supportIndirectCommandBuffers = YES;
+    id<MTLRenderPipelineState> pipeline = [t->dev newRenderPipelineStateWithDescriptor:d error:&error];
+    NEED(pipeline, "icb: a render pipeline state that says it supports indirect command buffers%s%s", error ? ": " : "",
+         error ? error.localizedDescription.UTF8String : "");
+    CHECK(pipeline.supportIndirectCommandBuffers, "icb: the pipeline state says it supports indirect command buffers, as its descriptor did");
+
+    /* quarter q of the target in clip space (y up): 0 top left, 1 top right, 2 bottom left, 3 bottom right */
+    for (int q = 0; q < 4; q++) {
+        const float x0 = (q & 1) ? 0 : -1, y1 = (q & 2) ? 0 : 1;
+
+        quads[q] = (struct quad){ { x0, y1 - 1, x0 + 1, y1 }, { k_colors[q][0] / 255.0f, k_colors[q][1] / 255.0f, k_colors[q][2] / 255.0f, 1 } };
+    }
+    static const float tint[4] = { 1, 1, 1, 1 };
+    static const uint16_t indices[6] = { 0, 1, 2, 2, 1, 3 };
+    id<MTLBuffer> qb = [t->dev newBufferWithBytes:quads length:sizeof(quads) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> tb = [t->dev newBufferWithBytes:tint length:sizeof(tint) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> ib = [t->dev newBufferWithBytes:indices length:sizeof(indices) options:MTLResourceStorageModeShared];
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, S, S, MTLTextureUsageRenderTarget);
+    NEED(qb && tb && ib && target, "icb: three buffers and a target");
+
+    MTLIndirectCommandBufferDescriptor *id_ = [MTLIndirectCommandBufferDescriptor new];
+    id_.commandTypes = MTLIndirectCommandTypeDraw | MTLIndirectCommandTypeDrawIndexed;
+    id_.inheritBuffers = NO;
+    id_.inheritPipelineState = NO;
+    id_.maxVertexBufferBindCount = 1;
+    id_.maxFragmentBufferBindCount = 1;
+    id<MTLIndirectCommandBuffer> icb = [t->dev newIndirectCommandBufferWithDescriptor:id_ maxCommandCount:4 options:0];
+    id<MTLIndirectCommandBuffer> other = [t->dev newIndirectCommandBufferWithDescriptor:id_ maxCommandCount:2 options:0];
+    NEED(icb && other, "icb: two indirect command buffers of draws");
+    CHECK(icb.size == 4 && other.size == 2, "icb: they say they hold 4 and 2 commands (%lu, %lu)", (unsigned long)icb.size, (unsigned long)other.size);
+    for (NSUInteger q = 0; q < 4; q++) {
+        id<MTLIndirectRenderCommand> c = [icb indirectRenderCommandAtIndex:q];
+
+        NEED(c, "icb: entry %lu", (unsigned long)q);
+        [c setRenderPipelineState:pipeline];
+        [c setVertexBuffer:qb offset:q * sizeof(struct quad) atIndex:0];
+        [c setFragmentBuffer:tb offset:0 atIndex:0];
+        if (q < 3)
+            [c drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1 baseInstance:0];
+        else
+            [c drawIndexedPrimitives:MTLPrimitiveTypeTriangle indexCount:6 indexType:MTLIndexTypeUInt16 indexBuffer:ib indexBufferOffset:0
+                       instanceCount:1 baseVertex:0 baseInstance:0];
+    }
+    const uint32_t range_words[2] = { 2, 2 };
+    id<MTLBuffer> rb = [t->dev newBufferWithBytes:range_words length:sizeof(range_words) options:MTLResourceStorageModeShared];
+
+    for (int pass = 0; pass < 4; pass++) {
+        static const char *const names[4] = { "all four entries", "the second entry reset", "a range read from a buffer (two from the third on)",
+                                              "two entries copied into another buffer by a blit encoder" };
+        const unsigned drawn = pass == 0 ? 0xf : pass == 1 ? 0xd : 0xc;
+        id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+
+        if (pass == 1)
+            [icb resetWithRange:NSMakeRange(1, 1)];
+        if (pass == 3) {
+            id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+
+            [blit copyIndirectCommandBuffer:icb sourceRange:NSMakeRange(2, 2) destination:other destinationIndex:0];
+            [blit endEncoding];
+        }
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 0, 0, 0, 1)];
+        NEED(e, "icb: a render encoder (%s)", names[pass]);
+        /* (what the entries name is not followed by the encoder on Apple's device: the program says what is used) */
+        [e useResource:qb usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        [e useResource:tb usage:MTLResourceUsageRead stages:MTLRenderStageFragment];
+        [e useResource:ib usage:MTLResourceUsageRead stages:MTLRenderStageVertex];
+        if (pass == 2)
+            [e executeCommandsInBuffer:icb indirectBuffer:rb indirectBufferOffset:0];
+        else if (pass == 3)
+            [e executeCommandsInBuffer:other withRange:NSMakeRange(0, 2)];
+        else
+            [e executeCommandsInBuffer:icb withRange:NSMakeRange(0, 4)];
+        [e endEncoding];
+        if (!amt_commit_wait(cb, names[pass]))
+            return false;
+        NSData *got = amt_read(t, target, 0, 0, 4, names[pass]);
+        if (!got)
+            return false;
+        const size_t wrong = family_wrong(got, S, S, ^const uint8_t *(uint32_t x, uint32_t y) {
+            const uint32_t q = (x / 16) | (y / 16) << 1;
+
+            return (drawn >> q) & 1 ? k_colors[q] : clear;
+        });
+        CHECK(!wrong, "icb: %s: the quarters of the entries that were executed have their colours, the others the clear colour "
+              "(%zu of %d pixels are wrong)", names[pass], wrong, S * S);
+    }
+
+    /* dispatches */
+    enum { N = 256 };
+    MTLComputePipelineDescriptor *cd = [MTLComputePipelineDescriptor new];
+    cd.computeFunction = [lib newFunctionWithName:@"k_fill"];
+    cd.supportIndirectCommandBuffers = YES;
+    id<MTLComputePipelineState> kernel = cd.computeFunction ? [t->dev newComputePipelineStateWithDescriptor:cd options:0 reflection:nil error:&error] : nil;
+    NEED(kernel, "icb: a compute pipeline state that says it supports indirect command buffers%s%s", error ? ": " : "",
+         error ? error.localizedDescription.UTF8String : "");
+    MTLIndirectCommandBufferDescriptor *kd = [MTLIndirectCommandBufferDescriptor new];
+    kd.commandTypes = MTLIndirectCommandTypeConcurrentDispatch;
+    kd.inheritBuffers = NO;
+    kd.inheritPipelineState = NO;
+    kd.maxKernelBufferBindCount = 2;
+    id<MTLIndirectCommandBuffer> kicb = [t->dev newIndirectCommandBufferWithDescriptor:kd maxCommandCount:2 options:0];
+    NEED(kicb, "icb: an indirect command buffer of dispatches");
+    static const uint32_t firsts[2] = { 1000, 500000 };
+    id<MTLBuffer> out = [t->dev newBufferWithLength:2 * N * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> fbuf = [t->dev newBufferWithBytes:firsts length:sizeof(firsts) options:MTLResourceStorageModeShared];
+    NEED(out && fbuf, "icb: two buffers for the kernels");
+    for (NSUInteger i = 0; i < 2; i++) {
+        id<MTLIndirectComputeCommand> c = [kicb indirectComputeCommandAtIndex:i];
+
+        NEED(c, "icb: dispatch entry %lu", (unsigned long)i);
+        [c setComputePipelineState:kernel];
+        [c setKernelBuffer:out offset:i * N * 4 atIndex:0];
+        [c setKernelBuffer:fbuf offset:i * 4 atIndex:1];
+        [c concurrentDispatchThreadgroups:MTLSizeMake(N / 16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+    }
+    id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    NEED(ce, "icb: a compute encoder");
+    [ce useResource:out usage:MTLResourceUsageWrite];
+    [ce useResource:fbuf usage:MTLResourceUsageRead];
+    [ce executeCommandsInBuffer:kicb withRange:NSMakeRange(0, 2)];
+    [ce endEncoding];
+    if (!amt_commit_wait(cb, "icb: two dispatches"))
+        return false;
+    const uint32_t *v = out.contents;
+    size_t wrong = 0;
+    for (uint32_t i = 0; i < 2 * N; i++)
+        wrong += v[i] != firsts[i / N] + (i % N) * 3;
+    CHECK(!wrong, "icb: two dispatch entries filled their parts of a buffer, each from its own first number (%zu of %d values are wrong; "
+          "the first two parts begin %u, %u)", wrong, 2 * N, v[0], v[N]);
+    return true;
+}
+
+/* --- integers in a vertex buffer, read as floats ----------------------------------------------------------------- */
+
+/*
+ * One vertex's worth of data for every vertex (a constant step): four unsigned bytes, four signed bytes, two
+ * unsigned shorts and two signed shorts, described as UChar4, Char4, UShort2 and Short2, and a vertex function
+ * that reads all four as floats. Metal converts: 200 is 200.0, -3 is -3.0. Each of four instances colours the
+ * whole 8 x 8 target with one attribute, scaled into a colour that eight bits hold exactly.
+ */
+static bool family_int_attributes(struct amt *t)
+{
+    enum { S = 8 };
+    struct { uint8_t a[4]; int8_t b[4]; uint16_t c[2]; int16_t d[2]; } data = { { 10, 20, 200, 255 }, { -100, -3, 7, 100 }, { 257 * 40, 257 * 250 }, { -90, 60 } };
+    static const uint8_t want[4][4] = { { 10, 20, 200, 255 }, { 28, 125, 135, 228 }, { 40, 250, 0, 255 }, { 38, 188, 0, 255 } };
+    id<MTLLibrary> lib = amt_library(t, k_source, "int_attributes");
+    if (!lib)
+        return false;
+    MTLVertexDescriptor *vd = [MTLVertexDescriptor new];
+    static const MTLVertexFormat formats[4] = { MTLVertexFormatUChar4, MTLVertexFormatChar4, MTLVertexFormatUShort2, MTLVertexFormatShort2 };
+    static const NSUInteger offsets[4] = { 0, 4, 8, 12 };
+    for (int i = 0; i < 4; i++) {
+        vd.attributes[i].format = formats[i];
+        vd.attributes[i].offset = offsets[i];
+        vd.attributes[i].bufferIndex = 0;
+    }
+    vd.layouts[0].stride = sizeof(data);
+    vd.layouts[0].stepFunction = MTLVertexStepFunctionConstant;
+    vd.layouts[0].stepRate = 0;
+    id<MTLRenderPipelineState> pipeline = amt_pipeline(t, lib, @"vs_ints", @"fs_ints", MTLPixelFormatRGBA8Unorm, vd, "int_attributes");
+    if (!pipeline)
+        return false;
+    id<MTLBuffer> vb = [t->dev newBufferWithBytes:&data length:sizeof(data) options:MTLResourceStorageModeShared];
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, S, S, MTLTextureUsageRenderTarget);
+    NEED(vb && target, "int_attributes: a vertex buffer and a target");
+    for (NSUInteger i = 0; i < 4; i++) {
+        static const char *const names[4] = { "UChar4", "Char4", "UShort2", "Short2" };
+        id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 0, 0, 0, 0)];
+
+        NEED(e, "int_attributes: a render encoder");
+        [e setRenderPipelineState:pipeline];
+        [e setVertexBuffer:vb offset:0 atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:1 baseInstance:i];
+        [e endEncoding];
+        if (!amt_commit_wait(cb, names[i]))
+            return false;
+        NSData *got = amt_read(t, target, 0, 0, 4, names[i]);
+        if (!got)
+            return false;
+        const uint8_t *w = want[i], *first = got.bytes;
+        const size_t wrong = family_wrong(got, S, S, ^const uint8_t *(uint32_t x, uint32_t y) { return w; });
+        CHECK(!wrong, "int_attributes: %s read as floats: the numbers themselves, not their bits and not normalized (wanted %u %u %u %u, "
+              "the first pixel is %u %u %u %u; %zu of %d pixels are wrong)", names[i], w[0], w[1], w[2], w[3], first[0], first[1], first[2], first[3],
+              wrong, S * S);
+    }
+    return true;
+}
+
+/* --- a sampler picked from an array when the function runs -------------------------------------------------------- */
+
+/*
+ * Two 2 x 2 textures with two levels each, every level of one colour (four colours in all), and two samplers that
+ * differ in the one level they are clamped to: the first reads level 0, the second level 1. A fragment function
+ * picks member m of both arrays by a number from a buffer, inside a loop the compiler cannot unroll. With 0 the
+ * colour is texture 0's level 0, with 1 texture 1's level 1: the wrong texture or the wrong sampler is another
+ * of the four colours.
+ */
+static bool family_sampler_index(struct amt *t)
+{
+    enum { S = 8 };
+    id<MTLLibrary> lib = amt_library(t, k_source, "sampler_index");
+    if (!lib)
+        return false;
+    id<MTLRenderPipelineState> pipeline = family_pipeline(t, lib, @"vs_plain", @"fs_pick", false, "sampler_index");
+    if (!pipeline)
+        return false;
+    id<MTLTexture> texs[2];
+    id<MTLSamplerState> samps[2];
+    /* texture m: level 0 is colour 2 m, level 1 colour 2 m + 1 */
+    for (NSUInteger m = 0; m < 2; m++) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:2 height:2 mipmapped:YES];
+        uint8_t texels[16];
+
+        td.usage = MTLTextureUsageShaderRead;
+        td.storageMode = MTLStorageModeManaged;
+        texs[m] = [t->dev newTextureWithDescriptor:td];
+        NEED(texs[m] && texs[m].mipmapLevelCount == 2, "sampler_index: a 2 x 2 texture with two levels");
+        for (NSUInteger level = 0; level < 2; level++) {
+            const NSUInteger n = 2 >> level;
+
+            for (NSUInteger i = 0; i < n * n; i++)
+                memcpy(texels + 4 * i, k_colors[2 * m + level], 4);
+            [texs[m] replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:level withBytes:texels bytesPerRow:4 * n];
+        }
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+        sd.mipFilter = MTLSamplerMipFilterNearest;
+        sd.lodMinClamp = m;             /* sampler 0 reads level 0, sampler 1 level 1 */
+        sd.lodMaxClamp = m;
+        samps[m] = [t->dev newSamplerStateWithDescriptor:sd];
+        NEED(samps[m], "sampler_index: a sampler state clamped to level %lu", (unsigned long)m);
+    }
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, S, S, MTLTextureUsageRenderTarget);
+    NEED(target, "sampler_index: a target");
+    for (uint32_t pick = 0; pick < 2; pick++) {
+        id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 0, 0, 0, 0)];
+
+        NEED(e, "sampler_index: a render encoder");
+        [e setRenderPipelineState:pipeline];
+        [e setFragmentTextures:texs withRange:NSMakeRange(0, 2)];
+        [e setFragmentSamplerStates:samps withRange:NSMakeRange(0, 2)];
+        [e setFragmentBytes:&pick length:sizeof(pick) atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [e endEncoding];
+        if (!amt_commit_wait(cb, "sampler_index"))
+            return false;
+        NSData *got = amt_read(t, target, 0, 0, 4, "sampler_index");
+        if (!got)
+            return false;
+        /* member `pick` of both: texture pick's level pick */
+        const uint8_t *want = k_colors[2 * pick + pick], *first = got.bytes;
+        const size_t wrong = family_wrong(got, S, S, ^const uint8_t *(uint32_t x, uint32_t y) { return want; });
+        CHECK(!wrong, "sampler_index: member %u of an array of textures through member %u of an array of samplers, picked when the "
+              "function runs: texture %u's level %u (wanted %u %u %u %u, the first pixel is %u %u %u %u; %zu of %d pixels are wrong)",
+              pick, pick, pick, pick, want[0], want[1], want[2], want[3], first[0], first[1], first[2], first[3], wrong, S * S);
+    }
+    return true;
+}
+
+/* --- tessellation: not there ------------------------------------------------------------------------------------- */
+
+/*
+ * The card's driver has no tessellation yet. What it must do with a pipeline descriptor whose vertex function is
+ * a post-tessellation one: refuse it, and say that tessellation is why. (The translator makes a tessellation
+ * evaluation stage of such a function; drawn with as a vertex stage it would be the card's compiler's to trip
+ * over.) When tessellation is there this test is its first: the pipeline state is made, and patches are drawn.
+ */
+static bool family_tessellation(struct amt *t)
+{
+    if (t->ref) {
+        amt_skip("tessellation: a test of what the card's driver answers while it has none");
+        return true;
+    }
+    id<MTLLibrary> lib = amt_library(t, k_source, "tessellation");
+    if (!lib)
+        return false;
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    NSError *error = nil;
+    d.vertexFunction = [lib newFunctionWithName:@"vs_patch"];
+    d.fragmentFunction = [lib newFunctionWithName:@"fs_green"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NEED(d.vertexFunction && d.fragmentFunction, "tessellation: a post-tessellation vertex function compiles and is a function of the library");
+    id<MTLRenderPipelineState> pipeline = [t->dev newRenderPipelineStateWithDescriptor:d error:&error];
+    printf("  NOT THERE: tessellation (GPU family Common2). A pipeline of a post-tessellation vertex function: %s\n",
+           pipeline ? "made" : error.localizedDescription.UTF8String);
+    CHECK(!pipeline && error && [error.localizedDescription rangeOfString:@"tessellation"].location != NSNotFound,
+          "tessellation: a pipeline state of a post-tessellation vertex function is refused, and tessellation is the reason given (%s)",
+          pipeline ? "it was made" : error ? error.localizedDescription.UTF8String : "no error");
+    return true;
+}
+
 bool amt_part_family(struct amt *t)
 {
     if (amt_want("family.viewports")) family_viewports(t);
@@ -541,5 +918,9 @@ bool amt_part_family(struct amt *t)
     if (amt_want("family.layered")) family_layered(t);
     if (amt_want("family.stencil_feedback")) family_stencil_feedback(t);
     if (amt_want("family.raster_order")) family_raster_order(t);
+    if (amt_want("family.icb")) family_icb(t);
+    if (amt_want("family.int_attributes")) family_int_attributes(t);
+    if (amt_want("family.sampler_index")) family_sampler_index(t);
+    if (amt_want("family.tessellation")) family_tessellation(t);
     return true;
 }

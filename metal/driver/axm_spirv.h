@@ -51,6 +51,7 @@ struct axm_spv_info {
     uint32_t nvars;
     struct axm_spv_var vars[AXM_SPV_MAX_VARS];
     uint32_t inputs, outputs;       /* locations below 32 that the module reads and writes, a bit each */
+    uint32_t float_inputs;          /* of the inputs: those the module declares as floats (a scalar, a vector or a matrix of them) */
     bool push_constants;
     uint32_t spec_ids;              /* specialization constant IDs below 32, a bit each */
     bool frag_depth, frag_stencil, sample_mask;     /* built-in outputs of a fragment stage */
@@ -58,7 +59,8 @@ struct axm_spv_info {
 
 /* what the scan keeps of an ID */
 struct axm_spv_id_ {
-    uint8_t what;                   /* 1 image, 2 sampler, 3 sampled image, 4 struct, 5 array, 6 runtime array, 7 pointer, 8 constant, 9 variable */
+    uint8_t what;                   /* 1 image, 2 sampler, 3 sampled image, 4 struct, 5 array, 6 runtime array, 7 pointer, 8 constant, 9 variable,
+                                     * 10 float, 11 vector or matrix (a: what it is made of) */
     uint8_t sc;                     /* pointer, variable: the storage class (0xff: one this driver does not know) */
     uint8_t deco;                   /* 1 Block, 2 BufferBlock, 4 has a set, 8 has a binding, 16 has a location, 32 is a built-in */
     uint8_t dim, arrayed, ms, sampled;
@@ -119,6 +121,17 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
             case 30: if (len >= 4) { id->deco |= 16; id->location = a[3]; } break;   /* Location */
             case 11: if (len >= 4) { id->deco |= 32; id->b = a[3]; } break;          /* BuiltIn */
             case 1: if (len >= 4 && a[3] < 32) out->spec_ids |= 1u << a[3]; break;   /* SpecId */
+            }
+            break;
+        case 22:    /* OpTypeFloat: result, width */
+            if (len >= 3 && (id = ID(a[1])))
+                id->what = 10;
+            break;
+        case 23:    /* OpTypeVector: result, component type, count */
+        case 24:    /* OpTypeMatrix: result, column type, count */
+            if (len >= 4 && (id = ID(a[1]))) {
+                id->what = 11;
+                id->a = a[2];
             }
             break;
         case 25:    /* OpTypeImage: result, sampled type, dim, depth, arrayed, ms, sampled, format */
@@ -195,6 +208,16 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
         if (var->sc == 1 || var->sc == 3) { /* Input, Output */
             if ((var->deco & 16) && var->location < 32)
                 *(var->sc == 1 ? &out->inputs : &out->outputs) |= 1u << var->location;
+            if (var->sc == 1 && (var->deco & 16) && var->location < 32) {
+                /* what the input is made of: through the pointer, then through vectors and matrices and arrays of them */
+                const struct axm_spv_id_ *t = ID(var->a);
+
+                t = t && t->what == 7 ? ID(t->a) : NULL;
+                for (int depth = 0; t && (t->what == 11 || t->what == 5) && depth < 4; depth++)
+                    t = ID(t->a);
+                if (t && t->what == 10)
+                    out->float_inputs |= 1u << var->location;
+            }
             if (var->sc == 3 && (var->deco & 32)) {
                 out->frag_depth |= var->b == 22;        /* FragDepth */
                 out->sample_mask |= var->b == 20;       /* SampleMask */

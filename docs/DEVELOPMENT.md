@@ -160,7 +160,8 @@ Apple's family and mode setting remain separate, larger work.
 | The bundle inside Apple's own processes | loads, and refuses each | **on the A750 machine**, since its owner changed the boot arguments: 22 processes (WindowServer, Finder, loginwindow, ControlCenter among them) load the bundle at each publish and ask; each is refused, WindowServer by name before a file is touched; the desktop's processes stay the same processes, no report, nothing in WindowServer's log. Checked from the gate's own log lines in every run of the scripts |
 | `ArcXe.kext` 0.10.0: the kernel side of a display pipe of the project's own ("the middle route"), behind `pipe=1`, off unless asked for, never at boot. An AGDC object (a subclass of Apple's `AppleGraphicsDeviceControl`, against a header written from the binary and checked against the running kernel's class before an object is made) that answers the four attributes the presentation code asks; `IOServiceOpen` type 4 on the accelerator with the six selectors and the completion message; the copy of an IOSurface, found by its ID, into a surface the client names; marks by which the Metal driver says that the card is still writing a surface; a door for the test program | works, away from WindowServer | **on an Arc A750** (one boot, at the first attempt): with the key off levels 1 to 8 three times, the clients and the whole Metal regression as on 0.9.0 (the compositor part's pictures byte for byte; its 6 failures in the stage's own run were the test's, see [Core Animation's own pipelines](#ca-own-pipelines)). The AGDC object alone for 20 s: the kernel's GPU wrangler asked its start signal once and was refused, AppleGraphicsDevicePolicy did not attach, the desktop's processes and the picture stayed. The pipe with the test program as root in the presentation code's part: 155 checks, none failed; a frame the card drew arrives in the destination in all 3,686,400 pixels; 300 transactions at 8.2 ms each; two clients and a second process; a process killed with nine transactions open; surfaces freed before their transactions end; a transaction while the card is busy waits for the driver's mark (without the mark 98% of the pixels are the old frame). Apple's own `IOAccelDisplayPipeCreate` makes a pipe on it. On the model 101,469 checks; 144 injected bugs, of which 139 fail checks, 3 end the tests and 2 change nothing observable |
 | WindowServer compositing on the card | **has happened once, on the login window; not a usable desktop**: with the one-shot boot session, ArcXeFB on the screen and the Metal driver answering `_deviceWrapper`, WindowServer chose the Metal compositor (`BootSet=M`) and the display pipe carried its frames to the screen | **in the VM** (2026-11-28, one boot): 6,821 transactions in 158 s, 6,813 completed (27,906,048,000 pixels, exactly 6,813 x 2560 x 1600), 7 failed, 1 dropped, 43 frames a second; the host's captures of the VM's screen show the login window as the Metal compositor draws it, the clock advancing; no crash, hang or panic report; killed on purpose, everything was withdrawn within 32 ms and the next WindowServer composited in software. The boot before it, without `_deviceWrapper`, ended in CoreDisplay's assertion "Failed to create MetalDevice" 1.4 s after the grant, which is what the PC's one attempt had looked like. Not done: a login, any use, more than one boot, the card's own outputs. See [docs/HANDOFF.md](HANDOFF.md). Do not present this as a working accelerated desktop |
-| The service as something that stays, tessellation and indirect command buffers (what the next family, Common2, adds), the rest of Metal | not started | |
+| **Programs on the card** (branch `chrome-gpu`, 2026-11-29): a list of processes that are given a Metal device, where a sandboxed process can read it (`/Library/GPUBundles/ArcXeMTLDriver.allow`, a line that ends in a star is a prefix); Mesa's layer opens the user client on the accelerator service for every process; no file behind ANV's state tables; the device says GPU family Mac2 (WindowServer is still told Common1); several viewports, layered passes, the LOD clamps of a sampler's binding, stencil feedback, raster order groups, indirect command buffers filled by the processor; a pipeline state that draws nothing in place of one whose shader cannot be translated, for a listed program; `install.sh --desktop --apps` | works, with one browser | **Google Chrome 158 on an Arc A750** (the second physical PC, macOS 26.7.3, as the logged-in user, sandboxed, no switches): `chrome://gpu` has compositing, rasterization, WebGL, WebGL2 and WebGPU hardware accelerated on "ANGLE Metal Renderer: Intel(R) Arc(tm) A750 Graphics (DG2)"; WebGL 1 and 2, WebGPU (a pass and a kernel) and a 2D canvas read back right; the WebGL Aquarium at about 100 frames a second; Khronos's WebGL 1.0.4 conformance tests run in the browser ([HANDOFF.md](HANDOFF.md), section 0e, has the count). `tools/metal/amt_family.m` (the part `family`): 125 checks on the card, the same on Apple's M4. The translator's own suite: 2,275 pass and a test of this project's two changes. **Not seen: the browser's window on the glass** (what the browser reads back is its own frame) |
+| Tessellation; an indirect command buffer that a function fills on the card; Metal 3; the rest of Metal | not started | the translator turns a post-tessellation vertex function into a tessellation evaluation stage already; the driver does not make the stages before it |
 | Mode setting: the card's display engine driven by this driver (`core/xe_display*.c`, `xe_dp.c`, `xe_edid.c`, `xe_vbt.c`; ArcXe 0.17.0 and 0.18.0): power wells, core display clock, data buffer, the configuration table read from the card's flash, hot-plug pins, the AUX channel, EDID, the port's PLL, DisplayPort link training, transcoder, pipe A, one plane on a framebuffer in video memory, the pipe's scaler; behind `display=1` and `debug.arcxe_display` | **works for one DisplayPort monitor: beside the desktop in a virtual machine, under it on a PC whose firmware lit the card (0.18.0: [HANDOFF.md](HANDOFF.md), section 0d)** | **on an Arc A750 in the VM** (2026-11-29), where no firmware lights the card, at the first attempt of each step: the table read (all four ports with reversed lanes), the monitor found and its three EDID blocks read over AUX; lit at 2560 x 1440 at 60 Hz 0.4 s after the request; then eight more modes in a row, each checked by the pipe's frame counter, its underrun bits and the monitor's own link and stream status: every link rate (1.62, 2.7, 5.4, 8.1 Gbit/s), 1, 2 and 4 lanes, 60 to 250 Hz, 8 and 10 bits, a framebuffer scaled by the pipe. At boot with `display=1 display-mirror=1`: lit 17 s after the start, the console's screen copied to it (2 ms a copy); four minutes with WindowServer compositing on the card: 60.0 frames a second counted, 32 of 32 sampled rows the same in both screens. **The picture itself was not seen by the session that wrote this**: what is known is what the registers and the monitor's DPCD say. On the model: the registers a mode set leaves are compared with those the Linux kernel left on the same card for the same monitor (51 registers), and the model's display engine counts misuse (a port enabled before its PLL locked, a clock changed under a running pipe, a plane armed on unmapped addresses): none. The two parsers of outside data (EDID, the table) took 600,000 mutated inputs under the address sanitizer |
 | HDMI, a second display, hot-plug as an event, the card's cursor plane, sleep and wake, and macOS's own mode list (an `IOFramebuffer` whose modes are the monitor's) | not started | |
 
@@ -407,7 +408,7 @@ What is in the left column passes its tests on the A750 and on Apple's own devic
 | Pixel formats | 64, all tested: the 8, 16 and 32-bit R, RG and RGBA formats, A8, BGRA8, sRGB of RGBA8 and BGRA8, RGB10A2, BGR10A2, RG11B10Float, RGB9E5Float, BC1 to BC7, Depth16, Depth32Float, Stencil8, Depth24Unorm_Stencil8, Depth32Float_Stencil8 | packed 16-bit formats, R8 and RG8 sRGB, ASTC, ETC2, EAC, PVRTC (the card has none of them), extended-range and YUV formats |
 | Samplers | every filter, mip filter and address mode, border colours, LOD clamps, anisotropy (with linear filters), compare functions; coordinates in pixels; samplers declared in a shader | LOD clamps given with the call that sets the sampler |
 | Shaders | Metal's own library objects: from source, from a `.metallib`, stitched; vertex, fragment and kernel functions; function constants; what a pipeline says of its arguments (reflection) | binary archives, dynamic libraries, visible functions |
-| Arguments of a function | 31 buffers, 128 textures, 16 samplers per stage; offsets; bytes given with the call; an array of textures as one argument; **argument buffers**: textures of every kind, samplers, arrays of both, pointers and values in one buffer, filled by an `MTLArgumentEncoder` or with `gpuResourceID` and `gpuAddress`, nested and indexed, in every stage | an array of samplers as an argument of the function itself; framebuffer fetch |
+| Arguments of a function | 31 buffers, 128 textures, 16 samplers per stage; offsets; bytes given with the call; an array of textures as one argument; **argument buffers**: textures of every kind, samplers, arrays of both, pointers and values in one buffer, filled by an `MTLArgumentEncoder` or with `gpuResourceID` and `gpuAddress`, nested and indexed, in every stage | framebuffer fetch |
 | Render pipeline | vertex descriptors (31 attributes, 53 formats, steps per vertex, per instance and constant); 8 colour attachments with blending and write masks each; alpha to coverage, alpha to one | tessellation, layered rendering, vertex amplification, mesh and tile shaders, indirect command buffers |
 | Render pass | targets by level, slice and depth plane; load and store actions, also given late; clears; resolve of colour, depth and stencil; sample positions the program gives; visibility results (occlusion queries); depth and stencil states; viewport, scissor, culling, winding, depth bias, depth clip mode, fill mode; all five primitive types; indexed, instanced and indirect draws; a memory barrier inside a pass, after which a draw may read the pass's own target through a texture | more than one viewport, parallel encoders |
 | Compute | `dispatchThreadgroups:`, `dispatchThreads:`, indirect, also with numbers the card itself wrote; buffers, textures read, written and read-written, samplers; threadgroup memory; atomics; SIMD groups of 32 threads that run in step (`simdgroup_barrier`); a kernel's stage input | a stage input read through an index buffer |
@@ -681,7 +682,7 @@ What is in the left column passes its tests on the A750 and on Apple's own devic
   could copy each frame into the firmware's framebuffer is the middle route, and it is all or nothing: once a
   pipe exists WindowServer never falls back, and a pipe without a working Metal device ends WindowServer at
   every start.
-- **What is not there or did not agree**: an array of samplers as an argument of the function itself; a
+- **What is not there or did not agree**: a
   kernel's stage input through an index buffer; tier 2 of argument buffers as an announcement; the seven cases
   above (five of Core Image, whose result is not one thing across two versions of Core Image, and two of
   SceneKit, the anisotropic filter); what the table lists as not there; a texture that is the same memory as a
@@ -736,6 +737,8 @@ a timer of the kext -> the same core: a job that never ends loses its context   
 | `package/install_metal.sh` | Puts the bundle into `/Library/GPUBundles` and names the processes that may use it; `--remove` takes both away. |
 | `tools/arcxe-metal.m`, `tools/metal/` | A Metal program that uses the public interface only: devices, resources, a clear, a triangle, and in `tools/metal/` the parts for the rest of Metal (`amt_bind.m`, `amt_texture.m`, `amt_raster.m`, `amt_compute.m`, `amt_blit.m`, `amt_gaps.m`, `amt_every.m`, `amt_caps.m`, `amt_lost.m`, and `amt_frameworks.m`, which hands the device to Apple's frameworks; `amt.h` and `amt_more.h` are what they share). Each check computes what Metal must give; `--ref` runs the same on a Mac's own device. |
 | `tools/arcxe-xlate.m` | The driver's way from Metal source to SPIR-V on any Mac, without the card: writes each function's LLVM assembly, SPIR-V and reflection. |
+| `tests/browser/` | A browser on the card, driven from another Mac through its debugging interface: `chrome.sh` starts Chrome on the machine with the card over SSH, `cdp.mjs` reads what `chrome://gpu` shows and runs the three tests beside it (`webgl.js`, `webgpu.js`, `canvas2d.js`), `conformance.mjs` runs Khronos's WebGL conformance tests from their own runner page. |
+| `tools/metal/amt_family.m` | The part `family` of the test program: what the GPU families above Common1 add (several viewports, layered passes, stencil feedback, raster order groups, indirect command buffers), the LOD clamps of a sampler's binding, and integers read as floats. |
 | `tests/metal/run_metal.sh`, `tests/metal/run_parts.sh` | That program run repeatedly, by several processes, with processes that exit in the middle (the first: the triangle; the second: the parts, the frameworks, the kernel that never ends alone and beside a process that draws, and all of it once more with a bundle that has Mesa's assertions on), and the driver's memory and the desktop looked at before and after. |
 | `tests/metal/run_broad.sh`, `tests/metal/compare_broad.py` | Apple's frameworks asked for what they have, on the card (every built-in Core Image filter, 123 kernels of Metal Performance Shaders, 70 scenes of SceneKit, 42 of SpriteKit), and the card's results against Apple's device's, per framework. |
 | `tests/metal/compare.py` | Compares what the program read back on two machines (`--record`), value for value. |
@@ -831,7 +834,8 @@ out/metal/arcxe-metal-ref --ref --all --record out/metal/ref.rec
 ```
 
 runs every part on the Mac's own Metal device and records what it read back (`--only <part>` and `--sub <text>`
-choose; `--only frameworks` and `--only broad` hand the device to Apple's frameworks and `--only layer` puts a
+choose; `--only family` is what the GPU families above Common1 add, and part of `--all`;
+`--only frameworks` and `--only broad` hand the device to Apple's frameworks and `--only layer` puts a
 `CAMetalLayer` on it without a window: the three are not part of `--all`; the part `lost` is
 never run this way: a kernel that never ends would hang that Mac's GPU). On the
 machine with the card, with the bundle and the program copied there:
@@ -994,6 +998,60 @@ card drew presented as a transaction and compared by pixel, rectangles and every
 before its transaction ends). Each looks at the desktop's processes four times a second and takes everything
 away at the first change, and puts the config back at its end. **Each puts something new into the registry of a
 running desktop: on a machine where that has not been done, do the first of each with somebody at the screen.**
+
+### A browser
+
+What a browser's GPU process does on the card is checked from this Mac, through the browser's own debugging
+interface (`tests/browser/`; Node 22, no packages). The machine with the card needs the bundle installed, the
+list and `client-any-user=1` (`sudo package/install.sh --desktop --apps`), somebody logged in at its console,
+and passwordless `sudo` for the SSH user.
+
+```bash
+tests/browser/chrome.sh user@machine user
+```
+
+```bash
+ssh -f -N -L 9333:127.0.0.1:9333 user@machine
+```
+
+```bash
+node tests/browser/cdp.mjs gpu
+```
+
+The first starts Google Chrome there in the logged-in user's session with a profile of its own in `/tmp` (as
+that user and sandboxed, which is what a person's own Chrome is; `root` and `root-nosandbox` are for finding
+out which of the kext's admission, the sandbox and the driver refuses something), the third prints what
+`chrome://gpu` shows: the renderer (`ANGLE (Intel, ANGLE Metal Renderer: Intel(R) Arc(tm) A750 Graphics (DG2)
+...)`), `displayType` `ANGLE_METAL`, and each feature's state. Then, each an expression that draws, reads back
+and says what it read:
+
+```bash
+node tests/browser/cdp.mjs eval about:blank "$(cat tests/browser/webgl.js)"
+```
+
+```bash
+node tests/browser/cdp.mjs eval https://example.com/ "$(cat tests/browser/webgpu.js)"
+```
+
+```bash
+node tests/browser/cdp.mjs eval about:blank "$(cat tests/browser/canvas2d.js)"
+```
+
+```bash
+node tests/browser/conformance.mjs 1.0.4 60 out/webgl-1.0.4.json
+```
+
+The last runs Khronos's WebGL conformance tests from their own runner page and prints the runner's totals as
+they grow. What the driver could not do for the browser is in the system log of that machine
+(`log show --last 10m --predicate 'eventMessage CONTAINS "ArcXeMTL"'`); the browser's sandbox logs what it
+denies only when the browser is started with `--enable-sandbox-logging` (`chrome.sh ... -- --enable-sandbox-logging`),
+and `ARCXE_METAL_VK_ERRORS=1` in the browser's environment makes the driver log Mesa's own words for an error.
+Two more switches of the driver's are for telling causes apart: `ARCXE_METAL_LENIENT=0` gives a listed program
+nil and an error for a pipeline state the driver cannot make, as the test program gets, instead of a state that
+draws nothing (a browser then loses its context, which is how such a shader is found); and
+`ARCXE_METAL_FAMILY=common1` makes the device say the GPU family it said before, with which ANGLE does not start.
+`out/metal/arcxe-xlate <translator> <file.metal> <dir>` translates a shader on this Mac without the card; the
+Metal source ANGLE makes of a GLSL shader is what WebGL's `WEBGL_debug_shaders` extension returns.
 
 ### The conformance tests
 
@@ -1275,8 +1333,16 @@ In the order they depend on each other:
    conformance tests run without it as before.)
 5. **Metal, the rest of it.** A Metal program does what the table above lists, Apple's frameworks draw through
    it, broadly, a window of the test program's own is drawn by the card, and Core Animation's renderer draws a
-   desktop's layer trees on it. Open, in the order they could be taken: tessellation and indirect command
-   buffers, which is what the next family, Common2, adds, and the families above it, which programs ask for by
+   desktop's layer trees on it; and since 2026-11-29 a browser's GPU process draws through it, with the device
+   saying GPU family Mac2 ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "What the device says of itself" and
+   "A browser's GPU process on the card"). Open, in the order they could be taken: **tessellation**, the one
+   row of Mac2's families that is not there (the translator makes the evaluation stage; the driver has to make
+   a vertex stage that hands the control points on and a control stage that reads the factors from the
+   program's buffer, and the patch draws); an indirect command buffer that a function fills on the card;
+   **what programs find**: the translator cannot yet translate Core Animation's `Tc33Xh_Isrc`, which is why
+   WindowServer is still told Common1, and each new program brings shaders nobody here wrote (one that does
+   not translate draws nothing in a listed program, and says so); more programs than one browser, each on the list by name; a place a sandboxed process
+   may keep translated shaders in; Metal 3, which programs ask for by
    name; what a layer may ask that is not there (presenting at schedule time through the drawable's event, the
    extended-range formats, a display link of its own); programs other than the test program and the frameworks
    it calls, which will find what those did not; time: on a machine whose WindowServer has no GPU driver a

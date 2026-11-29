@@ -49,6 +49,13 @@ void axm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));       
 bool axm_tracing(void);                                                         /* ARCXE_METAL_TRACE=1 */
 void axm_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     /* a line per pass, draw, dispatch, copy */
 void axm_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     /* always: to the system log */
+/*
+ * Is a pipeline state whose function this driver could not translate or compile answered with a state that draws
+ * nothing, instead of with nil and an error? Yes in a program that is on the list (the gate says so in the
+ * environment: ARCXE_METAL_LENIENT), no in WindowServer, in a program that asked by ARCXE_METAL=1 and wherever
+ * ARCXE_METAL_LENIENT=0 says so. AXMLibrary.m has why.
+ */
+bool axm_lenient(void);
 /* an error a program makes again and again (a draw without a pipeline): said once per place */
 #define axm_error_once(...) do { static _Atomic int said_; if (!said_) { said_ = 1; axm_error(__VA_ARGS__); } } while (0)
 NSError *axm_nserror(NSString *domain, NSInteger code, NSString *fmt, ...) NS_FORMAT_FUNCTION(3, 4);
@@ -416,6 +423,7 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
     struct axm_vertex_table _vertex;
     AXMRenderProgram *_plain;
     NSMutableDictionary<NSData *, AXMRenderProgram *> *_programs;   /* by the two stages' sampler keys */
+    bool _broken;                       /* it stands for a state that could not be made: its draws draw nothing (axm_lenient) */
 }
 /* vs, fs: AXM_SLOTS_SAMPLER numbers each (struct axm_module_key's), or NULL for the plain program */
 - (AXMRenderProgram *)programForVertexSamplers:(const uint8_t *)vs fragmentSamplers:(const uint8_t *)fs;
@@ -445,9 +453,49 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
     AXMKernelProgram *_plain;
     NSMutableDictionary<NSData *, AXMKernelProgram *> *_programs;   /* by struct axm_module_key */
     struct axm_module_key _base;        /* what every module of this pipeline depends on: its stage input */
+    bool _broken;                       /* as a render pipeline state's: its dispatches do nothing */
 }
 - (AXMKernelProgram *)programFor:(const struct axm_module_key *)key;
 - (VkPipeline)pipelineOf:(AXMKernelProgram *)program localSize:(const uint32_t *)local;
+@end
+
+/* --- indirect command buffers (AXMIndirect.m) ------------------------------------------------------------------- */
+
+enum { AXM_ICB_NONE = 0, AXM_ICB_DRAW, AXM_ICB_DRAW_INDEXED, AXM_ICB_GROUPS, AXM_ICB_THREADS };
+
+/* One entry of an indirect command buffer: a draw or a dispatch as the program gave it, with the pipeline state
+ * and the buffers it names for itself. A buffer table holds, by slot, the buffer (or NSNull) and its offset. */
+@interface AXMIndirectCommand : AXMObject <MTLIndirectRenderCommand, MTLIndirectComputeCommand> {
+@public
+    int _kind;
+    id<MTLRenderPipelineState> _renderState;
+    id<MTLComputePipelineState> _computeState;
+    NSMutableDictionary<NSNumber *, NSArray *> *_vertexBuffers, *_fragmentBuffers, *_kernelBuffers;
+    NSMutableDictionary<NSNumber *, NSNumber *> *_memory;   /* threadgroup memory lengths by index */
+    MTLPrimitiveType _primitive;
+    NSUInteger _start, _count, _instances, _baseInstance, _indexOffset;
+    NSInteger _baseVertex;
+    MTLIndexType _indexType;
+    id<MTLBuffer> _indexBuffer;
+    MTLSize _grid, _perGroup;
+    MTLRegion _stageIn;
+    bool _hasStageIn, _barrier;
+}
+- (void)axmCopyTo:(AXMIndirectCommand *)to;
+@end
+
+@interface AXMIndirectCommandBuffer : AXMObject <MTLIndirectCommandBuffer> {
+@public
+    AXMDevice *_dev;
+    NSArray<AXMIndirectCommand *> *_commands;
+    bool _render;                       /* draws; else dispatches */
+    bool _inheritState, _inheritBuffers;    /* an entry draws with the encoder's pipeline state, and buffers */
+    MTLResourceOptions _options;
+}
+- (AXMIndirectCommand *)axmCommandAtIndex:(NSUInteger)index;
+@end
+
+@interface AXMDevice (IndirectCommandBuffers)
 @end
 
 /* --- commands -------------------------------------------------------------------------------------------------- */

@@ -15,6 +15,12 @@ pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Cow<'_, str> {
         Cow::Owned(stepped) => Cow::Owned(stepped),
         Cow::Borrowed(_) => san_ll,
     };
+    // ArcXe (2026-11-29): and a third: a sampler picked from an array when the function runs is sampled once for
+    // each member, and the table of pointers ANGLE reaches such arrays through becomes the arrays (sampler_index).
+    let san_ll: Cow<'_, str> = match super::sampler_index::lower_dynamic_sampler_index(&san_ll) {
+        Cow::Owned(picked) => Cow::Owned(picked),
+        Cow::Borrowed(_) => san_ll,
+    };
     // the primary emit, both raw construction tiers and reflection lower the same text: once per translation
     match crate::native::ir::parse_cache::text_pass("vector_scalar_pointer_merge", &san_ll, |text| {
         match lower_impl(text, true) {

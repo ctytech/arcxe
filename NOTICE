@@ -150,6 +150,32 @@ Shader translator: translator/ (LGPL-3.0-or-later)
       with a note; nothing else of the suite changed).
     - testdata/arcxe_product_by_row_bytes4.metal and .ll (new): a kernel of this project's own, MIT in its Metal
       source, and the LLVM assembly Apple's compiler made of it, which the tests translate.
+  - Changed by this project, 2026-11-29 (programs on the card: GPU family Mac2), under the same licence
+    (LGPL-3.0-or-later). Each change is marked "ArcXe (2026-11-29)" in the source; translator/translator/tests/
+    arcxe_family.rs (new) is the test of both, on LLVM assembly Apple's compiler made of two functions of this
+    project's own (translator/translator/src/testdata/arcxe_raster_order_group.metal and .ll,
+    arcxe_stencil_export.metal and .ll: new, MIT in their Metal source), and tools/metal/amt_family.m has both on
+    the card (family.raster_order, family.stencil_feedback); docs/HOW-IT-WORKS.md, section 8, "What the device
+    says of itself". The files, under translator/translator/src/:
+    - lib.rs: a fragment function's stencil export ([[stencil]]) is kept as it is when the environment says
+      NVMTL_STENCIL_EXPORT_NATIVE=1, which this project's driver sets where the card's Vulkan driver has
+      VK_EXT_shader_stencil_export. Without it nothing changed: the export is rewritten for hardware that has
+      none, into a function a driver has to draw with once for each bit of the stencil.
+    - meta/mod.rs (FragMeta.raster_ordered_arguments, new), passes/mod.rs, passes/stage_input/mod.rs,
+      passes/stage_output/mod.rs, passes/finalize.rs: a fragment function with a texture or a buffer argument in a
+      raster order group ([[raster_order_group(n)]] on an argument, the form a card without imageblocks has) runs
+      inside the pixel interlock: begun where the function begins, ended before each of its returns, with the
+      capability, the extension and the execution mode. Until now the interlock was made for imageblocks only,
+      and such a function was translated without it: its fragments raced (of twelve read-modify-writes of a
+      texel, five or six arrived).
+    - native/sampler_index.rs (new), native/mod.rs, native/vec_scalar_merge.rs: two rewrites of the LLVM assembly
+      before it is emitted, with tests in the new file. A sampler loaded from an array of samplers at an index
+      that is not a constant is sampled once for each member and the results chosen from by the index
+      (lower_picked_samplers); and a local table of pointers to the members of array arguments, stored once each
+      before any load, is replaced by the arrays themselves (lower_tables), which is how ANGLE's Metal code
+      reaches a sampler array that GLSL indexes with a loop variable. Found by Khronos's WebGL conformance tests in
+      a browser (glsl/bugs/sampler-array-using-loop-index); tools/metal/amt_family.m has it on the card
+      (family.sampler_index).
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

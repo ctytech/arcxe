@@ -17,7 +17,7 @@ also under macOS 26.7.3 (25G342):
 |---|---|
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
-| Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; two things those families name are not there yet (tessellation, indirect command buffers) |
+| Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; of what those families name, tessellation is not there yet, and indirect command buffers only as far as the processor fills them |
 | Programs | **Google Chrome draws on the card** (branch `chrome-gpu`): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list; nothing but what is on it is touched |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far) |
 
@@ -44,8 +44,9 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 - **Every frame is copied.** The compositor draws into a surface, the kernel copies it to the screen's memory.
   Fine for a desktop, not what the card can do.
 - **GPU family Mac2 and no more.** Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a
-  "no", and of what Mac2 names, tessellation and indirect command buffers are not there: a program that uses
-  them is told so at the call. No video decode or encode engines (a browser decodes video on the processor), no
+  "no", and of what Mac2 names, tessellation is not there, nor an indirect command buffer that a shader fills
+  on the card: a program that uses them is told so at the call. A shader the translator cannot translate gives
+  a listed program a pipeline that draws nothing, and a line in the log. No video decode or encode engines (a browser decodes video on the processor), no
   compute-only queues.
 - **Programs are new.** One browser was tried (Google Chrome 158) and nothing else. Each program that is given
   a device finds what the driver has not; that is why there is a list and not a switch for everything. Safari's
@@ -157,7 +158,8 @@ Google Chrome Helper*
 One name to a line; a line that ends in a star stands for every name that begins so (a browser's helpers are
 several programs, and which of them draws has changed between versions); `*` alone is every process, which
 nothing was tried with. Add a program with `--allow '<name>'` (the name of its executable, as Activity Monitor
-shows the process), or by hand: the file is root's, and a process is asked once, when it first uses Metal, so
+shows the process; other browsers of the same engine and applications built on it draw in a helper of their own
+name, "Chromium Helper (GPU)", "Code Helper (GPU)" and the like, none of which was tried), or by hand: the file is root's, and a process is asked once, when it first uses Metal, so
 restart the program after a change. The config is read when the card is brought up: `client-any-user=1` needs a
 restart of the machine. On a machine that has the desktop already, the same without reinstalling the kexts:
 
@@ -249,7 +251,7 @@ ArcXeFB.kext -> the IOFramebuffer on the picture somebody else lit (class ArcXeI
 | `metal/` | The Metal driver bundle: Metal's objects on Vulkan |
 | `translator/` | The shader translator (Metal's AIR to SPIR-V): metal2vulkan with changes. **LGPL-3.0-or-later**, a library of its own |
 | `tests/host/` | A register-level model of a DG2 card and the tests that run the kext's core on it, with no card: `tests/run.sh` |
-| `tests/metal/`, `tests/cts/`, `tools/` | The test programs and scripts for the card itself |
+| `tests/metal/`, `tests/cts/`, `tests/browser/`, `tools/` | The test programs and scripts for the card itself; `tests/browser/` drives a Chrome on the machine with the card from another Mac |
 | `package/`, `build/` | Install, uninstall, firmware fetch; the builds |
 | `docs/` | [HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md): the design, and what was read in macOS to get here. [DEVELOPMENT.md](docs/DEVELOPMENT.md): status, results, every setting, building, what is left. [HANDOFF.md](docs/HANDOFF.md): the working log, newest first. [TEST-VM.md](docs/TEST-VM.md): the virtual machine it is developed in |
 

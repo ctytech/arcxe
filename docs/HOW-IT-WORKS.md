@@ -2699,7 +2699,7 @@ otherwise. "Not there" means the call answers nil or does nothing, and says so i
 | **Sampler state** | nearest and linear, the three mip filters, every address mode (clamp to edge, mirror clamp to edge, repeat, mirror repeat, clamp to zero, clamp to border colour with its three colours), LOD clamps, anisotropy up to 16 (for a state whose two filters are linear: with a nearest filter the state reads texels, as on Apple's device where a footprint is round), every compare function; **coordinates in pixels** (`normalizedCoordinates = NO`), in fragment functions and kernels; samplers a shader declares itself (`constexpr sampler`), coordinates in pixels included | the LOD clamps given with a `set...SamplerState:lodMinClamp:lodMaxClamp:` call (ignored); a border colour for integer textures; one border colour per direction; more than 255 different states with coordinates in pixels in a process | texture.sampler_*, texture.sampler_anisotropy_filters, gaps.sampler_pixel.* |
 | **Library and function** | Metal's own objects: from source, from a `.metallib`'s data or file, the default library of a bundle, stitched libraries; vertex, fragment and kernel functions, translated when a pipeline first wants them; **function constants** (`newFunctionWithName:constantValues:`, by index and by name, and through a function descriptor); what a function says of its attributes and constants; a function the translator cannot translate is still a function of the library and says why when a pipeline is made of it | binary archives, dynamic libraries, visible functions and function tables | every part, every.constants, gaps.metallib |
 | **What a pipeline says of its arguments** | `MTLRenderPipelineReflection` and `MTLComputePipelineReflection` with the pipeline state: bindings and the older arguments, name, kind, index, access, whether the function uses it, the layout of a buffer's struct (members, offsets, types, arrays), a texture's kind, threadgroup memory; the entry "vertexBuffer.n" for each buffer of the vertex descriptor that an attribute the function reads lies in, as Apple's device adds it; an argument buffer's struct, and `newArgumentEncoderWithBufferIndex:` of a function | | every.reflection, argbuf.layout |
-| **Arguments of a function** | 31 buffers, 128 textures and 16 samplers per stage, each stage with slots of its own; buffer offsets; bytes given with the call (`set...Bytes:`); a slot a program left empty reads zeroes (a buffer of zeroes, a texture of one texel); **an array of textures as one argument**, read or written, each thread or fragment picking its member; **argument buffers** ([below](#argument-buffers)): textures of every kind, samplers, arrays of both, pointers to buffers and plain values in a struct that is one buffer argument, in vertex and fragment functions and kernels, filled by an `MTLArgumentEncoder` or with `gpuResourceID` and `gpuAddress` written by the program, nested and as arrays indexed by the function; `useResource:` and `useHeap:` | an array of samplers as an argument of the function itself, not of an argument buffer (the translator refuses it, and the pipeline state is refused with the reason); `[[color(n)]]` as input (framebuffer fetch) | bind.*, caps.samplers16, caps.textures31, every.texture_array, argbuf.* |
+| **Arguments of a function** | 31 buffers, 128 textures and 16 samplers per stage, each stage with slots of its own; buffer offsets; bytes given with the call (`set...Bytes:`); a slot a program left empty reads zeroes (a buffer of zeroes, a texture of one texel); **an array of textures as one argument**, read or written, each thread or fragment picking its member; **an array of samplers as one argument**, its member named by a constant or picked when the function runs (since 2026-11-29: each member is a sampler of its own to the module, and a pick is a sample of each member and a choice among them, [below](#a-browsers-gpu-process-on-the-card)); **argument buffers** ([below](#argument-buffers)): textures of every kind, samplers, arrays of both, pointers to buffers and plain values in a struct that is one buffer argument, in vertex and fragment functions and kernels, filled by an `MTLArgumentEncoder` or with `gpuResourceID` and `gpuAddress` written by the program, nested and as arrays indexed by the function; `useResource:` and `useHeap:` | `[[color(n)]]` as input (framebuffer fetch) | bind.*, caps.samplers16, caps.textures31, every.texture_array, argbuf.* |
 | **Render pipeline state** | vertex descriptor with 31 attributes, the 53 vertex formats of `axm_formats.h`, buffer slots up to 30, steps per vertex, per instance with a rate, and constant; 8 colour attachments, each with its own blending (every factor, blend colour and second source included, every operation) and write mask; depth and stencil formats; sample count; alpha to coverage; alpha to one; a pipeline of a vertex function alone | tessellation, layered rendering, vertex amplification, tile and mesh pipelines, indirect command buffers | bind.layouts, caps.attributes31, raster.blend_*, raster.mrt_*, gaps.alpha_to_one |
 | **Render pass and encoder** | colour, depth and stencil attachments by level, slice or depth plane; load and store actions, **also given late** (`setColorStoreAction:` and the like, for a pass that left them unknown); clear values for float, signed and unsigned formats; resolve of multisampled colour (average), depth (first sample, minimum, maximum) and stencil (first sample, or **the sample the depth filter chose**), also with "store and resolve"; **programmable sample positions**; **visibility results** (boolean and counting, up to 1024 in a pass); depth-stencil states (every compare function and stencil operation, masks, front and back, reference values); viewport, scissor, cull mode, winding, depth bias, depth clip mode, fill mode, blend colour; points, lines, line strips, triangles, triangle strips (a strip restarts at the highest index); instances with a first instance; 16 and 32-bit indices with a base vertex; draws with their arguments in a buffer; **a memory barrier inside a pass** (`memoryBarrierWithScope:afterStages:beforeStages:`, `textureBarrier`): a draw may then read the pass's own colour attachment through a texture, as Core Animation's renderer does ([section 9](#the-compositors-part-played-by-the-test-program)) | more than one viewport (the first is used), parallel encoders, rasterization rate maps, a stride given with the draw | raster.*, bind.indexed, bind.indirect, gaps.resolve_depth, gaps.resolve_stencil, every.store_late, every.sample_positions, every.visibility, gaps.target_read (the card only) |
 | **Compute** | pipeline states of a kernel; `dispatchThreadgroups:`, `dispatchThreads:` (threadgroups of unequal sizes at the edges), the number of groups from a buffer, **also one the card itself wrote** earlier in the command buffer; buffers, textures read, sampled, written and read-written (the 18 formats of tier 2), samplers; threadgroup memory (`setThreadgroupMemoryLength:`); atomics; 64-bit integers, half floats; `threadExecutionWidth` 32, and **the 32 threads of a SIMD group run in step** for a kernel that uses `simdgroup_barrier` or the `simd_` and `quad_` functions; 1024 threads in a group; **a kernel's stage input** (`stageInputDescriptor` of the compute pipeline descriptor: a struct per thread read from buffers by format, offset and stride, per thread along x or y or the same for all) | a stage input read through an index buffer, and a `setStageInRegion:` that does not begin at the grid's origin | compute.*, gaps.indirect_gpu, gaps.simd_groups, every.stage_in |
@@ -2778,7 +2778,7 @@ card](#a-browsers-gpu-process-on-the-card)). The rows of the three families, wit
 |---|---|---|---|
 | Arrays of textures, cube map arrays, sampler comparison, counting occlusion queries, base vertex and instance, indirect draws, combined store and resolve, threadgroups of unequal sizes, texture swizzle, read-write textures | Common2 | yes, since the stages that brought them | every.texture_array, gaps.cube_array, texture.sampler_compare, every.visibility, bind.indexed, bind.indirect, raster.msaa_store_resolve, compute.threads, gaps.swizzle, compute.tex_rw |
 | **Tessellation** | Common2 | **no**: a pipeline descriptor that names a post-tessellation vertex function is refused with the reason, `drawPatches:` draws nothing and says so | |
-| **Indirect command buffers** | Common2 | **no**: `newIndirectCommandBufferWithDescriptor:` answers nil and says so; `supportIndirectCommandBuffers` on a pipeline state is NO | |
+| Indirect command buffers | Common2 | **as far as the processor fills them**, since 2026-11-29 (`metal/driver/AXMIndirect.m`): the list is kept as it was given, an object per entry, and the encoder that executes a range encodes each entry as the draw or dispatch it is, with the entry's own pipeline state and buffers or the encoder's (`inheritPipelineState`, `inheritBuffers`); reset, copy and optimize of the blit encoder do their work when they are encoded; a range read from a buffer is read then too. **Not there**: a list that a function fills on the card (an argument of type `command_buffer` is not translated, and the pipeline state is refused with that reason), and entries that draw patches | family.icb |
 | Layered rendering | Common3 | yes, since 2026-11-29: a pass with `renderTargetArrayLength` draws into that many slices of an array, faces of a cube or planes of a 3D texture, from the attachment's slice on; the vertex function names the layer | family.layered |
 | Several viewports and scissors | Common3 | yes, since 2026-11-29: up to 16; how many is the encoder's to say, so both are dynamic state "with count"; a viewport that was given no scissor is cut to the pass's area | family.viewports |
 | Stencil feedback (a fragment function gives its stencil reference) | Common3 | yes, since 2026-11-29: the card's driver has `VK_EXT_shader_stencil_export`, and the translator is told to keep the export (NOTICE) | family.stencil_feedback |
@@ -2786,9 +2786,13 @@ card](#a-browsers-gpu-process-on-the-card)). The rows of the three families, wit
 | Texture barriers | Mac2 | yes: `textureBarrier` and `memoryBarrierWithScope:` (section 9) | gaps.target_read |
 | The LOD clamps given with the call that binds a sampler | (every family: Common1's "sampler LOD clamp") | yes, since 2026-11-29: a pair of clamps makes a sampler state of its own, once, kept by the state it was made from. ANGLE binds every sampler this way | family.lod_clamp_bind |
 
-So two rows of Common2 are missing, and the claim is made all the same: a "no" keeps every browser off the
-card, and a program that does use one of the two is told so at the call, in the log, as with everything this
-driver has not. They are the next work on the Metal driver ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left").
+So one row of Common2 is missing, tessellation, and of another the half that needs the card to write the list;
+and the claim is made all the same: a "no" keeps every browser off the card, and a program that does use what
+is missing is told so at the call, in the log, as with everything this driver has not. Tessellation is the next
+work on the Metal driver ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left"): the translator already turns a
+post-tessellation vertex function into a tessellation evaluation stage, and the driver has to make the two
+stages before it (a vertex stage that hands the control points on, and a control stage that reads the factors
+from the program's buffer).
 
 **WindowServer is still told Common1 alone.** Everything about the desktop was seen with that answer. Core
 Animation's renderer chooses other functions for a device of family Mac2: with the claim, the test program's
@@ -3152,10 +3156,10 @@ lists every change.)
   decoration is a statement about the module that needs nothing but the module, and because the reference's own
   use of the translator, one heap for all textures, is another arrangement that this project does not run and
   could not test a change against.
-- **An array of samplers as one argument does not translate**, in either of the translator's arrangements: "sampler
-  operand is a pointer whose exact sampler state was not recovered". A pipeline state of such a function is
-  refused with that reason. Not worked around: the sampler a call uses would have to be followed through the
-  LLVM assembly, which is the translator's work.
+- **An array of samplers as one argument did not translate**, in either of the translator's arrangements:
+  "sampler operand is a pointer whose exact sampler state was not recovered". A pipeline state of such a
+  function was refused with that reason. (Since 2026-11-29 it is there, because a browser's WebGL needs it:
+  ["A browser's GPU process on the card"](#a-browsers-gpu-process-on-the-card), item 7.)
 - **Argument buffers translate only into the reference's arrangement.** With the documented layout that the
   driver asks for, a function with an argument buffer still comes out as follows, and the driver had none of it
   at the time, which is why argument buffers were not there. A texture member of the buffer is a number, an index into one
@@ -3969,10 +3973,117 @@ find the cause), runs 3 and 4 once more at the end. WindowServer was process 202
 and 1,083 frames in the three that check surfaces, none wrong; the presented handlers reported times 33 ms
 apart. `SKView` and `SCNView` ran for their time; there is no record of their frames on a device of Apple's.
 
+### A browser's GPU process on the card
+
+*2026-11-29, branch `chrome-gpu`, on the second physical PC (macOS 26.7.3, Google Chrome 158.0.8127.89), the desktop
+composited on the card as in [section 9](#9-windowserver-on-the-card-what-it-would-take).* The owner's report was
+that `chrome://gpu` listed every feature as disabled and that WebGL was not available. What stood in the way,
+in the order it was met, each found by running the browser and reading what it and the system said:
+
+1. **The gate.** The browser's own process and its GPU process both loaded the bundle and were told "no device:
+   not asked for". Nothing but WindowServer was ever given one. With `ARCXE_METAL=1` in the browser's
+   environment both were told yes.
+2. **Who may open the card.** The driver then said "the Vulkan driver found no card": the kext lets processes
+   that are not root's open it only with `client-any-user=1` in its config
+   ([section 2](#level-6-clients)), which is read at the bring-up, so it takes a restart.
+3. **The family.** As root and without its sandbox the GPU process got a device, asked
+   `supportsFamily:` 1007 (Apple7) and 2002 (Mac2), was told no twice, and reported "Initialization of all (1)
+   EGL display types failed". ANGLE's Metal backend does not look further. With a yes to Mac2 (what the answer
+   is now, and why: ["What the device says of itself"](#what-the-device-says-of-itself)) the same process came
+   up as "ANGLE (Intel, ANGLE Metal Renderer: Intel(R) Arc(tm) A750 Graphics (DG2) ...)", OpenGL ES 3.0, with
+   Skia on Dawn's Metal backend ("GraphiteDawnMetal"), and every feature of `chrome://gpu` "enabled".
+4. **A multisampled texture with the shader-write usage.** The first WebGL context ended in "the card cannot
+   make a texture of this format, kind, usage and sample count (RGBA8Unorm, type 4, ... 4 samples, usage 0x7)":
+   ANGLE gives every texture of a WebGL context all three usages, and Vulkan has no multisampled storage image.
+   No function can write such a texture in Metal's language either, so the usage is taken and means nothing
+   there. After that a WebGL 1 and a WebGL 2 triangle were right to the pixel.
+5. **The sandbox**, which is the browser's own profile for its GPU process (read from the browser's binary: it
+   begins with `(deny default)`):
+   - *The list.* `/Library/ArcXe` is not readable there, `/Library/GPUBundles` is
+     (`(allow file-read* ... (subpath "/Library/GPUBundles") ...)`, the rule that lets Metal load a driver at
+     all). So the list of processes lies beside the bundle now, `/Library/GPUBundles/ArcXeMTLDriver.allow`: a
+     process that could map the bundle can read the list. A line that ends in a star is a prefix, because the
+     browser's helpers are several programs (this version draws in "Google Chrome Helper (Aperitif)", an
+     earlier one in "Google Chrome Helper (GPU)").
+   - *The user client.* `(allow iokit-open (iokit-connection "IOAccelerator") ...)`: a client of a service of
+     that class, and of no other. WindowServer's sandbox says the same, and Mesa's layer already opened the
+     client on the accelerator child for WindowServer by name; it does so for every process now, and falls
+     back to the `ArcXe` service ([section 6](#what-is-changed-in-mesa)).
+   - *`/dev/null`.* Mesa's layer opened it read-write for a descriptor that stands for the connection; the
+     profile allows reading it. The open failed, and a card that had just been opened was "no card".
+   - *A temporary file.* `vkCreateDevice` failed with `anv_allocator.c:137`: ANV's state table wanted an
+     unlinked file in a temporary directory, and the profile allows none (it allows Metal's own shader cache
+     and nothing else under the user's folders). The table is anonymous memory now
+     ([section 6](#what-is-changed-in-mesa)). Mesa's words for the failure came from a switch added for it:
+     `ARCXE_METAL_VK_ERRORS=1` makes the driver log what Mesa says when a call fails (file, line, its own
+     text), which a release build of Mesa keeps to itself.
+   - The profile logs no denial unless the browser is started with `--enable-sandbox-logging`; with it the log
+     names each (`deny(1) file-write-data /dev/null`).
+   - *What the sandbox still refuses and the driver does without:* the folder of translated shaders
+     (`~/Library/Caches/ArcXe` and the user's folder under `/var/folders` are both refused: a GPU process
+     translates its shaders at each start, which a WebGL page with 500 objects shows as two and a half seconds
+     before it runs at the display's rate), and the marks for the display pipe, which only a compositor's
+     surfaces need and an ordinary user's program no longer sends.
+6. **When a frame is in its surface.** A browser draws a frame into an IOSurface of its own, waits until the
+   command buffer is *scheduled* (ANGLE's `eglWaitUntilWorkScheduledANGLE`, Dawn's
+   `WaitForCommandsToBeScheduled`) and hands the surface to Core Animation as a layer's contents. With Apple's
+   drivers the kernel makes whoever reads the surface next wait for the card. Here the frame is in the
+   surface's pages when the card has run the command buffer's last command, the copy into them. So a command
+   buffer that wrote a texture on a surface that is no drawable's is told "scheduled" when the card is done,
+   as one that writes a drawable has been since stage 17. Not in WindowServer, whose frames go to the display
+   pipe and are held back there by marks.
+7. **A pipeline state that cannot be made, and an array of samplers.** Found by Khronos's WebGL conformance
+   tests run in the browser: the test `glsl/bugs/sampler-array-using-loop-index` (and `limits/gl-min-textures`
+   after it) has a shader in which a loop's index picks a member of `uniform sampler2D uni[2]`, which GLSL ES
+   1.00 allows. The driver refused the pipeline state, as Metal's interface has it; ANGLE took the refusal for
+   a lost context, the browser ended its GPU process and started another, and every test after it found WebGL
+   switched off for the page. Two things came of it:
+   - **A program that is on the list gets a pipeline state that draws nothing** in place of one the driver
+     could not translate or compile (`axm_lenient`, `metal/driver/AXMLibrary.m`). No driver of Apple's refuses
+     a function that compiled, so nothing is written for a refusal: now the picture lacks what that pipeline
+     would have drawn, the log names the function and the reason, and the context stays. WindowServer and a
+     program that asked for the driver by hand (`ARCXE_METAL=1`: the test program) get nil and the error as
+     before; `ARCXE_METAL_LENIENT=0` or `1` in a process's environment says it either way.
+   - **The shader itself translates now** (`translator/translator/src/native/sampler_index.rs`, `NOTICE`).
+     ANGLE does not index the arrays it is given: it fills a local table with a pointer to each member of the
+     array of textures and of the array of samplers and loads from that with the loop's index ("cannot
+     reinterpret load to non-bitcastable result Ptr(0)"). A table every slot of which is stored once, before
+     anything is loaded, with a pointer to the member of the same number says nothing the arrays do not, so a
+     load from it becomes the address of the array's member, in the form Apple's compiler gives a function that
+     indexes the array directly. And a sample through `samplers[i]` is made once for each member, each named by
+     a constant, and the results are chosen from by `i`: SPIR-V has no way to carry "one of these samplers"
+     around, and straight-line code keeps the samples their derivatives, which a branch on `i` would take from
+     them. (A texture picked by `i` needed nothing: the emitter indexes an array of textures as it is.) The
+     driver's side was one line of the same story: the module has a sampler of its own for each member of such
+     an array, at bindings that follow one another, and the reflection names the array once; the set's table
+     (`axm_bind.h`) now takes a sampler at a binding nothing names for the member it is. With that an array of
+     samplers as an argument of the function itself is there at all, which it had not been. (family.sampler_index)
+8. **Integers read as floats.** The same tests' `attribs/gl-vertexattribpointer-offsets`: bytes and shorts in a
+   vertex buffer that are not normalized and that the function reads as floats came out as nothing. Metal
+   converts them (200 is 200.0); Vulkan does so for a format called "scaled" and leaves it undefined for one
+   called "int", which is what the driver named. It now reads from the vertex function's module which inputs
+   are floats (`axm_spv_info.float_inputs`) and names the scaled format for those. (family.int_attributes)
+
+**What ran, as the logged-in user, sandboxed, with no switch of any kind** (after a restart with
+`client-any-user=1` and the list `Google Chrome Helper*`): `chrome://gpu`'s feature list read through the
+browser's debugging interface: `2d_canvas`, `gpu_compositing`, `rasterization`, `video_decode`, `webgl` and
+`webgpu` "enabled", `opengl` and `skia_graphite` "enabled_on", the display type `ANGLE_METAL`, the process
+sandboxed. A WebGL 1 and a WebGL 2 triangle read back right in all 4,096 pixels; a WebGPU triangle likewise, and
+a WebGPU compute pass that wrote 1,024 values, all right (the adapter says "intel", "gen-12hp"); a 2D canvas
+with a circle, a gradient and text, read back exactly; a page captured by the browser with its text in five
+scripts. The WebGL Aquarium with 500 fish: about 100 frames a second from two and a half seconds after it was
+loaded, the slowest frame of half a minute 42 ms. The driver's own log had no line of a missing method from the
+browser. **Not seen by this session: the browser's window on the glass.** What the browser reads back is its
+own frame; that WindowServer shows it is the owner's to say.
+
+**What it is not.** One browser, one version, minutes. The list is a list and no lock: with
+`client-any-user=1` any process of any user can open the kext's user client itself, and a browser's GPU
+process draws what web pages send it, with a kext that was written to find out how the card works. A browser
+decodes video on the processor (the card's video engines are not brought up). Safari's GPU process cannot load
+the bundle (`deny(1) file-map-executable`: WebKit's sandbox names the driver bundles it may map).
+
 ### What did not run
 
-- **An array of samplers as an argument of the function itself** (not as a member of an argument buffer, which
-  works): the translator refuses it, as before.
 - **Tier 2 of argument buffers as an announcement**: what it adds runs on the card (with `--unannounced`), the
   device says tier 1 ([why](#argument-buffers)).
 - **A kernel's stage input through an index buffer**, and a stage-input region that does not begin at the
@@ -4023,7 +4134,9 @@ would still need, from what was seen, in the order in which it could be taken:
 1. **More of Metal than Common1.** Nothing the four kinds of view asked of the device was missing; but SpriteKit
    asked for seven families and was told no to six, and a program that wants `MTLGPUFamilyMac2` or `Metal3`
    stops there. Common2 adds tessellation and indirect command buffers to what the driver has; Common3 layered
-   rendering, raster order groups, several viewports; Mac2 and Metal3 more.
+   rendering, raster order groups, several viewports; Mac2 and Metal3 more. *(Since 2026-11-29 the device says
+   Mac2, with everything of those families but tessellation:
+   ["What the device says of itself"](#what-the-device-says-of-itself).)*
 2. **What a layer may ask and was not there or not tried**: presenting at schedule time through the drawable's
    shared event (the driver has shared events since stage 18, and a command buffer could signal the drawable's;
    it still tells the drawable at completion, which needs none); the extended-range formats and EDR
@@ -4042,7 +4155,10 @@ would still need, from what was seen, in the order in which it could be taken:
    the bundle and are refused a device, since every Metal process is told, and the list of names has to become
    a policy; what a program does that is handed a device of the lowest family as the system's default; whether
    a sandboxed program can open the driver's user client at all (not tried: an App Store program's sandbox
-   names the user clients it may open); and sleep and wake with devices open.
+   names the user clients it may open); and sleep and wake with devices open. *(Since 2026-11-29 the service
+   stays for the whole of a desktop session, the list has prefixes and lies where a sandbox can read it, and
+   one sandboxed program, a browser's GPU process, opens the user client through the accelerator service:
+   ["A browser's GPU process on the card"](#a-browsers-gpu-process-on-the-card).)*
 5. **WindowServer compositing on the card** is another order of work, and [section 9](#9-windowserver-on-the-card-what-it-would-take)
    is about it: what WindowServer decides by (a device that is not headless, there when it starts), what kept
    the bundle out of it until its owner changed the machine's boot arguments and what it does with the bundle

@@ -209,6 +209,11 @@ static Class gate_load_driver(void)
     }
     if (!arcxe_gate_yes(answer))
         return nil;
+    /* A program the list names is not ours and was not written for a driver that refuses a shader: the driver is
+     * told to answer a pipeline state it cannot make with one that draws nothing (metal/driver/AXMLibrary.m,
+     * axm_lenient). Not if the program's environment already says either way. */
+    if (answer == ARCXE_GATE_LISTED)
+        setenv(ARCXE_MTL_LENIENT_ENV, "1", 0);
     driver = gate_load_driver();
     if (!driver)
         return nil;

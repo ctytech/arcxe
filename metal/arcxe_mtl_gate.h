@@ -40,6 +40,7 @@
 #define ARCXE_MTL_ALLOW_PATH_OLD "/Library/ArcXe/metal-allow"   /* before 2026-11-29: the installer moves its lines over */
 #define ARCXE_MTL_ENV           "ARCXE_METAL"
 #define ARCXE_MTL_HEADLESS_ENV  "ARCXE_METAL_HEADLESS"
+#define ARCXE_MTL_LENIENT_ENV   "ARCXE_METAL_LENIENT"   /* set to 1 for a process the list gave a device (ArcXeMTLDriver.m) */
 #define ARCXE_MTL_TEST_PROGRAM  "arcxe-metal"
 
 enum arcxe_gate_answer {

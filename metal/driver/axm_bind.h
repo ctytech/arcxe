@@ -180,7 +180,7 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
         const struct axm_refl_binding *r = NULL;
         struct axm_bind_entry *e = NULL;
         uint8_t res = AXM_RES_NONE;
-        uint32_t limit = 0;
+        uint32_t limit = 0, member = 0;    /* member: which one of an array of samplers the binding is */
         bool embedded;
 
         /* The heap of all textures and samplers: the shader indexes it with the numbers it reads from an argument
@@ -227,6 +227,23 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
                                       var->set, var->binding);
             r = c;
         }
+        /* An array of samplers as an argument of the function itself: the reflection names it once, with its
+         * first binding and its length, and the module declares a sampler for each member at the bindings that
+         * follow one another (the translator names every member by a constant: translator/, sampler_index). So a
+         * sampler at a binding nothing names is member (binding - first) of such an array, and is fed from the
+         * sampler slot that many behind the array's first. */
+        if (!r && var->kind == AXM_SPV_SAMPLER && var->count == 1) {
+            for (uint32_t i = 0; i < refl->n; i++) {
+                const struct axm_refl_binding *c = &refl->b[i];
+
+                if (c->described && c->res == AXM_RES_SAMPLER && c->count > 1 && var->binding > c->binding &&
+                    var->binding - c->binding < c->count) {
+                    r = c;
+                    member = var->binding - c->binding;
+                    break;
+                }
+            }
+        }
         if (!r)
             return axm_bind_fail_(err, errlen, "the shader's module declares an argument the translator's reflection does not name",
                                   var->set, var->binding);
@@ -267,9 +284,12 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
                 return axm_bind_fail_(err, errlen, "a member of an argument buffer in a buffer Metal has not, or an array of them longer "
                                       "than this driver takes", var->set, var->binding);
         } else if (res != AXM_RES_STATIC_SAMPLER && res != AXM_RES_ADDRESS_TABLE &&
-                   (r->metal_index >= limit || var->count > limit - r->metal_index)) {
+                   (r->metal_index >= limit || member >= limit - r->metal_index || var->count > limit - r->metal_index - member)) {
             return axm_bind_fail_(err, errlen, "an argument index beyond what Metal has", var->set, var->binding);
         }
+        if (member && res != AXM_RES_SAMPLER)
+            return axm_bind_fail_(err, errlen, "the shader's module and the translator's reflection disagree on what an argument is",
+                                  var->set, var->binding);
         if (var->count != 1 && r->count != var->count)
             return axm_bind_fail_(err, errlen, "the shader's module and the translator's reflection disagree on how long an array of "
                                   "textures is", var->set, var->binding);
@@ -308,7 +328,7 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
             e->slot = (uint8_t)t->nstatic;
             t->statics[t->nstatic++] = r->sampler;
         } else {
-            e->slot = (uint8_t)r->metal_index;
+            e->slot = (uint8_t)(r->metal_index + member);
             if (res == AXM_RES_BUFFER)
                 t->buffers |= 1u << r->metal_index;
         }

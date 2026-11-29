@@ -517,6 +517,19 @@ static id<MTLSamplerState> axm_clamped(id<MTLSamplerState> sampler, float lodMin
     return [(id)sampler isKindOfClass:[AXMSamplerState class]] ? [(AXMSamplerState *)sampler axmClampedMin:lodMin max:lodMax] : sampler;
 }
 
+/* The range an executeCommandsInBuffer:indirectBuffer: call names: two words in a buffer, read where the
+ * processor sees them (a buffer the card alone can reach names nothing here). */
+static const MTLIndirectCommandBufferExecutionRange *axm_icb_range(id<MTLBuffer> buffer, NSUInteger offset)
+{
+    const uint8_t *bytes = [(id)buffer isKindOfClass:[AXMBuffer class]] ? buffer.contents : NULL;
+
+    if (!bytes || offset > buffer.length || buffer.length - offset < sizeof(MTLIndirectCommandBufferExecutionRange) || (offset & 3)) {
+        axm_error_once("executeCommandsInBuffer:indirectBuffer: the range is not in a buffer the processor can read: nothing is executed");
+        return NULL;
+    }
+    return (const MTLIndirectCommandBufferExecutionRange *)(const void *)(bytes + offset);
+}
+
 /* Is this process the one that composites the desktop? (WindowServer: what it draws goes to the display pipe.) */
 static bool axm_is_compositor(void)
 {
@@ -1933,6 +1946,86 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         [self setFragmentSamplerState:axm_clamped(samplers[i], lodMins[i], lodMaxs[i]) atIndex:range.location + i];
 }
 
+/*
+ * The entries of an indirect command buffer, each encoded as the draw it is (AXMIndirect.m). An entry's pipeline
+ * state and buffers are its own unless the buffer was made to inherit the encoder's; what the encoder had set
+ * before is what it has again afterwards, so the draws that follow are not changed by what the entries named.
+ */
+- (void)axmExecute:(AXMIndirectCommandBuffer *)icb from:(NSUInteger)first count:(NSUInteger)count
+{
+    if (_ended || ![icb isKindOfClass:[AXMIndirectCommandBuffer class]] || !icb->_render)
+        return;
+    AXMRenderPipelineState *state = _state;
+    AXMBuffer * __strong vb[AXM_SLOTS_BUFFER], * __strong fb[AXM_SLOTS_BUFFER];
+    uint64_t vo[AXM_SLOTS_BUFFER], fo[AXM_SLOTS_BUFFER];
+    uint32_t vtouched = 0, ftouched = 0;
+
+    for (unsigned i = 0; i < AXM_SLOTS_BUFFER; i++) {
+        vb[i] = _vs.buffer[i], vo[i] = _vs.offset[i];
+        fb[i] = _fs.buffer[i], fo[i] = _fs.offset[i];
+    }
+    [_cb hold:icb];
+    for (NSUInteger n = first; n < first + count; n++) {
+        AXMIndirectCommand *c = [icb axmCommandAtIndex:n];
+
+        if (!c)
+            break;
+        @synchronized(c) {
+            if (c->_kind != AXM_ICB_DRAW && c->_kind != AXM_ICB_DRAW_INDEXED)
+                continue;
+            if (!icb->_inheritState) {
+                if (!c->_renderState)
+                    continue;               /* (an entry that names no pipeline state where it must: nothing to draw with) */
+                [self setRenderPipelineState:c->_renderState];
+            }
+            if (!icb->_inheritBuffers) {
+                for (NSNumber *slot in c->_vertexBuffers) {
+                    NSArray *b = c->_vertexBuffers[slot];
+
+                    [self setVertexBuffer:b[0] == [NSNull null] ? nil : b[0] offset:[b[1] unsignedIntegerValue] atIndex:slot.unsignedIntegerValue];
+                    if (slot.unsignedIntegerValue < AXM_SLOTS_BUFFER)
+                        vtouched |= 1u << slot.unsignedIntegerValue;
+                }
+                for (NSNumber *slot in c->_fragmentBuffers) {
+                    NSArray *b = c->_fragmentBuffers[slot];
+
+                    [self setFragmentBuffer:b[0] == [NSNull null] ? nil : b[0] offset:[b[1] unsignedIntegerValue] atIndex:slot.unsignedIntegerValue];
+                    if (slot.unsignedIntegerValue < AXM_SLOTS_BUFFER)
+                        ftouched |= 1u << slot.unsignedIntegerValue;
+                }
+            }
+            if (c->_kind == AXM_ICB_DRAW)
+                [self drawPrimitives:c->_primitive vertexStart:c->_start vertexCount:c->_count instanceCount:c->_instances
+                        baseInstance:c->_baseInstance];
+            else if (c->_indexBuffer)
+                [self drawIndexedPrimitives:c->_primitive indexCount:c->_count indexType:c->_indexType indexBuffer:c->_indexBuffer
+                          indexBufferOffset:c->_indexOffset instanceCount:c->_instances baseVertex:c->_baseVertex
+                               baseInstance:c->_baseInstance];
+        }
+    }
+    if (!icb->_inheritState && state && _state != state)
+        [self setRenderPipelineState:state];
+    for (unsigned i = 0; i < AXM_SLOTS_BUFFER; i++) {
+        if (vtouched & (1u << i))
+            [self setVertexBuffer:vb[i] offset:vo[i] atIndex:i];
+        if (ftouched & (1u << i))
+            [self setFragmentBuffer:fb[i] offset:fo[i] atIndex:i];
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+    [self axmExecute:(AXMIndirectCommandBuffer *)buffer from:range.location count:range.length];
+}
+/* (the range from a buffer: read when this is encoded, as the processor sees the buffer then) */
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)indirect
+           indirectBufferOffset:(NSUInteger)offset
+{
+    const MTLIndirectCommandBufferExecutionRange *r = axm_icb_range(indirect, offset);
+
+    if (r)
+        [self axmExecute:(AXMIndirectCommandBuffer *)buffer from:r->location count:r->length];
+}
+
 /* state */
 - (void)setViewport:(MTLViewport)v
 {
@@ -2157,6 +2250,9 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         axm_error_once("draw: %s", _ended ? "the encoder has ended" : "no render pipeline state is set");
         return false;
     }
+    /* (a state that stands for one that could not be made: AXMLibrary.m, axm_lenient) */
+    if (_state->_broken)
+        return false;
     /* The state's modules: the plain ones, unless a sampler that a function reads has coordinates in pixels.
      * (The encoder's state keeps the pipeline state alive and that its programs: the pointers of this path are
      * not counted again for every draw.) */
@@ -2261,7 +2357,7 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     const bool ready = [self axmReady:type];
 
     axm_trace("pass %p: draw of %lu vertices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
-              (unsigned long)type, _state ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
+              (unsigned long)type, _state && _state->_vs ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
               ready ? "" : ": NOT DRAWN");
     [self axmTraceState];
     if (ready)
@@ -2297,7 +2393,7 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     const bool ready = [self axmReady:type] && [self axmIndices:buffer offset:offset type:indexType];
 
     axm_trace("pass %p: draw of %lu indices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
-              (unsigned long)type, _state ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
+              (unsigned long)type, _state && _state->_vs ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
               ready ? "" : ": NOT DRAWN");
     [self axmTraceState];
     if (ready)
@@ -2427,6 +2523,71 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     if (!_ended && index < AXM_SLOTS_BUFFER)
         _memory[index] = (uint32_t)MIN(length, UINT32_MAX);
 }
+/* The entries of an indirect command buffer of dispatches, each encoded as the dispatch it is (AXMIndirect.m);
+ * the encoder's own pipeline state and buffers are what they were afterwards. */
+- (void)axmExecute:(AXMIndirectCommandBuffer *)icb from:(NSUInteger)first count:(NSUInteger)count
+{
+    if (_ended || ![icb isKindOfClass:[AXMIndirectCommandBuffer class]] || icb->_render)
+        return;
+    AXMComputePipelineState *state = _state;
+    AXMBuffer * __strong kb[AXM_SLOTS_BUFFER];
+    uint64_t ko[AXM_SLOTS_BUFFER];
+    uint32_t touched = 0, memory[AXM_SLOTS_BUFFER];
+
+    for (unsigned i = 0; i < AXM_SLOTS_BUFFER; i++)
+        kb[i] = _slots.buffer[i], ko[i] = _slots.offset[i], memory[i] = _memory[i];
+    [_cb hold:icb];
+    for (NSUInteger n = first; n < first + count; n++) {
+        AXMIndirectCommand *c = [icb axmCommandAtIndex:n];
+
+        if (!c)
+            break;
+        @synchronized(c) {
+            if (c->_kind != AXM_ICB_GROUPS && c->_kind != AXM_ICB_THREADS)
+                continue;
+            if (!icb->_inheritState) {
+                if (!c->_computeState)
+                    continue;
+                [self setComputePipelineState:c->_computeState];
+            }
+            if (!icb->_inheritBuffers)
+                for (NSNumber *slot in c->_kernelBuffers) {
+                    NSArray *b = c->_kernelBuffers[slot];
+
+                    [self setBuffer:b[0] == [NSNull null] ? nil : b[0] offset:[b[1] unsignedIntegerValue] atIndex:slot.unsignedIntegerValue];
+                    if (slot.unsignedIntegerValue < AXM_SLOTS_BUFFER)
+                        touched |= 1u << slot.unsignedIntegerValue;
+                }
+            for (NSNumber *index in c->_memory)
+                [self setThreadgroupMemoryLength:c->_memory[index].unsignedIntegerValue atIndex:index.unsignedIntegerValue];
+            if (c->_hasStageIn)
+                [self setStageInRegion:c->_stageIn];
+            if (c->_kind == AXM_ICB_GROUPS)
+                [self dispatchThreadgroups:c->_grid threadsPerThreadgroup:c->_perGroup];
+            else
+                [self dispatchThreads:c->_grid threadsPerThreadgroup:c->_perGroup];
+        }
+    }
+    if (!icb->_inheritState && state && _state != state)
+        [self setComputePipelineState:state];
+    for (unsigned i = 0; i < AXM_SLOTS_BUFFER; i++) {
+        if (touched & (1u << i))
+            [self setBuffer:kb[i] offset:ko[i] atIndex:i];
+        _memory[i] = memory[i];
+    }
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+    [self axmExecute:(AXMIndirectCommandBuffer *)buffer from:range.location count:range.length];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer indirectBuffer:(id<MTLBuffer>)indirect
+           indirectBufferOffset:(NSUInteger)offset
+{
+    const MTLIndirectCommandBufferExecutionRange *r = axm_icb_range(indirect, offset);
+
+    if (r)
+        [self axmExecute:(AXMIndirectCommandBuffer *)buffer from:r->location count:r->length];
+}
 /* A kernel's stage input is read at the thread's place in the grid (the translator's kernels do): a region that
  * begins at the grid's origin says nothing more; one that begins elsewhere is not in this driver. */
 - (void)setStageInRegion:(MTLRegion)region
@@ -2462,6 +2623,8 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         axm_error_once("dispatch: %s", _ended ? "the encoder has ended" : "no compute pipeline state is set");
         return false;
     }
+    if (_state->_broken)
+        return false;
     /* what the module depends on: threadgroup memory (only of what the kernel has as such), samplers with
      * coordinates in pixels (only in slots the kernel reads), and where it reads the place of a dispatch */
     key = _state->_base;
@@ -2516,7 +2679,7 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     const unsigned int n = axm_dispatch_plan(threads, local, regions);
 
     axm_trace("dispatch of %u x %u x %u threads in groups of %u x %u x %u (%s)", threads[0], threads[1], threads[2], local[0], local[1], local[2],
-              _state ? _state->_fn->_name.UTF8String : "-");
+              _state && _state->_fn ? _state->_fn->_name.UTF8String : "-");
     for (unsigned int i = 0; i < n; i++) {
         uint32_t words[12];
 
@@ -2658,6 +2821,30 @@ static bool axm_size3(MTLSize s, uint32_t out[3])
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level { }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture { }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level { }
+/* Indirect command buffers (AXMIndirect.m): the list is the processor's, so these do their work as they are encoded. */
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range
+{
+    if (!_ended && [(id)buffer isKindOfClass:[AXMIndirectCommandBuffer class]])
+        [buffer resetWithRange:range];
+}
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)range
+                      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)index
+{
+    AXMIndirectCommandBuffer *from = (AXMIndirectCommandBuffer *)source, *to = (AXMIndirectCommandBuffer *)destination;
+
+    if (_ended || ![from isKindOfClass:[AXMIndirectCommandBuffer class]] || ![to isKindOfClass:[AXMIndirectCommandBuffer class]] ||
+        from->_render != to->_render)
+        return;
+    for (NSUInteger i = 0; i < range.length; i++) {
+        AXMIndirectCommand *a = [from axmCommandAtIndex:range.location + i], *b = [to axmCommandAtIndex:index + i];
+
+        if (!a || !b)
+            break;
+        if (a != b)
+            [a axmCopyTo:b];
+    }
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range { }
 - (void)updateFence:(id<MTLFence>)fence { }
 - (void)waitForFence:(id<MTLFence>)fence { }
 
