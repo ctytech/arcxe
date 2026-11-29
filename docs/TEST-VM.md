@@ -139,6 +139,7 @@ time limit. `df` and `ioreg` work. KDP is configured (`kdp=1`) and has not been 
   monitor shows the emulated adapter's screen (the configuration before is `config.pre-display-20261129`
   beside it). Nobody has yet said what that monitor shows; the driver's own check says the stream arrives.
   **The host reset itself twice that morning** (11:00 with that running, 11:04 with both VMs stopped; no cause
-  in any log): HANDOFF.md, section 0c, before repeating it.
+  in any log; the owner puts it down to heat in a cramped case, since opened up), and afterwards did not see
+  the guest's SSD on its SATA port: HANDOFF.md, section 0c.
 
 What ran there on 2026-11-28 is in [HANDOFF.md](HANDOFF.md), section 0.

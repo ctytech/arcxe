@@ -60,6 +60,14 @@ run; where something is inferred it says so. The design is [HOW-IT-WORKS.md](HOW
   possible consequence of it**: the experiment that would tell is the same boot with `display=1` and without
   the mirror, then with it, each for half an hour, with the owner's yes (a reset is a power cut for the guest's
   disk). macOS was running when the host died under it the first time; its volume has not been checked since.
+  **The owner's word, a few minutes later: the host's case has little room and this was probably heat; the
+  case has been opened up and it is not expected again.** (The host's own sensors read 36 to 42 degrees after
+  each restart; what the card or the board's regulators reached is not read anywhere.) The host then stayed up.
+- **And the guest's disk is not there since.** The start of VM 101 at 11:15 failed: the host no longer sees the
+  SATA SSD that is passed through whole (`ata2: link is slow to respond ... hardreset failed, giving up`, at
+  that boot and again at a rescan of the port; the 09:48 boot had it at 6.0 Gbps). Nothing of this project
+  reaches that drive from the host; it is a cable or the drive's power, disturbed with the case, or the drive
+  itself after two power cuts. The owner's to look at. Until it is back nothing more can be run in the VM.
 - **What the VM is left as.** Stopped (the host's resets stopped it; `onboot` is 0), and not started again by
   this session. Guest: ArcXe 0.17.0 and ArcXeFB 0.4.1 installed (`/Library/ArcXe/backup/20261129-*`
   hold what they replaced: 0.16.0 and 0.3.0), `/Library/ArcXe/config` = `level=8 auto=1 desktop=1
