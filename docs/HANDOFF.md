@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-29: on a physical PC the driver takes the firmware's picture over and macOS sets the monitor's modes through it (branch `mode-setting`, 0.18.0); on `main`, an accelerated desktop with a pointer on a physical PC's own display
+# ArcXe development handoff — 2026-11-29: on a physical PC the driver takes the firmware's picture over and macOS sets the monitor's modes through it (0.18.0, released)
 
-## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (branch `mode-setting`, ArcXe 0.18.0, ArcXeFB 0.5.0; not merged, not pushed, not released)
+## 0d. 2026-11-29, evening: mode setting under the desktop on the physical PC (ArcXe 0.18.0, ArcXeFB 0.5.0; developed on branch `mode-setting`, merged into `main` and released the same evening)
 
 The owner asked for the last part of mode setting, developed and tested on the second physical PC (`<physical-pc>`)
 because the Proxmox host is out of order for reasons of its own. The owner switched passwordless `sudo` on there for
@@ -80,7 +80,7 @@ section 3a, "On a PC". The records are in `out/readings/modeset-pc-2026-11-29/` 
   with the three settings, and `sudo killall -9 WindowServer` once (it ends the login session).
 
 
-## 0c. 2026-11-29, later: mode setting (branch `mode-setting`, ArcXe 0.17.0; not merged, not pushed, not released)
+## 0c. 2026-11-29, later: mode setting (branch `mode-setting`, ArcXe 0.17.0; merged and released with 0.18.0, section 0d)
 
 The owner asked for "the mode setting function", on a branch of its own, tested in the VM. What follows was
 run; where something is inferred it says so. The design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a.

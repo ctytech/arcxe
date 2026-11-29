@@ -25,7 +25,7 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 
 ## What does not
 
-- **Mode setting is new and narrow** (branch `mode-setting`, ArcXe 0.17.0 and 0.18.0). The driver can light
+- **Mode setting is new and narrow** (ArcXe 0.17.0 and 0.18.0). The driver can light
   one DisplayPort monitor itself: it reads the card's configuration table and the monitor's EDID, trains the
   link and runs a pipe on a framebuffer of its own, in any mode the monitor lists that the link carries
   (`display=1` in the config, or `sudo sysctl debug.arcxe_display=2560x1440@144`). On a PC whose firmware lit
