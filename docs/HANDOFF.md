@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (on branch `apps-on-card`, pushed; in no release); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; committed on branch `apps-on-card` and pushed; not on `main`, in no release)
+## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; developed on branch `apps-on-card`, merged into `main` and released the same day as 0.21.1, with the kexts of 0.21.0)
 
 The owner asked: "Continue completing the Vulkan support on this driver project, an issue has found on the
 physical pc, the Minecraft 26.3 (Fabulously Optimised Modpack, set Prefer Vulkan in the Graphics Options,
@@ -30,8 +30,7 @@ every program on the list, section 0h), 15:38 to 16:20. The account is
      that comes through SPIRV-Cross with an input its fragment shader does not read is of this kind.
 - **What exists now** (`git log a6d5a1b..7165aaf`: one commit on branch `apps-on-card`, on top of `main`'s
   `a6d5a1b`, made at the owner's word the same afternoon, "Commit the working tree changes with a sensible
-  message", and pushed at the next, "push the branch"; `main` is not moved and nothing is released: neither
-  was asked for):
+  message", and pushed at the next, "push the branch"; merged and released at the third, below):
   - *Texture buffers* (`metal/driver/AXMResources.m`, class `AXMTexelBuffer`; `AXMDriver.h`): a Metal texture
     that is no image but a Vulkan buffer view of the Metal buffer's own memory (`axm_texel_view_create`,
     `axm_vk.c`; every buffer is now made with the two texel-buffer usages). Nothing is copied, so the buffer
@@ -65,8 +64,8 @@ every program on the list, section 0h), 15:38 to 16:20. The account is
   `tests/run.sh`: 103,174 checks, 0 failed (it was 103,133). On the card, as the logged-in user, the bundle
   loaded by path and then installed: apps 176 (it was 58; with the eight every part makes of the device first),
   and without those eight: bind 39, texture 777, raster 335, compute 402, blit 482, gaps 180, every 157, argbuf
-  110, caps 86, family 146: none failed; on the build before `maxThreadgroupMemoryLength` also frameworks 31,
-  broad 6, layer 244, compositor 215, server 166: none failed. `apps.varyings` on the bundle of 0.21.0: 4 of 5
+  110, caps 86, family 146: none failed; and frameworks 31, broad 6, layer 244, compositor 215, server 166:
+  none failed (on the build before `maxThreadgroupMemoryLength`, and again on the last one before the release). `apps.varyings` on the bundle of 0.21.0: 4 of 5
   failed (it is the fault). `apps` on the development Mac's M4: 169 checks, none failed. Not run: `lost`,
   `pipe`, the translator's tests (nothing of it changed).
 - **The game.** With the first fix: terrain and clouds drawn, the driver's log for the process down to one
@@ -83,18 +82,34 @@ every program on the list, section 0h), 15:38 to 16:20. The account is
   metallibs, and `ARCXE_METAL_DUMP=<dir> arcxe-xlate <translator> <lib> -` gives each one's text, reflection
   and module.
 - **What the PC is left as.** Kexts as in 0h (ArcXe 0.21.0, ArcXeFB 0.7.0), list and config as in 0h. **The
-  Metal bundle is that commit's source, built** (installed 16:20 with `install_metal.sh`, the third install of the
-  session; the bundle's binary sha256 `58877db4...`, `libarcxe_metal.dylib` `771d6787...`, translator
+  Metal bundle is release 0.21.1's, byte for byte** (installed 16:20 with `install_metal.sh`, the third install of the
+  session, before the release was packed; the bundle's binary sha256 `58877db4...`, `libarcxe_metal.dylib` `771d6787...`, translator
   `d4aa1277...` and Mesa `d74e3df7...` as in 0.21.0): every program started since has it; WindowServer has had
   0.21.0's mapped since its start and takes this one at its next. `~/arcxe-dev/mc` there holds the bundle, the
-  test program and `package/`. The way back to the released bundle: `sudo
+  test program and `package/`; `~/ArcXe-0.21.1` is the release, unpacked. The way back to 0.21.0's bundle: `sudo
   ~/arcxe-dev/apps/package/install_metal.sh --bundle ~/arcxe-dev/apps/ArcXeMTLDriver.bundle` (or
   `~/ArcXe-0.21.0`). The game was quit with SIGTERM and started again twice (`prismlauncher --launch
   "Fabulously Optimized" --world test`, as the logged-in user through `launchctl asuser`); it was left running
   in the world `test` on the build before `maxThreadgroupMemoryLength`. The owner said "Yes, install and
   relaunch" in a question dialog for this; the two later installs of the same session were made on that word.
   No restart of the PC, no kext, OpenCore untouched.
-- **Open.** The work is not on `main` and in no release. One game, one modpack, one world, for minutes: other Vulkan
+- **Committed, merged and published the same afternoon, each on the owner's word** ("Commit the working tree
+  changes with a sensible message"; "push the branch"; "Yes, fix and push" for this section's wording; then
+  "merge it into main and publish a release"). Asked in a question dialog how to number a release that
+  changes no kext, the owner chose "v0.21.1, kexts unchanged". So: `build/make_release.sh` takes the release's
+  number as a fourth argument; a docs commit (`9e7cedb`); `apps-on-card` fast-forwarded into `main` and both
+  pushed; kexts, translator, Mesa and bundle built anew from that source (`out/rel-0.21.1`): **the two kexts
+  came out the bytes of release 0.21.0's and of what is installed on the PC, the translator and Mesa the bytes
+  of 0.21.0's, and all 45 files of the bundle the bytes of what is installed on the PC** (and of what the
+  tests above ran with). Release `v0.21.1` (pre-release, tag on `9e7cedb`) with
+  `ArcXe-0.21.1-macos-x86_64.tar.gz`, sha256 `bc0aa295...4398bd`, kept in `out/release/` and, unpacked, in the
+  owner's home folder on the PC (`~/ArcXe-0.21.1`); the asset downloaded again has that sum.
+  `install_metal.sh --dry`, `install.sh --desktop --dry` and `--desktop --apps --all --dry` passed on the PC
+  from the unpacked archive. The release's notes (`out/readings/vulkan-2026-11-30/release-notes-0.21.1.md`)
+  say that only the bundle is new and the kexts still say 0.21.0, that a machine on 0.21.0 installs the bundle
+  alone without a restart, what one game needed, that its owner looked at it, and that no other Vulkan program
+  was tried and nothing was measured. Releases 0.16.0 to 0.21.0 are as they were.
+- **Open.** One game, one modpack, one world, for minutes: other Vulkan
   programs through MoltenVK were not tried, nor Minecraft's own (not Sodium's) terrain shaders, nor a shader
   pack (Iris). Texture buffers through an argument buffer, and arrays of them. A fragment input that is a
   matrix or an array takes several locations and is moved as one (the first); not tried. What 0h lists as open
