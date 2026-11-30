@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (committed, in no release); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (on branch `apps-on-card`, pushed; in no release); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; committed on branch `apps-on-card`, not pushed, in no release)
+## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; committed on branch `apps-on-card` and pushed; not on `main`, in no release)
 
 The owner asked: "Continue completing the Vulkan support on this driver project, an issue has found on the
 physical pc, the Minecraft 26.3 (Fabulously Optimised Modpack, set Prefer Vulkan in the Graphics Options,
@@ -28,9 +28,10 @@ every program on the list, section 0h), 15:38 to 16:20. The account is
      there, and the driver gave Vulkan the two modules as they were: the fragment function read location 0, the
      vertex function's other output, as its texture coordinate. **Metal joins the two by name.** Every shader
      that comes through SPIRV-Cross with an input its fragment shader does not read is of this kind.
-- **What exists now** (one commit on branch `apps-on-card`, on top of `main`'s `a6d5a1b`, made at the owner's
-  word the same afternoon, "Commit the working tree changes with a sensible message"; not pushed, `main` not
-  moved: neither was asked for):
+- **What exists now** (`git log a6d5a1b..7165aaf`: one commit on branch `apps-on-card`, on top of `main`'s
+  `a6d5a1b`, made at the owner's word the same afternoon, "Commit the working tree changes with a sensible
+  message", and pushed at the next, "push the branch"; `main` is not moved and nothing is released: neither
+  was asked for):
   - *Texture buffers* (`metal/driver/AXMResources.m`, class `AXMTexelBuffer`; `AXMDriver.h`): a Metal texture
     that is no image but a Vulkan buffer view of the Metal buffer's own memory (`axm_texel_view_create`,
     `axm_vk.c`; every buffer is now made with the two texel-buffer usages). Nothing is copied, so the buffer
@@ -93,7 +94,7 @@ every program on the list, section 0h), 15:38 to 16:20. The account is
   in the world `test` on the build before `maxThreadgroupMemoryLength`. The owner said "Yes, install and
   relaunch" in a question dialog for this; the two later installs of the same session were made on that word.
   No restart of the PC, no kext, OpenCore untouched.
-- **Open.** Nothing is pushed or released. One game, one modpack, one world, for minutes: other Vulkan
+- **Open.** The work is not on `main` and in no release. One game, one modpack, one world, for minutes: other Vulkan
   programs through MoltenVK were not tried, nor Minecraft's own (not Sodium's) terrain shaders, nor a shader
   pack (Iris). Texture buffers through an argument buffer, and arrays of them. A fragment input that is a
   matrix or an array takes several locations and is moved as one (the first); not tried. What 0h lists as open
