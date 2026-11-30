@@ -246,7 +246,10 @@ mapped buffers and left the next one no page tables (half of it is kept for them
 a null pointer when a batch could not grow, which ended whatever program was asking for its device (it fails
 now, and the program runs without one). [docs/HANDOFF.md](docs/HANDOFF.md), section 0h, has the account.
 
-**A program that draws with Vulkan.** (Not in a release yet: it needs the Metal bundle built from this source.)
+**A program that draws with Vulkan.** (Since release 0.21.1: it needs that release's Metal bundle. Its kexts
+are 0.21.0's, unchanged: on a machine that has 0.21.0, `sudo package/install_metal.sh --bundle
+out/metal/ArcXeMTLDriver.bundle` from the unpacked folder is all there is to install, with no restart; programs
+started afterwards have the new bundle.)
 Vulkan on macOS is MoltenVK on Metal, so such a program is one more program on the list. One was tried, on the
 same PC on 2026-11-30: Minecraft 26.3 with its graphics set to prefer Vulkan (MoltenVK 1.4.2, the Sodium mod
 drawing the terrain), in one world for some minutes. With release 0.21.0's bundle it draws entities and

@@ -4413,7 +4413,7 @@ through, is the next thing to find out. The list is still no lock ([above](#a-br
 
 ### A game through Vulkan
 
-*2026-11-30 (the working tree after release 0.21.0; the Metal bundle only), on the second physical PC.* A
+*2026-11-30 (release 0.21.1: the Metal bundle only, with the kexts of 0.21.0), on the second physical PC.* A
 program that draws with Vulkan on macOS does it through MoltenVK, which is a Vulkan implementation on Metal. So
 such a program reaches the card twice translated: its Vulkan becomes Metal in the program's own process, and
 the Metal is this driver's, which makes it Vulkan again for Mesa. Nothing in the driver knows of it; MoltenVK is

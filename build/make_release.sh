@@ -4,6 +4,11 @@
 # the unpacked folder with nothing built there).
 #
 # Usage: build/make_release.sh [kexts dir: out/kexts] [bundle: out/metal/ArcXeMTLDriver.bundle] [out dir: out/release]
+#                              [release: the version of ArcXe.kext]
+#
+# A release is named after ArcXe.kext's version. One that changes only the Metal bundle keeps the kexts of the
+# release before it, byte for byte, and is given the next number as the fourth argument (0.21.1 has the kexts of
+# 0.21.0): the archive and its folder are named by it, and RELEASE.txt says both.
 #
 # The archive holds no firmware (install.sh fetches Intel's GuC image from kernel.org) and nothing of Apple's. The
 # bundle contains Mesa's Vulkan driver (MIT) and the shader translator (LGPL-3.0-or-later, with its licence texts
@@ -20,7 +25,9 @@ done
 codesign --verify --strict "$BUNDLE" 2>/dev/null || die "the bundle's signature does not verify"
 VK=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$KEXTS/ArcXe.kext/Contents/Info.plist") || die "no version in ArcXe.kext"
 VF=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$KEXTS/ArcXeFB.kext/Contents/Info.plist") || die "no version in ArcXeFB.kext"
-NAME="ArcXe-$VK"
+REL=${4:-$VK}
+case "$REL" in ""|*[!0-9.]*) die "a release is named by a version number, not '$REL'" ;; esac
+NAME="ArcXe-$REL"
 STAGE=$(mktemp -d) || die "no temporary directory"
 trap 'rm -rf "${STAGE:?}"' EXIT
 D="$STAGE/$NAME"
@@ -36,7 +43,11 @@ find "$D" -name '._*' -delete; find "$D" -name .DS_Store -delete
 chmod -R u+rwX,go+rX,go-w "$D"; chmod 755 "$D"/package/*.sh "$D"/tools/*.sh
 codesign --verify --strict "$D/out/metal/ArcXeMTLDriver.bundle" 2>/dev/null || die "the staged bundle's signature does not verify"
 {
-    echo "ArcXe $VK, ArcXeFB $VF, packed $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [ "$REL" = "$VK" ]; then
+        echo "ArcXe $VK, ArcXeFB $VF, packed $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    else
+        echo "ArcXe release $REL: ArcXe.kext $VK and ArcXeFB.kext $VF (unchanged), a new Metal bundle; packed $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    fi
     echo
     echo "sha256:"
     (cd "$D" && shasum -a 256 out/kexts/ArcXe.kext/Contents/MacOS/ArcXe out/kexts/ArcXeFB.kext/Contents/MacOS/ArcXeFB \
