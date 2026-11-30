@@ -69,6 +69,16 @@ for this session. What follows was run there (`<physical-pc>`, macOS 26.7.3, 64 
   bundle: `sudo ~/ArcXe-0.20.0/package/install.sh --desktop --apps` writes the config anew (the display lines
   have to be added again: `config.pre-apps-all-20261130` has them), then a restart. OpenCore and the boot
   arguments: untouched.
+- **Committed, merged and published the same afternoon, each on the owner's word** ("Commit the working tree
+  changes with a sensible message"; "push the branch"; then "merge it into main and publish a release"):
+  `apps-on-card` fast-forwarded into `main` and both pushed; release `v0.21.0` (pre-release) with
+  `ArcXe-0.21.0-macos-x86_64.tar.gz`, sha256 `6ee88518...9282e2`, kept in `out/release/` and, unpacked, in the
+  owner's home folder on the PC (`~/ArcXe-0.21.0`). Kexts, translator, Mesa and bundle were built anew from
+  `main` (`out/rel-0.21.0`) and came out the bytes that had run on the PC and are installed there (`cmp`, file
+  by file, kexts and all four of the bundle's binaries). `install.sh --desktop --dry` and `--desktop --apps
+  --all --dry` passed on the PC from the unpacked archive. The release's notes say that every program is off
+  unless asked for, what was started so and how it was judged, that **nobody looked at the programs' windows**,
+  and that Safari and WebKit stay off the card. Releases 0.16.0 to 0.20.0 are as they were.
 - **Open, in the order they matter**: the owner's eyes on the programs' windows, and somebody working in them
   for more than seconds; WebKit's GPU process (Safari, Mail's messages, every web view), whose sandbox maps
   code from `/System/Library/Extensions`, the frameworks and the cryptexes only and filters an accelerator's
