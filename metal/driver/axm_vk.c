@@ -19,6 +19,7 @@
     X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) \
+    X(vkCreateBufferView) X(vkDestroyBufferView) \
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
@@ -434,9 +435,11 @@ static void release(VkDeviceMemory mem, uint64_t size)
 
 /* --- buffers ------------------------------------------------------------------------------------------------- */
 
+/* (the two texel buffer usages: any Metal buffer may be given a texture buffer on its memory, axm_texel_view_create) */
 #define BUFFER_USAGE_PLAIN (VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | \
                             VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | \
-                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+                            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | \
+                            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)
 /* Every buffer has an address a shader can be handed (Metal's gpuAddress; an argument buffer names its buffers by
  * it), if the card's driver gives addresses out. Vulkan wants to be told with the buffer and with its memory. */
 #define BUFFER_USAGE (BUFFER_USAGE_PLAIN | (vk.info.f12.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0))
@@ -827,6 +830,21 @@ void axm_view_destroy(VkImageView view)
         vk.vkDestroyImageView(vk.dev, view, NULL);
 }
 
+int axm_texel_view_create(VkBuffer buf, VkFormat format, uint64_t offset, uint64_t bytes, VkBufferView *view)
+{
+    const VkBufferViewCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = buf, .format = format,
+                                        .offset = offset, .range = bytes };
+
+    *view = VK_NULL_HANDLE;
+    return vk.up && buf && bytes && note(vk.vkCreateBufferView(vk.dev, &ci, NULL, view)) == VK_SUCCESS ? 0 : -1;
+}
+
+void axm_texel_view_destroy(VkBufferView view)
+{
+    if (view)
+        vk.vkDestroyBufferView(vk.dev, view, NULL);
+}
+
 int axm_sampler_create(const VkSamplerCreateInfo *ci, VkSampler *sampler)
 {
     *sampler = VK_NULL_HANDLE;
@@ -1161,6 +1179,7 @@ static VkDescriptorPool new_pool(struct axm_cmd *c)
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 },
         { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 32 },
     };
     const VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 64,
                                             .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]), .pPoolSizes = sizes };

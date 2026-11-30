@@ -48,7 +48,7 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
     const struct axm_bind_table *t = m->_table;
     AXMDevice *dev = fn->_dev;
     VkWriteDescriptorSet writes[AXM_BIND_MAX];
-    union { VkDescriptorBufferInfo buffer; VkDescriptorImageInfo image; } what[AXM_BIND_MAX];
+    union { VkDescriptorBufferInfo buffer; VkDescriptorImageInfo image; VkBufferView texels; } what[AXM_BIND_MAX];
     VkDescriptorImageInfo few[AXM_SLOTS_TEXTURE];       /* the textures of arrays of them (more of them: from the heap) */
     VkDescriptorImageInfo *more = few;
     const uint32_t cap = MAX(t->images, (uint32_t)AXM_SLOTS_TEXTURE);
@@ -137,6 +137,33 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
             w->descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
             w->descriptorCount = e->count;
             w->pImageInfo = infos;
+            break;
+        }
+        case AXM_RES_TEXEL_BUFFER:
+        case AXM_RES_STORAGE_TEXEL_BUFFER: {
+            /* A texture buffer: the slot must hold one, of texels the function reads as what it declares (floats,
+             * or integers of one sign), and for a function that writes it, one that can be written. Anything else
+             * is as if nothing were set: the function reads zeroes, and what it writes goes nowhere it is seen. */
+            const bool storage = e->res == AXM_RES_STORAGE_TEXEL_BUFFER;
+            AXMTexelBuffer *tb = slots->texels[e->slot];
+
+            if (tb && (tb->_f->kind != e->comp || (storage && !tb->_storage))) {
+                axm_error_once("draw or dispatch: the texture buffer in texture slot %u of %s (%s) is not of the kind of texels the "
+                               "function reads, or is written by the function and was not made for that", e->slot, fn->_name.UTF8String,
+                               tb->_f->name);
+                tb = nil;
+            }
+            if (!tb) {
+                axm_error_once("draw or dispatch: texture %u of %s, a texture buffer, is not set%s", e->slot, fn->_name.UTF8String,
+                               slots->texture[e->slot] ? " (the slot holds a texture of another kind)" : "");
+                tb = [dev axmNoTexelsOfComp:e->comp];
+                [cb hold:tb];
+            }
+            if (!tb)
+                goto done;
+            w->descriptorType = storage ? VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER;
+            what[i].texels = tb->_view;
+            w->pTexelBufferView = &what[i].texels;
             break;
         }
         case AXM_RES_SAMPLER: {
@@ -274,12 +301,23 @@ static void slots_buffer(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLBuffer
 
 static void slots_texture(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLTexture> texture, NSUInteger index)
 {
-    if (index >= AXM_SLOTS_TEXTURE || (texture && ![(id)texture isKindOfClass:[AXMTexture class]]))
+    if (index >= AXM_SLOTS_TEXTURE)
+        return;
+    /* (a texture buffer: no image to bring in step, and a kind of its own in the slot) */
+    if ([(id)texture isKindOfClass:[AXMTexelBuffer class]]) {
+        [cb hold:texture];
+        s->texels[index] = (AXMTexelBuffer *)texture;
+        s->texture[index] = nil;
+        s->dirty = true;
+        return;
+    }
+    if (texture && ![(id)texture isKindOfClass:[AXMTexture class]])
         return;
     [cb hold:texture];
     if (texture)
         [cb axmIn:(AXMTexture *)texture];
     s->texture[index] = (AXMTexture *)texture;
+    s->texels[index] = nil;
     s->dirty = true;
 }
 

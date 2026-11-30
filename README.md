@@ -246,6 +246,16 @@ mapped buffers and left the next one no page tables (half of it is kept for them
 a null pointer when a batch could not grow, which ended whatever program was asking for its device (it fails
 now, and the program runs without one). [docs/HANDOFF.md](docs/HANDOFF.md), section 0h, has the account.
 
+**A program that draws with Vulkan.** (Not in a release yet: it needs the Metal bundle built from this source.)
+Vulkan on macOS is MoltenVK on Metal, so such a program is one more program on the list. One was tried, on the
+same PC on 2026-11-30: Minecraft 26.3 with its graphics set to prefer Vulkan (MoltenVK 1.4.2, the Sodium mod
+drawing the terrain), in one world for some minutes. With release 0.21.0's bundle it draws entities and
+particles only. What it took: texture buffers (Vulkan's texel buffers, which the terrain and the clouds are
+drawn with), and joining what a fragment function takes to what a vertex function hands on by name instead of
+by order (the game builds its texture atlas with a pair that needs it). With both, the PC's owner looked at
+the world and found it right. No other Vulkan program was started, and nothing was measured.
+[docs/HANDOFF.md](docs/HANDOFF.md), section 0i.
+
 What a program may still find missing, each said in the log when it is met (`tools/arcxe-report.sh`, "missing
 for a program"): tessellation, an sRGB texture written by a kernel, binary archives, tiled textures, video
 decoding on the card. **Nobody has looked at these programs' windows for long or worked in them**: that they

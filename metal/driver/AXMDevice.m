@@ -310,6 +310,7 @@ static void axm_watch_properties(Class cls)
     AXMBuffer *_noBuffer;
     AXMSamplerState *_noSampler;
     NSMutableDictionary<NSNumber *, AXMTexture *> *_noTextures;
+    AXMTexelBuffer *_noTexels[3];       /* by AXM_COMP_* */
     BOOL _maximizeCompilation;
     NSMutableArray<NSData *> *_pixelStates;     /* sampler states with coordinates in pixels: number n is at n - 1 */
     NSMapTable<NSData *, AXMShader *> *_shaders;    /* by what the bitcode is; a shader stays while something uses it */
@@ -601,8 +602,19 @@ static bool format_has(VkFormat f, VkFormatFeatureFlags want)
 
     return MTLSizeMake(l->maxComputeWorkGroupSize[0], l->maxComputeWorkGroupSize[1], l->maxComputeWorkGroupSize[2]);
 }
+/* (how much memory the threads of one threadgroup may share: MoltenVK asks, for Vulkan's maxComputeSharedMemorySize) */
+- (NSUInteger)maxThreadgroupMemoryLength { return axm_vk_info()->limits.maxComputeSharedMemorySize; }
 - (NSUInteger)minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)format { return 16; }
-- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format { return 16; }
+/* (where in a buffer a texture buffer may begin: the card's alignment for a view of a buffer, and whole texels) */
+- (NSUInteger)minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)format
+{
+    const struct axm_format *f = axm_format(format);
+    NSUInteger align = (NSUInteger)MAX(axm_vk_info()->limits.minTexelBufferOffsetAlignment, (VkDeviceSize)16);
+
+    while (f && f->bytes && align % f->bytes)
+        align *= 2;
+    return align;
+}
 
 /*
  * The same questions as Metal's base class asks itself: some 250 yes-or-no properties that are not public
@@ -706,6 +718,25 @@ AXM_YES(supportsInt64)                              /* compute.arith (64-bit int
                 _noTextures[key] = t;
         }
         return t;
+    }
+}
+
+- (AXMTexelBuffer *)axmNoTexelsOfComp:(uint8_t)comp
+{
+    static const MTLPixelFormat formats[3] = { [AXM_COMP_FLOAT] = MTLPixelFormatR32Float, [AXM_COMP_SINT] = MTLPixelFormatR32Sint,
+                                               [AXM_COMP_UINT] = MTLPixelFormatR32Uint };
+
+    if (comp > AXM_COMP_UINT)
+        return nil;
+    @synchronized(self) {
+        if (!_noTexels[comp]) {
+            MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:formats[comp] width:16
+                                                                                   resourceOptions:MTLResourceStorageModePrivate
+                                                                                             usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+
+            _noTexels[comp] = (AXMTexelBuffer *)[self newTextureWithDescriptor:d];
+        }
+        return _noTexels[comp];
     }
 }
 

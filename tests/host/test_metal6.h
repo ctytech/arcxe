@@ -643,3 +643,210 @@ static void test_metal_store(void)
               !axm_store_build_name_ok("pipelines") && !axm_store_build_name_ok("shaders"));
     }
 }
+
+/* --- texture buffers: what the module declares, and the table of its set ---------------------------------------- */
+
+static void test_metal_texels(void)
+{
+    static struct axm_reflection refl;
+    static struct axm_bind_table t;
+    struct axm_spv_info info;
+    struct spv_made m;
+    char err[200] = "";
+
+    /* a module with a texel buffer of signed integers that is fetched (a game's terrain: binding 32), one of
+     * unsigned integers that is written (480), one of floats (33), and a 2D texture of signed integers (34) */
+    spv_begin(&m, 40);
+    spv_op(&m, 71, 3, 20u, 34u, 0u); spv_op(&m, 71, 3, 20u, 33u, 32u);
+    spv_op(&m, 71, 3, 21u, 34u, 0u); spv_op(&m, 71, 3, 21u, 33u, 480u);
+    spv_op(&m, 71, 3, 22u, 34u, 0u); spv_op(&m, 71, 3, 22u, 33u, 33u);
+    spv_op(&m, 71, 3, 23u, 34u, 0u); spv_op(&m, 71, 3, 23u, 33u, 34u);
+    spv_op(&m, 22, 2, 2u, 32u);                                               /* %2 = float */
+    spv_op(&m, 21, 3, 3u, 32u, 1u);                                           /* %3 = int */
+    spv_op(&m, 21, 3, 4u, 32u, 0u);                                           /* %4 = uint */
+    spv_op(&m, 25, 8, 5u, 3u, 5u, 0u, 0u, 0u, 1u, 0u);                        /* %5 = image of int, Buffer, sampled */
+    spv_op(&m, 25, 8, 6u, 4u, 5u, 0u, 0u, 0u, 2u, 33u);                       /* %6 = image of uint, Buffer, storage */
+    spv_op(&m, 25, 8, 7u, 2u, 5u, 0u, 0u, 0u, 1u, 0u);                        /* %7 = image of float, Buffer, sampled */
+    spv_op(&m, 25, 8, 8u, 3u, 1u, 0u, 0u, 0u, 1u, 0u);                        /* %8 = image of int, 2D, sampled */
+    spv_op(&m, 32, 3, 12u, 0u, 5u); spv_op(&m, 32, 3, 13u, 0u, 6u); spv_op(&m, 32, 3, 14u, 0u, 7u); spv_op(&m, 32, 3, 15u, 0u, 8u);
+    spv_op(&m, 59, 3, 12u, 20u, 0u); spv_op(&m, 59, 3, 13u, 21u, 0u); spv_op(&m, 59, 3, 14u, 22u, 0u); spv_op(&m, 59, 3, 15u, 23u, 0u);
+    CHECK(spv_scan(m.w, m.n * 4, &info) == 0 && info.nvars == 4);
+    CHECK(spv_is(&info, 32, AXM_SPV_TEXEL_BUFFER, AXM_DIM_BUFFER, false, 1) && spv_var(&info, 0, 32)->comp == AXM_COMP_SINT);
+    CHECK(spv_is(&info, 480, AXM_SPV_STORAGE_TEXEL_BUFFER, AXM_DIM_BUFFER, false, 1) && spv_var(&info, 0, 480)->comp == AXM_COMP_UINT);
+    CHECK(spv_is(&info, 33, AXM_SPV_TEXEL_BUFFER, AXM_DIM_BUFFER, false, 1) && spv_var(&info, 0, 33)->comp == AXM_COMP_FLOAT);
+    CHECK(spv_is(&info, 34, AXM_SPV_SAMPLED_IMAGE, AXM_DIM_2D, false, 1) && spv_var(&info, 0, 34)->comp == AXM_COMP_SINT);
+
+    /* the reflection names a texture buffer as it names a texture: by its texture slot */
+    memset(&refl, 0, sizeof(refl));
+    refl_add(&refl, AXM_RES_TEXTURE, 0, 32);
+    refl_add(&refl, AXM_RES_STORAGE_TEXTURE, 0, 480);
+    refl_add(&refl, AXM_RES_TEXTURE, 1, 33);
+    refl_add(&refl, AXM_RES_TEXTURE, 2, 34);
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == 0 && t.n == 4 && t.images == 1 && !t.heap);
+    CHECK(bind_at(&t, 32) && bind_at(&t, 32)->res == AXM_RES_TEXEL_BUFFER && bind_at(&t, 32)->slot == 0 && bind_at(&t, 32)->comp == AXM_COMP_SINT);
+    CHECK(bind_at(&t, 480) && bind_at(&t, 480)->res == AXM_RES_STORAGE_TEXEL_BUFFER && bind_at(&t, 480)->slot == 0 &&
+          bind_at(&t, 480)->comp == AXM_COMP_UINT);
+    CHECK(bind_at(&t, 33) && bind_at(&t, 33)->res == AXM_RES_TEXEL_BUFFER && bind_at(&t, 33)->slot == 1 && bind_at(&t, 33)->comp == AXM_COMP_FLOAT);
+    CHECK(bind_at(&t, 34) && bind_at(&t, 34)->res == AXM_RES_TEXTURE && bind_at(&t, 34)->slot == 2 && bind_at(&t, 34)->comp == AXM_COMP_SINT);
+    /* a fetched one that the reflection calls written, and the other way round, a buffer, a slot Metal has not */
+    refl.b[0].res = AXM_RES_STORAGE_TEXTURE;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "disagree") && strstr(err, "binding 32"));
+    refl.b[0].res = AXM_RES_BUFFER;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "disagree"));
+    refl.b[0].res = AXM_RES_TEXTURE;
+    refl.b[1].res = AXM_RES_TEXTURE;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "disagree") && strstr(err, "binding 480"));
+    refl.b[1].res = AXM_RES_STORAGE_TEXTURE;
+    refl.b[0].metal_index = AXM_SLOTS_TEXTURE;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "beyond what Metal has"));
+    refl.b[0].metal_index = AXM_SLOTS_TEXTURE - 1;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == 0 && bind_at(&t, 32)->slot == AXM_SLOTS_TEXTURE - 1);
+
+    /* what is not a texel buffer of this driver's: an array of them, one with layers, one with a sampler in it,
+     * and one reached through the heap of all textures */
+    spv_begin(&m, 40);
+    spv_op(&m, 71, 3, 20u, 34u, 0u); spv_op(&m, 71, 3, 20u, 33u, 32u);
+    spv_op(&m, 21, 3, 3u, 32u, 1u);
+    spv_op(&m, 21, 3, 4u, 32u, 0u);
+    spv_op(&m, 43, 3, 4u, 9u, 4u);                                            /* %9 = 4 */
+    spv_op(&m, 25, 8, 5u, 3u, 5u, 0u, 0u, 0u, 1u, 0u);
+    spv_op(&m, 28, 3, 6u, 5u, 9u);                                            /* %6 = %5[4] */
+    spv_op(&m, 32, 3, 12u, 0u, 6u);
+    spv_op(&m, 59, 3, 12u, 20u, 0u);
+    CHECK(spv_scan(m.w, m.n * 4, &info) == 0 && info.nvars == 1 && spv_is(&info, 32, AXM_SPV_TEXEL_BUFFER, AXM_DIM_BUFFER, false, 4));
+    memset(&refl, 0, sizeof(refl));
+    refl_add(&refl, AXM_RES_TEXTURE, 0, 32);
+    refl.b[0].count = 4;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "texture buffers as one argument"));
+    spv_begin(&m, 40);
+    spv_op(&m, 71, 3, 20u, 34u, 0u); spv_op(&m, 71, 3, 20u, 33u, 32u);
+    spv_op(&m, 71, 3, 21u, 34u, 0u); spv_op(&m, 71, 3, 21u, 33u, 33u);
+    spv_op(&m, 71, 3, 22u, 34u, 2u); spv_op(&m, 71, 3, 22u, 33u, 0u);
+    spv_op(&m, 21, 3, 3u, 32u, 1u);
+    spv_op(&m, 25, 8, 5u, 3u, 5u, 0u, 1u, 0u, 1u, 0u);                        /* %5 = Buffer, arrayed: no such thing */
+    spv_op(&m, 25, 8, 6u, 3u, 5u, 0u, 0u, 0u, 1u, 0u);
+    spv_op(&m, 27, 2, 7u, 6u);                                                /* %7 = sampled image of a Buffer image */
+    spv_op(&m, 29, 2, 8u, 6u);                                                /* %8 = %6[] */
+    spv_op(&m, 32, 3, 12u, 0u, 5u); spv_op(&m, 32, 3, 13u, 0u, 7u); spv_op(&m, 32, 3, 14u, 0u, 8u);
+    spv_op(&m, 59, 3, 12u, 20u, 0u); spv_op(&m, 59, 3, 13u, 21u, 0u); spv_op(&m, 59, 3, 14u, 22u, 0u);
+    CHECK(spv_scan(m.w, m.n * 4, &info) == 0 && info.nvars == 3);
+    CHECK(spv_var(&info, 0, 32)->kind == AXM_SPV_OTHER && spv_var(&info, 0, 33)->kind == AXM_SPV_OTHER);
+    CHECK(spv_var(&info, 2, 0) && spv_var(&info, 2, 0)->kind == AXM_SPV_TEXEL_BUFFER && spv_var(&info, 2, 0)->count == 0);
+    memset(&refl, 0, sizeof(refl));
+    refl_add(&refl, AXM_RES_TEXTURE, 0, 32);
+    refl_add(&refl, AXM_RES_TEXTURE, 1, 33);
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && (strstr(err, "cannot bind") || strstr(err, "does not keep there")));
+    info.vars[0] = *spv_var(&info, 2, 0);
+    info.nvars = 1;
+    CHECK(axm_bind_build(&info, 0, &refl, &t, err, sizeof(err)) == -1 && strstr(err, "does not keep there"));
+}
+
+/* --- what a fragment function takes, joined to what a vertex function hands on by name --------------------------- */
+
+static void varying_add(struct axm_reflection *r, uint32_t location, const char *name)
+{
+    r->varyings[r->nvaryings].location = location;
+    r->varyings[r->nvaryings].name = axm_varying_name(name);
+    r->nvaryings++;
+}
+
+static void test_metal_varyings(void)
+{
+    static struct axm_reflection vs, fs;
+    struct spv_made m;
+    uint8_t map[32], same[32];
+    uint32_t i;
+
+    for (i = 0; i < 32; i++)
+        same[i] = (uint8_t)i;
+    CHECK(axm_varying_name(NULL) == 0 && axm_varying_name("") != 0 && axm_varying_name("user(locn0)") != axm_varying_name("user(locn1)") &&
+          axm_varying_name("user(locn1)") == axm_varying_name("user(locn1)"));
+    /* a vertex function that hands on three, and a fragment function that takes them all in that order */
+    memset(&vs, 0, sizeof(vs));
+    memset(&fs, 0, sizeof(fs));
+    varying_add(&vs, 0, "user(locn0)"); varying_add(&vs, 1, "user(locn1)"); varying_add(&vs, 2, "user(locn2)");
+    varying_add(&fs, 0, "user(locn0)"); varying_add(&fs, 1, "user(locn1)"); varying_add(&fs, 2, "user(locn2)");
+    CHECK(!axm_varying_map(&vs, &fs, map) && !memcmp(map, same, sizeof(map)));
+    /* ... the second alone (a game's sprites: its one input, numbered 0, is the vertex function's 1) */
+    fs.nvaryings = 0;
+    varying_add(&fs, 0, "user(locn1)");
+    CHECK(axm_varying_map(&vs, &fs, map) && map[0] == 1 && !memcmp(map + 1, same + 1, 31));
+    /* ... the third and then the first; all three the other way round */
+    fs.nvaryings = 0;
+    varying_add(&fs, 0, "user(locn2)"); varying_add(&fs, 1, "user(locn0)");
+    CHECK(axm_varying_map(&vs, &fs, map) && map[0] == 2 && map[1] == 0 && map[2] == 2);
+    varying_add(&fs, 2, "user(locn1)");
+    CHECK(axm_varying_map(&vs, &fs, map) && map[0] == 2 && map[1] == 0 && map[2] == 1);
+    /* one the vertex function does not write is read from where nothing is written, and from no other's place */
+    fs.nvaryings = 0;
+    varying_add(&fs, 0, "user(other)"); varying_add(&fs, 1, "user(locn0)"); varying_add(&fs, 2, "user(another)");
+    CHECK(axm_varying_map(&vs, &fs, map) && map[1] == 0 && map[0] > 2 && map[0] < 32 && map[2] > 2 && map[2] < 32 && map[0] != map[2]);
+    /* ... and stays where it is if nothing is written there */
+    fs.nvaryings = 0;
+    varying_add(&fs, 5, "user(other)");
+    CHECK(!axm_varying_map(&vs, &fs, map) && map[5] == 5);
+    /* without names the two are joined by their places, as before; a named one never takes an unnamed one's */
+    memset(&vs, 0, sizeof(vs));
+    memset(&fs, 0, sizeof(fs));
+    varying_add(&vs, 0, NULL); varying_add(&vs, 1, NULL);
+    varying_add(&fs, 0, NULL); varying_add(&fs, 1, NULL);
+    CHECK(!axm_varying_map(&vs, &fs, map) && !memcmp(map, same, sizeof(map)));
+    fs.nvaryings = 0;
+    varying_add(&fs, 0, NULL); varying_add(&fs, 1, "user(x)");
+    CHECK(axm_varying_map(&vs, &fs, map) && map[0] == 0 && map[1] > 1);
+    /* no fragment inputs, no vertex outputs, places beyond the 32 */
+    memset(&fs, 0, sizeof(fs));
+    CHECK(!axm_varying_map(&vs, &fs, map));
+    memset(&vs, 0, sizeof(vs));
+    varying_add(&fs, 3, "user(a)"); varying_add(&fs, 40, "user(b)");
+    varying_add(&vs, 40, "user(a)");
+    CHECK(!axm_varying_map(&vs, &fs, map) && !memcmp(map, same, sizeof(map)));
+    /* all 32 written and taken: nothing is free, and an input nobody writes stays where it is */
+    memset(&vs, 0, sizeof(vs));
+    memset(&fs, 0, sizeof(fs));
+    for (i = 0; i < 32; i++) {
+        char name[16];
+
+        snprintf(name, sizeof(name), "user(v%u)", i);
+        varying_add(&vs, i, name);
+        if (i < 31)
+            varying_add(&fs, i, name);
+    }
+    varying_add(&fs, 31, "user(none)");
+    CHECK(!axm_varying_map(&vs, &fs, map) && map[31] == 31);
+
+    /* the module: only inputs with a location are moved; outputs, and a variable that is no input, are not */
+    spv_begin(&m, 40);
+    spv_op(&m, 71, 3, 20u, 30u, 0u);                                          /* %20: Location 0 (an input) */
+    spv_op(&m, 71, 3, 21u, 30u, 1u);                                          /* %21: Location 1 (an input) */
+    spv_op(&m, 71, 3, 22u, 30u, 0u);                                          /* %22: Location 0 (an output) */
+    spv_op(&m, 71, 3, 23u, 34u, 0u); spv_op(&m, 71, 3, 23u, 33u, 0u);         /* %23: set 0, binding 0 */
+    spv_op(&m, 71, 3, 24u, 11u, 15u);                                         /* %24: BuiltIn FragCoord (an input) */
+    spv_op(&m, 71, 3, 25u, 30u, 33u);                                         /* %25: Location 33 (an input) */
+    spv_op(&m, 22, 2, 2u, 32u);
+    spv_op(&m, 32, 3, 12u, 1u, 2u); spv_op(&m, 32, 3, 13u, 3u, 2u); spv_op(&m, 32, 3, 14u, 0u, 2u);
+    spv_op(&m, 59, 3, 12u, 20u, 1u); spv_op(&m, 59, 3, 12u, 21u, 1u); spv_op(&m, 59, 3, 13u, 22u, 3u);
+    spv_op(&m, 59, 3, 14u, 23u, 0u); spv_op(&m, 59, 3, 12u, 24u, 1u); spv_op(&m, 59, 3, 12u, 25u, 1u);
+    {
+        struct axm_spv_info info;
+        struct spv_made before = m;
+        uint8_t to[32];
+
+        memcpy(to, same, sizeof(to));
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4, to) == 0 && !memcmp(&m, &before, sizeof(m)));
+        to[0] = 4;
+        to[1] = 0;
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4, to) == 2);
+        CHECK(spv_scan(m.w, m.n * 4, &info) == 0 && info.inputs == 0x11 && info.outputs == 0x1 && info.nvars == 1 &&
+              info.vars[0].set == 0 && info.vars[0].binding == 0);
+        /* (one move, not a chain of them: what was at 1 is at 0 and stays there) */
+        to[0] = 0;
+        to[4] = 40;         /* (a place beyond the 32: left as it is) */
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4, to) == 0);
+        /* a module that is cut short, or is none */
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4 - 4, to) == -1 || axm_spv_move_inputs(m.w, m.n * 4 - 4, to) == 0);
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4 - 2, to) == -1 && axm_spv_move_inputs(m.w, 8, to) == -1);
+        m.w[0] = 0;
+        CHECK(axm_spv_move_inputs(m.w, m.n * 4, to) == -1);
+    }
+}

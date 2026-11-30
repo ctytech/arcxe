@@ -30,18 +30,23 @@ enum axm_spv_kind {
     AXM_SPV_STORAGE_IMAGE,          /* an image that is read and written as storage */
     AXM_SPV_SAMPLER,
     AXM_SPV_COMBINED,               /* image and sampler in one */
-    AXM_SPV_OTHER,                  /* input attachments, texel buffers, acceleration structures: not in this driver */
+    AXM_SPV_OTHER,                  /* input attachments, acceleration structures: not in this driver */
+    AXM_SPV_TEXEL_BUFFER,           /* a buffer's bytes fetched as texels (Metal's texture_buffer) */
+    AXM_SPV_STORAGE_TEXEL_BUFFER,   /* the same, read and written as storage */
 };
 
 /* (the values of SPIR-V's Dim) */
 enum { AXM_DIM_1D = 0, AXM_DIM_2D = 1, AXM_DIM_3D = 2, AXM_DIM_CUBE = 3, AXM_DIM_RECT = 4, AXM_DIM_BUFFER = 5, AXM_DIM_SUBPASS = 6 };
 /* (the values of SPIR-V's execution model) */
 enum { AXM_MODEL_VERTEX = 0, AXM_MODEL_FRAGMENT = 4, AXM_MODEL_COMPUTE = 5 };
+/* what a function gets when it reads an image: floats, signed or unsigned integers (the values of axm_formats.h's AXM_K_*) */
+enum { AXM_COMP_FLOAT = 0, AXM_COMP_SINT = 1, AXM_COMP_UINT = 2 };
 
 struct axm_spv_var {
     uint32_t set, binding;
     uint8_t kind;                   /* enum axm_spv_kind */
     uint8_t dim;                    /* images: AXM_DIM_* */
+    uint8_t comp;                   /* images and texel buffers: AXM_COMP_* */
     bool arrayed, multisampled;     /* images */
     uint32_t count;                 /* 1; more for an array of them; 0 for an array without a length */
 };
@@ -60,12 +65,13 @@ struct axm_spv_info {
 /* what the scan keeps of an ID */
 struct axm_spv_id_ {
     uint8_t what;                   /* 1 image, 2 sampler, 3 sampled image, 4 struct, 5 array, 6 runtime array, 7 pointer, 8 constant, 9 variable,
-                                     * 10 float, 11 vector or matrix (a: what it is made of) */
+                                     * 10 float, 11 vector or matrix (a: what it is made of), 12 integer (b: signed) */
     uint8_t sc;                     /* pointer, variable: the storage class (0xff: one this driver does not know) */
     uint8_t deco;                   /* 1 Block, 2 BufferBlock, 4 has a set, 8 has a binding, 16 has a location, 32 is a built-in */
     uint8_t dim, arrayed, ms, sampled;
     uint32_t a, b;                  /* pointer: what it points to; array: element and length constant; variable: its type;
-                                     * constant: its value; sampled image: the image; built-in: which */
+                                     * constant: its value; sampled image: the image; image: what a read of it gives;
+                                     * built-in: which */
     uint32_t set, binding, location;
 };
 
@@ -123,6 +129,12 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
             case 1: if (len >= 4 && a[3] < 32) out->spec_ids |= 1u << a[3]; break;   /* SpecId */
             }
             break;
+        case 21:    /* OpTypeInt: result, width, signedness */
+            if (len >= 4 && (id = ID(a[1]))) {
+                id->what = 12;
+                id->b = a[3] != 0;
+            }
+            break;
         case 22:    /* OpTypeFloat: result, width */
             if (len >= 3 && (id = ID(a[1])))
                 id->what = 10;
@@ -137,6 +149,7 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
         case 25:    /* OpTypeImage: result, sampled type, dim, depth, arrayed, ms, sampled, format */
             if (len >= 9 && (id = ID(a[1]))) {
                 id->what = 1;
+                id->a = a[2];
                 id->dim = (uint8_t)(a[3] < 7 ? a[3] : 0xff);
                 id->arrayed = a[5] != 0;
                 id->ms = a[6] != 0;
@@ -263,6 +276,10 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
         } else if (type->what == 1 || type->what == 3) {
             const struct axm_spv_id_ *img = type->what == 3 ? ID(type->a) : type;
 
+            const struct axm_spv_id_ *comp = img && img->what == 1 ? ID(img->a) : NULL;
+
+            if (comp)
+                o->comp = comp->what == 12 ? (comp->b ? AXM_COMP_SINT : AXM_COMP_UINT) : AXM_COMP_FLOAT;
             if (img && img->what == 1 && img->dim <= AXM_DIM_CUBE && img->sampled != 0xff) {
                 o->dim = img->dim;
                 o->arrayed = img->arrayed;
@@ -271,6 +288,11 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
                     o->kind = AXM_SPV_COMBINED;
                 else
                     o->kind = img->sampled == 2 ? AXM_SPV_STORAGE_IMAGE : AXM_SPV_SAMPLED_IMAGE;
+            } else if (img && img->what == 1 && img->dim == AXM_DIM_BUFFER && type->what == 1 && !img->arrayed && !img->ms &&
+                       (img->sampled == 1 || img->sampled == 2)) {
+                /* a buffer's bytes as texels: one row, no levels, never with a sampler */
+                o->dim = img->dim;
+                o->kind = img->sampled == 2 ? AXM_SPV_STORAGE_TEXEL_BUFFER : AXM_SPV_TEXEL_BUFFER;
             }
         }
     }
@@ -305,6 +327,52 @@ static inline int axm_spv_move_set(uint32_t *w, size_t bytes, uint32_t from, uin
         }
         i += len;
     }
+    return moved;
+}
+
+/*
+ * Gives every input of the module that has a location below 32 the location map[] names for it, in place: a
+ * fragment module's inputs, moved to where the vertex function of its pipeline writes what they read
+ * (axm_bind.h, axm_varying_map). Only variables of storage class Input are touched; a location of 32 or more,
+ * and a map entry of 32 or more, are left as they are. Returns how many were given another location, or -1 for a
+ * module that does not parse.
+ */
+static inline int axm_spv_move_inputs(uint32_t *w, size_t bytes, const uint8_t map[32])
+{
+    const size_t n = bytes / 4;
+    uint32_t bound;
+    uint8_t *input;
+    int moved = 0;
+
+    if ((bytes & 3) || n < 5 || w[0] != AXM_SPV_MAGIC)
+        return -1;
+    bound = w[3];
+    if (!bound || bound > n || !(input = calloc(bound, 1)))
+        return -1;
+    /* which IDs are inputs (the decorations stand before the variables they decorate) */
+    for (size_t i = 5; i < n; ) {
+        const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+
+        if (!len || len > n - i) {
+            free(input);
+            return -1;
+        }
+        if (op == 59 && len >= 4 && w[i + 2] < bound && w[i + 3] == 1)     /* OpVariable: type, result, Input */
+            input[w[i + 2]] = 1;
+        i += len;
+    }
+    for (size_t i = 5; i < n; ) {
+        const uint32_t op = w[i] & 0xffff, len = w[i] >> 16;
+
+        /* OpDecorate: target, Location, the location */
+        if (op == 71 && len >= 4 && w[i + 2] == 30 && w[i + 1] < bound && input[w[i + 1]] && w[i + 3] < 32 &&
+            map[w[i + 3]] < 32 && map[w[i + 3]] != w[i + 3]) {
+            w[i + 3] = map[w[i + 3]];
+            moved++;
+        }
+        i += len;
+    }
+    free(input);
     return moved;
 }
 

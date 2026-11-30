@@ -71,6 +71,7 @@
 #import "amt.h"
 #import "amt_window.h"
 
+#include <dlfcn.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdbool.h>
@@ -167,6 +168,23 @@ static id<MTLDevice> device_from_bundle(void)
     }
     Class cls = [bundle classNamed:@"ArcXeMTLDevice"];
 
+    /*
+     * Where the installed bundle's list gives every process a device, Metal has loaded the installed bundle into
+     * this process already, and a class of the same name is there twice: the one asked by name is the installed
+     * one. Run with ARCXE_METAL=0 then, so that the installed bundle answers Metal with no device and loads no
+     * driver; this bundle's class is taken from its own binary, and asked with ARCXE_METAL=1.
+     */
+    const char *env = getenv("ARCXE_METAL");
+    if (env && env[0] == '0' && !env[1]) {
+        void *image = dlopen(bundle.executablePath.fileSystemRepresentation, RTLD_NOW | RTLD_LOCAL);
+        void *own = image ? dlsym(image, "OBJC_CLASS_$_ArcXeMTLDevice") : NULL;
+
+        if (own) {
+            cls = (__bridge Class)own;
+            setenv("ARCXE_METAL", "1", 1);
+            printf("  ARCXE_METAL=0: Metal's own list was refused; the class is the one of %s\n", bundle.executablePath.UTF8String);
+        }
+    }
     accelerator_entry(&service);
     if (!service)
         service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXe"));

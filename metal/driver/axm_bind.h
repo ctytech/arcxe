@@ -64,6 +64,10 @@ enum axm_res {
                                  * one), read from the buffer when the draw is encoded */
     AXM_RES_EMBEDDED_STORAGE_TEXTURE,   /* the same, written as storage */
     AXM_RES_EMBEDDED_SAMPLER,   /* the same for a sampler */
+    /* Metal's texture buffer: a texture whose texels are a buffer's bytes, read by index. It is set in a texture
+     * slot like any texture, and is another kind of thing to the card (a view of a buffer, not of an image): */
+    AXM_RES_TEXEL_BUFFER,       /* the stage's texture slot `slot`, which must hold a texture buffer; fetched */
+    AXM_RES_STORAGE_TEXEL_BUFFER,   /* the same, read and written as storage */
 };
 
 /* Where the driver puts that buffer: a binding of the stage's set that the translator's layout leaves free
@@ -122,6 +126,19 @@ struct axm_refl_binding {
 #define AXM_REFL_MAX 256
 enum { AXM_DISPATCH_NONE = 0, AXM_DISPATCH_WORKGROUPS, AXM_DISPATCH_THREADS_FIXED, AXM_DISPATCH_THREADS_DYNAMIC };
 
+/*
+ * What a vertex function hands on and a fragment function takes ("varyings"). Metal joins the two by the name
+ * each has in the function (its attribute: [[user(name)]], or the member's own name), not by order: a fragment
+ * function may take fewer than the vertex function writes, and in any order. The translator numbers each
+ * function's own in the order they stand there and says each one's name; the two numberings agree only if the
+ * fragment function takes all of them in the vertex function's order.
+ */
+#define AXM_VARYINGS_MAX 32
+struct axm_varying {
+    uint32_t location;          /* in the function's module */
+    uint64_t name;              /* axm_varying_name of its name; 0: it has none, and is known by its location alone */
+};
+
 struct axm_reflection {
     uint32_t n;
     struct axm_refl_binding b[AXM_REFL_MAX];
@@ -130,7 +147,81 @@ struct axm_reflection {
     uint32_t push_offset;       /* where the 48 bytes that place a dispatch lie in the push constants */
     uint32_t local_size[3];     /* the group size the module has without specialization */
     uint32_t threadgroup_buffers;   /* buffer slots that are threadgroup memory (no descriptor), a bit each */
+    /* a vertex function: what it hands on; a fragment function: what it takes */
+    uint32_t nvaryings;
+    struct axm_varying varyings[AXM_VARYINGS_MAX];
 };
+
+/* A name as struct axm_varying keeps it: 64 bits of it (FNV-1a), never 0. */
+static inline uint64_t axm_varying_name(const char *name)
+{
+    uint64_t h = 0xcbf29ce484222325ull;
+
+    if (!name)
+        return 0;
+    for (const unsigned char *p = (const unsigned char *)name; *p; p++)
+        h = (h ^ *p) * 0x100000001b3ull;
+    return h ? h : 1;
+}
+
+/*
+ * Where a fragment module's inputs must be for a vertex module's outputs: map[l], for an input at location l of
+ * the fragment module, is the location the vertex function writes the varying of the same name to. An input the
+ * vertex function does not write (Metal makes no pipeline of such a pair; a program may still ask) is given a
+ * location the vertex function writes nothing to, so that it reads nothing rather than another varying. Every
+ * other entry of map[] is its own index. Returns whether any input has to move.
+ */
+static inline bool axm_varying_map(const struct axm_reflection *vs, const struct axm_reflection *fs, uint8_t map[32])
+{
+    uint32_t written = 0, taken = 0;
+    bool unmatched[AXM_VARYINGS_MAX] = { false };
+    bool moves = false;
+
+    for (uint32_t l = 0; l < 32; l++)
+        map[l] = (uint8_t)l;
+    for (uint32_t i = 0; i < vs->nvaryings && i < AXM_VARYINGS_MAX; i++)
+        if (vs->varyings[i].location < 32)
+            written |= 1u << vs->varyings[i].location;
+    for (uint32_t i = 0; i < fs->nvaryings && i < AXM_VARYINGS_MAX; i++) {
+        const struct axm_varying *f = &fs->varyings[i];
+        const struct axm_varying *from = NULL;
+
+        if (f->location >= 32)
+            continue;
+        for (uint32_t k = 0; k < vs->nvaryings && k < AXM_VARYINGS_MAX && !from; k++) {
+            const struct axm_varying *v = &vs->varyings[k];
+
+            /* (two without a name are the same if they are at the same place) */
+            if (v->location < 32 && v->name == f->name && (f->name || v->location == f->location))
+                from = v;
+        }
+        if (from) {
+            map[f->location] = (uint8_t)from->location;
+            taken |= 1u << from->location;
+        } else {
+            unmatched[i] = true;
+        }
+    }
+    for (uint32_t i = 0; i < fs->nvaryings && i < AXM_VARYINGS_MAX; i++) {
+        const struct axm_varying *f = &fs->varyings[i];
+
+        if (!unmatched[i])
+            continue;
+        /* its own place if nothing is written there and no other input was moved there; else the highest free one */
+        uint32_t to = f->location;
+        if ((written | taken) & (1u << to)) {
+            for (to = 31; to > 0 && ((written | taken) & (1u << to)); to--)
+                ;
+            if ((written | taken) & (1u << to))
+                to = f->location;       /* (none is free: 32 varyings written and all of them taken) */
+        }
+        map[f->location] = (uint8_t)to;
+        taken |= 1u << to;
+    }
+    for (uint32_t l = 0; l < 32; l++)
+        moves |= map[l] != l;
+    return moves;
+}
 
 /* --- a stage's set ------------------------------------------------------------------------------------------- */
 
@@ -139,6 +230,7 @@ struct axm_bind_entry {
     uint8_t res;                /* enum axm_res */
     uint8_t slot;               /* (AXM_RES_EMBEDDED_*: the buffer slot of the argument buffer) */
     uint8_t dim;                /* textures: AXM_DIM_* as the module declares it */
+    uint8_t comp;               /* textures and texture buffers: AXM_COMP_*, what the module reads of it */
     bool arrayed, multisampled;
     uint16_t count;             /* 1; an array of textures as one argument: how many, fed from slot, slot + 1, ...
                                  * (AXM_RES_EMBEDDED_*: from the eight bytes at field_offset, field_offset + 8, ...) */
@@ -198,8 +290,8 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
         /* An array as one argument: of textures it is taken (the binding is then an array of as many, fed from
          * as many texture slots in a row); of samplers or buffers, or one without a length, it is not. */
         if (var->count != 1 && (!var->count || (var->kind != AXM_SPV_SAMPLED_IMAGE && var->kind != AXM_SPV_STORAGE_IMAGE)))
-            return axm_bind_fail_(err, errlen, "an array of samplers or buffers as one argument, or an array without a length, "
-                                  "is not in this driver yet", var->set, var->binding);
+            return axm_bind_fail_(err, errlen, "an array of samplers, buffers or texture buffers as one argument, or an array "
+                                  "without a length, is not in this driver yet", var->set, var->binding);
         /* the driver's own: not an argument of the Metal function, so the reflection does not know it */
         if (var->binding == AXM_BINDING_DISPATCH) {
             if (var->kind != AXM_SPV_UNIFORM_BUFFER)
@@ -261,6 +353,14 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
                   r->res == AXM_RES_EMBEDDED_STORAGE_TEXTURE ? AXM_RES_EMBEDDED_STORAGE_TEXTURE : AXM_RES_NONE;
             limit = AXM_SLOTS_TEXTURE;
             break;
+        case AXM_SPV_TEXEL_BUFFER:      /* (the reflection names a texture buffer as it names any texture) */
+            res = r->res == AXM_RES_TEXTURE ? AXM_RES_TEXEL_BUFFER : AXM_RES_NONE;
+            limit = AXM_SLOTS_TEXTURE;
+            break;
+        case AXM_SPV_STORAGE_TEXEL_BUFFER:
+            res = r->res == AXM_RES_STORAGE_TEXTURE ? AXM_RES_STORAGE_TEXEL_BUFFER : AXM_RES_NONE;
+            limit = AXM_SLOTS_TEXTURE;
+            break;
         case AXM_SPV_SAMPLER:
             if (r->res == AXM_RES_SAMPLER) {
                 res = AXM_RES_SAMPLER;
@@ -309,6 +409,7 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
         e->binding = var->binding;
         e->res = res;
         e->dim = var->dim;
+        e->comp = var->comp;
         e->arrayed = var->arrayed;
         e->multisampled = var->multisampled;
         e->count = (uint16_t)var->count;

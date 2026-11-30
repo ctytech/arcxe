@@ -2875,7 +2875,7 @@ otherwise. "Not there" means the call answers nil or does nothing, and says so i
 | **Events** | `newSharedEvent`, `newSharedEventWithHandle:`, `newSharedEventWithMachPort:` (Metal's own object, which is IOSurface's: its value, listeners, a handle, a port; it crosses to another process by its port or with a surface); `newEvent`; in a command buffer `encodeSignalEvent:value:` (given when the card has done what stands before it; never lowers an event) and `encodeWaitForEvent:value:` (what stands behind it, and the queue's later command buffers, wait) ([section 9](#what-a-compositor-asks-beyond-core-animations-renderer)) | a signal or wait inside an encoder (Metal has none either) | server.event.* |
 | **A lost device** | a command buffer whose shader does not end: status Error, `MTLCommandBufferErrorTimeout`, after the kext's five seconds, or after the 640 ms the card's firmware gives a job that will not make way when another process waits for the engine; everything after it in the process: `MTLCommandBufferErrorAccessRevoked`, at once; a process that draws meanwhile does not notice | getting the device back in the same process: the Vulkan device is lost for good, so is the Metal device | lost |
 | **Buffer** | shared, managed and private; `contents`; a new one reads as zeroes; `didModifyRange:` (nothing to do: the buffer's memory is the card's own or memory it reads); `newBufferWithBytesNoCopy:` on whole pages of the program's own (the kext pins them, the card reads and writes them where they are); buffers of a heap; `gpuAddress` | purgeable states (answers "non-volatile") | blit.buf.*, caps.buffer, every.heap, argbuf.direct |
-| **Texture** | 1D, 1D array, 2D, 2D array, cube, cube array, 3D, 2D multisample; mip levels; **a new texture reads as zeroes** (not one in blocks, and not one a program places in a heap itself); usage render target, shader read, shader write, pixel format view; `replaceRegion:` and `getBytes:` for any region, level, slice and depth plane; views of other levels, slices, type and pixel format (`newTextureViewWithPixelFormat:...`) and with a swizzle; a swizzle in the descriptor; textures of a heap; **a texture on a buffer's memory** (`newTextureWithDescriptor:offset:bytesPerRow:`) and **on an IOSurface** (`newTextureWithDescriptor:iosurface:plane:`), both with an image of their own that is kept in step ([below](#heaps-late-store-actions-and-the-other-pieces)), and two textures on one surface are one image; **a surface's own pages are given to the card**, which copies the image into them as the last command of a command buffer that wrote it, and copies them into the image before a command buffer that reads the texture, **but only if the surface's seed has moved** since it last did ([section 9](#the-cost-of-a-frame)); the texture of a layer's drawable says `isFramebufferOnly` as the layer does; a texture made without a usage (`MTLTextureUsageUnknown`) is for every use and says so (its `usage` reads 0x17, as on Apple's device); `gpuResourceID` | multisample arrays, texture buffers, shared textures, sparse, memoryless, lossy compression; a texture on a buffer or a surface shares no memory with it while the card draws | texture.*, blit.cpu.*, blit.t2t.*, gaps.tex1d, gaps.tex1d_array, gaps.cube_array, gaps.swizzle, every.linear_texture, every.iosurface, every.usage_unknown, gaps.new_texture_zero (the card only), layer.*, server.surface.seed |
+| **Texture** | 1D, 1D array, 2D, 2D array, cube, cube array, 3D, 2D multisample; mip levels; **a new texture reads as zeroes** (not one in blocks, and not one a program places in a heap itself); usage render target, shader read, shader write, pixel format view; `replaceRegion:` and `getBytes:` for any region, level, slice and depth plane; views of other levels, slices, type and pixel format (`newTextureViewWithPixelFormat:...`) and with a swizzle; a swizzle in the descriptor; textures of a heap; **a texture on a buffer's memory** (`newTextureWithDescriptor:offset:bytesPerRow:`) and **on an IOSurface** (`newTextureWithDescriptor:iosurface:plane:`), both with an image of their own that is kept in step ([below](#heaps-late-store-actions-and-the-other-pieces)), and two textures on one surface are one image; **a surface's own pages are given to the card**, which copies the image into them as the last command of a command buffer that wrote it, and copies them into the image before a command buffer that reads the texture, **but only if the surface's seed has moved** since it last did ([section 9](#the-cost-of-a-frame)); the texture of a layer's drawable says `isFramebufferOnly` as the layer does; a texture made without a usage (`MTLTextureUsageUnknown`) is for every use and says so (its `usage` reads 0x17, as on Apple's device); `gpuResourceID`; **texture buffers** (`MTLTextureTypeTextureBuffer`: a view of a buffer's own memory, nothing copied; on a buffer or made by the device; [below](#a-game-through-vulkan)) | multisample arrays, an array of texture buffers as one argument, a texture buffer named by an argument buffer, shared textures, sparse, memoryless, lossy compression; a texture on a buffer or a surface shares no memory with it while the card draws | texture.*, blit.cpu.*, blit.t2t.*, gaps.tex1d, gaps.tex1d_array, gaps.cube_array, gaps.swizzle, every.linear_texture, every.iosurface, every.usage_unknown, gaps.new_texture_zero (the card only), layer.*, server.surface.seed, apps.texels |
 | **Pixel formats** | the 64 of `axm_formats.h`: every 8, 16 and 32-bit R, RG and RGBA format (unorm, snorm, uint, sint, float), A8, BGRA8, the sRGB forms of RGBA8 and BGRA8, RGB10A2 (unorm, uint), BGR10A2, RG11B10Float, RGB9E5Float, BC1 to BC7, Depth16, Depth32Float, Stencil8, Depth24Unorm_Stencil8, Depth32Float_Stencil8, and X32_Stencil8 / X24_Stencil8 as views. What the card can do with each (sample, filter, render, write from a kernel, resolve) is asked of the card when a texture is made, and a texture it cannot make is refused with the reason | the packed 16-bit formats, R8/RG8 sRGB, ASTC, ETC2/EAC, PVRTC (the card has none of the three), the extended-range and YUV formats | texture.format.* and gaps.format.* (all 64; the two stencil views through the formats they are views of), blit.buftex.*, blit.ds.* |
 | **Sampler state** | nearest and linear, the three mip filters, every address mode (clamp to edge, mirror clamp to edge, repeat, mirror repeat, clamp to zero, clamp to border colour with its three colours), LOD clamps, anisotropy up to 16 (for a state whose two filters are linear: with a nearest filter the state reads texels, as on Apple's device where a footprint is round), every compare function; **coordinates in pixels** (`normalizedCoordinates = NO`), in fragment functions and kernels; samplers a shader declares itself (`constexpr sampler`), coordinates in pixels included | the LOD clamps given with a `set...SamplerState:lodMinClamp:lodMaxClamp:` call (ignored); a border colour for integer textures; one border colour per direction; more than 255 different states with coordinates in pixels in a process | texture.sampler_*, texture.sampler_anisotropy_filters, gaps.sampler_pixel.* |
 | **Library and function** | Metal's own objects: from source, from a `.metallib`'s data or file, the default library of a bundle, stitched libraries; vertex, fragment and kernel functions, translated when a pipeline first wants them; **function constants** (`newFunctionWithName:constantValues:`, by index and by name, and through a function descriptor); what a function says of its attributes and constants; a function the translator cannot translate is still a function of the library and says why when a pipeline is made of it | binary archives, dynamic libraries, visible functions and function tables | every part, every.constants, gaps.metallib |
@@ -4410,6 +4410,90 @@ without being allowed to map from it (`com.apple.WebKit.GPUProcess.sb`; `GamePol
 way). And even with the bundle mapped, that sandbox filters the calls on an accelerator's user client by their
 numbers. Where a bundle would have to lie for that process, and which of the driver's calls its filter lets
 through, is the next thing to find out. The list is still no lock ([above](#a-browsers-gpu-process-on-the-card)).
+
+### A game through Vulkan
+
+*2026-11-30 (the working tree after release 0.21.0; the Metal bundle only), on the second physical PC.* A
+program that draws with Vulkan on macOS does it through MoltenVK, which is a Vulkan implementation on Metal. So
+such a program reaches the card twice translated: its Vulkan becomes Metal in the program's own process, and
+the Metal is this driver's, which makes it Vulkan again for Mesa. Nothing in the driver knows of it; MoltenVK is
+one more program that asks Metal for what its programs asked Vulkan for, in its own way. The first one tried was
+a game: Minecraft 26.3 with its Vulkan backend switched on, the terrain drawn by the Sodium mod. It drew
+entities and particles and nothing else. Two things, in the order they were found:
+
+1. **Texture buffers.** Vulkan's texel buffer (GLSL's `samplerBuffer`) is a range of a buffer's bytes that a
+   shader fetches as texels by index. Metal has it as a texture type, `MTLTextureTypeTextureBuffer`, made with
+   `-[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]`, and a function names it `texture_buffer<T>`.
+   The game's terrain vertex shader reads when each chunk section was built from one (so that it can fade in),
+   and its cloud shader reads the clouds' faces from another. The driver had the call for 2D textures only,
+   where the texture gets an image of its own that is [kept in step by copying](#heaps-late-store-actions-and-the-other-pieces),
+   and refused a module that declares a texel buffer; a listed program gets a pipeline state that draws
+   nothing for such a module, so the terrain and the clouds were not there, and the log had the refusal a
+   hundred thousand times.
+
+   A texture buffer is now what it is in Vulkan: **a buffer view** (`VkBufferView`) of the Metal buffer's own
+   Vulkan buffer, from the offset the program names, in the texture's pixel format
+   (`metal/driver/AXMResources.m`, `AXMTexelBuffer`; `axm_vk.c`, `axm_texel_view_create`). Nothing is copied,
+   and nothing can be out of step: what the CPU writes into the buffer is what the next draw fetches. It is a
+   class of its own and not a kind of `AXMTexture`, because everything else that takes a texture wants an
+   image (a pass's attachments, the blits, the heap of all textures an argument buffer's numbers lead to), and
+   each of those already answers an object that is not an `AXMTexture` as it answers a texture of another
+   device. An encoder's texture slot holds either (`struct axm_slots`: `texture[]`, `texels[]`). On the
+   shader's side the translator had it all: `air.read_texture_buffer_1d` becomes `OpImageFetch` on an image of
+   dimension `Buffer`, and its reflection names the argument as it names any texture. The driver's scan of
+   the module now says "texel buffer" for such a variable, and what a fetch gives (floats, or integers of one
+   sign: `axm_spirv.h`), and the table of the stage's set binds it from the texture slot as a uniform or a
+   storage texel buffer (`axm_bind.h`). The card is never handed nothing: a slot that is empty, or holds a
+   texture of another kind or of other texels than the function reads, is given sixteen texels of zero.
+   One the device makes without a buffer has a buffer of the driver's own under it. What is not there: an
+   array of texture buffers as one argument, and a texture buffer named by an argument buffer.
+
+2. **What a vertex function hands on is joined to what a fragment function takes by name.** With the terrain
+   drawn, every block was one flat colour, and the hotbar a black box. The screen cannot be read over SSH
+   there; the game can: its own screenshot (F2), and its dump of every texture atlas and level into files
+   (F3 + S), both pressed by the owner and read from the game's folder. The dump showed that the sampling was
+   not at fault (a [test](#the-test-program) written for that suspicion, a magnified texture sampled with the
+   function's own derivatives as the terrain shader does it, had passed): **the atlas itself was wrong on the
+   card**. Every sprite in it that is not animated was one colour, with a diagonal seam.
+
+   The game puts its atlas together on the card: one draw of a quad for each sprite and level. The vertex
+   function of those draws hands on two things, a progress (`user(locn0)`) for sprites that blend two frames,
+   and a texture coordinate (`user(locn1)`). Of the two fragment functions, the one for blended sprites takes
+   both, and the one for all the others takes the coordinate alone. In Metal's intermediate code a function's
+   inputs and outputs have no numbers, only names (the attribute a program writes, `[[user(name)]]`, or one
+   the compiler makes of a member's name and type); the pipeline joins a fragment function's input to the
+   vertex function's output of the same name. SPIR-V joins by number. The translator numbers each function's
+   own in the order they stand in it, and says each one's name in its reflection ("linker semantic") for
+   whoever puts the two together. The driver put them together as they came, which is right exactly when the
+   fragment function takes everything the vertex function hands on, in its order: every pair written by hand
+   with one struct for both, and every pair until this one. Here the fragment function's only input was its
+   number 0, and at 0 the vertex function writes the progress: every texel of a sprite was fetched at
+   (0, something), one colour. Shaders that come from SPIR-V through SPIRV-Cross are all like this when a
+   fragment shader does not read everything: the input it does not read is left out of its Metal function.
+
+   Now a render pipeline state's two modules are joined by name when it is made (`AXMLibrary.m`,
+   `axmProgram:fragment:why:`; `axm_bind.h`, `axm_varying_map`): for each fragment input, the location the
+   vertex function writes the varying of that name to. Where that is not the fragment module's own numbering,
+   the pipeline is made of a copy of the module whose inputs' `Location` decorations are rewritten
+   (`axm_spirv.h`, `axm_spv_move_inputs`); the module itself, its table and its set's layout are shared as
+   before, since nothing of them depends on where an input is read from. An input the vertex function does
+   not write (Metal makes no pipeline of such a pair) is moved to a location nothing is written to, so that
+   it reads nothing rather than another varying.
+
+**What ran.** The game in one world for some minutes: the owner looked at it and said that it looks right; the
+game's screenshot shows textured blocks, rain, the crosshair and the hotbar, and its dump of the block atlas
+shows the sprites. The test program's part `apps` has the three tests (texture buffers in a vertex function, a
+fragment function and a kernel; five fragment functions that take a part of what a vertex function hands on;
+the magnified sampling), and the varyings test fails four of its five on the driver as it was. **What it is
+not:** one game, one set of mods, minutes. No other program that draws through MoltenVK was started, nothing
+was measured, and what the game does with a shader pack was not looked at.
+
+**How a program's shaders were read without starting it anew.** Metal keeps what it compiled for a process in
+the process's cache folder (`com.apple.metal/<n>/libraries.data` under `getconf DARWIN_USER_CACHE_DIR` and the
+program's bundle identifier). The file is the libraries one after another; each begins with `MTLB` and has its
+length as 64 bits at offset 16. Cut apart, each goes through `arcxe-xlate` with `ARCXE_METAL_DUMP` set, which
+writes the function's text, the translator's reflection and the module: 175 of them for the game, among them
+the two that read a texture buffer and the pair above.
 
 ### What did not run
 

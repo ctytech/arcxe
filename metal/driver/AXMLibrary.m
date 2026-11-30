@@ -164,6 +164,23 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
             r->res = AXM_RES_BUFFER;
         }
     }
+    /* what the function hands on or takes, each with the name Metal joins the two stages by */
+    NSArray *varyings = root[@"varyings"];
+    if ([varyings isKindOfClass:[NSArray class]]) {
+        for (NSDictionary *v in varyings) {
+            if (![v isKindOfClass:[NSDictionary class]])
+                continue;
+            if (out->nvaryings == AXM_VARYINGS_MAX) {
+                snprintf(err, errlen, "the function has more varyings than this driver takes (%d)", AXM_VARYINGS_MAX);
+                return -1;
+            }
+            NSString *name = v[@"user_semantic"];
+            struct axm_varying *o = &out->varyings[out->nvaryings++];
+
+            o->location = number(v[@"location"], UINT32_MAX);
+            o->name = [name isKindOfClass:[NSString class]] && name.length ? axm_varying_name(name.UTF8String) : 0;
+        }
+    }
     id dispatch = root[@"kernel_dispatch"];
     if ([dispatch isEqual:@"Workgroups"]) {
         out->dispatch = AXM_DISPATCH_WORKGROUPS;
@@ -293,6 +310,8 @@ static NSData *key_data(const struct axm_module_key *key)
         [AXM_RES_STATIC_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER,          [AXM_RES_DISPATCH] = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
         [AXM_RES_ADDRESS_TABLE] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,    [AXM_RES_EMBEDDED_TEXTURE] = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
         [AXM_RES_EMBEDDED_STORAGE_TEXTURE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, [AXM_RES_EMBEDDED_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER,
+        [AXM_RES_TEXEL_BUFFER] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+        [AXM_RES_STORAGE_TEXEL_BUFFER] = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
     };
     static const uint32_t none[AXM_SLOTS_BUFFER];
     const int stage = _type == MTLFunctionTypeVertex ? AXM_STAGE_VERTEX : _type == MTLFunctionTypeFragment ? AXM_STAGE_FRAGMENT : AXM_STAGE_KERNEL;
@@ -932,6 +951,28 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
         fk.samples = (uint32_t)MAX(_rasterSampleCount, 1u);
     if (!(p->_vm = [_vs axmModuleFor:&vk why:why]) || (_fs && !(p->_fm = [_fs axmModuleFor:&fk why:why])))
         return nil;
+    /*
+     * What the fragment function takes, read from where the vertex function writes it. Metal joins the two by
+     * name; the translator numbers each function's own in its own order (axm_bind.h, struct axm_varying). Where
+     * the two numberings differ (a fragment function that takes fewer than the vertex function hands on, or in
+     * another order: every shader that comes through SPIRV-Cross with an input it does not read), this program
+     * has the fragment module in a copy whose inputs are moved. (A game's texture atlas was put together by such
+     * a pair, and every sprite in it was one colour: the fragment function read the vertex function's first
+     * output where it wanted the second.)
+     */
+    p->_fsSpirv = p->_fm ? p->_fm->_spirv : nil;
+    uint8_t map[32];
+    if (p->_fm && axm_varying_map(p->_vm->_refl, p->_fm->_refl, map)) {
+        NSMutableData *moved = [p->_fm->_spirv mutableCopy];
+
+        if (axm_spv_move_inputs(moved.mutableBytes, moved.length, map) < 0) {
+            *why = @"the fragment function's module does not parse";
+            return nil;
+        }
+        p->_fsSpirv = moved;
+        axm_trace("pipeline of %s and %s: the fragment function's inputs are moved to the vertex function's outputs of the same names",
+                  _vs->_name.UTF8String, _fs->_name.UTF8String);
+    }
     /* the vertex function's set, the fragment function's, and, if either reads an argument buffer's textures or
      * samplers, the heap of all of them as the third (with a set of nothing in between if there is no fragment
      * function) */
@@ -987,8 +1028,8 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
 
             d.vs = program->_vm->_spirv.bytes;
             d.vs_bytes = program->_vm->_spirv.length;
-            d.fs = program->_fm ? program->_fm->_spirv.bytes : NULL;
-            d.fs_bytes = program->_fm ? program->_fm->_spirv.length : 0;
+            d.fs = program->_fsSpirv.bytes;
+            d.fs_bytes = program->_fsSpirv.length;
             d.layout = program->_layout;
             d.polygon_mode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
             d.depth_clamp = clamp;

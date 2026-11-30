@@ -4229,6 +4229,8 @@ int main(int argc, char **argv)
     RUN(test_metal_events());
     RUN(test_metal_surface_more());
     RUN(test_metal_store());
+    RUN(test_metal_texels());
+    RUN(test_metal_varyings());
     RUN(test_pipe_agdc());
     RUN(test_pipe_switch());
     RUN(test_pipe_presentment());

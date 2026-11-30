@@ -118,7 +118,7 @@ static inline void axm_stat_ns(enum axm_stat what, uint64_t t0)
 NSMethodSignature *axm_signature(Class cls, SEL sel);
 void axm_absent(id object, NSInvocation *inv);
 
-@class AXMDevice, AXMCommandQueue, AXMCommandBuffer, AXMBuffer, AXMTexture, AXMSamplerState, AXMShader, AXMModule, AXMHeap;
+@class AXMDevice, AXMCommandQueue, AXMCommandBuffer, AXMBuffer, AXMTexture, AXMTexelBuffer, AXMSamplerState, AXMShader, AXMModule, AXMHeap;
 
 /*
  * Metal's private protocol of a device. MTLAddDevice, which puts a new device on Metal's list, asserts that the
@@ -135,6 +135,8 @@ void axm_absent(id object, NSInvocation *inv);
 - (AXMBuffer *)axmNoBuffer;
 - (AXMTexture *)axmNoTextureOfDim:(uint8_t)dim arrayed:(bool)arrayed multisampled:(bool)ms storage:(bool)storage;
 - (AXMSamplerState *)axmNoSampler;
+/* (a texture buffer of 16 texels of zero that a function reads as `comp`, AXM_COMP_*) */
+- (AXMTexelBuffer *)axmNoTexelsOfComp:(uint8_t)comp;
 /* The number (1 to 255) of a sampler state with coordinates in pixels, the same for equal states; 0 if there are
  * more such states than numbers. And the state of a number, as the translator's JSON. */
 - (uint8_t)axmPixelState:(const struct axm_sampler_state *)state;
@@ -297,6 +299,33 @@ void axm_argument_hooks(void);
 - (bool)axmRegionOkAnySamples:(MTLRegion)region level:(NSUInteger)level slice:(NSUInteger)slice;
 @end
 
+/*
+ * A texture buffer (MTLTextureTypeTextureBuffer): a row of texels that are a buffer's bytes, which a function
+ * fetches by index (Metal's texture_buffer; Vulkan's texel buffer, GLSL's samplerBuffer). It is a Metal texture and
+ * no image: to the card it is a view of the buffer (axm_texel_view_create), so nothing is copied and the two are
+ * never out of step. A class of its own, so that everything that wants a texture with an image (a pass's
+ * attachments, the blits, the heap of all textures) takes it for what it is to them: not a texture of this driver.
+ * It can be set in a texture slot of an encoder (struct axm_slots, texels[]), and nothing else.
+ */
+@interface AXMTexelBuffer : AXMObject <MTLTexture> {
+@public
+    AXMDevice *_dev;
+    AXMBuffer *_buffer;                 /* whose bytes the texels are (kept alive) */
+    const struct axm_format *_f;
+    VkBufferView _view;
+    MTLPixelFormat _format;
+    MTLTextureUsage _usage;
+    MTLResourceOptions _options;
+    NSUInteger _offset, _row;           /* where in the buffer, and the row length the program named */
+    uint32_t _width;                    /* in texels */
+    bool _storage;                      /* a function may write it (its usage, and the card takes the format for it) */
+    bool _own;                          /* the buffer was made for it (-[MTLDevice newTextureWithDescriptor:]) */
+}
+/* The texture buffer of `d` on `buffer`'s bytes from `offset` on; nil, with the reason logged. */
++ (AXMTexelBuffer *)axmOn:(AXMBuffer *)buffer descriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
+              bytesPerRow:(NSUInteger)bytesPerRow;
+@end
+
 @interface AXMSamplerState : AXMObject <MTLSamplerState> {
 @public
     AXMDevice *_dev;
@@ -415,6 +444,8 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
 @interface AXMRenderProgram : NSObject {
 @public
     AXMModule *_vm, *_fm;
+    NSData *_fsSpirv;                   /* the fragment module as this program's pipelines are made of it: _fm's own, or
+                                         * a copy whose inputs are where _vm writes them (AXMLibrary.m, axmProgram:) */
     VkPipelineLayout _layout;
     bool _heap;                         /* a function reads the heap of all textures: it is the layout's third set */
     VkPipeline _p[AXM_RENDER_VARIANTS];
@@ -598,6 +629,8 @@ struct axm_slots {
     __unsafe_unretained AXMBuffer *buffer[AXM_SLOTS_BUFFER];
     uint64_t offset[AXM_SLOTS_BUFFER];
     __unsafe_unretained AXMTexture *texture[AXM_SLOTS_TEXTURE];
+    /* a texture slot that was given a texture buffer holds it here, and nothing in texture[] */
+    __unsafe_unretained AXMTexelBuffer *texels[AXM_SLOTS_TEXTURE];
     __unsafe_unretained AXMSamplerState *sampler[AXM_SLOTS_SAMPLER];
     uint32_t pixel;                     /* the sampler slots that hold a state with coordinates in pixels, a bit each */
     __unsafe_unretained AXMBuffer *dispatch;    /* a kernel's AXM_RES_DISPATCH: the driver's buffer, and where in it */

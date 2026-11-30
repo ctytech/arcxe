@@ -179,6 +179,7 @@ void axm_uploads_reap(bool all)
  * is given to an encoder (or read from the CPU), and the image into the buffer's bytes when a command buffer
  * that wrote the texture has ended (or after a write from the CPU). What a program cannot do here is have the
  * card write the buffer and read the texture in the same command buffer and see the one in the other.
+ * A texture buffer is another thing, and is the buffer's memory itself.
  */
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset bytesPerRow:(NSUInteger)bytesPerRow
 {
@@ -187,6 +188,9 @@ void axm_uploads_reap(bool all)
     MTLTextureDescriptor *own = [d copy];
     const char *why = NULL;
 
+    /* (a texture buffer is no image at all: a view of these bytes, AXMTexelBuffer below) */
+    if (d.textureType == MTLTextureTypeTextureBuffer)
+        return [AXMTexelBuffer axmOn:self descriptor:d offset:offset bytesPerRow:bytesPerRow];
     if (!f || (f->flags & (AXM_F_DEPTH | AXM_F_STENCIL | AXM_F_COMPRESSED)))
         why = "a pixel format that has depth, stencil or blocks, or is not in this driver";
     else if (d.textureType != MTLTextureType2D || d.mipmapLevelCount > 1 || d.sampleCount > 1 || d.arrayLength > 1 || !d.width || !d.height)
@@ -229,6 +233,191 @@ void axm_uploads_reap(bool all)
     axm_trace("buffer %p: asked for a linear texture of %lu x %lu on its memory: no (the asker fills a texture of its own)", self,
               (unsigned long)d.width, (unsigned long)d.height);
     return nil;
+}
+@end
+
+/* --- texture buffers ------------------------------------------------------------------------------------------ */
+
+@implementation AXMTexelBuffer {
+    NSString *_label;
+}
+
++ (AXMTexelBuffer *)axmOn:(AXMBuffer *)buffer descriptor:(MTLTextureDescriptor *)d offset:(NSUInteger)offset
+              bytesPerRow:(NSUInteger)bytesPerRow
+{
+    const struct axm_format *f = axm_format(d.pixelFormat);
+    const VkPhysicalDeviceLimits *l = &axm_vk_info()->limits;
+    const MTLTextureUsage usage = d.usage != MTLTextureUsageUnknown ? d.usage : MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    const NSUInteger width = d.width;
+    AXMTexelBuffer *t = [AXMTexelBuffer new];
+    VkFormatProperties fp = { 0 };
+    const char *why = NULL;
+
+    if (f)
+        axm_vk_format((VkFormat)f->vk, &fp);
+    if (!f || (f->flags & (AXM_F_DEPTH | AXM_F_STENCIL | AXM_F_COMPRESSED | AXM_F_SRGB)) ||
+        !(fp.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT))
+        why = "a pixel format the card does not read from a buffer, or one that is not in this driver";
+    else if (!width || d.height > 1 || d.depth > 1 || d.mipmapLevelCount > 1 || d.sampleCount > 1 || d.arrayLength > 1)
+        why = "it must be one row of texels: no height, levels, slices or samples";
+    else if (width > l->maxTexelBufferElements)
+        why = "more texels than the card reads from one buffer";
+    else if (offset % [buffer->_dev minimumTextureBufferAlignmentForPixelFormat:d.pixelFormat])
+        why = "an offset that is not a multiple of the device's alignment for it (minimumTextureBufferAlignmentForPixelFormat:)";
+    else if (bytesPerRow && bytesPerRow < width * f->bytes)
+        why = "a row shorter than the texture's";
+    else if (offset > buffer->_b.size || width * f->bytes > buffer->_b.size - offset)
+        why = "the buffer does not hold it";
+    else if (axm_texel_view_create(buffer->_b.buf, (VkFormat)f->vk, offset, (uint64_t)width * f->bytes, &t->_view))
+        why = "the card gave no view of the buffer";
+    if (why) {
+        axm_error("no texture buffer on a buffer's memory: %s (%s, %lu texels of %lu x %lu, offset %lu, rows of %lu, buffer of %llu bytes)",
+                  why, f ? f->name : "?", (unsigned long)width, (unsigned long)d.height, (unsigned long)d.depth, (unsigned long)offset,
+                  (unsigned long)bytesPerRow, (unsigned long long)buffer->_b.size);
+        return nil;
+    }
+    t->_dev = buffer->_dev;
+    t->_buffer = buffer;
+    t->_f = f;
+    t->_format = d.pixelFormat;
+    t->_usage = usage;
+    t->_options = d.resourceOptions;
+    t->_offset = offset;
+    t->_row = bytesPerRow ?: width * f->bytes;
+    t->_width = (uint32_t)width;
+    t->_storage = (usage & MTLTextureUsageShaderWrite) && (fp.bufferFeatures & VK_FORMAT_FEATURE_STORAGE_TEXEL_BUFFER_BIT);
+    axm_trace("texture buffer %p: format %s, %lu texels on buffer %p at %lu, usage 0x%lx", t, f->name, (unsigned long)width, buffer,
+              (unsigned long)offset, (unsigned long)usage);
+    return t;
+}
+
+- (void)dealloc { axm_texel_view_destroy(_view); }
+- (id<MTLDevice>)device { return _dev; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (void)setResponsibleProcess:(int)pid { }
+- (int)responsibleProcess { return 0; }
+- (MTLTextureType)textureType { return MTLTextureTypeTextureBuffer; }
+- (MTLPixelFormat)pixelFormat { return _format; }
+- (NSUInteger)width { return _width; }
+- (NSUInteger)height { return 1; }
+- (NSUInteger)depth { return 1; }
+- (NSUInteger)mipmapLevelCount { return 1; }
+- (NSUInteger)sampleCount { return 1; }
+- (NSUInteger)arrayLength { return 1; }
+- (MTLTextureUsage)usage { return _usage; }
+- (BOOL)isFramebufferOnly { return NO; }
+- (BOOL)isDrawable { return NO; }
+- (BOOL)isShareable { return NO; }
+- (BOOL)allowGPUOptimizedContents { return NO; }
+- (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
+- (MTLTextureSwizzleChannels)swizzle
+{
+    return MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen, MTLTextureSwizzleBlue, MTLTextureSwizzleAlpha);
+}
+- (MTLResourceOptions)resourceOptions { return _options; }
+- (MTLStorageMode)storageMode { return (MTLStorageMode)((_options & MTLResourceStorageModeMask) >> MTLResourceStorageModeShift); }
+- (MTLCPUCacheMode)cpuCacheMode { return (MTLCPUCacheMode)((_options & MTLResourceCPUCacheModeMask) >> MTLResourceCPUCacheModeShift); }
+- (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
+- (NSUInteger)allocatedSize { return (NSUInteger)_width * _f->bytes; }
+- (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+- (id<MTLTexture>)parentTexture { return nil; }
+- (NSUInteger)parentRelativeLevel { return 0; }
+- (NSUInteger)parentRelativeSlice { return 0; }
+/* (one the device made has a buffer of the driver's own, which is not the program's to see) */
+- (id<MTLBuffer>)buffer { return _own ? nil : _buffer; }
+- (NSUInteger)bufferOffset { return _own ? 0 : _offset; }
+- (NSUInteger)bufferBytesPerRow { return _own ? 0 : _row; }
+- (IOSurfaceRef)iosurface { return NULL; }
+- (NSUInteger)iosurfacePlane { return 0; }
+- (id<MTLTexture>)remoteStorageTexture { return nil; }
+- (id<MTLHeap>)heap { return nil; }
+- (NSUInteger)heapOffset { return 0; }
+- (void)makeAliasable { }
+- (BOOL)isAliasable { return NO; }
+- (BOOL)isSparse { return NO; }
+/* (no number: the heap of all textures holds images, and a function reaches a texture buffer only through a slot) */
+- (MTLResourceID)gpuResourceID { return (MTLResourceID){ 0 }; }
+
+/* The texels `r` names, as bytes of the buffer; NULL for a region the row does not have or a buffer the CPU cannot see. */
+- (uint8_t *)axmBytesOf:(MTLRegion)r level:(NSUInteger)level slice:(NSUInteger)slice
+{
+    if (level || slice || r.origin.y || r.origin.z || r.size.height != 1 || r.size.depth != 1 || !r.size.width ||
+        r.origin.x >= _width || r.size.width > _width - r.origin.x || !_buffer->_b.map)
+        return NULL;
+    return (uint8_t *)_buffer->_b.map + _offset + r.origin.x * _f->bytes;
+}
+
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage
+      fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice
+{
+    const uint8_t *from = [self axmBytesOf:r level:level slice:slice];
+
+    if (!bytes || !from) {
+        axm_error("getBytes: a region a texture buffer does not have");
+        return;
+    }
+    /* (what the card wrote into the buffer before is there when the command buffers that wrote it have completed:
+     * as for the buffer's own contents) */
+    memcpy(bytes, from, r.size.width * _f->bytes);
+}
+
+- (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level
+{
+    [self getBytes:bytes bytesPerRow:bytesPerRow bytesPerImage:0 fromRegion:r mipmapLevel:level slice:0];
+}
+
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level slice:(NSUInteger)slice withBytes:(const void *)bytes
+          bytesPerRow:(NSUInteger)bytesPerRow bytesPerImage:(NSUInteger)bytesPerImage
+{
+    uint8_t *to = [self axmBytesOf:r level:level slice:slice];
+
+    if (!bytes || !to) {
+        axm_error("replaceRegion: a region a texture buffer does not have");
+        return;
+    }
+    memcpy(to, bytes, r.size.width * _f->bytes);
+}
+
+- (void)replaceRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level withBytes:(const void *)bytes bytesPerRow:(NSUInteger)bytesPerRow
+{
+    [self replaceRegion:r mipmapLevel:level slice:0 withBytes:bytes bytesPerRow:bytesPerRow bytesPerImage:0];
+}
+
+/* Another reading of the same bytes: the same row, in a format of texels as large. */
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format
+{
+    const struct axm_format *f = axm_format(format);
+    MTLTextureDescriptor *d;
+
+    if (!f || f->bytes != _f->bytes) {
+        axm_error("no view of a texture buffer: a pixel format that is not in this driver, or of texels of another size");
+        return nil;
+    }
+    d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:format width:_width resourceOptions:_options usage:_usage];
+    AXMTexelBuffer *v = [AXMTexelBuffer axmOn:_buffer descriptor:d offset:_offset bytesPerRow:_row];
+    if (v)
+        v->_own = _own;
+    return v;
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels
+                                         slices:(NSRange)slices swizzle:(MTLTextureSwizzleChannels)swizzle
+{
+    const MTLTextureSwizzleChannels same = self.swizzle;
+
+    if (type != MTLTextureTypeTextureBuffer || levels.location || levels.length != 1 || slices.location || slices.length != 1 ||
+        memcmp(&swizzle, &same, sizeof(same))) {
+        axm_error("no view of a texture buffer: it can only be seen as what it is (one row, its channels in their order)");
+        return nil;
+    }
+    return [self newTextureViewWithPixelFormat:format];
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)format textureType:(MTLTextureType)type levels:(NSRange)levels
+                                         slices:(NSRange)slices
+{
+    return [self newTextureViewWithPixelFormat:format textureType:type levels:levels slices:slices swizzle:self.swizzle];
 }
 @end
 
@@ -997,6 +1186,19 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d
 {
+    /* A texture buffer with no buffer named: one of the driver's own under it, which reads as zeroes when new. */
+    if (d.textureType == MTLTextureTypeTextureBuffer) {
+        const struct axm_format *f = axm_format(d.pixelFormat);
+        const NSUInteger bytes = f && d.width <= self.maxBufferLength / f->bytes ? d.width * f->bytes : 0;
+        AXMBuffer *under = bytes ? (AXMBuffer *)[self newBufferWithLength:bytes options:d.resourceOptions & ~MTLResourceStorageModeMask] : nil;
+        AXMTexelBuffer *t = under ? [AXMTexelBuffer axmOn:under descriptor:d offset:0 bytesPerRow:bytes] : nil;
+
+        if (!under)
+            axm_error("no texture buffer: a pixel format that is not in this driver, or no buffer of its size (%lu texels)", (unsigned long)d.width);
+        if (t)
+            t->_own = true;
+        return t;
+    }
     id<MTLTexture> made = [self axmTextureWithDescriptor:d heap:nil place:NULL];
 
     axm_trace("texture %p: format %lu, type %lu, %lu x %lu x %lu, %lu levels, %lu slices, %lu samples, usage 0x%lx, storage %lu", made,

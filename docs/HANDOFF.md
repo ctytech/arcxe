@@ -1,4 +1,108 @@
-# ArcXe development handoff — 2026-11-30: every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (committed, in no release); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; committed on branch `apps-on-card`, not pushed, in no release)
+
+The owner asked: "Continue completing the Vulkan support on this driver project, an issue has found on the
+physical pc, the Minecraft 26.3 (Fabulously Optimised Modpack, set Prefer Vulkan in the Graphics Options,
+launched via Prism Launcher) cannot be rendered correctly (All textures are not rendered, only entities and
+particle effects are rendered), now the PC is running the Minecraft instance". A program's Vulkan on macOS is
+MoltenVK on Metal, so the game's Vulkan reaches the card as Metal through the bundle: Minecraft 26.3 (Fabric
+0.20.1, Sodium 0.9.2, LWJGL 3.4.3 with MoltenVK 1.4.2, Prism Launcher 11.1.1) → MoltenVK → `ArcXeMTLDriver` →
+the translator → Mesa. Two things were missing in the driver, both found on `<physical-pc>` (ArcXe 0.21.0,
+every program on the list, section 0h), 15:38 to 16:20. The account is
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "A game through Vulkan".
+
+- **What was wrong, in the order it was found.**
+  1. *No terrain, no clouds.* The driver's log for the game had 100,263 lines "no texture on a buffer's memory:
+     it must be a 2D texture ..." in nine minutes and eleven pipeline states "answered with a state that draws
+     nothing": "the shader has an argument of a kind this driver cannot bind (set 0, binding 32)". Both are
+     **texture buffers** (`MTLTextureTypeTextureBuffer`, Metal's `texture_buffer<T>`, Vulkan's texel buffers,
+     GLSL's `samplerBuffer`): Sodium's terrain vertex shader reads `u_SectionTimeInfo` from one and the game's
+     cloud shader `CloudFaces`. MoltenVK makes them with `-[MTLBuffer
+     newTextureWithDescriptor:offset:bytesPerRow:]`.
+  2. *Terrain there, every block one colour, the hotbar a black box.* The game's own screenshot (F2) and its
+     dump of the atlases (F3 + S), read over SSH, showed the block atlas itself wrong on the card: every sprite
+     that is not animated was one colour with a diagonal seam. The game puts its atlas together with draws; the
+     fragment function of those takes one of the two things its vertex function hands on (`user(locn1)` of
+     `user(locn0)` and `user(locn1)`), the translator numbers each function's own in the order they stand
+     there, and the driver gave Vulkan the two modules as they were: the fragment function read location 0, the
+     vertex function's other output, as its texture coordinate. **Metal joins the two by name.** Every shader
+     that comes through SPIRV-Cross with an input its fragment shader does not read is of this kind.
+- **What exists now** (one commit on branch `apps-on-card`, on top of `main`'s `a6d5a1b`, made at the owner's
+  word the same afternoon, "Commit the working tree changes with a sensible message"; not pushed, `main` not
+  moved: neither was asked for):
+  - *Texture buffers* (`metal/driver/AXMResources.m`, class `AXMTexelBuffer`; `AXMDriver.h`): a Metal texture
+    that is no image but a Vulkan buffer view of the Metal buffer's own memory (`axm_texel_view_create`,
+    `axm_vk.c`; every buffer is now made with the two texel-buffer usages). Nothing is copied, so the buffer
+    and the texture are never out of step. On a buffer's memory, or made by the device (a buffer of the
+    driver's own under it); `replaceRegion:` and `getBytes:` are the buffer's bytes; a view in another format
+    of the same texel size. The module's scan knows a texel buffer and what its texels are read as
+    (`axm_spirv.h`: `AXM_SPV_TEXEL_BUFFER`, `AXM_SPV_STORAGE_TEXEL_BUFFER`, `comp`), the table of a stage's
+    set binds it from the texture slot (`axm_bind.h`: `AXM_RES_TEXEL_BUFFER`, `AXM_RES_STORAGE_TEXEL_BUFFER`),
+    an encoder's texture slot holds one beside the textures (`struct axm_slots`, `texels[]`), and a slot that
+    holds none, or one of another kind of texels, is given sixteen texels of zero (`axmNoTexelsOfComp:`).
+    Not there: an array of them as one argument, and one reached through an argument buffer (it has no
+    `gpuResourceID`); both are refused with the reason, as before.
+  - *Varyings joined by name* (`axm_bind.h`: `struct axm_varying`, `axm_varying_map`; `axm_spirv.h`:
+    `axm_spv_move_inputs`; `AXMLibrary.m`, `axmProgram:fragment:why:`): the translator's reflection says each
+    varying's name (`user_semantic`); where the fragment function's numbering is not the vertex function's, the
+    pipeline is made of a copy of the fragment module whose inputs are moved to where the vertex function
+    writes them. An input the vertex function does not write is moved to where nothing is written. A pair
+    whose numberings agree is untouched (every pair before today's).
+  - `-[MTLDevice maxThreadgroupMemoryLength]` (MoltenVK asks; the card's `maxComputeSharedMemorySize`), and
+    `minimumTextureBufferAlignmentForPixelFormat:` from the card's limit and the texel's size.
+  - *Tests*: `tools/metal/amt_apps.m`, three new tests of the part `apps`: `apps.texels` (a texture buffer
+    read by a vertex and by a fragment function, written by a kernel, the CPU's write into the buffer seen by
+    the next draw, one the device makes), `apps.varyings` (five fragment functions that take all, one, the
+    last, the opposite order, two of three) and `apps.grad` (a mipmapped texture magnified sixteen times and
+    sampled with the function's own derivatives the way the game's terrain shader does, eight sampler states,
+    three ways: written while the atlas was not yet known to be the fault; it passed before and after). Host
+    tests `test_metal_texels` and `test_metal_varyings` (`tests/host/test_metal6.h`). `tools/arcxe-metal.m`:
+    `--bundle` works again where the installed bundle's list gives every process a device (run it with
+    `ARCXE_METAL=0`, and not as root: the bundle refuses a library that is another user's).
+- **Checks, on the last build** (`out/mc/metal`; translator and Mesa are 0.21.0's, unchanged: `out/apps`).
+  `tests/run.sh`: 103,174 checks, 0 failed (it was 103,133). On the card, as the logged-in user, the bundle
+  loaded by path and then installed: apps 176 (it was 58; with the eight every part makes of the device first),
+  and without those eight: bind 39, texture 777, raster 335, compute 402, blit 482, gaps 180, every 157, argbuf
+  110, caps 86, family 146: none failed; on the build before `maxThreadgroupMemoryLength` also frameworks 31,
+  broad 6, layer 244, compositor 215, server 166: none failed. `apps.varyings` on the bundle of 0.21.0: 4 of 5
+  failed (it is the fault). `apps` on the development Mac's M4: 169 checks, none failed. Not run: `lost`,
+  `pipe`, the translator's tests (nothing of it changed).
+- **The game.** With the first fix: terrain and clouds drawn, the driver's log for the process down to one
+  line. With both: **the owner, asked in a question dialog, said "Looks right now"**; the game's screenshot of
+  16:09 shows textured leaves, a birch log, rain, the crosshair and the hotbar, and its dump of the block atlas
+  shows sprites with their texels. One world, minutes, one look. Nothing was measured (no frame rate).
+- **How it was looked at without a screen** (`screencapture` is still refused over SSH): the game's own
+  screenshot (the owner presses F2; `minecraft/screenshots/` of the instance, under `~/Library/Application
+  Support/PrismLauncher/instances/`) and its dump of every atlas and level (F3 + S; `screenshots/debug/`): the
+  second is what told the atlas from the sampling. The game's shaders without starting it with a switch: Metal
+  keeps every library it compiled for a process in
+  `$(getconf DARWIN_USER_CACHE_DIR)/<bundle id>/com.apple.metal/*/libraries.data` (for the game:
+  `.../C/net.java.openjdk.java/...`); cut at each `MTLB` (the length is the 64 bits at offset 16) it is 175
+  metallibs, and `ARCXE_METAL_DUMP=<dir> arcxe-xlate <translator> <lib> -` gives each one's text, reflection
+  and module.
+- **What the PC is left as.** Kexts as in 0h (ArcXe 0.21.0, ArcXeFB 0.7.0), list and config as in 0h. **The
+  Metal bundle is that commit's source, built** (installed 16:20 with `install_metal.sh`, the third install of the
+  session; the bundle's binary sha256 `58877db4...`, `libarcxe_metal.dylib` `771d6787...`, translator
+  `d4aa1277...` and Mesa `d74e3df7...` as in 0.21.0): every program started since has it; WindowServer has had
+  0.21.0's mapped since its start and takes this one at its next. `~/arcxe-dev/mc` there holds the bundle, the
+  test program and `package/`. The way back to the released bundle: `sudo
+  ~/arcxe-dev/apps/package/install_metal.sh --bundle ~/arcxe-dev/apps/ArcXeMTLDriver.bundle` (or
+  `~/ArcXe-0.21.0`). The game was quit with SIGTERM and started again twice (`prismlauncher --launch
+  "Fabulously Optimized" --world test`, as the logged-in user through `launchctl asuser`); it was left running
+  in the world `test` on the build before `maxThreadgroupMemoryLength`. The owner said "Yes, install and
+  relaunch" in a question dialog for this; the two later installs of the same session were made on that word.
+  No restart of the PC, no kext, OpenCore untouched.
+- **Open.** Nothing is pushed or released. One game, one modpack, one world, for minutes: other Vulkan
+  programs through MoltenVK were not tried, nor Minecraft's own (not Sodium's) terrain shaders, nor a shader
+  pack (Iris). Texture buffers through an argument buffer, and arrays of them. A fragment input that is a
+  matrix or an array takes several locations and is moved as one (the first); not tried. What 0h lists as open
+  is as it was.
+- **The checks to repeat after any change here:** `tests/run.sh`; on the PC, as the logged-in user,
+  `ARCXE_METAL=1 ~/arcxe-dev/mc/arcxe-metal --only apps` (176 checks) and the other parts, or a bundle that is
+  not installed with `ARCXE_METAL=0 ./arcxe-metal --bundle $PWD/ArcXeMTLDriver.bundle --only apps`; and the
+  game: started, its log line "Using graphics backend Vulkan", then `sudo log show --last 3m --predicate
+  'eventMessage CONTAINS "ArcXeMTL" AND processID == <pid>'`, and the owner's F2 and F3 + S.
 
 ## 0h. 2026-11-30, afternoon: every program on the card (ArcXe 0.21.0 and a new Metal bundle; developed on branch `apps-on-card`, merged into `main` and released the same day)
 

@@ -123,6 +123,13 @@ int  axm_view_create(VkImage img, VkImageViewType type, VkFormat format, VkImage
                      uint32_t levels, uint32_t base_layer, uint32_t layers, const VkComponentMapping *swizzle, VkImageView *view);
 void axm_view_destroy(VkImageView view);
 
+/* --- texel buffers: a range of a buffer's bytes that a function reads (or writes) as texels of a format ------ */
+/* Metal's texture buffer. Nothing is copied: the view is of the buffer's own memory, so what the CPU or the card
+ * writes into the buffer is what a function reads through the view. `offset` must be a multiple of the card's
+ * minTexelBufferOffsetAlignment and the format one the card takes for it (bufferFeatures of axm_vk_format). */
+int  axm_texel_view_create(VkBuffer buf, VkFormat format, uint64_t offset, uint64_t bytes, VkBufferView *view);
+void axm_texel_view_destroy(VkBufferView view);
+
 int  axm_sampler_create(const VkSamplerCreateInfo *ci, VkSampler *sampler);
 void axm_sampler_destroy(VkSampler sampler);
 

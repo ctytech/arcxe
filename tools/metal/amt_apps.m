@@ -20,6 +20,8 @@
  */
 #import "amt.h"
 
+#include <float.h>
+
 /* --- apps.cursor ---------------------------------------------------------------------------------------------- */
 
 struct seg {
@@ -510,11 +512,387 @@ static bool apps_fence(struct amt *t)
     return true;
 }
 
+/* --- apps.texels ---------------------------------------------------------------------------------------------- */
+
+/*
+ * A texture buffer (MTLTextureTypeTextureBuffer): a row of texels that are a buffer's bytes, fetched by index.
+ * Vulkan's texel buffers come to Metal as these (MoltenVK), and a game's terrain was drawn by a vertex function
+ * that read one. Read in a vertex function and in a fragment function, written by a kernel, and what the CPU
+ * writes into the buffer is what the next draw reads, with no texture made anew.
+ */
+static NSString *const kTexelsSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct V { float4 pos [[position]]; int k [[flat]]; };\n"
+     "vertex V tv(uint vid [[vertex_id]], texture_buffer<int> steps [[texture(0)]])\n"
+     "{\n"
+     "    V o;\n"
+     "    o.pos = float4(float((vid << 1) & 2) * 2.0 - 1.0, float(vid & 2) * 2.0 - 1.0, 0.0, 1.0);\n"
+     "    o.k = steps.read(uint(3)).x + int(steps.get_width()) - 48;\n"
+     "    return o;\n"
+     "}\n"
+     "fragment float4 tf(V in [[stage_in]], texture_buffer<float> colors [[texture(0)]])\n"
+     "{\n"
+     "    return colors.read(uint(in.pos.x) + uint(in.k));\n"
+     "}\n"
+     "kernel void tk(texture_buffer<uint, access::write> to [[texture(0)]], uint tid [[thread_position_in_grid]])\n"
+     "{\n"
+     "    to.write(uint4(tid * 3 + 1, 0, 0, 0), tid);\n"
+     "}\n";
+
+static bool apps_texels(struct amt *t)
+{
+    enum { W = 8, STEPS = 48, FIRST = 16, COLORS = 16, WRITTEN = 32 };
+    const NSUInteger align = [t->dev minimumTextureBufferAlignmentForPixelFormat:MTLPixelFormatR32Sint];
+    CHECK(align && FIRST * 4 % align == 0, "texels: a texture buffer of 32-bit texels may begin at a multiple of %lu bytes", (unsigned long)align);
+    id<MTLLibrary> lib = amt_library(t, kTexelsSource, "texels");
+    if (!lib)
+        return false;
+    id<MTLRenderPipelineState> pipeline = amt_pipeline(t, lib, @"tv", @"tf", MTLPixelFormatRGBA8Unorm, nil, "texels");
+    id<MTLComputePipelineState> kernel = amt_compute_pipeline(t, lib, @"tk", "texels");
+    if (!pipeline || !kernel)
+        return false;
+
+    /* the row the vertex function reads: 48 integers that begin 16 integers into a buffer */
+    id<MTLBuffer> ints = [t->dev newBufferWithLength:(FIRST + STEPS) * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bytes = [t->dev newBufferWithLength:COLORS * 4 options:MTLResourceStorageModeShared];
+    NEED(ints && bytes, "texels: two buffers");
+    int32_t *step = ints.contents;
+    uint8_t *color = bytes.contents;
+    for (int i = 0; i < FIRST + STEPS; i++)
+        step[i] = -1000 - i;
+    step[FIRST + 3] = 2;
+    for (int i = 0; i < COLORS * 4; i++)
+        color[i] = (uint8_t)(i * 13 + 5);
+    MTLTextureDescriptor *sd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Sint width:STEPS
+                                                                           resourceOptions:MTLResourceStorageModeShared
+                                                                                     usage:MTLTextureUsageShaderRead];
+    MTLTextureDescriptor *cd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:COLORS
+                                                                           resourceOptions:MTLResourceStorageModeShared
+                                                                                     usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> steps = [ints newTextureWithDescriptor:sd offset:FIRST * 4 bytesPerRow:STEPS * 4];
+    id<MTLTexture> colors = [bytes newTextureWithDescriptor:cd offset:0 bytesPerRow:COLORS * 4];
+    NEED(steps && colors, "texels: a texture buffer on each buffer's memory");
+    CHECK(steps.textureType == MTLTextureTypeTextureBuffer && steps.width == STEPS && steps.height == 1 && steps.depth == 1 &&
+          steps.mipmapLevelCount == 1 && steps.pixelFormat == MTLPixelFormatR32Sint,
+          "texels: it is a texture buffer of %lu texels (type %lu, %lu x %lu, format %lu)", (unsigned long)steps.width,
+          (unsigned long)steps.textureType, (unsigned long)steps.height, (unsigned long)steps.depth, (unsigned long)steps.pixelFormat);
+    CHECK(steps.buffer == ints && steps.bufferOffset == FIRST * 4 && steps.bufferBytesPerRow == STEPS * 4,
+          "texels: it names its buffer, its offset (%lu) and its row (%lu)", (unsigned long)steps.bufferOffset, (unsigned long)steps.bufferBytesPerRow);
+
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, W, 1, MTLTextureUsageRenderTarget);
+    NEED(target, "texels: a target");
+    for (int round = 0; round < 2; round++) {
+        /* the second round: the CPU has written another step into the buffer, and nothing else was touched */
+        const int k = round ? 5 : 2;
+        char name[64];
+
+        step[FIRST + 3] = k;
+        id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 1, 0, 1, 0)];
+        NEED(e, "texels: a render encoder");
+        [e setRenderPipelineState:pipeline];
+        [e setVertexTexture:steps atIndex:0];
+        [e setFragmentTexture:colors atIndex:0];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [e endEncoding];
+        if (!amt_commit_wait(cb, "texels"))
+            return false;
+        NSData *read = amt_read(t, target, 0, 0, 4, "texels");
+        if (!read || read.length < W * 4)
+            return false;
+        const uint8_t *px = read.bytes;
+        int wrong = 0;
+        for (int i = 0; i < W * 4; i++)
+            wrong += px[i] != color[k * 4 + i];
+        CHECK(!wrong, "texels: %s the vertex function reads step %d from its texture buffer and the fragment function the colours from "
+              "that texel on (pixel 0: %u %u %u %u, wanted %u %u %u %u; %d of %d bytes wrong)", round ? "after the CPU wrote the buffer" : "drawn,",
+              k, px[0], px[1], px[2], px[3], color[k * 4], color[k * 4 + 1], color[k * 4 + 2], color[k * 4 + 3], wrong, W * 4);
+        snprintf(name, sizeof(name), "apps.texels.draw%d", round);
+        amt_record(name, 'B', 0, px, W * 4);
+    }
+
+    /* a texture buffer a kernel writes: the buffer's bytes are what it wrote, and only where the row lies */
+    id<MTLBuffer> words = [t->dev newBufferWithLength:(FIRST + WRITTEN + 4) * 4 options:MTLResourceStorageModeShared];
+    NEED(words, "texels: a buffer for the kernel");
+    uint32_t *word = words.contents;
+    for (int i = 0; i < FIRST + WRITTEN + 4; i++)
+        word[i] = 0xa5a50000u + (uint32_t)i;
+    MTLTextureDescriptor *wd = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:WRITTEN
+                                                                           resourceOptions:MTLResourceStorageModeShared
+                                                                                     usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+    id<MTLTexture> written = [words newTextureWithDescriptor:wd offset:FIRST * 4 bytesPerRow:WRITTEN * 4];
+    NEED(written, "texels: a texture buffer a function may write");
+    id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    NEED(ce, "texels: a compute encoder");
+    [ce setComputePipelineState:kernel];
+    [ce setTexture:written atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(WRITTEN, 1, 1)];
+    [ce endEncoding];
+    if (!amt_commit_wait(cb, "texels (kernel)"))
+        return false;
+    int wrong = 0, beside = 0;
+    for (int i = 0; i < WRITTEN; i++)
+        wrong += word[FIRST + i] != (uint32_t)i * 3 + 1;
+    for (int i = 0; i < FIRST + WRITTEN + 4; i++)
+        if (i < FIRST || i >= FIRST + WRITTEN)
+            beside += word[i] != 0xa5a50000u + (uint32_t)i;
+    CHECK(!wrong, "texels: a kernel writes 3 n + 1 into texel n, and the buffer holds it (texel 5: %u; %d of %d wrong)", word[FIRST + 5], wrong,
+          WRITTEN);
+    CHECK(!beside, "texels: the buffer's bytes beside the row are as they were (%d changed)", beside);
+    amt_record("apps.texels.kernel", 'B', 0, word, (FIRST + WRITTEN + 4) * 4);
+
+    /* one the device makes, with no buffer named: written and read from the CPU, and read by a function */
+    MTLTextureDescriptor *od = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:COLORS
+                                                                           resourceOptions:MTLResourceStorageModeShared
+                                                                                     usage:MTLTextureUsageShaderRead];
+    id<MTLTexture> own = [t->dev newTextureWithDescriptor:od];
+    NEED(own, "texels: a texture buffer made by the device");
+    CHECK(own.textureType == MTLTextureTypeTextureBuffer && own.width == COLORS, "texels: it is a texture buffer of %lu texels", (unsigned long)own.width);
+    uint8_t back[COLORS * 4];
+    memset(back, 0xee, sizeof(back));
+    [own replaceRegion:MTLRegionMake1D(0, COLORS) mipmapLevel:0 withBytes:color bytesPerRow:COLORS * 4];
+    [own getBytes:back bytesPerRow:COLORS * 4 fromRegion:MTLRegionMake1D(0, COLORS) mipmapLevel:0];
+    CHECK(!memcmp(back, color, sizeof(back)), "texels: what the CPU writes into it, the CPU reads from it");
+    step[FIRST + 3] = 1;
+    cb = [t->queue commandBuffer];
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 1, 0, 1, 0)];
+    NEED(e, "texels: a render encoder");
+    [e setRenderPipelineState:pipeline];
+    [e setVertexTexture:steps atIndex:0];
+    [e setFragmentTexture:own atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [e endEncoding];
+    if (!amt_commit_wait(cb, "texels (the device's own)"))
+        return false;
+    NSData *read = amt_read(t, target, 0, 0, 4, "texels");
+    if (!read || read.length < W * 4)
+        return false;
+    CHECK(!memcmp(read.bytes, color + 4, W * 4), "texels: and a fragment function reads the same from it");
+    amt_record("apps.texels.own", 'B', 0, read.bytes, W * 4);
+    return true;
+}
+
+/* --- apps.grad ------------------------------------------------------------------------------------------------ */
+
+/*
+ * A mipmapped texture sampled with the derivatives the function gives (gradient2d) while it is magnified, the way
+ * a game's terrain shader does it: the coordinate is moved to the middle of its texel, with a pixel's width of
+ * blend at the texel's edges, and sampled with the coordinate's own derivatives. Sixteen pixels a texel: the level
+ * of detail is -4, and every pixel away from a texel's edge is that texel of the first level, whatever the
+ * sampler's filters are.
+ */
+static NSString *const kGradSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct V { float4 pos [[position]]; float2 uv; };\n"
+     "struct G { float2 texel; float2 span; };\n"
+     "vertex V gv(uint vid [[vertex_id]], constant G &g [[buffer(0)]])\n"
+     "{\n"
+     "    V o;\n"
+     "    float2 p = float2(float(vid & 1), float((vid >> 1) & 1));\n"
+     "    o.pos = float4(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);\n"
+     "    o.uv = p * g.span;\n"
+     "    return o;\n"
+     "}\n"
+     "fragment float4 gf(V in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]], constant G &g [[buffer(0)]])\n"
+     "{\n"
+     "    float2 du = dfdx(in.uv), dv = dfdy(in.uv);\n"
+     "    float2 screen = sqrt(du * du + dv * dv);\n"
+     "    float2 at = in.uv / g.texel;\n"
+     "    float2 center = round(at) - 0.5;\n"
+     "    float2 off = clamp((at - 0.5 - center) * g.texel / screen + 0.5, 0.0, 1.0);\n"
+     "    return tex.sample(smp, (center + off) * g.texel, gradient2d(du, dv));\n"
+     "}\n"
+     "fragment float4 gp(V in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]], constant G &g [[buffer(0)]])\n"
+     "{\n"
+     "    return tex.sample(smp, in.uv, gradient2d(dfdx(in.uv), dfdy(in.uv)));\n"
+     "}\n"
+     "fragment float4 gi(V in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]], constant G &g [[buffer(0)]])\n"
+     "{\n"
+     "    return tex.sample(smp, in.uv);\n"
+     "}\n";
+
+static bool apps_grad(struct amt *t)
+{
+    enum { N = 64, LEVELS = 3, W = 256, PER = 16 };
+    static const struct { MTLSamplerMinMagFilter min, mag; MTLSamplerMipFilter mip; float lod_max; NSUInteger aniso; const char *name; } smp[] = {
+        { MTLSamplerMinMagFilterNearest, MTLSamplerMinMagFilterNearest, MTLSamplerMipFilterNearest, FLT_MAX, 1, "nearest, mip nearest" },
+        { MTLSamplerMinMagFilterNearest, MTLSamplerMinMagFilterNearest, MTLSamplerMipFilterLinear, FLT_MAX, 1, "nearest, mip linear" },
+        { MTLSamplerMinMagFilterLinear, MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterLinear, FLT_MAX, 1, "linear, mip linear" },
+        { MTLSamplerMinMagFilterLinear, MTLSamplerMinMagFilterNearest, MTLSamplerMipFilterLinear, FLT_MAX, 1, "min linear, mag nearest, mip linear" },
+        { MTLSamplerMinMagFilterLinear, MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterLinear, 2.0f, 1, "linear, mip linear, levels to 2" },
+        { MTLSamplerMinMagFilterLinear, MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterLinear, FLT_MAX, 4, "linear, mip linear, anisotropy 4" },
+        { MTLSamplerMinMagFilterNearest, MTLSamplerMinMagFilterNearest, MTLSamplerMipFilterLinear, FLT_MAX, 4, "nearest, mip linear, anisotropy 4" },
+        { MTLSamplerMinMagFilterLinear, MTLSamplerMinMagFilterLinear, MTLSamplerMipFilterNotMipmapped, FLT_MAX, 1, "linear, not mipmapped" },
+    };
+    static NSString *const fns[3] = { @"gf", @"gp", @"gi" };
+    static const char *const fn_names[3] = { "moved to the texel's middle, its own derivatives", "its own derivatives", "no derivatives given" };
+    id<MTLLibrary> lib = amt_library(t, kGradSource, "grad");
+    if (!lib)
+        return false;
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:N height:N mipmapped:NO];
+    td.mipmapLevelCount = LEVELS;
+    td.usage = MTLTextureUsageShaderRead;
+    id<MTLTexture> tex = [t->dev newTextureWithDescriptor:td];
+    NEED(tex, "grad: a texture of %d levels", LEVELS);
+    /* the first level: every texel its own colour; the others: one colour each, far from all of those */
+    static uint8_t px[N * N * 4];
+    for (int level = 0; level < LEVELS; level++) {
+        const int n = N >> level;
+        for (int y = 0; y < n; y++)
+            for (int x = 0; x < n; x++) {
+                uint8_t *p = &px[(y * n + x) * 4];
+                p[0] = level ? 0 : (uint8_t)(x * 4);
+                p[1] = level ? 0 : (uint8_t)(y * 4);
+                p[2] = level ? (uint8_t)(100 + 50 * level) : 0;
+                p[3] = 255;
+            }
+        [tex replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:level withBytes:px bytesPerRow:n * 4];
+    }
+    const struct { float texel[2], span[2]; } g = { { 1.0f / N, 1.0f / N }, { (float)(W / PER) / N, (float)(W / PER) / N } };
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, W, W, MTLTextureUsageRenderTarget);
+    NEED(target, "grad: a target");
+    for (unsigned int f = 0; f < 3; f++) {
+        id<MTLRenderPipelineState> pipeline = amt_pipeline(t, lib, @"gv", fns[f], MTLPixelFormatRGBA8Unorm, nil, "grad");
+        if (!pipeline)
+            return false;
+        for (unsigned int i = 0; i < sizeof(smp) / sizeof(smp[0]); i++) {
+            MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+            char name[64];
+
+            sd.minFilter = smp[i].min;
+            sd.magFilter = smp[i].mag;
+            sd.mipFilter = smp[i].mip;
+            sd.lodMaxClamp = smp[i].lod_max;
+            sd.maxAnisotropy = smp[i].aniso;
+            id<MTLSamplerState> state = [t->dev newSamplerStateWithDescriptor:sd];
+            NEED(state, "grad: a sampler state (%s)", smp[i].name);
+            id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+            id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 1, 1, 1, 1)];
+            NEED(e, "grad: a render encoder");
+            [e setRenderPipelineState:pipeline];
+            [e setVertexBytes:&g length:sizeof(g) atIndex:0];
+            [e setFragmentBytes:&g length:sizeof(g) atIndex:0];
+            [e setFragmentTexture:tex atIndex:0];
+            [e setFragmentSamplerState:state atIndex:0];
+            [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            [e endEncoding];
+            if (!amt_commit_wait(cb, "grad"))
+                return false;
+            NSData *read = amt_read(t, target, 0, 0, 4, "grad");
+            if (!read || read.length < W * W * 4)
+                return false;
+            const uint8_t *got = read.bytes;
+            int wrong = 0, coarse = 0, first = -1;
+            /* the pixels in the middle half of each texel */
+            for (int y = 0; y < W; y++)
+                for (int x = 0; x < W; x++) {
+                    if (x % PER < PER / 4 || x % PER >= PER * 3 / 4 || y % PER < PER / 4 || y % PER >= PER * 3 / 4)
+                        continue;
+                    const uint8_t *p = &got[(y * W + x) * 4];
+                    const bool ok = abs((int)p[0] - x / PER * 4) <= 1 && abs((int)p[1] - y / PER * 4) <= 1 && p[2] <= 1;
+                    if (!ok && first < 0)
+                        first = y * W + x;
+                    wrong += !ok;
+                    coarse += p[2] > 50;
+                }
+            const uint8_t *p = &got[(first < 0 ? 0 : first) * 4];
+            CHECK(!wrong, "grad: magnified 16 times, %s, sampler %s: every pixel inside a texel is that texel of the first level "
+                  "(%d wrong, %d of them from a coarser level; the first at %d, %d: %u %u %u)", fn_names[f], smp[i].name, wrong, coarse,
+                  first < 0 ? 0 : first % W, first < 0 ? 0 : first / W, p[0], p[1], p[2]);
+            snprintf(name, sizeof(name), "apps.grad.%u.%u", f, i);
+            amt_record(name, 'U', 1, got, 64);
+        }
+    }
+    return true;
+}
+
+/* --- apps.varyings -------------------------------------------------------------------------------------------- */
+
+/*
+ * What a vertex function hands on is joined to what a fragment function takes by name, not by order: a fragment
+ * function may take one of three, or take them in another order. (Shaders that come from SPIR-V are written so:
+ * an input the fragment shader does not read is left out of its Metal function.)
+ */
+static NSString *const kVaryingsSource =
+    @"#include <metal_stdlib>\n"
+     "using namespace metal;\n"
+     "struct VO { float4 pos [[position]]; float a [[user(alpha)]]; float2 b [[user(beta)]]; float4 c [[user(gamma)]]; };\n"
+     "vertex VO vv(uint vid [[vertex_id]])\n"
+     "{\n"
+     "    VO o;\n"
+     "    o.pos = float4(float(vid & 1) * 2.0 - 1.0, float((vid >> 1) & 1) * 2.0 - 1.0, 0.0, 1.0);\n"
+     "    o.a = 0.2;\n"
+     "    o.b = float2(0.4, 0.6);\n"
+     "    o.c = float4(0.8, 1.0, 0.0, 0.2);\n"
+     "    return o;\n"
+     "}\n"
+     "struct FAll { float a [[user(alpha)]]; float2 b [[user(beta)]]; float4 c [[user(gamma)]]; };\n"
+     "fragment float4 f_all(FAll in [[stage_in]]) { return float4(in.a, in.b.y, in.c.x, in.c.y); }\n"
+     "struct FOne { float2 b [[user(beta)]]; };\n"
+     "fragment float4 f_one(FOne in [[stage_in]]) { return float4(in.b, 0.0, 1.0); }\n"
+     "struct FLast { float4 c [[user(gamma)]]; };\n"
+     "fragment float4 f_last(FLast in [[stage_in]]) { return in.c; }\n"
+     "struct FTurned { float4 c [[user(gamma)]]; float2 b [[user(beta)]]; float a [[user(alpha)]]; };\n"
+     "fragment float4 f_turned(FTurned in [[stage_in]]) { return float4(in.b.x, in.a, in.c.x, in.c.y); }\n"
+     "struct FTwo { float4 c [[user(gamma)]]; float a [[user(alpha)]]; };\n"
+     "fragment float4 f_two(FTwo in [[stage_in]]) { return float4(in.c.x, in.a, in.c.z, in.c.y); }\n";
+
+static bool apps_varyings(struct amt *t)
+{
+    enum { S = 8 };
+    static const struct { const char *fn; uint8_t want[4]; const char *what; } cases[] = {
+        { "f_all", { 51, 153, 204, 255 }, "all three, in the vertex function's order" },
+        { "f_one", { 102, 153, 0, 255 }, "the second of three alone" },
+        { "f_last", { 204, 255, 0, 51 }, "the third of three alone" },
+        { "f_turned", { 102, 51, 204, 255 }, "all three, in the opposite order" },
+        { "f_two", { 204, 51, 0, 255 }, "the third and then the first" },
+    };
+    id<MTLLibrary> lib = amt_library(t, kVaryingsSource, "varyings");
+    if (!lib)
+        return false;
+    id<MTLTexture> target = amt_texture2d(t, MTLPixelFormatRGBA8Unorm, S, S, MTLTextureUsageRenderTarget);
+    NEED(target, "varyings: a target");
+    for (unsigned int i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        id<MTLRenderPipelineState> pipeline = amt_pipeline(t, lib, @"vv", @(cases[i].fn), MTLPixelFormatRGBA8Unorm, nil, "varyings");
+        char name[64];
+
+        if (!pipeline)
+            continue;
+        id<MTLCommandBuffer> cb = [t->queue commandBuffer];
+        id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:amt_pass(target, 0, 0, 1, 0)];
+        NEED(e, "varyings: a render encoder");
+        [e setRenderPipelineState:pipeline];
+        [e drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [e endEncoding];
+        if (!amt_commit_wait(cb, "varyings"))
+            return false;
+        NSData *read = amt_read(t, target, 0, 0, 4, "varyings");
+        if (!read || read.length < S * S * 4)
+            return false;
+        const uint8_t *px = read.bytes;
+        int wrong = 0;
+        for (int k = 0; k < S * S * 4; k++)
+            wrong += abs((int)px[k] - cases[i].want[k % 4]) > 1;
+        CHECK(!wrong, "varyings: a fragment function that takes %s reads each by its name (a pixel: %u %u %u %u, wanted %u %u %u %u; "
+              "%d of %d bytes wrong)", cases[i].what, px[0], px[1], px[2], px[3], cases[i].want[0], cases[i].want[1], cases[i].want[2],
+              cases[i].want[3], wrong, S * S * 4);
+        snprintf(name, sizeof(name), "apps.varyings.%s", cases[i].fn);
+        amt_record(name, 'U', 1, px, S * S * 4);
+    }
+    return true;
+}
+
 bool amt_part_apps(struct amt *t)
 {
     if (amt_want("apps.cursor")) apps_cursor(t);
     if (amt_want("apps.linked")) apps_linked(t);
     if (amt_want("apps.srgb_usage")) apps_srgb_usage(t);
     if (amt_want("apps.fence")) apps_fence(t);
+    if (amt_want("apps.texels")) apps_texels(t);
+    if (amt_want("apps.grad")) apps_grad(t);
+    if (amt_want("apps.varyings")) apps_varyings(t);
     return true;
 }
