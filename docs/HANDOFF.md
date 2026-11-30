@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-11-30: every program on the card (0.21.0, branch `apps-on-card`, not released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0h. 2026-11-30, afternoon: every program on the card (ArcXe 0.21.0 and a new Metal bundle; committed on branch `apps-on-card`, not pushed, not merged, not released)
+## 0h. 2026-11-30, afternoon: every program on the card (ArcXe 0.21.0 and a new Metal bundle; developed on branch `apps-on-card`, merged into `main` and released the same day)
 
 The owner asked: "Continue on the development of the user app hardware render support of this driver project,
 make the card ready to let every program to draw on the card, create a new branch for this". Asked in a
@@ -11,7 +11,7 @@ for this session. What follows was run there (`<physical-pc>`, macOS 26.7.3, 64 
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "Every program on the card". The records are in
 `out/readings/apps-2026-11-30/` (not in the repository).
 
-- **What exists now** (`git diff main apps-on-card`; one commit, made at the owner's word the same afternoon, "Commit the working tree changes"; not pushed):
+- **What exists now** (`git log 1cc8623..7e07e18`; one commit, made at the owner's word the same afternoon, "Commit the working tree changes", and pushed at the next, "push the branch"):
   - *The list.* A star alone is every process; a line that begins with `!` takes a process off again
     (`metal/arcxe_mtl_gate.h`, `arcxe_mtl_gate_file.h`, `ArcXeMTLDriver.m`); `install_metal.sh --deny`,
     `install.sh --desktop --apps --all [--deny <name>]` (the star, `!loginwindow`, `!SecurityAgent`, and
@@ -78,8 +78,7 @@ for this session. What follows was run there (`<physical-pc>`, macOS 26.7.3, 64 
   session's SwiftUI processes (a slot the program leaves empty reads zeroes here as it would on Apple's device;
   whether these functions read it was not looked at); binary archives; the device says it is headless to
   every program but WindowServer; the kext's default for system memory is still 1,024 MiB when the config has
-  no line (the report says when buffers were refused for it); `broad` on this build; and a push, a merge and
-  a release, each the owner's to ask for.
+  no line (the report says when buffers were refused for it); and `broad` on this build.
 - **The checks to repeat after any change here:** `tests/run.sh`; the translator's library tests (the command
   is in the memory of the branch `chrome-gpu` and in 0e); on the PC `sudo env ARCXE_METAL=1
   ~/arcxe-dev/apps/arcxe-metal --only apps` (58 checks) and the other parts; forty of them at once (`for i in

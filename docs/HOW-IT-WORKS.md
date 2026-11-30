@@ -4312,7 +4312,7 @@ the bundle (`deny(1) file-map-executable`: WebKit's sandbox names the driver bun
 
 ### Every program on the card
 
-*2026-11-30 (branch `apps-on-card`), on the second physical PC (macOS 26.7.3, 64 GiB, two monitors), the desktop
+*2026-11-30 (the branch `apps-on-card`, since merged; release 0.21.0), on the second physical PC (macOS 26.7.3, 64 GiB, two monitors), the desktop
 composited on the card.* The owner asked that the card be made ready for every program to draw on, not one
 browser by name. What that is, in the order it was met:
 
