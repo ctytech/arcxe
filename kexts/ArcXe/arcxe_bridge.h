@@ -154,6 +154,19 @@ uint32_t arcxe_core_client_sleep_us(const void *core, uint32_t max_us);    /* 0:
 void     arcxe_core_client_waited(void *core, int woken);
 int      arcxe_core_serving(const void *core);
 uint32_t arcxe_core_client_count(const void *core);
+/* The clients as they are now (0.21.0), for the registry's ArcXeClientsNow: how many are open of how many there
+ * may be, how many opens were refused because that many were, their contexts, and the system memory their buffers
+ * hold of what all of them may hold together. Called inside the core, like everything here. */
+struct ArcXeClientsNow {
+    uint32_t open, limit, refusedFull, contexts;
+    uint64_t sysmemBytes, sysmemLimit, sysmemPeak;
+    uint32_t sysmemRefused;             /* buffers refused because the clients held as much as they may */
+    /* the video memory the CPU reaches (BAR 2): all of it, what is free, what is kept from buffers that may lie in
+     * system memory, how many such buffers were sent there, and the page tables that exist (4 KiB each, from it) */
+    uint64_t visibleBytes, visibleFree, visibleReserve;
+    uint32_t visibleSpared, pageTables;
+};
+void arcxe_core_clients_now(const void *core, struct ArcXeClientsNow *now);
 int      arcxe_core_client_open(void *core, void *task, int admin, void **client);
 void     arcxe_core_client_close(void *core, void *client);
 int      arcxe_core_client_call(void *core, void *client, uint32_t nr, void *arg, uint32_t size);

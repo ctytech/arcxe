@@ -56,6 +56,17 @@ struct axm_xlate_options {
 int  axm_xlate(const char *name, const char *text, int stage, const struct axm_xlate_options *o, uint32_t **spirv, size_t *bytes,
                char **json, size_t *json_bytes, char *err, size_t errlen);
 
+/*
+ * A function that calls visible functions by name ([[visible]] functions that a pipeline's descriptor links:
+ * MTLLinkedFunctions). visible_refs: the names the function's text refers to, as a JSON array of strings ("[]"
+ * for none); NULL with the reason. link: the text with those calls made calls of the functions the modules define
+ * (symbols[i] is defined in modules[i], LLVM assembly), to be translated like any other; NULL with the reason.
+ * Both are the caller's to free().
+ */
+char *axm_xlate_visible_refs(const char *text, char *err, size_t errlen);
+char *axm_xlate_link(const char *text, int stage, const char *const *symbols, const char *const *modules, size_t n,
+                     char *err, size_t errlen);
+
 /* An address in the translator's library once it is loaded (which build it is: axm_store.m), or NULL. */
 const void *axm_xlate_image(void);
 
@@ -83,5 +94,9 @@ const char *axm_store_mesa_dir(void);
 int  axm_translate_library(const void *metallib, size_t len, const struct axm_xlate_options *o, struct axm_shader **shaders,
                            unsigned int *count, char *err, size_t errlen);
 void axm_translate_free(struct axm_shader *shaders, unsigned int count);
+/* One function of a library by its name, of whatever kind (a [[visible]] one too), as LLVM assembly for the
+ * caller to free(); `type` gets the container's number for its kind (0 vertex, 1 fragment, 2 kernel, others).
+ * NULL with the reason. */
+char *axm_library_text(const void *metallib, size_t len, const char *name, int *type, char *err, size_t errlen);
 
 #endif

@@ -488,6 +488,25 @@ uint32_t arcxe_core_client_count(const void *core)
     return ((const struct xe_device *)core)->nfiles;
 }
 
+void arcxe_core_clients_now(const void *core, struct ArcXeClientsNow *now)
+{
+    const struct xe_device *xe = core;
+
+    now->open = xe->nfiles;
+    now->limit = XE_MAX_FILES;
+    now->refusedFull = xe->files_refused;
+    now->contexts = xe->user_queues;
+    now->sysmemBytes = xe->sysmem_user_bytes;
+    now->sysmemLimit = xe_sysmem_limit(xe);
+    now->sysmemPeak = xe->sysmem_user_peak;
+    now->sysmemRefused = xe->sysmem_refused;
+    now->visibleBytes = xe->vram_mgr.visible_size;
+    now->visibleFree = xe->vram_mgr.visible_avail;
+    now->visibleReserve = xe_ttm_vram_mgr_visible_reserve(xe);
+    now->visibleSpared = xe->vram_mgr.visible_spared;
+    now->pageTables = xe->pt_pool.tables;
+}
+
 int arcxe_core_client_open(void *core, void *task, int admin, void **client)
 {
     struct xe_file *xef = NULL;

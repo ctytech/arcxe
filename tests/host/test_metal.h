@@ -287,7 +287,53 @@ static void test_metal_gate(void)
         CHECK(D("WindowServer", NULL, "Window*\n") == ARCXE_GATE_WINDOWSERVER); /* and WindowServer is never on a list */
         CHECK(D("WindowServer", NULL, "*\n") == ARCXE_GATE_WINDOWSERVER);
         /* a star alone: every process that has a name */
-        CHECK(D("Finder", NULL, "*\n") == ARCXE_GATE_LISTED && D("*", NULL, "*\n") == ARCXE_GATE_LISTED);
+        CHECK(D("Finder", NULL, "*\n") == ARCXE_GATE_EVERYONE && D("*", NULL, "*\n") == ARCXE_GATE_EVERYONE);
+        CHECK(arcxe_gate_yes(ARCXE_GATE_EVERYONE) && arcxe_gate_by_list(ARCXE_GATE_EVERYONE) &&
+              arcxe_gate_by_list(ARCXE_GATE_LISTED) && !arcxe_gate_by_list(ARCXE_GATE_ENV_ON) &&
+              !arcxe_gate_by_list(ARCXE_GATE_WINDOWSERVER_ONCE) && !arcxe_gate_by_list(ARCXE_GATE_EXCLUDED));
+        CHECK(D("Finder", NULL, "  * \r\n") == ARCXE_GATE_EVERYONE);              /* blanks around the star */
+        CHECK(D("Finder", NULL, "Finder\n*\n") == ARCXE_GATE_LISTED);             /* named and everyone: named */
+        CHECK(D("Finder", NULL, "*\nFin*\n") == ARCXE_GATE_LISTED);
+        CHECK(D("Finder", NULL, "**\n") == ARCXE_GATE_NOT_ASKED);                 /* a prefix "*", not the star alone */
+        CHECK(D("*x", NULL, "**\n") == ARCXE_GATE_LISTED);
+        CHECK(D("Finder", NULL, "#*\n") == ARCXE_GATE_NOT_ASKED);
+        CHECK(arcxe_gate_decide("Finder", NULL, "x\n*\n", 2) == ARCXE_GATE_NOT_ASKED); /* a star beyond the length */
+    }
+    /* a line that begins with '!' takes a process off, wherever it stands and whatever else names the process */
+    {
+        static const char every[] = "# every program\n*\n!loginwindow\n! SecurityAgent \r\n!com.apple.dock*\n";
+
+        CHECK(D("Finder", NULL, every) == ARCXE_GATE_EVERYONE);
+        CHECK(D("loginwindow", NULL, every) == ARCXE_GATE_EXCLUDED && !arcxe_gate_yes(ARCXE_GATE_EXCLUDED));
+        CHECK(D("SecurityAgent", NULL, every) == ARCXE_GATE_EXCLUDED);             /* blanks after the '!' and around */
+        CHECK(D("com.apple.dock.extra", NULL, every) == ARCXE_GATE_EXCLUDED);      /* a prefix */
+        CHECK(D("com.apple.dock", NULL, every) == ARCXE_GATE_EXCLUDED);
+        CHECK(D("com.apple.doc", NULL, every) == ARCXE_GATE_EVERYONE);
+        CHECK(D("loginwindow2", NULL, every) == ARCXE_GATE_EVERYONE);              /* by its whole name */
+        CHECK(D("loginwindo", NULL, every) == ARCXE_GATE_EVERYONE);
+        CHECK(D("!loginwindow", NULL, every) == ARCXE_GATE_EVERYONE);              /* the '!' is not part of a name */
+        CHECK(D("Finder", NULL, "!Finder\n*\n") == ARCXE_GATE_EXCLUDED);          /* the order does not matter */
+        CHECK(D("Finder", NULL, "Finder\n!Finder\n") == ARCXE_GATE_EXCLUDED);     /* off beats named */
+        CHECK(D("Finder", NULL, "Fin*\n!Finder\n") == ARCXE_GATE_EXCLUDED);
+        CHECK(D("Finder", NULL, "Finder\n!Fin*\n") == ARCXE_GATE_EXCLUDED);
+        CHECK(D("Finder", NULL, "!Finder\n") == ARCXE_GATE_EXCLUDED);              /* off with nothing else: still no */
+        CHECK(D("Dock", NULL, "!Finder\n") == ARCXE_GATE_NOT_ASKED);
+        CHECK(D("Finder", NULL, "*\n!*\n") == ARCXE_GATE_EXCLUDED);                /* "!*": everyone off */
+        CHECK(D("Finder", NULL, "*\n!\n! \n") == ARCXE_GATE_EVERYONE);            /* a '!' alone names nobody */
+        CHECK(D("Finder", NULL, "*\n#!Finder\n") == ARCXE_GATE_EVERYONE);          /* a comment is a comment */
+        CHECK(D("Finder", NULL, "*\n!!Finder\n") == ARCXE_GATE_EVERYONE);          /* one '!', no more */
+        CHECK(D("!Finder", NULL, "*\n!!Finder\n") == ARCXE_GATE_EXCLUDED);
+        /* the environment still decides first: 1 is a device for a process the list takes off, 0 none for any */
+        CHECK(D("loginwindow", "1", every) == ARCXE_GATE_ENV_ON);
+        CHECK(D("Finder", "0", every) == ARCXE_GATE_ENV_OFF);
+        CHECK(D("WindowServer", NULL, every) == ARCXE_GATE_WINDOWSERVER);
+        /* only what the length covers: an exclusion beyond it is not there (why a list that was not read to its
+         * end is not believed at all: arcxe_mtl_gate_file.h, ARCXE_GATE_LIST_TOO_LONG) */
+        CHECK(arcxe_gate_decide("loginwindow", NULL, every, 18) == ARCXE_GATE_EVERYONE);
+        CHECK(arcxe_gate_lines(every, sizeof(every) - 1, "loginwindow") == (ARCXE_GATE_LINE_STAR | ARCXE_GATE_LINE_NOT));
+        CHECK(arcxe_gate_lines("Finder\nFin*\n*\n", 14, "Finder") == (ARCXE_GATE_LINE_NAMED | ARCXE_GATE_LINE_STAR));
+        CHECK(arcxe_gate_lines(NULL, 5, "Finder") == 0 && arcxe_gate_lines("Finder\n", 0, "Finder") == 0);
+        CHECK(arcxe_gate_listed(every, sizeof(every) - 1, "Finder") && !arcxe_gate_listed(every, sizeof(every) - 1, "loginwindow"));
         CHECK(D("", NULL, "*\n") == ARCXE_GATE_NO_NAME && D(NULL, NULL, "*\n") == ARCXE_GATE_NO_NAME);
         /* only what the length covers: a star beyond it is not there, and a prefix cut short is a name */
         CHECK(arcxe_gate_decide("Finder", NULL, "Fin*\n", 3) == ARCXE_GATE_NOT_ASKED);

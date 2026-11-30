@@ -15,6 +15,10 @@
  *        (a library that is compiled already, a framework's own for one: every function of it through the
  *        translator, and a line for each that says whether it has SPIR-V or why not. Nothing is written: `-` is
  *        where the directory would be. Needs no Metal device.)
+ *        arcxe-xlate <translator dylib> <library.metallib> <outdir> --link <function> <name>=<visible function>...
+ *        (one function of a compiled library with the library's [[visible]] functions linked into it, as a
+ *        pipeline's linked functions are: <name> is what the function calls, <visible function> what answers
+ *        the call. Writes <function>.linked.ll and <function>.spv into the directory.)
  * Built by build/build_metal.sh as out/metal/arcxe-xlate (x86_64, because the translator is built for x86_64; it
  * runs under Rosetta on Apple silicon). The translator is given the switches the driver gives it.
  */
@@ -61,6 +65,56 @@ int main(int argc, char **argv)
                     at++;
             }
             options.stage_in = stage_in;
+        } else if (argc >= 7 && !strcmp(argv[4], "--link")) {
+            NSData *library = [NSData dataWithContentsOfFile:@(argv[2]) options:NSDataReadingMappedIfSafe error:NULL];
+            const char *symbols[16], *modules[16];
+            char err[1024] = "", *text, *linked, *json = NULL;
+            uint32_t *spirv = NULL;
+            size_t bytes = 0, json_bytes = 0, n = 0;
+            int type = -1;
+
+            g_translator = [[NSURL fileURLWithPath:@(argv[1])] URLByStandardizingPath].path;
+            if (!library || !(text = axm_library_text(library.bytes, library.length, argv[5], &type, err, sizeof(err)))) {
+                fprintf(stderr, "%s: %s\n", argv[5], library ? err : "cannot read the library");
+                return 1;
+            }
+            char *refs = axm_xlate_visible_refs(text, err, sizeof(err));
+            printf("%s refers to: %s\n", argv[5], refs ? refs : err);
+            free(refs);
+            for (int i = 6; i < argc && n < 16; i++, n++) {
+                char *eq = strchr(argv[i], '=');
+                int kind = -1;
+
+                if (!eq) {
+                    fprintf(stderr, "not <name>=<visible function>: %s\n", argv[i]);
+                    return 2;
+                }
+                *eq = 0;
+                symbols[n] = argv[i];
+                if (!(modules[n] = axm_library_text(library.bytes, library.length, eq + 1, &kind, err, sizeof(err)))) {
+                    fprintf(stderr, "%s: %s\n", eq + 1, err);
+                    return 1;
+                }
+                /* (the function's own name is what its text defines: for the link it is called what the caller calls it) */
+                if (strcmp(eq + 1, argv[i])) {
+                    NSString *m = [@(modules[n]) stringByReplacingOccurrencesOfString:[NSString stringWithFormat:@"@%s(", eq + 1]
+                                                                     withString:[NSString stringWithFormat:@"@%s(", argv[i]]];
+                    modules[n] = strdup(m.UTF8String);
+                }
+            }
+            if (!(linked = axm_xlate_link(text, type, symbols, modules, n, err, sizeof(err)))) {
+                fprintf(stderr, "not linked: %s\n", err);
+                return 3;
+            }
+            [[NSFileManager defaultManager] createDirectoryAtPath:@(argv[3]) withIntermediateDirectories:YES attributes:nil error:NULL];
+            [[NSData dataWithBytes:linked length:strlen(linked)] writeToFile:[NSString stringWithFormat:@"%s/%s.linked.ll", argv[3], argv[5]] atomically:NO];
+            if (axm_xlate(argv[5], linked, type, NULL, &spirv, &bytes, &json, &json_bytes, err, sizeof(err))) {
+                fprintf(stderr, "linked, NOT TRANSLATED: %s\n", err);
+                return 3;
+            }
+            [[NSData dataWithBytes:spirv length:bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.spv", argv[3], argv[5]] atomically:NO];
+            printf("%s with %zu function(s) linked: stage %d, %zu bytes of SPIR-V\n", argv[5], n, type, bytes);
+            return 0;
         } else if (argc != 4) {
             fprintf(stderr, "usage: arcxe-xlate <libnvmtl_translate.dylib> <source.metal> <outdir> [--stage-in <words,...>]\n");
             return 2;

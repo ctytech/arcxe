@@ -261,6 +261,20 @@ int xe_ttm_vram_mgr_alloc(struct xe_device *xe, u64 size, u64 align, u32 flags, 
     return -XE_ENOSPC;
 }
 
+/*
+ * How much of the part the CPU reaches is kept from clients' buffers that could lie in system memory as well
+ * (xe_file.c, gem_create_ioctl): half of it on a card whose BAR does not reach all of its video memory, nothing
+ * on one whose BAR does.
+ */
+u64 xe_ttm_vram_mgr_visible_reserve(const struct xe_device *xe)
+{
+    const struct xe_vram_mgr *m = &xe->vram_mgr;
+
+    if (!m->ready || m->visible_size >= m->size)
+        return 0;
+    return m->visible_size / 2;
+}
+
 void xe_ttm_vram_mgr_free(struct xe_device *xe, u64 offset, u64 size)
 {
     struct xe_vram_mgr *m = &xe->vram_mgr;

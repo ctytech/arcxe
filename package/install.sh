@@ -2,7 +2,8 @@
 # Installs ArcXe.kext and ArcXeFB.kext into /Library/Extensions, the GuC firmware into /Library/ArcXe/firmware, and
 # rebuilds the Auxiliary Kernel Collection. It does not touch OpenCore: see README.md for the settings it needs.
 #
-# Usage: sudo package/install.sh [--desktop [--apps] [--allow <process name>]...] [--kexts <dir>] [--with-fb]
+# Usage: sudo package/install.sh [--desktop [--apps [--all]] [--allow <process name>]... [--deny <process name>]...]
+#                                [--kexts <dir>] [--with-fb]
 #                                [--firmware <dg2_guc_70.bin>] [--no-firmware] [--bundle <ArcXeMTLDriver.bundle>] [--dry]
 #   --desktop          everything for a desktop composited on the card: both kexts (as --with-fb), the Metal driver
 #                      bundle (package/install_metal.sh), and the settings in /Library/ArcXe/config that make the
@@ -16,6 +17,12 @@
 #                      Everything else stays off the card until it is named with --allow.
 #   --allow <name>     with --desktop --apps: also this process (its executable's name; a star at the end stands
 #                      for every name that begins so). Untried programs find what is not in the driver yet.
+#   --all              with --desktop --apps: EVERY program, not a list of names: a star alone on the list, and off
+#                      it again the two processes a login session cannot do without, loginwindow and SecurityAgent
+#                      (ArcXe 0.21.0 serves 512 connections where it served 64; README.md, "Programs on the
+#                      card", says what was tried so and what a program still finds missing).
+#   --deny <name>      with --desktop --apps: not this process, whatever else the list says (a star at the end as
+#                      for --allow). For a program that does not get on with the driver while every other has it.
 #   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
 #   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
 #   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
@@ -32,7 +39,10 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SRC="$ROOT/out/kexts"; FW=""; NOFW=0; DRY=0; KEXTS="ArcXe"; DESKTOP=0; BUNDLE="$ROOT/out/metal/ArcXeMTLDriver.bundle"
-APPS=0; ALLOW=()
+APPS=0; ALLOW=(); ALL=0
+# what --all takes off the list again: a fault of the driver inside one of these ends the login session, or stands
+# between the user and a password dialog
+ALL_DENY=( loginwindow SecurityAgent )
 # what --apps puts on the list by itself: what was tried (docs/HANDOFF.md). A browser's helpers are several programs.
 APPS_DEFAULT=( 'Google Chrome Helper*' )
 while [ $# -gt 0 ]; do
@@ -44,14 +54,18 @@ while [ $# -gt 0 ]; do
         --desktop) KEXTS="ArcXe ArcXeFB"; DESKTOP=1; shift ;;
         --apps) APPS=1; shift ;;
         --allow) ALLOW+=(--allow "${2:?}"); shift 2 ;;
+        --deny) ALLOW+=(--deny "${2:?}"); shift 2 ;;
+        --all) ALL=1; shift ;;
         --bundle) BUNDLE=${2:?}; shift 2 ;;
         --dry) DRY=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
 [ $APPS -eq 0 ] || [ $DESKTOP -eq 1 ] || { echo "--apps goes with --desktop" >&2; exit 2; }
-[ ${#ALLOW[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--allow goes with --desktop --apps" >&2; exit 2; }
+[ ${#ALLOW[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--allow and --deny go with --desktop --apps" >&2; exit 2; }
+[ $ALL -eq 0 ] || [ $APPS -eq 1 ] || { echo "--all goes with --desktop --apps" >&2; exit 2; }
 if [ $APPS -eq 1 ]; then for n in "${APPS_DEFAULT[@]}"; do ALLOW+=(--allow "$n"); done; fi
+if [ $ALL -eq 1 ]; then ALLOW+=(--allow '*'); for n in "${ALL_DENY[@]}"; do ALLOW+=(--deny "$n"); done; fi
 EXT=/Library/Extensions
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
@@ -171,7 +185,11 @@ rm -f "$STATE/desktop-guard"
 if [ $DESKTOP -eq 1 ]; then
     "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
     [ -f "$STATE/config" ] && cp -p "$STATE/config" "$BK/config"
-    { printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n'; [ $APPS -eq 0 ] || printf 'client-any-user=1\n'; } > "$STATE/config" \
+    # With every program on the card the programs' buffers in system memory, which are wired, need more than the
+    # 1024 MiB all clients share by default: a quarter of the machine's memory, between 1 and 16 GiB.
+    SYSMEM=$(( $(sysctl -n hw.memsize) / 4 / 1048576 )); [ $SYSMEM -ge 1024 ] || SYSMEM=1024; [ $SYSMEM -le 16384 ] || SYSMEM=16384
+    { printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n'; [ $APPS -eq 0 ] || printf 'client-any-user=1\n'
+      [ $ALL -eq 0 ] || printf 'client-sysmem-mb=%d\n' "$SYSMEM"; } > "$STATE/config" \
         && chown root:wheel "$STATE/config" && chmod 644 "$STATE/config" || echo "install: could not write $STATE/config" >&2
     say "settings written to $STATE/config: $(tr '\n' ' ' < "$STATE/config")"
     # The boot arguments are the machine owner's (OpenCore's config.plist); this only says what is missing.

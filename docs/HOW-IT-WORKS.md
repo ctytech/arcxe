@@ -4310,6 +4310,107 @@ process draws what web pages send it, with a kext that was written to find out h
 decodes video on the processor (the card's video engines are not brought up). Safari's GPU process cannot load
 the bundle (`deny(1) file-map-executable`: WebKit's sandbox names the driver bundles it may map).
 
+### Every program on the card
+
+*2026-11-30 (branch `apps-on-card`), on the second physical PC (macOS 26.7.3, 64 GiB, two monitors), the desktop
+composited on the card.* The owner asked that the card be made ready for every program to draw on, not one
+browser by name. What that is, in the order it was met:
+
+1. **The list says so.** A line that is a star alone gives every process with a name a device (it always
+   stood for the empty prefix; nothing had been tried with it), and a line that begins with `!` takes a process
+   off again, by name or by prefix, wherever it stands and whatever else names it
+   (`metal/arcxe_mtl_gate.h`: `arcxe_gate_lines`, the answers `ARCXE_GATE_EVERYONE` and `ARCXE_GATE_EXCLUDED`).
+   `loginwindow` and `SecurityAgent` are taken off by the installer's `--all`: a fault of the driver in one of
+   them ends the login session or stands before a password dialog. WindowServer is decided before any list, as
+   ever. The list is read to 16 KiB, and one that is longer is believed in nothing: what takes a process off
+   may stand in what was not read (`ARCXE_GATE_LIST_TOO_LONG`).
+2. **What the first thirty programs asked** (started one after another in the owner's session over SSH,
+   watched through the driver's log and the crash reports; the screen itself cannot be read from there):
+   - *AvatarKit* (the Memoji pictures of Contacts and Messages, in a helper of its own) divided by a nil
+     texture's width: it makes its snapshot's target `RGBA8Unorm_sRGB` with all three usages, and the driver
+     refused a texture whose format the card cannot write from a function. No card that is not Apple's writes
+     an sRGB format so, and the programs name the usage all the same: the texture is made now, and a function
+     that does write it is told at the dispatch (AvatarKit's own conversion kernel does, in place: that is
+     still missing). (apps.srgb_usage)
+   - *SwiftUI's renderer* (RenderBox; Weather, Calendar, Books, Stocks, the icon service and every other
+     SwiftUI program) asked a queue for its priority (`getGPUPriority`), the device for a fence (`newFence`),
+     and for pipeline states of functions the translator refused: see 3 and 4.
+   - `newBinaryArchiveWithDescriptor:` (Maps, Weather, Journal), `newTiledTextureWithBytesNoCopy:` (Books) and a
+     buffer's `newTiledTextureWithDescriptor:` (WindowServer) answer nil, and the programs go on.
+3. **A pointer that walks a buffer.** RenderBox finds a path's segment and a gradient's stop by bisection, and
+   Apple's compiler keeps the place it has reached as a pointer that the loop moves: a phi and a select of
+   pointers into the buffer argument. Logical SPIR-V has no such pointer, and the emitter refused all four
+   `path_*_vertex` functions, `uber_vertex` and the gradient fragments ("memory behind a placeholder"), which
+   in a program on the list is a pipeline state that draws nothing: every SwiftUI shape. The translator now
+   rewrites such a family before it emits (`translator/translator/src/native/buffer_cursor.rs`, `NOTICE`): the
+   family carries the number of elements from the argument where it is of one type throughout, or the number
+   of bytes where it goes through casts and byte steps (a gradient's stops lie in a `void *` buffer, 16 or 36
+   bytes apart), and whatever reads through a member indexes the argument. For vertex and fragment functions
+   only: a kernel with such pointers is built on its buffers' addresses, as Metal Performance Shaders' matrix
+   kernels have been since they were first tried, and that way is left alone. (apps.cursor: the bisection
+   by elements, by bytes in a buffer of bytes and over a union's stops in a constant buffer, and a pointer that
+   is one of two; each compared with the same loop on the processor)
+4. **A function linked into another.** SwiftUI's effects are a fragment function, `custom_effect_fragment`,
+   that calls `custom_fn`, a `[[visible]]` function it only declares; the pipeline's descriptor names the
+   function that answers (`fragmentLinkedFunctions.privateFunctions`, a function made under that name from the
+   effect: "custom_effect:distanceGradient_v1" in Calendar, Books and Freeform). The translator refuses a
+   visible function reference as such, since SPIR-V cannot link later. But here the callee is known when the
+   pipeline is made: the driver takes the caller's text and the callee's and has the translator make one of
+   them (`axm_linked_shader_of`, `metal/driver/AXMLibrary.m`; the translator's `nvmtl_link_visible`), and the
+   result is a shader of its own, by the bitcode of both. Two things in the translator's link were in the way
+   (`NOTICE`): it read the reference's metadata only in the form an LLVM with opaque pointers prints, and
+   macOS's own prints the function's type in full; and caller and callee each had a `constexpr` sampler under
+   the one name every module gives its first, so the linked text had two constants of one name and declared
+   one. (apps.linked: a callee with a sampler of its own, and a callee made under the caller's name from a
+   function with another, `specializedName`)
+5. **How many programs.** After a login with the star on the list, 17 of the session's own processes held a
+   device, and each holds two connections to the kext (Mesa opens the card twice). Three limits were met, in
+   this order, by starting more programs:
+   - *64 connections*, the kext's `XE_MAX_FILES`. 512 now (ArcXe 0.21.0); a connection that asks for nothing
+     holds a struct.
+   - *A device being made ended its process.* `mediaanalysisd` died at address 4 inside `vkCreateDevice`, a
+     minute after the login. Mesa's command builder writes through what a batch hands it without asking
+     whether it was handed anything; a batch that cannot grow hands out NULL and keeps the error. The
+     builder's commands now go to a place of the thread's own in that case, and the batch's maker returns the
+     error it always checked for (`anv/anv-macos.patch`, `genX_mi_builder.h`): the program is told "no Metal
+     device" and runs without one.
+   - *Why the batch could not grow*: `vm_bind failed with errno 28`. The page tables of every client's address
+     space lie in the part of video memory the CPU reaches, and nowhere else; on this card that is the 256 MiB
+     of BAR 2 less the 64 kept for the firmware's picture. A buffer a client wants to map, and names both
+     placements for, was put there too while there was room, and some twenty programs' mapped buffers filled
+     it. Half of that part is now kept for page tables and for buffers that can lie nowhere else, and a
+     mappable buffer goes to system memory once only that half is left (`xe_file.c`, `gem_create_ioctl`;
+     `xe_ttm_vram_mgr_visible_reserve`). With that, 40 copies of the test program started at once beside the
+     session (120 connections, 1,104 page tables at the peak) each got a device and passed its 252 checks,
+     where before 22 of 24 were refused.
+   - *System memory.* A program that only holds a device has about 12 MiB of wired system memory in buffers;
+     all clients together may hold `client-sysmem-mb` (1,024 without the line). The peak of the 40 was 1,487
+     MiB. The installer's `--all` writes a quarter of the machine's memory, between 1 and 16 GiB.
+   The registry has the account as it is now, `ArcXeClientsNow` (brought up to date when `debug.arcxe_agdc` is
+   read): connections open and refused, contexts, system memory held, its peak and refusals, the reachable
+   video memory free and kept, page tables, and how many mapped buffers were sent to system memory. The report
+   prints it under "programs on the card".
+
+**What ran so**, on the last build: the login session's 17 processes; 38 of macOS's applications one after
+another, each open for some seconds (the list is in the README), every one up at the end of its turn and no
+crash report from any; Chrome as before (every feature of `chrome://gpu` enabled, WebGL 1 and 2 read back
+right); the test program's parts, each with the totals it had before, and the new part `apps`, 58 checks.
+After the last fixes the driver's log of a fourteen-program round had three lines: two binary archives and a
+tiled texture.
+
+**What it is not.** Minutes, and nobody working in a program. That a window shows what it should was not
+seen by this session at all: the screen cannot be captured over SSH there, so "ran" means started, stayed up
+and logged nothing. What a program still meets and is told in the log: **tessellation** (AvatarKit's Memoji is
+SceneKit with subdivision: its pipeline states draw nothing); **an sRGB texture written by a kernel** (the
+same program); a kernel's stage input of a kind the translator does not take (its `blend_generic` kernels);
+binary archives and tiled textures. **WebKit's GPU process cannot load the bundle**, so Safari and every
+program that shows web content through WebKit draw as before: its sandbox maps code from
+`/System/Library/Extensions`, `/System/Library/Frameworks` and the cryptexes, and reads `/Library/GPUBundles`
+without being allowed to map from it (`com.apple.WebKit.GPUProcess.sb`; `GamePolicyAgent` is refused the same
+way). And even with the bundle mapped, that sandbox filters the calls on an accelerator's user client by their
+numbers. Where a bundle would have to lie for that process, and which of the driver's calls its filter lets
+through, is the next thing to find out. The list is still no lock ([above](#a-browsers-gpu-process-on-the-card)).
+
 ### What did not run
 
 - **Tier 2 of argument buffers as an announcement**: what it adds runs on the card (with `--unannounced`), the

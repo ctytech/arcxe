@@ -18,7 +18,7 @@ also under macOS 26.7.3 (25G342):
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; of what those families name, tessellation is not there yet, and indirect command buffers only as far as the processor fills them |
-| Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list; nothing but what is on it is touched |
+| Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list. **The list may say "every program"** (ArcXe 0.21.0 and the Metal bundle that goes with it; not in a release yet): on one PC a desktop session and 38 of macOS's own applications ran so, each with a Metal device, for minutes ("Programs on the card" below says what that showed and what is still missing) |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
@@ -61,11 +61,17 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   on the card: a program that uses them is told so at the call. A shader the translator cannot translate gives
   a listed program a pipeline that draws nothing, and a line in the log. No video decode or encode engines (a browser decodes video on the processor), no
   compute-only queues.
-- **Programs are new.** One browser was tried (Google Chrome 158) and nothing else. Each program that is given
-  a device finds what the driver has not; that is why there is a list and not a switch for everything. Safari's
-  GPU process cannot load the driver at all (its sandbox names the driver bundles it may map, and this is none
-  of them). WindowServer is still told GPU family Common1: Core Animation chooses other shaders for Mac2, one of
-  which the shader translator cannot translate yet.
+- **Programs are new.** One browser was tried by name (Google Chrome 158). With every program given a device
+  (the list's star) a desktop session and 38 of macOS's own applications were started on one PC and watched for
+  minutes each, by what they logged and whether they stayed up; nobody has worked in them, and what their
+  windows show was not compared with anything. Each program that is given a device finds what the driver has
+  not: a function the translator cannot translate draws nothing, and a call that is not there answers nil.
+  Known to be missing for them: tessellation (a Memoji), writing an sRGB texture from a kernel (the same),
+  binary archives, and what is listed under "Programs on the card". **Safari and every program that shows web
+  pages through WebKit stay off the card**: WebKit's GPU process may map code from `/System/Library/Extensions`
+  and not from `/Library/GPUBundles`, where a driver that is not Apple's has to be. WindowServer is still told
+  GPU family Common1: Core Animation chooses other shaders for Mac2, one of which the shader translator cannot
+  translate yet.
 - **Not hardened by time.** The longest desktop session so far is about an hour. Two private Metal methods that
   WindowServer needs were found the hard way, by WindowServer ending; there may be more
   (`tools/arcxe-regid.m --inherited` lists the candidates).
@@ -170,8 +176,8 @@ Google Chrome Helper*
 ```
 
 One name to a line; a line that ends in a star stands for every name that begins so (a browser's helpers are
-several programs, and which of them draws has changed between versions); `*` alone is every process, which
-nothing was tried with. Add a program with `--allow '<name>'` (the name of its executable, as Activity Monitor
+several programs, and which of them draws has changed between versions); `*` alone is every process ("Every
+program" below). Add a program with `--allow '<name>'` (the name of its executable, as Activity Monitor
 shows the process; other browsers of the same engine and applications built on it draw in a helper of their own
 name, "Chromium Helper (GPU)", "Code Helper (GPU)" and the like, none of which was tried), or by hand: the
 file is root's, and a process is asked once, when it first uses Metal, so restart the program after a change.
@@ -194,6 +200,57 @@ rasterization, WebGL, WebGL2 and WebGPU, with "ANGLE (Intel, ANGLE Metal Rendere
 Graphics (DG2) ...)" as the renderer. The first seconds of a page that has new shaders are slow: every shader
 goes from Metal's intermediate code to the card's, and what is kept of that on disk a sandboxed process may
 not be allowed to write.
+
+**Every program.** (ArcXe 0.21.0 and its Metal bundle; built from this repository, not in a release yet.)
+
+```bash
+sudo package/install.sh --desktop --apps --all
+```
+
+writes a star alone on the list, takes two processes off it again, and gives the programs' buffers more of the
+machine's memory than the default:
+
+```
+Google Chrome Helper*
+*
+!loginwindow
+!SecurityAgent
+```
+
+A line that begins with `!` takes a process off the list whatever else names it, by its name or by a prefix
+with a star (`--deny '<name>'` writes one). `loginwindow` and `SecurityAgent` are taken off because a fault of
+the driver inside them would end the login session or stand in front of a password dialog; neither was ever
+given a device. WindowServer is not on any list: its device is the boot session's. In
+`/Library/ArcXe/config` the installer adds `client-sysmem-mb=<a quarter of the machine's memory, between 1024
+and 16384>`: a program that only holds a device costs about 12 MiB of wired system memory, and all programs
+together may hold what that line says (1024 MiB without it).
+
+What this was tried with, on one PC (Ryzen 5 4500, 64 GiB, macOS 26.7.3, two monitors), on 2026-11-30:
+
+- A login with the star on the list: Finder, Control Center, Notification Center, Spotlight, the wallpaper,
+  the input menus, the icon service and ten more of the session's own processes each got a device (17
+  processes, 38 connections to the kext); WindowServer composited on the card as before.
+- 38 of macOS's applications started one after another and left open for some seconds each (Preview, Maps,
+  Chess, TextEdit, Calculator, Notes, Photos, QuickTime Player, System Settings, Weather, Stocks, Freeform,
+  Music, Books, App Store, Font Book, Photo Booth, Calendar, Contacts, Reminders, Mail, Messages, News,
+  Podcasts, TV, Clock, Home, Shortcuts, Dictionary, Stickies, Tips, Journal, Passwords, Safari, Terminal,
+  Activity Monitor, Console, Disk Utility): every one stayed up, none left a crash report.
+- 40 copies of the test program started at once beside that session: each got a device and passed its 252
+  checks (120 connections open at the peak).
+
+What it took, each found by doing the above: SwiftUI's renderer draws every path and gradient with functions
+that walk a buffer with a pointer (the translator now makes the pointer an index) and its effects with a
+function linked into another (the driver now links them); the kext served 64 connections and a program makes
+two (512 now); the part of video memory the CPU reaches, 192 MiB on this card, was used up by twenty programs'
+mapped buffers and left the next one no page tables (half of it is kept for them now); and Mesa wrote through
+a null pointer when a batch could not grow, which ended whatever program was asking for its device (it fails
+now, and the program runs without one). [docs/HANDOFF.md](docs/HANDOFF.md), section 0h, has the account.
+
+What a program may still find missing, each said in the log when it is met (`tools/arcxe-report.sh`, "missing
+for a program"): tessellation, an sRGB texture written by a kernel, binary archives, tiled textures, video
+decoding on the card. **Nobody has looked at these programs' windows for long or worked in them**: that they
+start, stay up and log nothing is what was seen. If a program does not get on with the driver, take it off:
+`sudo package/install_metal.sh --bundle <the installed bundle> --deny '<name>'`, and start it again.
 
 After the restart:
 

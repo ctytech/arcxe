@@ -650,7 +650,10 @@ fn rewrite_visible_reference_stubs<'a>(
 fn air_visible_function_references(
     module: &str,
 ) -> Result<Vec<AirVisibleFunctionReference>, String> {
-    const MARKER: &str = "!\"air.visible_function_reference\", ptr ";
+    // ArcXe (2026-11-30): the stub's type is `ptr` in the text of an LLVM with opaque pointers and the function's
+    // type in full (`<4 x half> (<2 x float>, ...)* @custom_fn.MTL_VISIBLE_FN_REF`) in the text macOS's own LLVM
+    // prints, which is what a driver on macOS has. Either way the stub is the first global of the node.
+    const MARKER: &str = "!\"air.visible_function_reference\", ";
     let mut references = Vec::new();
     let mut stubs = HashMap::<String, String>::default();
     for line in module.lines() {
@@ -1742,6 +1745,206 @@ mod extern_link_tests {
         let f = "define float @_Z1ff(float %0) #0 {\n  %2 = call float @_ZL1hf(float %0)\n  ret float %2\n}\ndefine internal float @_ZL1hf(float %0) #0 {\n  ret float 2.0\n}\n";
         let e = link_extern_definitions(&k, &[f.to_string()]).expect_err("must refuse");
         assert!(e.contains("_ZL1hf"), "{e}");
+    }
+}
+
+// ArcXe (2026-11-30): the samplers a linked function declares itself.
+//
+// A function that samples with a `constexpr sampler` has the sampler's state as a constant, `@__air_sampler_state`
+// (the next ones `.1`, `.2`), and a line of module metadata that says the constant is one
+// (`!air.sampler_states`). Every module calls its first one the same, so a caller and a visible function that
+// each declare a sampler came out of the link as one text with two constants of one name and one line of
+// metadata, the caller's: the visible function's sampler was a sampler nobody had declared, and a driver that
+// checks a module against its reflection refused it ("the shader's module declares an argument the translator's
+// reflection does not name"). SwiftUI's renderer links its effects so (RenderBox: `custom_effect_fragment` and
+// `distanceGradient_v1` both sample).
+//
+// So before the link each linked module's samplers get names of their own (the same names for the same module,
+// by what its text is, so that a module linked for two references is still one module), and after it the nodes
+// that declare them are added to the linked text's list.
+
+fn is_global_name_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'$' | b'-')
+}
+
+fn rename_whole_global(line: &str, from: &str, to: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let mut at = 0;
+    while let Some(found) = line[at..].find(from) {
+        let start = at + found;
+        let end = start + from.len();
+        out.push_str(&line[at..start]);
+        if line.as_bytes().get(end).is_some_and(|byte| is_global_name_byte(*byte)) {
+            out.push_str(from);
+        } else {
+            out.push_str(to);
+        }
+        at = end;
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+/// The linkage with each linked module's own samplers named apart, and the metadata nodes that declare them
+/// (`!{!"air.sampler_state", ... @name}`), for `name_carried_samplers`.
+pub fn with_linked_samplers_apart(linkage: &LinkedFunctionLinkage) -> (LinkedFunctionLinkage, Vec<String>) {
+    const SAMPLER: &str = "@__air_sampler_state";
+    let mut out = linkage.clone();
+    let mut nodes = Vec::new();
+    for reference in &mut out.visible_references {
+        let mut names: Vec<String> = reference
+            .module_ll
+            .lines()
+            .filter(|line| line.starts_with(SAMPLER))
+            .filter_map(|line| line.split(" = ").next())
+            .map(|name| name.trim().to_string())
+            .collect();
+        if names.is_empty() {
+            continue;
+        }
+        // (the longest first: "@__air_sampler_state.1" before the name it begins with)
+        names.sort_by(|a, b| b.len().cmp(&a.len()).then(a.cmp(b)));
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in reference.module_ll.bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+        }
+        let mut text = String::with_capacity(reference.module_ll.len() + 256);
+        for line in reference.module_ll.lines() {
+            let mut line = line.to_string();
+            for name in &names {
+                line = rename_whole_global(&line, name, &format!("{name}.linked{hash:016x}"));
+            }
+            if line.starts_with('!') && line.contains("= !{!\"air.sampler_state\"") {
+                if let Some(at) = line.find("!{") {
+                    if !nodes.iter().any(|node| node == &line[at..]) {
+                        nodes.push(line[at..].to_string());
+                    }
+                }
+            }
+            text.push_str(&line);
+            text.push('\n');
+        }
+        reference.module_ll = text;
+    }
+    (out, nodes)
+}
+
+/// The linked text with the nodes of `with_linked_samplers_apart` in its list of samplers, for every sampler
+/// the link has brought along.
+pub fn name_carried_samplers(linked: String, nodes: &[String]) -> String {
+    let carried: Vec<&String> = nodes
+        .iter()
+        .filter(|node| {
+            node.find('@').is_some_and(|at| {
+                let name: String =
+                    node[at + 1..].bytes().take_while(|byte| is_global_name_byte(*byte)).map(char::from).collect();
+                linked.lines().any(|line| line.strip_prefix('@').is_some_and(|rest| rest.starts_with(&format!("{name} = "))))
+            })
+        })
+        .collect();
+    if carried.is_empty() {
+        return linked;
+    }
+    let mut next = linked
+        .lines()
+        .filter_map(|line| line.strip_prefix('!')?.split_once(" = ")?.0.parse::<u64>().ok())
+        .max()
+        .map_or(0, |highest| highest + 1);
+    let mut ids = Vec::new();
+    let mut added = String::new();
+    for node in carried {
+        added.push_str(&format!("!{next} = {node}\n"));
+        ids.push(format!("!{next}"));
+        next += 1;
+    }
+    const LIST: &str = "!air.sampler_states = !{";
+    let mut out = String::with_capacity(linked.len() + added.len() + 64);
+    let mut listed = false;
+    for line in linked.lines() {
+        match line.strip_prefix(LIST).and_then(|rest| rest.strip_suffix('}')) {
+            Some(already) if !listed => {
+                let separator = if already.trim().is_empty() { "" } else { ", " };
+                out.push_str(&format!("{LIST}{already}{separator}{}}}\n", ids.join(", ")));
+                listed = true;
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    if !listed {
+        out.push_str(&format!("{LIST}{}}}\n", ids.join(", ")));
+    }
+    out.push_str(&added);
+    out
+}
+
+#[cfg(test)]
+mod linked_sampler_tests {
+    use super::*;
+
+    const CALLEE: &str = "@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 7, i64 0], align 8\n\
+@__air_sampler_state.1 = internal addrspace(2) constant [2 x i64] [i64 9, i64 0], align 8\n\
+define float @f(float %0) {\n  %2 = call float @s(ptr addrspace(2) @__air_sampler_state, ptr addrspace(2) @__air_sampler_state.1)\n  ret float %2\n}\n\
+!air.sampler_states = !{!3, !4}\n\
+!3 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state}\n\
+!4 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state.1}\n";
+
+    fn linkage() -> LinkedFunctionLinkage {
+        LinkedFunctionLinkage {
+            visible_references: vec![LinkedFunctionReference { symbol: "f".to_string(), module_ll: CALLEE.to_string() }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_linked_modules_samplers_get_names_of_their_own() {
+        let (apart, nodes) = with_linked_samplers_apart(&linkage());
+        let module = &apart.visible_references[0].module_ll;
+        assert!(!module.contains("@__air_sampler_state,") && !module.contains("@__air_sampler_state)"), "{module}");
+        assert!(!module.contains("@__air_sampler_state = ") && !module.contains("@__air_sampler_state.1 = "), "{module}");
+        assert_eq!(nodes.len(), 2, "{nodes:?}");
+        assert!(nodes[0].starts_with("!{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state.linked"), "{nodes:?}");
+        assert!(nodes[1].contains("@__air_sampler_state.1.linked"), "{nodes:?}");
+        // the same module gets the same names again
+        let (again, _) = with_linked_samplers_apart(&linkage());
+        assert_eq!(again.visible_references[0].module_ll, *module);
+        // a module without a sampler is left as it is
+        let plain = LinkedFunctionLinkage {
+            visible_references: vec![LinkedFunctionReference { symbol: "g".to_string(), module_ll: "define float @g() {\n  ret float 1.0\n}\n".to_string() }],
+            ..Default::default()
+        };
+        let (same, none) = with_linked_samplers_apart(&plain);
+        assert_eq!(same, plain);
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn the_carried_samplers_are_listed_in_the_linked_text() {
+        let (apart, nodes) = with_linked_samplers_apart(&linkage());
+        let caller = "@__air_sampler_state = internal addrspace(2) constant [2 x i64] [i64 1, i64 0], align 8\n\
+define float @main0() {\n  ret float 0.0\n}\n\
+!air.sampler_states = !{!8}\n\
+!8 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state}\n\
+!12 = !{i32 1}\n";
+        // what the link does with a linked module: its lines that are not metadata, behind the caller's
+        let mut linked = caller.to_string();
+        for line in apart.visible_references[0].module_ll.lines().filter(|line| !line.starts_with('!')) {
+            linked.push_str(line);
+            linked.push('\n');
+        }
+        let named = name_carried_samplers(linked.clone(), &nodes);
+        assert!(named.contains("!air.sampler_states = !{!8, !13, !14}\n"), "{named}");
+        assert!(named.contains("!13 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state.linked"), "{named}");
+        assert!(named.contains("!14 = !{!\"air.sampler_state\", ptr addrspace(2) @__air_sampler_state.1.linked"), "{named}");
+        // a caller without a list gets one
+        let bare = linked.replace("!air.sampler_states = !{!8}\n", "");
+        let named = name_carried_samplers(bare, &nodes);
+        assert!(named.contains("!air.sampler_states = !{!13, !14}\n"), "{named}");
+        // a sampler the link did not bring along is not listed, and nothing to list leaves the text alone
+        assert_eq!(name_carried_samplers(caller.to_string(), &nodes), caller);
+        assert_eq!(name_carried_samplers(linked.clone(), &[]), linked);
     }
 }
 

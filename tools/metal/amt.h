@@ -105,6 +105,7 @@ bool amt_part_every(struct amt *t);     /* what every Metal device has: constant
 bool amt_part_argbuf(struct amt *t);    /* argument buffers: encoders and their layout, render, compute, nested, arrays */
 bool amt_part_caps(struct amt *t);      /* what the device says of itself against what it does */
 bool amt_part_family(struct amt *t);    /* what the GPU families above Common1 add: several viewports, layered passes, ... */
+bool amt_part_apps(struct amt *t);      /* what programs nobody here wrote asked: a pointer that walks a buffer, linked functions, ... */
 bool amt_part_frameworks(struct amt *t);    /* Apple's frameworks drawing offscreen on the device */
 bool amt_part_broad(struct amt *t);     /* the same frameworks broadly: every Core Image filter, MPS kernels, scenes */
 bool amt_part_layer(struct amt *t);     /* a CAMetalLayer on the device, without a window: drawables and presenting */

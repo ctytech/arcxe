@@ -76,13 +76,17 @@ desktop() {
 }
 # Programs on the card (README.md, "Programs on the card"): who may open it, who is on the list, who has it open.
 programs() {
-    local cfg list=/Library/GPUBundles/ArcXeMTLDriver.allow old=/Library/ArcXe/metal-allow names any=0 holders gates
+    local cfg list=/Library/GPUBundles/ArcXeMTLDriver.allow old=/Library/ArcXe/metal-allow names any=0 holders gates now
     echo "== programs on the card"
     cfg=$(tr '\n' ' ' < /Library/ArcXe/config 2>/dev/null)
     case " $cfg " in *" client-any-user=1 "*) any=1 ;; esac
     if [ -f "$list" ]; then
         names=$(grep -v '^#' "$list" | grep . | tr '\n' ';' | sed 's/;$//; s/;/; /g')
         echo "  the list ($list): ${names:-empty}"
+        if grep -v '^#' "$list" | tr -d ' \t\r' | grep -qx '\*'; then
+            echo "  a star alone is on it: EVERY program gets a Metal device, but WindowServer (its own, from the boot session) and: $(grep '^[[:space:]]*!' "$list" | sed 's/^[[:space:]]*![[:space:]]*//' | tr '\n' ' ' | sed 's/ $//; s/^$/none/')"
+        fi
+        [ "$(wc -c < "$list")" -lt 16384 ] || echo "  NOT READY: $list is longer than the driver reads (16 KiB): none of it is believed"
         [ "$(stat -f %u "$list" 2>/dev/null)" = 0 ] && [ $(( 0$(stat -f %Lp "$list" 2>/dev/null) & 022 )) -eq 0 ] \
             || echo "  NOT READY: $list must be root's and writable by nobody else, or it is not believed: sudo chown root:wheel $list; sudo chmod 644 $list"
     else
@@ -97,9 +101,22 @@ programs() {
     fi
     holders=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | sed -n 's/.*"IOUserClientCreator" = "pid \([0-9]*\), \(.*\)"$/\2 (\1)/p' | sort | uniq -c | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "%s x%d; ", $0, n }')
     echo "  connections open now: ${holders:-none}"
+    # (ArcXe 0.21.0: the kext's own account, brought up to date by the read of debug.arcxe_agdc above)
+    now=$(ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | sed -n 's/.*"ArcXeClientsNow" = {\(.*\)}.*/\1/p')
+    if [ -n "$now" ]; then
+        num() { printf '%s' "$now" | tr ',' '\n' | sed -n "s/^\"$1\"=\([0-9]*\)$/\1/p" | head -1; }
+        echo "  the card's clients: $(num Open) open of $(num Limit) (opens refused at the limit: $(num RefusedAtTheLimit)), $(num Contexts) contexts, $(( $(num SystemMemoryBytes) >> 20 )) MiB of system memory held of $(( $(num SystemMemoryLimitBytes) >> 20 )) MiB for all of them (the most at once: $(( $(num SystemMemoryPeakBytes) >> 20 )) MiB; buffers refused at that limit: $(num SystemMemoryRefusals))"
+        [ -z "$(num ReachableVideoMemoryBytes)" ] || echo "  video memory the CPU reaches (page tables and mapped buffers): $(( $(num ReachableVideoMemoryFreeBytes) >> 20 )) MiB free of $(( $(num ReachableVideoMemoryBytes) >> 20 )) MiB, $(( $(num ReachableVideoMemoryKeptBytes) >> 20 )) MiB of it kept for page tables; $(num PageTables) page tables; $(num MappedBuffersSentToSystemMemory) mapped buffers were put in system memory instead"
+        [ "$(num SystemMemoryRefusals)" = 0 ] || echo "  NOTE: programs were refused buffers because all of them together held the system memory they may (client-sysmem-mb=<MiB> in /Library/ArcXe/config raises it, read at the bring-up; package/install.sh --desktop --apps --all writes a quarter of the machine's memory)"
+        [ "$(num RefusedAtTheLimit)" = 0 ] || echo "  NOTE: programs were refused the card because $(num Limit) connections were open (each then runs without a Metal device)"
+    fi
     gates=$(log show --last 30m --style compact --predicate 'eventMessage CONTAINS "ArcXeMTL gate:" AND eventMessage CONTAINS ": a device"' 2>/dev/null \
         | sed -n 's/.*ArcXeMTL gate: \(.*\)$/\1/p' | tail -6)
     [ -n "$gates" ] && { echo "  given a device in the last half hour (the newest six):"; printf '%s\n' "$gates" | sed 's/^/    /'; }
+    # what programs asked of the driver and did not get, or got with a pipeline state that draws nothing
+    gates=$(log show --last 30m --style compact --predicate 'eventMessage CONTAINS "ArcXeMTL:" AND (eventMessage CONTAINS "is not in this driver yet" OR eventMessage CONTAINS "It is answered with a state that")' 2>/dev/null \
+        | sed -n 's/^[^(]* \([^ ]*\)\[[0-9]*:[0-9a-f]*\] (libarcxe_metal.dylib) ArcXeMTL: \(.*\)$/\1: \2/p' | cut -c1-200 | sort | uniq -c | sort -rn | head -8)
+    [ -n "$gates" ] && { echo "  missing for a program in the last half hour (the commonest eight; a function not translated draws nothing):"; printf '%s\n' "$gates" | sed 's/^/    /'; }
     gates=$(log show --last 30m --style compact --predicate 'eventMessage CONTAINS "ArcXeMTL: no Metal device"' 2>/dev/null | sed -n 's/.*\(ArcXeMTL: no Metal device in .*\)$/\1/p' | sort | uniq -c | tail -4)
     [ -n "$gates" ] && { echo "  refused after the gate said yes:"; printf '%s\n' "$gates" | sed 's/^/    /'; }
 }

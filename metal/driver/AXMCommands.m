@@ -407,6 +407,10 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
 /* (not public; Core Image sets them on a queue of its own. There is one priority here.) */
 - (void)setGPUPriority:(NSUInteger)priority { }
 - (void)setBackgroundGPUPriority:(NSUInteger)priority { }
+/* (and SwiftUI's renderer asks what they are, of every queue it makes: Weather, Calendar, Books, TV. 0 is the
+ * priority of a queue nothing was said of.) */
+- (NSUInteger)getGPUPriority { return 0; }
+- (NSUInteger)getBackgroundGPUPriority { return 0; }
 /* Not public either, and of Metal's own base class of every queue: what Apple's frameworks ask of one. */
 - (BOOL)isProfilingEnabled { return NO; }
 - (void)setProfilingEnabled:(BOOL)on { }

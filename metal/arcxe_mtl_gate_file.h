@@ -10,7 +10,9 @@
  *   - what was opened is looked at before it is read: only a regular file of the wanted owner's (root, in the
  *     bundle) that nobody else can write is read at all;
  *   - a read that an interrupt cut short is tried again, a few times and no more;
- *   - a list longer than the buffer counts as far as its last whole line (arcxe_gate_list_whole);
+ *   - a list longer than the buffer is read as far as its last whole line (arcxe_gate_list_whole) and said to
+ *     be too long: a line that takes a process off the list may stand in what was not read, so the caller
+ *     believes none of it (ArcXeMTLDriver.m);
  *   - nothing is written anywhere, and every failure is "no list", with the reason for the gate's log line.
  */
 #ifndef ARCXE_MTL_GATE_FILE_H
@@ -28,6 +30,7 @@ enum arcxe_gate_list_state {
     ARCXE_GATE_LIST_NO_OPEN,        /* it could not be opened: not there, a link, or the process may not (*err says) */
     ARCXE_GATE_LIST_NOT_OURS,       /* it is not a regular file of the wanted owner's, or others can write it */
     ARCXE_GATE_LIST_NO_READ,        /* it was opened and could not be read (*err says) */
+    ARCXE_GATE_LIST_TOO_LONG,       /* it filled the buffer: *len bytes are its whole lines, and there may be more */
 };
 
 static inline enum arcxe_gate_list_state arcxe_gate_read_list(const char *path, unsigned int owner, char *text,
@@ -61,6 +64,8 @@ static inline enum arcxe_gate_list_state arcxe_gate_read_list(const char *path, 
             state = ARCXE_GATE_LIST_NO_READ;
         } else {
             *len = arcxe_gate_list_whole(text, (size_t)n, cap);
+            if ((size_t)n >= cap)
+                state = ARCXE_GATE_LIST_TOO_LONG;
         }
     }
     close(fd);
@@ -74,6 +79,7 @@ static inline const char *arcxe_gate_list_words(enum arcxe_gate_list_state s)
     case ARCXE_GATE_LIST_NO_OPEN:   return "list not opened";
     case ARCXE_GATE_LIST_NOT_OURS:  return "list not root's own file";
     case ARCXE_GATE_LIST_NO_READ:   return "list not read";
+    case ARCXE_GATE_LIST_TOO_LONG:  return "list longer than is read: not believed";
     }
     return "list ?";
 }

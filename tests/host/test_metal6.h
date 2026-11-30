@@ -75,8 +75,8 @@ static void test_metal_gate_early(void)
                 }
             }
     }
-    /* every answer has its words, and exactly the three affirmative answers give a device */
-    for (int i = ARCXE_GATE_NO_NAME; i <= ARCXE_GATE_WINDOWSERVER_ONCE; i++) {
+    /* every answer has its words, and exactly the four affirmative answers give a device */
+    for (int i = ARCXE_GATE_NO_NAME; i < ARCXE_GATE_ANSWERS; i++) {
         const char *w = arcxe_gate_words((enum arcxe_gate_answer)i);
 
         CHECK(w && w[0]);
@@ -168,11 +168,16 @@ static void test_metal_gate_file(void)
     fd = open(path, O_WRONLY | O_TRUNC);
     CHECK(fd >= 0 && write(fd, "first\narcxe-metal-helper\nlast\n", 30) == 30 && close(fd) == 0);
     st = arcxe_gate_read_list(path, me, text, 17, &len, &err);      /* 17 bytes: "first\narcxe-metal" */
-    CHECK(st == ARCXE_GATE_LIST_READ && len == 6);
+    CHECK(st == ARCXE_GATE_LIST_TOO_LONG && len == 6);      /* said to be too long: the caller believes none of it */
     CHECK(arcxe_gate_decide("first", NULL, text, len) == ARCXE_GATE_LISTED);
     CHECK(arcxe_gate_decide("arcxe-metal", NULL, text, len) == ARCXE_GATE_NOT_ASKED);
     st = arcxe_gate_read_list(path, me, text, 5, &len, &err);       /* not even one line fits */
-    CHECK(st == ARCXE_GATE_LIST_READ && len == 0);
+    CHECK(st == ARCXE_GATE_LIST_TOO_LONG && len == 0);
+    st = arcxe_gate_read_list(path, me, text, 30, &len, &err);      /* exactly as long as the buffer: there may be more */
+    CHECK(st == ARCXE_GATE_LIST_TOO_LONG && len == 30);
+    st = arcxe_gate_read_list(path, me, text, 31, &len, &err);      /* one byte to spare: all of it */
+    CHECK(st == ARCXE_GATE_LIST_READ && len == 30);
+    CHECK(arcxe_gate_list_words(ARCXE_GATE_LIST_TOO_LONG)[0] && arcxe_gate_list_words(ARCXE_GATE_LIST_READ)[0]);
     st = arcxe_gate_read_list(path, me, text, sizeof(text), &len, &err);
     CHECK(st == ARCXE_GATE_LIST_READ && len == 30);
 

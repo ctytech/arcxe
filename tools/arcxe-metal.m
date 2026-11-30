@@ -496,7 +496,7 @@ static bool part_triangle(struct run *r, int frame, bool report)
 
 enum { PART_ALL, PART_DEVICES, PART_RESOURCES, PART_CLEAR, PART_TRIANGLE, PART_EVERYTHING, PART_BIND, PART_TEXTURE,
        PART_RASTER, PART_COMPUTE, PART_BLIT, PART_GAPS, PART_EVERY, PART_ARGBUF, PART_CAPS, PART_FRAMEWORKS, PART_BROAD, PART_LAYER,
-       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST, PART_FAMILY };
+       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST, PART_FAMILY, PART_APPS };
 
 /* resources, clear, triangle: as before the parts of tools/metal/ existed */
 static bool run_old(struct run *r, int part, double t0)
@@ -534,6 +534,7 @@ static bool run_parts(struct run *r, int part)
         { PART_EVERY, "every", amt_part_every },    { PART_ARGBUF, "argbuf", amt_part_argbuf },
         { PART_CAPS, "caps", amt_part_caps },
         { PART_FAMILY, "family", amt_part_family },
+        { PART_APPS, "apps", amt_part_apps },
         { PART_FRAMEWORKS, "frameworks", amt_part_frameworks },
         { PART_BROAD, "broad", amt_part_broad },
         { PART_LAYER, "layer", amt_part_layer },
@@ -624,7 +625,8 @@ int main(int argc, char **argv)
                    !strcmp(p, "gaps") ? PART_GAPS : !strcmp(p, "every") ? PART_EVERY : !strcmp(p, "argbuf") ? PART_ARGBUF :
                    !strcmp(p, "frameworks") ? PART_FRAMEWORKS : !strcmp(p, "broad") ? PART_BROAD : !strcmp(p, "layer") ? PART_LAYER :
                    !strcmp(p, "compositor") ? PART_COMPOSITOR : !strcmp(p, "server") ? PART_SERVER : !strcmp(p, "pipe") ? PART_PIPE :
-                   !strcmp(p, "lost") ? PART_LOST : !strcmp(p, "family") ? PART_FAMILY : -1;
+                   !strcmp(p, "lost") ? PART_LOST : !strcmp(p, "family") ? PART_FAMILY :
+                   !strcmp(p, "apps") ? PART_APPS : -1;
         } else if (!strcmp(argv[i], "--all"))
             part = PART_EVERYTHING;
         else if (!strcmp(argv[i], "--ref"))

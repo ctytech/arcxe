@@ -47,10 +47,12 @@ Direct Rendering Manager headers (MIT-style permission notice in each file)
 Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
   Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
   commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
-  - anv/anv-macos.patch holds this project's changes to 23 of Mesa's files (the build files, src/util,
+  - anv/anv-macos.patch holds this project's changes to 24 of Mesa's files (the build files, src/util,
     src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build,
-    src/intel/vulkan, and one line of src/compiler/spirv/vtn_structured_cfg.c, a fix that is not specific to
-    macOS), under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel Vulkan driver
+    src/intel/vulkan, and two fixes that are not specific to macOS: one line of
+    src/compiler/spirv/vtn_structured_cfg.c, and in src/intel/vulkan/genX_mi_builder.h a place for the command
+    builder's commands when a batch could not grow, where it wrote through the NULL the batch hands out),
+    under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel Vulkan driver
     with those changes.
   - anv/arcxe/libdrm/xf86drm.h declares the device and version types the way Mesa's src/util/libdrm.h does
     (MIT, Copyright (c) 2023 Google, Inc., notice kept in the file); the names, arguments and return values of
@@ -186,6 +188,30 @@ Shader translator: translator/ (LGPL-3.0-or-later)
       without framebuffer fetch: found by Khronos's WebGL 2 conformance tests in a browser
       (conformance2/extensions/webgl-shader-pixel-local-storage); tools/metal/amt_family.m has it on the card
       (family.raster_order, the rounds with barriers).
+    - native/buffer_cursor.rs (new), native/mod.rs, native/vec_scalar_merge.rs: a fifth rewrite of the assembly,
+      for a vertex or a fragment function only, with tests in the new file. A pointer into a buffer argument
+      that is a phi or a select of such pointers (one a loop moves, one that is one of two places) has no form
+      in SPIR-V's logical addressing, and the emitter refused the function ("memory behind a placeholder: n
+      access(es) through an unmodeled pointer placeholder"). Every pointer of such a family is the argument
+      stepped by something, so the family carries that something instead: the number of elements where all of
+      it is of one type and stepped by whole elements, the number of bytes where it goes through casts and byte
+      steps (sizes and members' places worked out from the module's types by LLVM's rules for the data layout
+      Metal's compiler states); what reads or writes through a member indexes the argument, or is handed the
+      argument's bytes stepped and cast. SwiftUI's renderer draws every path and every gradient with such
+      functions (RenderBox: path_*_vertex, uber_vertex, the *_gradient_fragment functions); found by giving
+      every program a Metal device. tools/metal/amt_apps.m has it on the card (apps.cursor: a bisection by
+      elements, by bytes in a buffer of bytes and in a union in a constant buffer, and one of two pointers).
+    - linked_functions.rs, lib.rs: a function that calls a [[visible]] function by name, linked with the
+      function that answers (the C interface's nvmtl_visible_refs and nvmtl_link_visible, which this project's
+      driver now calls for a pipeline's linked functions). Two changes, with tests in linked_functions.rs
+      (linked_sampler_tests): the stub's line of metadata is read whether its type is written `ptr` or in full,
+      as macOS's own LLVM writes it (typed pointers: no reference was found in such text, and the function was
+      refused as before); and a linked module's own `constexpr` samplers (@__air_sampler_state, the name every
+      module gives its first) are named apart from the caller's before the link and declared in the linked
+      text's !air.sampler_states after it (with_linked_samplers_apart, name_carried_samplers): caller and
+      callee each with a sampler came out as two constants of one name and one declaration, and a module with
+      a sampler its reflection did not name. SwiftUI's custom effects are drawn so (RenderBox:
+      custom_effect_fragment calls custom_fn). tools/metal/amt_apps.m has it on the card (apps.linked).
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

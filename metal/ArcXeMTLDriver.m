@@ -198,21 +198,24 @@ static Class gate_load_driver(void)
         /* decided without the list: no file is touched when the name or environment decides */
         os_log(OS_LOG_DEFAULT, "ArcXeMTL gate: %{public}s (%d): %{public}s", name ? name : "", getpid(), arcxe_gate_words(answer));
     } else {
-        char list[8192];
+        char list[16384];
         size_t len = 0;
         int err = 0;
         const enum arcxe_gate_list_state state = arcxe_gate_read_list(ARCXE_MTL_ALLOW_PATH, 0, list, sizeof(list), &len, &err);
 
+        /* (a list that was not read to its end is not believed: what takes this process off may stand in the rest) */
+        if (state != ARCXE_GATE_LIST_READ)
+            len = 0;
         answer = arcxe_gate_decide(name, NULL, len ? list : NULL, len);
         os_log(OS_LOG_DEFAULT, "ArcXeMTL gate: %{public}s (%d): %{public}s (%{public}s, errno %d)", name, getpid(),
                arcxe_gate_words(answer), arcxe_gate_list_words(state), err);
     }
     if (!arcxe_gate_yes(answer))
         return nil;
-    /* A program the list names is not ours and was not written for a driver that refuses a shader: the driver is
+    /* A program the list gives a device is not ours and was not written for a driver that refuses a shader: the driver is
      * told to answer a pipeline state it cannot make with one that draws nothing (metal/driver/AXMLibrary.m,
      * axm_lenient). Not if the program's environment already says either way. */
-    if (answer == ARCXE_GATE_LISTED)
+    if (arcxe_gate_by_list(answer))
         setenv(ARCXE_MTL_LENIENT_ENV, "1", 0);
     driver = gate_load_driver();
     if (!driver)

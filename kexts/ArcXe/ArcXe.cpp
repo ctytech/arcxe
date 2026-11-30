@@ -169,7 +169,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.20.0"
+#define ARCXE_VERSION "0.21.0"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -664,7 +664,8 @@ public:
     uint32_t metalSecondsLeft();
     int agdcRequest(uint32_t seconds);
     uint32_t agdcSecondsLeft();
-    void reportsRefresh() { if (!fOS.stopping) pipeReport(); }
+    void reportsRefresh() { if (!fOS.stopping) { pipeReport(); clientsReport(); } }
+    void clientsReport();
     // the boot session (arcxe_boot.h), asked in the opener's own context: binds the first WindowServer
     arcxe_boot_answer bootAdmit(arcxe_boot_part part, task_t task, bool commit);
     bool bootOwns(task_t task, int pid);
@@ -4415,6 +4416,35 @@ int ArcXe::agdcRequest(uint32_t seconds)
 }
 
 // `ioreg -r -c ArcXe`: ArcXePipe says whether the pipe is allowed, what of it is there, and what has happened.
+// The clients as they are now, in the registry (ArcXeClientsNow; 0.21.0). ArcXeClients is the end of the bring-up;
+// with every program given a device (ArcXeMTLDriver.allow: a star) what matters is how many hold the card at this
+// moment and what they hold. Brought up to date like the pipe's counts: when debug.arcxe_agdc is read.
+void ArcXe::clientsReport()
+{
+    if (!fCoreUsed || !fCore) return;
+    struct ArcXeClientsNow now = {};
+    coreEnter();
+    arcxe_core_clients_now(fCore, &now);
+    coreLeave();
+    if (OSDictionary *d = OSDictionary::withCapacity(13)) {
+        setNumber(d, "Open", now.open, 32);
+        setNumber(d, "Limit", now.limit, 32);
+        setNumber(d, "RefusedAtTheLimit", now.refusedFull, 32);
+        setNumber(d, "Contexts", now.contexts, 32);
+        setNumber(d, "SystemMemoryBytes", now.sysmemBytes);
+        setNumber(d, "SystemMemoryLimitBytes", now.sysmemLimit);
+        setNumber(d, "SystemMemoryPeakBytes", now.sysmemPeak);
+        setNumber(d, "SystemMemoryRefusals", now.sysmemRefused, 32);
+        setNumber(d, "ReachableVideoMemoryBytes", now.visibleBytes);
+        setNumber(d, "ReachableVideoMemoryFreeBytes", now.visibleFree);
+        setNumber(d, "ReachableVideoMemoryKeptBytes", now.visibleReserve);
+        setNumber(d, "MappedBuffersSentToSystemMemory", now.visibleSpared, 32);
+        setNumber(d, "PageTables", now.pageTables, 32);
+        setProperty("ArcXeClientsNow", d);
+        d->release();
+    }
+}
+
 void ArcXe::pipeReport()
 {
     if (!fPipeLock) return;

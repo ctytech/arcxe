@@ -1,4 +1,92 @@
-# ArcXe development handoff — 2026-11-30: hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-11-30: every program on the card (0.21.0, branch `apps-on-card`, not released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0h. 2026-11-30, afternoon: every program on the card (ArcXe 0.21.0 and a new Metal bundle; committed on branch `apps-on-card`, not pushed, not merged, not released)
+
+The owner asked: "Continue on the development of the user app hardware render support of this driver project,
+make the card ready to let every program to draw on the card, create a new branch for this". Asked in a
+question dialog, the owner said the second physical PC was free ("Yes, PC is free": test bundles, the list,
+applications started and quit in the session) and that kexts may be installed and the PC restarted "as needed"
+for this session. What follows was run there (`<physical-pc>`, macOS 26.7.3, 64 GiB, the two monitors of 0f),
+12:20 to 14:15, with four restarts. The account of each thing found is
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "Every program on the card". The records are in
+`out/readings/apps-2026-11-30/` (not in the repository).
+
+- **What exists now** (`git diff main apps-on-card`; one commit, made at the owner's word the same afternoon, "Commit the working tree changes"; not pushed):
+  - *The list.* A star alone is every process; a line that begins with `!` takes a process off again
+    (`metal/arcxe_mtl_gate.h`, `arcxe_mtl_gate_file.h`, `ArcXeMTLDriver.m`); `install_metal.sh --deny`,
+    `install.sh --desktop --apps --all [--deny <name>]` (the star, `!loginwindow`, `!SecurityAgent`, and
+    `client-sysmem-mb=` a quarter of the machine's memory); the report's "programs on the card" says so and
+    prints the kext's account of its clients and what programs found missing.
+  - *ArcXe 0.21.0* (ArcXeFB is 0.7.0 as before; the interface between the two is unchanged): 512 connections
+    (`XE_MAX_FILES`, 64 before); half of the video memory the CPU reaches kept for page tables, a mappable
+    buffer that may lie in system memory going there once only that half is left (`gem_create_ioctl`,
+    `xe_ttm_vram_mgr_visible_reserve`); counters of what is refused; `ArcXeClientsNow` in the registry.
+  - *Mesa* (`anv/anv-macos.patch`, a 24th file, `genX_mi_builder.h`): the command builder does not write
+    through NULL when a batch cannot grow. `out/apps/anv` is the build.
+  - *The translator* (LGPL, `NOTICE`): `native/buffer_cursor.rs` (a pointer that walks a buffer argument
+    becomes an index or a number of bytes; vertex and fragment functions only); in `linked_functions.rs` the
+    visible-function reference read in typed-pointer text, and a linked module's samplers kept apart.
+  - *The Metal driver*: a pipeline's linked functions are linked into the function that calls them
+    (`axm_linked_shader_of`); an sRGB texture named for all three usages is made; `newFence`; a queue's
+    `getGPUPriority`; a buffer's `setResponsibleProcess:`.
+  - *Tests*: `tools/metal/amt_apps.m` (the part `apps`, 58 checks with the eight every part makes of the device
+    first); host tests of the list's new lines, the 512, the counters and the reserve; unit tests in the
+    translator's two files; `arcxe-xlate --link`.
+- **Checks, on the last build.** `tests/run.sh`: 103,133 checks, 0 failed (it was 102,840). The translator's
+  library suite: 2,290 pass (2,281), and its integration tests fail where they failed before for want of
+  fixtures (24, the same ones on `main`). On the card, each part's total as in 0e: family 154, bind 47, texture
+  785, raster 343, compute 410, blit 490, gaps 188, every 165, argbuf 118, caps 94, frameworks 39, layer 252,
+  and apps 58: none failed; compositor 223 and server 158 with WindowServer's family answer, on the build
+  before the last two changes to the translator (the rewrite's limit to vertex and fragment functions, and a
+  test). `apps` on the development Mac's M4: 50 checks, none failed. Not run: `broad`, `lost`, `pipe`.
+- **Every program, as it went.** With the star on the list (and ArcXe 0.20.0 still): thirty applications
+  started one after another; one helper crashed (AvatarKit, the sRGB texture), SwiftUI's path functions and
+  effects did not translate. After those fixes and a restart on 0.21.0 with the star on the list from boot:
+  17 of the session's processes with a device, `mediaanalysisd` dead inside `vkCreateDevice` a minute after
+  the login (Mesa's NULL), and 22 of 24 test programs started at once refused a device (`vm_bind` errno 28:
+  no page table). After the reserve (third and fourth restart): 40 at once, all with a device and their 252
+  checks; the icon service's gradient function, the last one seen untranslated, translated after the byte
+  form of the rewrite. **The last round of 38 applications** (`final-38-apps.txt`): every one up at the end of
+  its turn, no crash report, and in the driver's log three binary archives, one tiled texture, one texture not
+  set in a kernel of Contacts, AvatarKit's tessellation, and WebKit's GPU process refused the mapping of the
+  bundle by its sandbox.
+- **Not seen by this session: any window.** `screencapture` is refused over SSH there, as before. "Ran" means
+  started, stayed up, logged nothing. Whether SwiftUI's shapes, gradients and effects, which now go through two
+  new rewrites and a link, look right in Weather or System Settings is the owner's to say; the tests say that
+  the same constructions compute the right numbers on the card. **The owner has not been asked yet.**
+- **What the PC is left as.** ArcXe 0.21.0 (the kext of the fourth restart, 13:26, which is the source as it
+  stands; `out/kexts-0.21.0` on the development Mac) and ArcXeFB 0.7.0; what they replaced:
+  `/Library/ArcXe/backup/20261130-131203` holds 0.20.0's. The Metal bundle of the source as it stands
+  (installed 14:04; `out/apps/metal`: the bundle's binary sha256 `238530f9...`, `libarcxe_metal.dylib`
+  `66b75f75...`, `libnvmtl_translate.dylib` `d4aa1277...`, `libvulkan_intel.dylib` `d74e3df7...`); WindowServer
+  has had the bundle of 13:25 mapped since the restart and takes this one at its next start.
+  `/Library/GPUBundles/ArcXeMTLDriver.allow` = `Google Chrome Helper*`, `*`, `!loginwindow`, `!SecurityAgent`
+  (before: `ArcXeMTLDriver.allow.pre-apps-20261130` beside it). `/Library/ArcXe/config` = the ten lines it had
+  plus `client-sysmem-mb=16384` (before: `config.pre-apps-all-20261130`). So **every program that starts there
+  gets a device.** `~/arcxe-dev/apps` holds the kexts, the bundle, the installer, the report and the test
+  program. The way back to one browser: `sudo cp /Library/GPUBundles/ArcXeMTLDriver.allow.pre-apps-20261130
+  /Library/GPUBundles/ArcXeMTLDriver.allow` and start the programs again (a logout does it); to 0.20.0 and its
+  bundle: `sudo ~/ArcXe-0.20.0/package/install.sh --desktop --apps` writes the config anew (the display lines
+  have to be added again: `config.pre-apps-all-20261130` has them), then a restart. OpenCore and the boot
+  arguments: untouched.
+- **Open, in the order they matter**: the owner's eyes on the programs' windows, and somebody working in them
+  for more than seconds; WebKit's GPU process (Safari, Mail's messages, every web view), whose sandbox maps
+  code from `/System/Library/Extensions`, the frameworks and the cryptexes only and filters an accelerator's
+  calls by number: where a bundle could lie for it and which calls pass is not known; tessellation and an sRGB
+  texture written by a kernel (AvatarKit); a kernel's stage input of AvatarKit's `blend_generic` kind;
+  "texture 3 of TARR_elementwise_add_f16_pack4 is not set" in Contacts and "texture 1 of fpba..." in the
+  session's SwiftUI processes (a slot the program leaves empty reads zeroes here as it would on Apple's device;
+  whether these functions read it was not looked at); binary archives; the device says it is headless to
+  every program but WindowServer; the kext's default for system memory is still 1,024 MiB when the config has
+  no line (the report says when buffers were refused for it); `broad` on this build; and a push, a merge and
+  a release, each the owner's to ask for.
+- **The checks to repeat after any change here:** `tests/run.sh`; the translator's library tests (the command
+  is in the memory of the branch `chrome-gpu` and in 0e); on the PC `sudo env ARCXE_METAL=1
+  ~/arcxe-dev/apps/arcxe-metal --only apps` (58 checks) and the other parts; forty of them at once (`for i in
+  $(seq 1 40); do (sudo env ARCXE_METAL=1 ./arcxe-metal --only layer > /tmp/hold.$i.out 2>&1 &); done`, each
+  must end "252 checks, 0 failed"); the report's "programs on the card" (connections, the reserve, refusals);
+  and a round of applications with the driver's log and `~/Library/Logs/DiagnosticReports` read afterwards.
+
 
 ## 0g. 2026-11-30, later: hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; developed on branch `mode-setting`, merged into `main` and released the same day)
 

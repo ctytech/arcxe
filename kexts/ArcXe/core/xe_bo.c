@@ -60,8 +60,10 @@ int xe_bo_create(struct xe_device *xe, u64 size, u32 flags, struct xe_bo **out)
         return -XE_E2BIG;
     /* clients' buffers in system memory are wired: all of them together get so much and no more */
     if (!vram && (flags & XE_BO_FLAG_USER) &&
-        xe->sysmem_user_bytes + ALIGN(size, (u64)XE_PAGE_SIZE) > xe_sysmem_limit(xe))
+        xe->sysmem_user_bytes + ALIGN(size, (u64)XE_PAGE_SIZE) > xe_sysmem_limit(xe)) {
+        xe->sysmem_refused++;
         return -XE_ENOSPC;
+    }
     /* a process's buffer in video memory must be cleared, and only the copy engine can do that */
     if (vram && (flags & XE_BO_FLAG_USER) && !xe_migrate_ready(xe) && !xe->opt.mig_no_clear)
         return -XE_ENODEV;
@@ -89,8 +91,11 @@ int xe_bo_create(struct xe_device *xe, u64 size, u32 flags, struct xe_bo **out)
             goto err;
         }
         bo->vaddr = bo->dma.cpu;
-        if (flags & XE_BO_FLAG_USER)
+        if (flags & XE_BO_FLAG_USER) {
             xe->sysmem_user_bytes += bo->size;
+            if (xe->sysmem_user_bytes > xe->sysmem_user_peak)
+                xe->sysmem_user_peak = xe->sysmem_user_bytes;
+        }
         if (flags & XE_BO_FLAG_GGTT) {
             ret = xe_ggtt_insert_dma(xe, &bo->dma, &bo->ggtt);
             if (ret) {
@@ -143,8 +148,10 @@ int xe_bo_create_userptr(struct xe_device *xe, void *task, u64 uaddr, u64 size, 
     /* the driver's own client has no memory of its own to pin */
     if (!task || !uaddr || !size || !IS_ALIGNED(uaddr | size, (u64)XE_PAGE_SIZE) || size > XE_BO_MAX_SIZE)
         return -XE_EINVAL;
-    if (xe->sysmem_user_bytes + size > xe_sysmem_limit(xe))
+    if (xe->sysmem_user_bytes + size > xe_sysmem_limit(xe)) {
+        xe->sysmem_refused++;
         return -XE_ENOSPC;
+    }
     bo = xe_os_alloc(xe->os, sizeof(*bo));
     if (!bo) {
         xe->heap_fail++;
@@ -166,6 +173,8 @@ int xe_bo_create_userptr(struct xe_device *xe, void *task, u64 uaddr, u64 size, 
         return -XE_EIO;
     }
     xe->sysmem_user_bytes += size;
+    if (xe->sysmem_user_bytes > xe->sysmem_user_peak)
+        xe->sysmem_user_peak = xe->sysmem_user_bytes;
     xe->userptr_pins++;
     xe->bos_live++;
     *out = bo;

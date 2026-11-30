@@ -389,10 +389,17 @@ struct axm_module_key {
 /* Whether the function asks how many samples a pixel has (get_num_samples()): its module then depends on the
  * pipeline's sample count. */
 - (bool)axmAsksSamples;
+/* For a shader that is a function with others linked into it (axm_linked_shader_of): its text, given; and what
+ * such a shader is made of. */
+- (void)axmSetText:(NSData *)text;
+- (NSData *)axmBitcode;
+- (const char *)axmTextOr:(char *)err length:(size_t)errlen;
 @end
 
 /* The shader of one of Metal's function objects; nil with the reason for an object that is none or has no bitcode. */
 AXMShader *axm_shader_of(AXMDevice *dev, id function, NSString **why);
+/* ... and for a pipeline that links functions to it (visible functions it calls by name); `linked` may be nil. */
+AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions *linked, NSString **why);
 /* What Metal's library says of a function's arguments (MTLFunctionReflection of Metal's own; nil if it has none). */
 id axm_function_reflection(AXMDevice *dev, id function);
 
@@ -499,6 +506,14 @@ enum { AXM_ICB_NONE = 0, AXM_ICB_DRAW, AXM_ICB_DRAW_INDEXED, AXM_ICB_GROUPS, AXM
 @end
 
 /* --- commands -------------------------------------------------------------------------------------------------- */
+
+/* A fence (newFence): an object to hand to the encoders, which order everything already. */
+@interface AXMFence : AXMObject {
+@public
+    AXMDevice *_dev;
+    NSString *_label;
+}
+@end
 
 /*
  * An event of the driver's own (newEvent): a number that command buffers of this device set and wait for, and

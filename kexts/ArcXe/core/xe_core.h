@@ -338,6 +338,7 @@ struct xe_vram_mgr {
     u64 size;                       /* the manager hands out [0, size) of video memory */
     u64 visible_size;               /* the part of that BAR 2 reaches */
     u64 avail, visible_avail;       /* bytes free in all of it, and in the visible part */
+    u32 visible_spared;             /* clients' buffers sent to system memory to keep the visible part's reserve */
     u64 reserved;                   /* bytes kept out of use: the firmware's display, stolen memory */
     u64 place_start, place_size;    /* the range kept for the second head's framebuffers (xe_options), 0: none */
     struct xe_vram_extent resv[XE_VRAM_MAX_RESERVED];   /* those ranges: never handed out, never taken back */
@@ -541,7 +542,10 @@ struct xe_syncobj {
 #define XE_FILE_MAX_SYNCS       1024u           /* DRM_XE_MAX_SYNCS */
 #define XE_FILE_MAX_SYNCOBJ_ARRAY 65536u        /* sync objects one wait, signal, reset or query may name */
 #define XE_FILE_MAX_BINDS       1024u
-#define XE_MAX_FILES            64u
+/* (64 until ArcXe 0.21.0: with every program given a Metal device, and Mesa opening the card twice for each,
+ * a desktop's own processes alone came near it. A client that asks for nothing holds a struct and no memory of
+ * the card's.) */
+#define XE_MAX_FILES            512u
 
 /* Handles are small numbers from 1 up; the lowest free one is given out, as Linux's idr and xarray do. */
 struct xe_handle_table {
@@ -1096,6 +1100,9 @@ struct xe_device {
     /* clients (level 6) */
     struct xe_file *files;
     u32 nfiles;
+    u32 files_refused;              /* opens answered XE_EBUSY: XE_MAX_FILES clients were open */
+    u32 sysmem_refused;             /* clients' buffers refused (XE_ENOSPC): they held as much system memory as they may */
+    u64 sysmem_user_peak;           /* the most system memory the clients' buffers held at once */
     u32 user_queues;                /* clients' contexts in existence: the GT is kept awake while there are any */
     bool user_fw_held;
     u64 sysmem_user_bytes;          /* system memory in clients' buffers, and their own memory pinned for the card */
@@ -1172,6 +1179,7 @@ int  xe_vram_probe(struct xe_device *xe);
 int  xe_ttm_vram_mgr_init(struct xe_device *xe);
 void xe_ttm_vram_mgr_fini(struct xe_device *xe);
 int  xe_ttm_vram_mgr_alloc(struct xe_device *xe, u64 size, u64 align, u32 flags, u64 *offset);
+u64  xe_ttm_vram_mgr_visible_reserve(const struct xe_device *xe);
 void xe_ttm_vram_mgr_free(struct xe_device *xe, u64 offset, u64 size);
 u64  xe_ttm_vram_mgr_boot_fb_end(const struct xe_pipe_state *p);
 bool xe_ttm_vram_mgr_check(const struct xe_device *xe);

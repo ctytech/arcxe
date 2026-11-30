@@ -27,6 +27,12 @@ pub(super) fn lower_vector_scalar_pointer_merge(san_ll: &str) -> Cow<'_, str> {
         Cow::Owned(fenced) => Cow::Owned(fenced),
         Cow::Borrowed(_) => san_ll,
     };
+    // ArcXe (2026-11-30): and a fifth: a pointer that walks a buffer argument (a phi or a select of pointers into
+    // it, stepped by whole elements) carries the element's number instead (buffer_cursor).
+    let san_ll: Cow<'_, str> = match super::buffer_cursor::lower_buffer_cursors(&san_ll) {
+        Cow::Owned(indexed) => Cow::Owned(indexed),
+        Cow::Borrowed(_) => san_ll,
+    };
     // the primary emit, both raw construction tiers and reflection lower the same text: once per translation
     match crate::native::ir::parse_cache::text_pass("vector_scalar_pointer_merge", &san_ll, |text| {
         match lower_impl(text, true) {

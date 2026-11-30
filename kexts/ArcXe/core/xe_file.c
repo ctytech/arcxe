@@ -15,7 +15,8 @@
  *   - A buffer stays where it was made. One made in video memory without DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM
  *     may lie where the CPU cannot reach it and then cannot be mapped into the process (XE_ENXIO); Linux moves it
  *     on the first access. With both placements named, video memory is tried first and system memory when it is
- *     full.
+ *     full; a buffer that must be where the CPU reaches it goes to system memory earlier, when half of that part of
+ *     a small-BAR card's video memory is taken (gem_create_ioctl).
  *   - System memory for buffers is wired, and all clients together may hold a fixed amount of it
  *     (client-sysmem-mb), which is what the memory-region query reports as that region's size.
  *   - A process cannot mmap() a connection: DRM_IOCTL_ARCXE_GEM_MMAP maps a buffer and returns the address. The
@@ -182,8 +183,10 @@ int xe_file_open(struct xe_device *xe, void *task, bool admin, struct xe_file **
         return -XE_ENODEV;
     if (!xe->migrate || !xe->gt.default_lrc[XE_ENGINE_CLASS_RENDER])
         return -XE_ENODEV;
-    if (xe->nfiles >= XE_MAX_FILES)
+    if (xe->nfiles >= XE_MAX_FILES) {
+        xe->files_refused++;
         return -XE_EBUSY;
+    }
     if (!xe_fence_stub(xe))
         return -XE_ENOMEM;
     xef = xe_os_alloc(xe->os, sizeof(*xef));
@@ -296,7 +299,19 @@ static int gem_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg
             return -XE_ENOENT;
     }
 
-    if (args->placement & XE_MEM_REGION_VRAM0)
+    /*
+     * On a card with a small BAR the video memory the CPU reaches is little (192 MiB of an A750's 8 GiB behind a
+     * 256 MiB BAR 2), and every client's page tables come from it and from nowhere else. A buffer a client wants
+     * to map, and names both placements for, was put there while there was room: some twenty programs' mapped
+     * buffers filled it, and the next program's first bind had no page table (XE_ENOSPC; Mesa: "vm_bind failed
+     * with errno 28", no device). So half of that part is kept for the page tables and for buffers that can lie
+     * nowhere else, and such a buffer goes to system memory once only that half is left (0.21.0).
+     */
+    if ((args->placement & XE_MEM_REGION_VRAM0) && (args->placement & XE_MEM_REGION_SYSMEM) &&
+        (args->flags & DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM) &&
+        xe->vram_mgr.visible_avail < xe_ttm_vram_mgr_visible_reserve(xe) + ALIGN(args->size, (u64)SZ_64K))
+        xe->vram_mgr.visible_spared++;
+    else if (args->placement & XE_MEM_REGION_VRAM0)
         ret = xe_bo_create(xe, args->size, XE_BO_FLAG_VRAM | XE_BO_FLAG_USER | XE_BO_FLAG_CPU_WC |
                            ((args->flags & DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM) ?
                             XE_BO_FLAG_NEEDS_CPU_ACCESS : 0), &bo);

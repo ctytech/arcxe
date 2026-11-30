@@ -1407,13 +1407,35 @@ static void test_client_calls(void)
             if (!xe_file_open(xe, T2, false, &many[i]))
                 n++;
         CHECK(n == XE_MAX_FILES - 3 && xe->nfiles == XE_MAX_FILES);
+        /* the one too many was counted, and the registry's account of the clients says all of it (0.21.0) */
+        {
+            const u32 refused = xe->files_refused;
+            struct ArcXeClientsNow now;
+            struct xe_file *over = NULL;
+
+            CHECK(refused == 4);                /* (the loop above asked XE_MAX_FILES + 1 times with 3 open already) */
+            CHECK(xe_file_open(xe, T2, false, &over) == -XE_EBUSY && !over && xe->files_refused == refused + 1);
+            memset(&now, 0xff, sizeof(now));
+            arcxe_core_clients_now(xe, &now);
+            CHECK(now.open == XE_MAX_FILES && now.limit == XE_MAX_FILES && now.refusedFull == refused + 1);
+            CHECK(now.contexts == xe->user_queues && now.sysmemBytes == xe->sysmem_user_bytes &&
+                  now.sysmemLimit == xe_sysmem_limit(xe) && now.sysmemLimit >= now.sysmemBytes);
+            CHECK(XE_MAX_FILES >= 256);         /* a desktop's processes, two opens each, and room for programs */
+        }
         for (i = 0; i < XE_MAX_FILES + 1; i++)
             xe_file_close(xe, many[i]);
         CHECK(xe->nfiles == 3);
+        {
+            struct ArcXeClientsNow now;
+
+            arcxe_core_clients_now(xe, &now);
+            CHECK(now.open == 3 && now.refusedFull == xe->files_refused);
+        }
     }
     /* all clients' system memory together has a limit */
     {
         const u32 fit = (u32)((xe_sysmem_limit(xe) - xe->sysmem_user_bytes) / SZ_2M);
+        const u32 refused = xe->sysmem_refused;
         u64 held[256], sizes[256];
         u32 big[8], n = 0, nheld = 0;
         static const u64 steps[] = { SZ_1G, 16 * (u64)SZ_1M, SZ_1M, SZ_64K };
@@ -1424,6 +1446,16 @@ static void test_client_calls(void)
                 n++;
         }
         CHECK(n == fit && fit >= 2 && fit < 8 && g_uerr == -XE_ENOSPC);
+        /* each refusal is counted, and the most that was ever held is kept (0.21.0: the registry's ArcXeClientsNow) */
+        {
+            struct ArcXeClientsNow now;
+
+            CHECK(xe->sysmem_refused == refused + (8 - fit));
+            CHECK(xe->sysmem_user_peak == xe->sysmem_user_bytes && xe->sysmem_user_peak + SZ_2M > xe_sysmem_limit(xe));
+            arcxe_core_clients_now(xe, &now);
+            CHECK(now.sysmemRefused == xe->sysmem_refused && now.sysmemPeak == xe->sysmem_user_peak &&
+                  now.sysmemBytes == xe->sysmem_user_bytes && now.sysmemPeak <= now.sysmemLimit);
+        }
         /* with both placements named, video memory is taken first; system memory when it is full */
         h = u_gem(xe, g, SZ_1M, 3, 0, 2, 0);
         CHECK(h && xe_bo_is_vram(xe_handle_lookup(&g->bos, h)));
@@ -1438,12 +1470,65 @@ static void test_client_calls(void)
         h2 = u_gem(xe, g, SZ_2M, 3, 0, 2, 0);
         CHECK(!h2 && g_uerr == -XE_ENOSPC);                     /* and system memory is at its limit */
         CHECK(u_close(xe, g, big[0]) == 0);
+        CHECK(xe->sysmem_user_peak > xe->sysmem_user_bytes);    /* the peak stays when a buffer goes */
         h2 = u_gem(xe, g, SZ_2M, 3, 0, 2, 0);
         CHECK(h2 && !xe_bo_is_vram(xe_handle_lookup(&g->bos, h2)));
         h2 = u_gem(xe, g, SZ_2M, 2, 0, 2, 0);
         CHECK(!h2 && g_uerr == -XE_ENOSPC);
         while (nheld--)
             xe_ttm_vram_mgr_free(xe, held[nheld], sizes[nheld]);
+    }
+
+    /*
+     * The part of video memory the CPU reaches (a small BAR): buffers that must be mapped and may lie in system
+     * memory too take it only down to its reserve, half of it; from there on they are put in system memory, and
+     * what cannot lie anywhere else (page tables; a buffer with video memory as its only placement) still finds
+     * room (0.21.0: some twenty programs' mapped buffers had left the next program's page tables none).
+     */
+    {
+        static u32 mapped[4096];
+        const u64 reserve = xe_ttm_vram_mgr_visible_reserve(xe);
+        const u32 spared = xe->vram_mgr.visible_spared;
+        struct ArcXeClientsNow now;
+        u32 n = 0, in_vram = 0;
+
+        CHECK(xe->vram_mgr.visible_size < xe->vram_mgr.size && reserve == xe->vram_mgr.visible_size / 2 && reserve >= SZ_2M);
+        CHECK(xe->vram_mgr.visible_avail > reserve + SZ_1M);            /* (or the test shows nothing) */
+        while (n < ARRAY_SIZE(mapped)) {
+            mapped[n] = u_gem(xe, g, SZ_1M, 3, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, 2, 0);
+            if (!mapped[n])
+                break;
+            if (!xe_bo_is_vram(xe_handle_lookup(&g->bos, mapped[n++])))
+                break;
+            in_vram++;
+        }
+        /* the first one that did not fit above the reserve is in system memory, and the reserve is whole */
+        CHECK(in_vram >= 1 && n == in_vram + 1 && mapped[n - 1] && !xe_bo_is_vram(xe_handle_lookup(&g->bos, mapped[n - 1])));
+        CHECK(xe->vram_mgr.visible_avail >= reserve && xe->vram_mgr.visible_avail < reserve + SZ_1M + SZ_64K);
+        CHECK(xe->vram_mgr.visible_spared == spared + 1);
+        arcxe_core_clients_now(xe, &now);
+        CHECK(now.visibleBytes == xe->vram_mgr.visible_size && now.visibleFree == xe->vram_mgr.visible_avail &&
+              now.visibleReserve == reserve && now.visibleSpared == spared + 1 && now.pageTables == xe->pt_pool.tables);
+        /* a buffer that names video memory alone is still given what the reserve keeps */
+        h = u_gem(xe, g, SZ_1M, 2, DRM_XE_GEM_CREATE_FLAG_NEEDS_VISIBLE_VRAM, 2, 0);
+        CHECK(h && xe_bo_is_vram(xe_handle_lookup(&g->bos, h)) && xe->vram_mgr.visible_avail < reserve);
+        CHECK(u_close(xe, g, h) == 0);
+        /* and so is a new address space with a mapping in it: its page tables */
+        {
+            const u32 tables = xe->pt_pool.tables;
+            const u32 vm = u_vm(xe, f, 0);
+            const u32 hb = U_HIDDEN(xe, f, SZ_64K);
+
+            CHECK(vm && hb && u_bind(xe, f, vm, hb, 0x40000000ull, SZ_64K) == 0);
+            CHECK(xe->pt_pool.tables > tables);
+        }
+        /* a buffer that need not be mapped is not sent away: video memory beyond the BAR has room */
+        h = u_gem(xe, g, SZ_1M, 3, 0, 2, 0);
+        CHECK(h && xe_bo_is_vram(xe_handle_lookup(&g->bos, h)) && xe->vram_mgr.visible_spared == spared + 1);
+        CHECK(u_close(xe, g, h) == 0);
+        while (n--)
+            if (mapped[n])
+                CHECK(u_close(xe, g, mapped[n]) == 0);
     }
 
     /* closing gives everything back, whatever was left open */

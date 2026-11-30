@@ -2,13 +2,17 @@
 # Installs ArcXeMTLDriver.bundle, the Metal driver plugin, where Metal.framework looks for it, and the list of
 # processes that may have a Metal device from it. It changes no setting of the system and does not touch the kext.
 #
-# Usage: sudo package/install_metal.sh [--bundle <ArcXeMTLDriver.bundle>] [--allow <process name>]... [--dry]
+# Usage: sudo package/install_metal.sh [--bundle <ArcXeMTLDriver.bundle>] [--allow <process name>]... [--deny <process name>]... [--dry]
 #        sudo package/install_metal.sh --remove
 #   --bundle <dir>    the bundle to install (default: out/metal/ArcXeMTLDriver.bundle, where build/build_metal.sh puts it)
 #   --allow <name>    add this process name to the list of processes that may have a Metal device (a process not
 #                     on it, and without ARCXE_METAL=1 in its environment, gets none; WindowServer gets its own
 #                     from the kext's boot session and is never on the list). A name that ends in a star stands
-#                     for every name that begins so: --allow 'Google Chrome Helper*'. A star alone is every process.
+#                     for every name that begins so: --allow 'Google Chrome Helper*'. A star alone is every process
+#                     (every program on the card: package/install.sh --desktop --apps --all).
+#   --deny <name>     take this process off the list again, whatever --allow lines name it (a star at the end as
+#                     above): written as a line that begins with '!'. For the list with a star alone, where a
+#                     program that does not get on with the driver is named this way.
 #   --dry             check everything and change nothing
 #   --remove          take the bundle and the list away again
 #
@@ -26,7 +30,7 @@
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SRC="$ROOT/out/metal/ArcXeMTLDriver.bundle"; DRY=0; REMOVE=0; ALLOW=()
+SRC="$ROOT/out/metal/ArcXeMTLDriver.bundle"; DRY=0; REMOVE=0; ALLOW=(); DENY=()
 DIR=/Library/GPUBundles
 DST=$DIR/ArcXeMTLDriver.bundle
 LIST=$DIR/ArcXeMTLDriver.allow
@@ -35,6 +39,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --bundle) SRC=${2:?}; shift 2 ;;
         --allow) ALLOW+=("${2:?}"); shift 2 ;;
+        --deny) DENY+=("${2:?}"); shift 2 ;;
         --dry) DRY=1; shift ;;
         --remove) REMOVE=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -60,13 +65,16 @@ for f in "$SRC/Contents/MacOS/ArcXeMTLDriver" "$SRC"/Contents/Resources/*.dylib;
 done
 codesign --verify --strict "$SRC" 2>/dev/null || die "the bundle's signature does not verify; run build/build_metal.sh again"
 [ -d "$DIR" ] || die "$DIR is not there"
-for n in ${ALLOW[@]+"${ALLOW[@]}"}; do
+for n in ${ALLOW[@]+"${ALLOW[@]}"} ${DENY[@]+"${DENY[@]}"}; do
     # (letters, digits, blanks and . _ - + ( ) as programs are named, and one star at the end)
     case "${n%\*}" in *[!A-Za-z0-9._\ \(\)+-]*) die "not a process name: '$n'" ;; esac
-    case "$n" in ""|" "*|*" ") die "not a process name: '$n'" ;; WindowServer) die "WindowServer is never on the list: its device comes from the kext's boot session (desktop=1)" ;; esac
+    case "$n" in ""|" "*|*" ") die "not a process name: '$n'" ;; esac
+done
+for n in ${ALLOW[@]+"${ALLOW[@]}"}; do
+    case "$n" in WindowServer) die "WindowServer is never on the list: its device comes from the kext's boot session (desktop=1)" ;; esac
 done
 if [ $DRY -eq 1 ]; then
-    say "dry run: would install $SRC as $DST${ALLOW[0]+ and add to $LIST: ${ALLOW[*]}}; nothing was changed"
+    say "dry run: would install $SRC as $DST${ALLOW[0]+ and add to $LIST: ${ALLOW[*]}}${DENY[0]+, and take off it: ${DENY[*]}}; nothing was changed"
     exit 0
 fi
 
@@ -85,13 +93,17 @@ rm -rf "$OLD"
 say "installed $DST ($(du -sh "$DST" | cut -f1))"
 
 # A list from the old place is carried over, whether or not a name is added now.
-if [ ${#ALLOW[@]} -gt 0 ] || [ -f "$OLDLIST" ]; then
+if [ ${#ALLOW[@]} -gt 0 ] || [ ${#DENY[@]} -gt 0 ] || [ -f "$OLDLIST" ]; then
     T="$DIR/.ArcXeMTLDriver.allow.new.$$"
-    { [ -f "$LIST" ] && cat "$LIST" || echo "# processes that may have a Metal device from ArcXeMTLDriver.bundle, one name per line; a line that ends in * is a prefix"
+    { [ -f "$LIST" ] && cat "$LIST" || { echo "# processes that may have a Metal device from ArcXeMTLDriver.bundle, one name per line; a line that ends in * is a prefix"
+                                         echo "# a star alone: every program. A line that begins with ! takes a program off again, whatever else names it"; }
       [ -f "$OLDLIST" ] && grep -v '^#' "$OLDLIST"
-      for n in ${ALLOW[@]+"${ALLOW[@]}"}; do echo "$n"; done; } | awk 'NF && !seen[$0]++' > "$T" || die "could not write $T"
+      for n in ${ALLOW[@]+"${ALLOW[@]}"}; do echo "$n"; done
+      for n in ${DENY[@]+"${DENY[@]}"}; do echo "!$n"; done; } | awk 'NF && !seen[$0]++' > "$T" || die "could not write $T"
+    # (the driver reads 16 KiB of the list and believes none of a list that is longer: metal/arcxe_mtl_gate_file.h)
+    [ "$(wc -c < "$T")" -lt 16000 ] || { rm -f "$T"; die "the list would be longer than the driver reads (16 KiB); nothing of it was changed"; }
     chown root:wheel "$T" && chmod 644 "$T" && mv "$T" "$LIST" || die "could not put $LIST in place"
     [ -f "$OLDLIST" ] && { rm -f "$OLDLIST"; say "the names of $OLDLIST are in $LIST now"; }
-    say "$LIST: $(grep -v '^#' "$LIST" | grep -c .) name(s)"
+    say "$LIST: $(grep -v '^#' "$LIST" | grep -v '^!' | grep -c .) name(s)$(grep -qx '\*' "$LIST" && echo ', among them the star (every program)'), $(grep -c '^!' "$LIST") taken off"
 fi
 say "to remove: sudo package/install_metal.sh --remove"

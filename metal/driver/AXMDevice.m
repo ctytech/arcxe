@@ -295,6 +295,12 @@ static void axm_watch_properties(Class cls)
     free(list);
 }
 
+@implementation AXMFence
+- (id<MTLDevice>)device { return _dev; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+@end
+
 @implementation AXMDevice {
     io_service_t _port;
     uint64_t _registryID;
@@ -898,6 +904,17 @@ AXM_YES(supportsInt64)                              /* compute.arith (64-bit int
  * keeps, which crosses to another process by its port or with a surface, and which needs nothing of a GPU's
  * kernel driver. A command buffer of this driver sets it and waits for it like any other holder of it.
  */
+/* A fence. The encoders take one and do nothing with it (updateFence:, waitForFence:): every pass, copy and
+ * dispatch here begins with a barrier over everything, so what a fence orders is in order already. The object
+ * itself was nil until 2026-11-30, and Maps, Weather and Journal ask for one when they start. */
+- (id<MTLFence>)newFence
+{
+    AXMFence *fence = [AXMFence new];
+
+    fence->_dev = self;
+    return (id<MTLFence>)fence;
+}
+
 - (id<MTLEvent>)newEvent
 {
     AXMEvent *e = [AXMEvent new];

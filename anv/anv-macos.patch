@@ -490,6 +490,34 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
                             struct anv_bo *bo,
                             uint64_t offset,
 diff -ruN -x build -x arcxe a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+--- a/src/intel/vulkan/genX_mi_builder.h
++++ b/src/intel/vulkan/genX_mi_builder.h
+@@ -18,7 +18,24 @@
+ /* Don't do any write check by default, we manually set it where it matters.
+  */
+ #define MI_BUILDER_DEFAULT_WRITE_CHECK false
+-#define __gen_get_batch_dwords anv_batch_emit_dwords
++/* ArcXe: the command builder writes through what the batch hands it and does not ask whether it was handed
++ * anything. A batch that could not grow (the kernel had no memory left for another batch buffer) hands out NULL
++ * and keeps the error; a device being made then ended its process at address 4, inside whatever program had asked
++ * Metal for a device (seen on 2026-11-30 in mediaanalysisd, a minute after a login with every program on the
++ * card). The commands of such a batch go to a place of the thread's own instead: the batch is never run, and
++ * its error is what its maker returns (init_render_queue_state asks, and so does every submission).
++ */
++static inline void *
++anv_mi_batch_dwords(struct anv_batch *batch, int num_dwords)
++{
++   static __thread uint32_t lost[512];
++   void *p = anv_batch_emit_dwords(batch, num_dwords);
++
++   if (p == NULL && num_dwords <= 512)
++      return lost;
++   return p;
++}
++#define __gen_get_batch_dwords anv_mi_batch_dwords
+ #define __gen_address_offset anv_address_add
+ #define __gen_get_batch_address(b, a) anv_batch_address(b, a)
+ #define __gen_get_write_fencing_status(b) (&(b)->write_fence_status)
 --- a/src/intel/vulkan/meson.build
 +++ b/src/intel/vulkan/meson.build
 @@ -305,6 +305,15 @@

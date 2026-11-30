@@ -535,6 +535,10 @@ pub fn specialize_linked_module(
     };
     let entry_name = meta::entry_name(san_ll, stage_name)
         .ok_or_else(|| format!("linked translation found no AIR {stage_name} entry"))?;
+    // ArcXe (2026-11-30): a linked module's own constexpr samplers are named apart from the caller's before the
+    // link and declared in the linked text after it (linked_functions::with_linked_samplers_apart).
+    let (apart, carried) = linked_functions::with_linked_samplers_apart(linkage);
+    let linkage = &apart;
     let specialized =
         linked_functions::specialize_visible_function_tables(san_ll, &entry_name, linkage)?;
     let specialized =
@@ -544,7 +548,7 @@ pub fn specialize_linked_module(
         &entry_name,
         linkage,
     )?;
-    Ok(specialized)
+    Ok(linked_functions::name_carried_samplers(specialized, &carried))
 }
 
 pub fn specialize_runtime_table_module(

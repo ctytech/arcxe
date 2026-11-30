@@ -5,6 +5,7 @@ mod cfg;
 mod cfg_testkit;
 mod constfold;
 mod atomicrmw_text;
+mod buffer_cursor;
 mod diagnostics;
 mod dynamic_memcpy;
 mod emitter;

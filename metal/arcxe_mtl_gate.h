@@ -14,7 +14,11 @@
  *     only if it is a regular file owned by root that nobody else can write (the caller checks that). Lines that
  *     start with '#' and empty lines are passed over. A line that ends in '*' stands for every name that begins
  *     with what is before the star ("Google Chrome Helper*": a browser's helpers are several programs, and
- *     which of them draws changes from one version to the next); there are no other patterns;
+ *     which of them draws changes from one version to the next); there are no other patterns. A star alone
+ *     is every process that has a name ("every program": package/install.sh --desktop --apps --all);
+ *   - a line that begins with '!' takes a process off again, by its name or by a prefix with a star, wherever
+ *     the line stands and whatever other lines say ("!loginwindow": with a star alone on the list, the
+ *     processes a login session cannot lose are named this way). It does not outweigh ARCXE_METAL=1;
  *   - everything else: no.
  *
  * The list lies beside the bundle, not in /Library/ArcXe, since 2026-11-29 (programs on the card): a process in
@@ -51,7 +55,10 @@ enum arcxe_gate_answer {
     ARCXE_GATE_ENV_ON,              /* ARCXE_METAL=1 */
     ARCXE_GATE_LISTED,              /* its name is in the list */
     ARCXE_GATE_WINDOWSERVER_ONCE,   /* WindowServer consumed its one-shot mark */
+    ARCXE_GATE_EVERYONE,            /* the list has a star alone, and no line takes this process off */
+    ARCXE_GATE_EXCLUDED,            /* a line of the list that begins with '!' names it */
 };
+#define ARCXE_GATE_ANSWERS  (ARCXE_GATE_EXCLUDED + 1)
 
 /*
  * May code be loaded from this file into a process of user euid? Only from a regular file that nobody but its
@@ -92,7 +99,15 @@ static inline size_t arcxe_gate_list_whole(const char *text, size_t got, size_t 
 
 static inline int arcxe_gate_yes(enum arcxe_gate_answer a)
 {
-    return a == ARCXE_GATE_ENV_ON || a == ARCXE_GATE_LISTED || a == ARCXE_GATE_WINDOWSERVER_ONCE;
+    return a == ARCXE_GATE_ENV_ON || a == ARCXE_GATE_LISTED || a == ARCXE_GATE_WINDOWSERVER_ONCE ||
+           a == ARCXE_GATE_EVERYONE;
+}
+
+/* Did the list give the device (and not the process's own environment, or the kext's mark)? Such a program was
+ * not written for this driver: ArcXeMTLDriver.m tells the driver to be lenient with it. */
+static inline int arcxe_gate_by_list(enum arcxe_gate_answer a)
+{
+    return a == ARCXE_GATE_LISTED || a == ARCXE_GATE_EVERYONE;
 }
 
 static inline int arcxe_gate_same(const char *a, const char *b, size_t n)
@@ -116,14 +131,24 @@ static inline int arcxe_gate_begins(const char *prefix, const char *name, size_t
     return 1;
 }
 
-/* Is name on a line of its own in the list, or does it begin with a line that ends in a star? Spaces, tabs and
- * a carriage return around a line do not count. */
-static inline int arcxe_gate_listed(const char *list, size_t len, const char *name)
+/*
+ * What the list says of name: bit 0, a line names it (its whole name, or a prefix with a star that is not the
+ * star alone); bit 1, a star alone is on the list; bit 2, a line that begins with '!' names it (whole name or
+ * prefix, the star alone included: "!*" takes everyone off). Spaces, tabs and a carriage return around a line
+ * do not count, nor do they between the '!' and the name.
+ */
+#define ARCXE_GATE_LINE_NAMED   1u
+#define ARCXE_GATE_LINE_STAR    2u
+#define ARCXE_GATE_LINE_NOT     4u
+
+static inline unsigned int arcxe_gate_lines(const char *list, size_t len, const char *name)
 {
+    unsigned int found = 0;
     size_t i = 0;
 
     while (list && i < len) {
         size_t start = i, end;
+        int not = 0;
 
         while (i < len && list[i] != '\n')
             i++;
@@ -136,11 +161,28 @@ static inline int arcxe_gate_listed(const char *list, size_t len, const char *na
             end--;
         if (end == start || list[start] == '#')
             continue;
+        if (list[start] == '!') {
+            not = 1;
+            start++;
+            while (start < end && (list[start] == ' ' || list[start] == '\t'))
+                start++;
+            if (end == start)
+                continue;               /* a '!' alone names nobody */
+        }
         if (list[end - 1] == '*' ? arcxe_gate_begins(list + start, name, end - start - 1) :
                                     arcxe_gate_same(list + start, name, end - start))
-            return 1;
+            found |= not ? ARCXE_GATE_LINE_NOT : end - start == 1 && list[start] == '*' ? ARCXE_GATE_LINE_STAR :
+                     ARCXE_GATE_LINE_NAMED;
     }
-    return 0;
+    return found;
+}
+
+/* Does the list give name a device? (A line that names it or the star alone, and no line that takes it off.) */
+static inline int arcxe_gate_listed(const char *list, size_t len, const char *name)
+{
+    const unsigned int found = arcxe_gate_lines(list, len, name);
+
+    return (found & (ARCXE_GATE_LINE_NAMED | ARCXE_GATE_LINE_STAR)) && !(found & ARCXE_GATE_LINE_NOT);
 }
 
 /*
@@ -170,9 +212,15 @@ static inline enum arcxe_gate_answer arcxe_gate_decide(const char *name, const c
 {
     enum arcxe_gate_answer answer;
 
+    unsigned int found;
+
     if (arcxe_gate_early(name, env, &answer))
         return answer;
-    return arcxe_gate_listed(list, len, name) ? ARCXE_GATE_LISTED : ARCXE_GATE_NOT_ASKED;
+    found = arcxe_gate_lines(list, len, name);
+    if (found & ARCXE_GATE_LINE_NOT)
+        return ARCXE_GATE_EXCLUDED;
+    return found & ARCXE_GATE_LINE_NAMED ? ARCXE_GATE_LISTED : found & ARCXE_GATE_LINE_STAR ? ARCXE_GATE_EVERYONE :
+           ARCXE_GATE_NOT_ASKED;
 }
 
 /*
@@ -201,6 +249,8 @@ static inline const char *arcxe_gate_words(enum arcxe_gate_answer a)
     case ARCXE_GATE_ENV_ON:         return "a device: ARCXE_METAL=1";
     case ARCXE_GATE_LISTED:         return "a device: on the list";
     case ARCXE_GATE_WINDOWSERVER_ONCE: return "a device: WindowServer one-shot mark consumed";
+    case ARCXE_GATE_EVERYONE:       return "a device: the list gives every program one";
+    case ARCXE_GATE_EXCLUDED:       return "no device: the list takes it off";
     }
     return "no device";
 }

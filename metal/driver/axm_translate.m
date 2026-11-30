@@ -55,6 +55,10 @@ static struct {
     void (*set_raster_sample_count)(uint32_t samples);      /* (a translator without it: every function is told 1) */
     uint32_t (*set_kernel_stage_in)(const uint32_t *words, uint32_t count);     /* (1: taken; without it: no stage input) */
     void (*free)(uint8_t *p, size_t len);
+    /* (a function that calls visible functions by name, and the modules that define them: axm_xlate_link) */
+    int (*visible_refs)(const char *ll, uint8_t **out, size_t *len, char *err, size_t errlen);
+    int (*link_visible)(const char *ll, const char *stage, const char *const *symbols, const char *const *modules, size_t n,
+                        uint8_t **out, size_t *len, char *err, size_t errlen);
     const char *why_not;
 } xl;
 
@@ -105,6 +109,8 @@ static void load_once(void)
         xl.translate_samplers = dlsym(h, "nvmtl_translate_samplers");
         xl.set_raster_sample_count = dlsym(h, "nvmtl_translate_set_raster_sample_count");
         xl.set_kernel_stage_in = dlsym(h, "nvmtl_translate_set_kernel_stage_in");
+        xl.visible_refs = dlsym(h, "nvmtl_visible_refs");
+        xl.link_visible = dlsym(h, "nvmtl_link_visible");
         if (!xl.translate || !xl.reflect || !xl.free || !xl.set_caps || !xl.set_threadgroup_lengths || !xl.translate_samplers)
             xl.why_not = "the shader translator has not the six functions this driver calls";
         else
@@ -210,6 +216,69 @@ char *axm_air_text(const void *bitcode, size_t len, char *err, size_t errlen)
     if (axm_xlate_ready(err, errlen))
         return NULL;
     return air_to_text(bitcode, len, err, errlen);
+}
+
+/* What the translator hands out, as a string of the caller's to free(). */
+static char *xl_string(uint8_t *out, size_t len)
+{
+    char *copy = out ? malloc(len + 1) : NULL;
+
+    if (copy) {
+        memcpy(copy, out, len);
+        copy[len] = 0;
+    }
+    if (out)
+        xl.free(out, len);
+    return copy;
+}
+
+char *axm_xlate_visible_refs(const char *text, char *err, size_t errlen)
+{
+    uint8_t *out = NULL;
+    size_t len = 0;
+
+    if (axm_xlate_ready(err, errlen))
+        return NULL;
+    if (!xl.visible_refs || !xl.link_visible) {
+        snprintf(err, errlen, "the shader translator of this bundle links no visible functions");
+        return NULL;
+    }
+    err[0] = 0;
+    if (xl.visible_refs(text, &out, &len, err, errlen) || !out) {
+        if (!err[0])
+            snprintf(err, errlen, "the translator did not say which visible functions the function calls");
+        return NULL;
+    }
+    return xl_string(out, len);
+}
+
+char *axm_xlate_link(const char *text, int stage, const char *const *symbols, const char *const *modules, size_t n,
+                     char *err, size_t errlen)
+{
+    static const char *const stage_name[3] = { "vertex", "fragment", "kernel" };
+    uint8_t *out = NULL;
+    size_t len = 0;
+
+    if (stage < 0 || stage > 2) {
+        snprintf(err, errlen, "not a vertex, fragment or kernel function");
+        return NULL;
+    }
+    if (axm_xlate_ready(err, errlen))
+        return NULL;
+    if (!xl.link_visible) {
+        snprintf(err, errlen, "the shader translator of this bundle links no visible functions");
+        return NULL;
+    }
+    err[0] = 0;
+    if (xl.link_visible(text, stage_name[stage], symbols, modules, n, &out, &len, err, errlen) || !out || !len) {
+        if (!err[0])
+            snprintf(err, errlen, "the translator did not link the visible functions");
+        if (out)
+            xl.free(out, len);
+        return NULL;
+    }
+    /* (the translator's text ends in a NUL of its own, which the length counts) */
+    return xl_string(out, len);
 }
 
 int axm_xlate(const char *name, const char *text, int stage, const struct axm_xlate_options *o, uint32_t **spirv, size_t *bytes,
@@ -348,6 +417,26 @@ int axm_translate_library(const void *metallib, size_t len, const struct axm_xla
     *shaders = s;
     *count = made;
     return 0;
+}
+
+char *axm_library_text(const void *metallib, size_t len, const char *name, int *type, char *err, size_t errlen)
+{
+    struct axm_mtlb_function *f = NULL;
+    unsigned int n = 0;
+    char *text = NULL;
+
+    if (axm_xlate_ready(err, errlen) || axm_mtlb_functions(metallib, len, &f, &n, err, errlen))
+        return NULL;
+    snprintf(err, errlen, "the library has no function %s", name);
+    for (unsigned int i = 0; i < n && !text; i++) {
+        if (strcmp(f[i].name, name))
+            continue;
+        if (type)
+            *type = f[i].type;
+        text = air_to_text((const uint8_t *)metallib + f[i].bitcode, (size_t)f[i].size, err, errlen);
+    }
+    free(f);
+    return text;
 }
 
 void axm_translate_free(struct axm_shader *shaders, unsigned int count)

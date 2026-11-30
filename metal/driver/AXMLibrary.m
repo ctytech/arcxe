@@ -490,6 +490,11 @@ static NSData *key_data(const struct axm_module_key *key)
     }
 }
 
+/* (a linked shader's text is the link's, not its bitcode's: axm_linked_shader_of) */
+- (void)axmSetText:(NSData *)text { _text = text; }
+- (NSData *)axmBitcode { return _bitcode; }
+- (const char *)axmTextOr:(char *)err length:(size_t)errlen { return [self axmText:err length:errlen] ? _text.bytes : NULL; }
+
 - (instancetype)initWithDevice:(AXMDevice *)dev function:(id)function bitcode:(NSData *)bitcode
 {
     if ((self = [super init])) {
@@ -537,6 +542,179 @@ AXMShader *axm_shader_of(AXMDevice *dev, id function, NSString **why)
         return [[AXMShader alloc] initWithDevice:dev function:function bitcode:bitcode];
     }];
     objc_setAssociatedObject(function, &g_shader_key, s, OBJC_ASSOCIATION_RETAIN);
+    return s;
+}
+
+/* --- a function that calls visible functions by name ---------------------------------------------------------- */
+
+/* A global's name in LLVM assembly, where it stands as a whole name, made another. */
+static NSString *axm_rename_global(NSString *text, NSString *from, NSString *to)
+{
+    NSMutableString *out = [NSMutableString stringWithCapacity:text.length + 64];
+    NSString *needle = [@"@" stringByAppendingString:from];
+    NSCharacterSet *more = [NSCharacterSet characterSetWithCharactersInString:
+                            @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._$-"];
+    NSUInteger at = 0;
+
+    while (at < text.length) {
+        const NSRange found = [text rangeOfString:needle options:0 range:NSMakeRange(at, text.length - at)];
+
+        if (found.location == NSNotFound)
+            break;
+        const NSUInteger end = NSMaxRange(found);
+        [out appendString:[text substringWithRange:NSMakeRange(at, found.location - at)]];
+        if (end < text.length && [more characterIsMember:[text characterAtIndex:end]])
+            [out appendString:needle];
+        else
+            [out appendFormat:@"@%@", to];
+        at = end;
+    }
+    [out appendString:[text substringFromIndex:at]];
+    return out;
+}
+
+static bool axm_defines(NSString *module, NSString *symbol)
+{
+    NSString *call = [NSString stringWithFormat:@"@%@(", symbol];
+
+    for (NSString *line in [module componentsSeparatedByString:@"\n"])
+        if ([line hasPrefix:@"define "] && [line containsString:call])
+            return true;
+    return false;
+}
+
+/*
+ * The shader of a function for a pipeline whose descriptor links functions to it (MTLLinkedFunctions: `functions`
+ * and `privateFunctions`). A function that calls a [[visible]] function by name has a declaration where the
+ * callee would be and a line of metadata that names it (air.visible_function_reference); SPIR-V has no call of
+ * something that is linked later, and the translator refused such a function ("unsupported Metal visible function
+ * reference"). SwiftUI's renderer draws its custom effects so: its fragment function `custom_effect_fragment`
+ * calls `custom_fn`, and the pipeline links the effect (Calendar, Books and Freeform ask for
+ * "custom_effect:distanceGradient_v1" when they start). Here the callee is known, so the two are made one
+ * function before the translation (the translator's own link of the texts, nvmtl_link_visible), and the result is
+ * a shader of its own: by the function's bitcode and that of every function linked into it.
+ *
+ * A function that refers to no visible function is its own shader whatever the descriptor links. One whose
+ * reference none of the linked functions answers is refused with the name.
+ */
+AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions *linked, NSString **why)
+{
+    AXMShader *plain = axm_shader_of(dev, function, why);
+    NSMutableArray *given = [NSMutableArray new];
+    char err[512] = "";
+
+    if (!plain || !linked)
+        return plain;
+    [given addObjectsFromArray:linked.functions ?: @[]];
+    [given addObjectsFromArray:linked.privateFunctions ?: @[]];
+    if (!given.count)
+        return plain;
+    const char *text = [plain axmTextOr:err length:sizeof(err)];
+    if (!text) {
+        if (why)
+            *why = [NSString stringWithFormat:@"function %@ cannot be used by this driver: %s", plain->_name, err];
+        return nil;
+    }
+    if (!strstr(text, "air.visible_function_reference"))
+        return plain;
+    char *refs = axm_xlate_visible_refs(text, err, sizeof(err));
+    NSArray *symbols = refs ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:refs length:strlen(refs) freeWhenDone:YES]
+                                                               options:0 error:NULL] : nil;
+    if (![symbols isKindOfClass:[NSArray class]]) {
+        if (why)
+            *why = [NSString stringWithFormat:@"function %@ was not translated: its visible function references could not be read: %s",
+                    plain->_name, err[0] ? err : "not a list"];
+        return nil;
+    }
+    if (!symbols.count)
+        return plain;
+    /* which linked function answers which name: the one of that name; and where one name is asked and one function
+     * given, that one (a function made under another name for the purpose) */
+    NSMutableArray<NSString *> *names = [NSMutableArray new];
+    NSMutableArray<NSData *> *bitcodes = [NSMutableArray new];
+    for (id symbol in symbols) {
+        id callee = nil;
+
+        if (![symbol isKindOfClass:[NSString class]])
+            continue;
+        for (id f in given)
+            if ([f respondsToSelector:@selector(name)] && [[f name] isEqualToString:symbol])
+                callee = f;
+        if (!callee && symbols.count == 1 && given.count == 1)
+            callee = given[0];
+        id raw = [callee respondsToSelector:@selector(bitcodeData)] ? [callee bitcodeData] : nil;
+        NSData *bitcode = [raw isKindOfClass:[NSData class]] ? [NSData dataWithData:raw] : nil;
+        if (!bitcode.length) {
+            NSMutableArray *have = [NSMutableArray new];
+
+            for (id f in given)
+                [have addObject:[f respondsToSelector:@selector(name)] ? ([f name] ?: @"(no name)") : @"(not a function)"];
+            if (why)
+                *why = [NSString stringWithFormat:@"function %@ was not translated: it calls the visible function %@, which the "
+                        "pipeline's linked functions (%@) do not give", plain->_name, symbol, [have componentsJoinedByString:@", "]];
+            return nil;
+        }
+        [names addObject:[NSString stringWithFormat:@"%@\n%@", symbol, [callee name] ?: @""]];
+        [bitcodes addObject:bitcode];
+    }
+    /* the shader of this function with these linked into it */
+    NSMutableData *identity = [NSMutableData dataWithData:[plain axmBitcode]];
+    for (NSUInteger i = 0; i < names.count; i++) {
+        const uint64_t length = bitcodes[i].length;
+
+        [identity appendData:[names[i] dataUsingEncoding:NSUTF8StringEncoding]];
+        [identity appendBytes:&length length:sizeof(length)];
+        [identity appendData:bitcodes[i]];
+    }
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH + 2];
+    CC_SHA256(identity.bytes, (CC_LONG)identity.length, digest);
+    digest[CC_SHA256_DIGEST_LENGTH] = (unsigned char)plain->_type;
+    digest[CC_SHA256_DIGEST_LENGTH + 1] = 'L';
+    __block NSString *refused = nil;
+    AXMShader *s = [dev axmShaderForHash:[NSData dataWithBytes:digest length:sizeof(digest)] make:^AXMShader *{
+        const int stage = plain->_type == MTLFunctionTypeVertex ? AXM_STAGE_VERTEX :
+                          plain->_type == MTLFunctionTypeFragment ? AXM_STAGE_FRAGMENT : AXM_STAGE_KERNEL;
+        NSMutableArray<NSString *> *modules = [NSMutableArray new], *wanted = [NSMutableArray new];
+        const char *csymbols[16], *cmodules[16];
+        char e[512] = "";
+
+        if (names.count > 16) {
+            refused = @"it calls more than 16 visible functions";
+            return nil;
+        }
+        for (NSUInteger i = 0; i < names.count; i++) {
+            NSArray<NSString *> *pair = [names[i] componentsSeparatedByString:@"\n"];
+            char *module = axm_air_text(bitcodes[i].bytes, bitcodes[i].length, e, sizeof(e));
+            NSString *m = module ? [NSString stringWithUTF8String:module] : nil;
+
+            free(module);
+            if (!m) {
+                refused = [NSString stringWithFormat:@"the linked function %@ cannot be read: %s", pair[1], e];
+                return nil;
+            }
+            /* (a function linked under another name than the one the caller declares: the callee's own name is
+             * the one its text defines) */
+            if (!axm_defines(m, pair[0]) && pair[1].length && axm_defines(m, pair[1]))
+                m = axm_rename_global(m, pair[1], pair[0]);
+            [wanted addObject:pair[0]];
+            [modules addObject:m];
+            csymbols[i] = wanted[i].UTF8String;
+            cmodules[i] = modules[i].UTF8String;
+        }
+        char *all = axm_xlate_link(text, stage, csymbols, cmodules, names.count, e, sizeof(e));
+        if (!all) {
+            refused = [NSString stringWithFormat:@"its visible functions (%@) were not linked: %s", [wanted componentsJoinedByString:@", "], e];
+            return nil;
+        }
+        AXMShader *made = [[AXMShader alloc] initWithDevice:dev function:function bitcode:identity];
+        [made axmSetText:[NSData dataWithBytesNoCopy:all length:strlen(all) + 1 freeWhenDone:YES]];
+        const char *dir = getenv("ARCXE_METAL_DUMP");
+        if (dir && dir[0] && ![made->_name containsString:@"/"])
+            [[NSData dataWithBytes:all length:strlen(all)] writeToFile:[NSString stringWithFormat:@"%s/%@.linked.ll", dir, made->_name] atomically:NO];
+        return made;
+    }];
+    if (!s && why)
+        *why = [NSString stringWithFormat:@"function %@ was not translated: %@", plain->_name, refused ?: @"its visible functions were not linked"];
     return s;
 }
 
@@ -948,7 +1126,9 @@ static bool axm_refusal_is_ours(NSString *why)
     s->_indirect = d.supportIndirectCommandBuffers;
     if (!d.vertexFunction)
         why = @"it needs a vertex function";
-    else if (!(s->_vs = axm_shader_of(self, d.vertexFunction, &why)) || (d.fragmentFunction && !(s->_fs = axm_shader_of(self, d.fragmentFunction, &why))))
+    else if (!(s->_vs = axm_linked_shader_of(self, d.vertexFunction, [d respondsToSelector:@selector(vertexLinkedFunctions)] ? d.vertexLinkedFunctions : nil, &why)) ||
+             (d.fragmentFunction && !(s->_fs = axm_linked_shader_of(self, d.fragmentFunction,
+                                                                    [d respondsToSelector:@selector(fragmentLinkedFunctions)] ? d.fragmentLinkedFunctions : nil, &why))))
         ;
     else if (s->_vs->_type != MTLFunctionTypeVertex || (s->_fs && s->_fs->_type != MTLFunctionTypeFragment))
         why = @"the vertex function is not a vertex function, or the fragment function not a fragment function";
