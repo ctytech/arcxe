@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, on branch `zero-copy-frames`, not pushed, in no release); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, on branch `zero-copy-frames`, pushed, not merged, in no release); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; branch `zero-copy-frames`; committed there, not pushed, in no release)
+## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; branch `zero-copy-frames`; committed there and pushed, not merged, in no release)
 
 The owner asked: "Continue on the development of the VRAM management of this driver project, let the driver no
 longer needs to copy every frame, create a new branch for this and test on the physical PC". Asked in a question
@@ -17,9 +17,10 @@ shown where they were drawn".
   is one the display engine can read, the pipe points the head's plane at it and answers the transaction when
   the vertical blank has taken it. The worker's pass that answers a frame is then 6 to 16 us (the pass before
   it, which points the plane, is two register writes inside the core and was not timed).
-- **What exists now** (one commit on branch `zero-copy-frames`, on top of `main`'s `656575f`: 28 files changed
-  and `tests/host/test_flip.h` new; made at the owner's word the same morning, "Commit the working tree changes
-  with a sensible message"; **not pushed**, `main` not moved):
+- **What exists now** (`git log 656575f..67b6f00`: one commit on branch `zero-copy-frames`, on top of `main`'s
+  `656575f`: 28 files changed and `tests/host/test_flip.h` new; made at the owner's word the same morning,
+  "Commit the working tree changes with a sensible message", and pushed at the next, "Push the branch"; `main`
+  is not moved and nothing is released):
   - *The core* (`kexts/ArcXe/core/xe_display.c`, `.h`). *Scanouts*: a client's buffer (video memory, linear,
     rows a multiple of 64 bytes, at most 64 MiB) held and mapped at a place of its own in the global GTT, one of
     sixteen slots that are given out again (`xe_display_scanout_pin`, `_unpin`, `_check`). *The flip*:
