@@ -5792,7 +5792,7 @@ have to keep its mappings.
 ### Frames shown where they were drawn
 
 ArcXe 0.22.0 (with ArcXeFB 0.8.0 and the Metal bundle of the same source), behind one key of
-`/Library/ArcXe/config`, `display-flip=1`, which is off unless asked for. *(On branch `zero-copy-frames`; run on
+`/Library/ArcXe/config`, `display-flip=1`, which is off unless asked for. *(On `main` and in release 0.22.0; run on
 one PC, [HANDOFF.md](HANDOFF.md), section 0j.)*
 
 **What a frame cost.** The pipe above copies. And before the pipe's copy there is another: a texture on an

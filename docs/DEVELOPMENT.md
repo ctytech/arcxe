@@ -1416,8 +1416,8 @@ In the order they depend on each other:
    times a second, `display-hotplug=1`, and a link is trained anew when the monitor asks, by a full mode set:
    [HANDOFF.md](HANDOFF.md), section 0g; what is left of (c) is the interrupt, and a retraining without the dark
    of a mode set); (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines, and DDC over GMBUS); (e) the vertical blank interrupt (the framebuffer's vertical blank is a
-   timer at the mode's rate, not the pipe's; **the cursor plane and a flip instead of a copy are there on branch
-   `zero-copy-frames`**, ArcXe 0.22.0 with `display-flip=1`, run on one PC and in no release:
+   timer at the mode's rate, not the pipe's; **the cursor plane and a flip instead of a copy are there since
+   release 0.22.0**, ArcXe 0.22.0 and ArcXeFB 0.8.0 with `display-flip=1`, run on one PC:
    [HANDOFF.md](HANDOFF.md), section 0j; what that leaves is an image the plane reads that is tiled, not linear,
    the formats beyond four bytes a pixel, and a number for what it buys); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
    colour from macOS; (g) sleep and wake, and holding the card's power state, which nothing does
