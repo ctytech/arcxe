@@ -15,6 +15,7 @@
 #define AXM_ARCXE_USER_CLIENT_TYPE  0x41584531u
 #define AXM_ARCXE_ACCEL_CLIENT_TYPE 0x41584532u
 #define AXM_ARCXE_DOOR_MARK         0x41580011u
+#define AXM_ARCXE_DOOR_SCANOUT      0x41580013u
 
 static struct {
     io_service_t service;           /* the ArcXe service, or in WindowServer its accelerator */
@@ -22,6 +23,7 @@ static struct {
     io_connect_t connect;           /* the connection the marks go through; 0 until the first mark */
     os_unfair_lock lock;
     _Atomic bool on;
+    _Atomic bool flips;             /* the kext shows frames where they were drawn, and this process's are the pipe's */
 } pipe_marks = { .lock = OS_UNFAIR_LOCK_INIT };
 
 void axm_pipe_setup(void)
@@ -29,7 +31,7 @@ void axm_pipe_setup(void)
     const char *off = getenv("ARCXE_METAL_PIPE_MARKS");
     io_service_t service;
     CFTypeRef state;
-    bool allowed = false;
+    bool allowed = false, flips = false;
 
     if (atomic_load(&pipe_marks.on) || (off && off[0] == '0' && !off[1]))
         return;
@@ -41,6 +43,8 @@ void axm_pipe_setup(void)
         /* MarksAllowed: the test's pipe or the boot session's (0.14.0); ClientsAllowed alone from older kexts */
         CFTypeRef marks = CFDictionaryGetValue(state, CFSTR("MarksAllowed"));
         allowed = marks ? marks == kCFBooleanTrue : CFDictionaryGetValue(state, CFSTR("ClientsAllowed")) == kCFBooleanTrue;
+        /* (0.22.0: config display-flip=1) */
+        flips = CFDictionaryGetValue(state, CFSTR("FlipConfigured")) == kCFBooleanTrue;
     }
     if (state)
         CFRelease(state);
@@ -77,12 +81,20 @@ void axm_pipe_setup(void)
             allowed = false;            /* no marks rather than a connection the sandbox refuses */
         }
     }
+    {
+        /* frames are flipped only for the process whose frames the pipe shows: the compositor */
+        const char *scan = getenv("ARCXE_METAL_SCANOUT");
+
+        if (!compositor || (scan && scan[0] == '0' && !scan[1]))
+            flips = false;
+    }
     os_unfair_lock_lock(&pipe_marks.lock);
     if (allowed && !pipe_marks.service) {
         pipe_marks.service = service;
         pipe_marks.type = type;
         service = IO_OBJECT_NULL;
         atomic_store(&pipe_marks.on, true);
+        atomic_store(&pipe_marks.flips, flips);
     }
     os_unfair_lock_unlock(&pipe_marks.lock);
     if (service)
@@ -113,4 +125,76 @@ void axm_pipe_mark(uint32_t surface_id, bool busy)
     /* a kext that does not take marks (the pipe went with a new bring-up, an older kext): no more of them */
     if (kr != KERN_SUCCESS)
         atomic_store(&pipe_marks.on, false);
+}
+
+bool axm_pipe_flips(void)
+{
+    return atomic_load(&pipe_marks.on) && atomic_load(&pipe_marks.flips);
+}
+
+/* the connection the marks go through, opened at the first call */
+static kern_return_t pipe_connect(io_connect_t *connect)
+{
+    kern_return_t kr = KERN_SUCCESS;
+
+    os_unfair_lock_lock(&pipe_marks.lock);
+    if (!pipe_marks.connect)
+        kr = IOServiceOpen(pipe_marks.service, mach_task_self(), pipe_marks.type, &pipe_marks.connect);
+    *connect = pipe_marks.connect;
+    os_unfair_lock_unlock(&pipe_marks.lock);
+    return kr;
+}
+
+int axm_pipe_mark_ask(uint32_t surface_id)
+{
+    uint64_t in[2] = { surface_id, 1 }, out[2] = { 0, 0 };
+    uint32_t outs = 2;
+    io_connect_t connect;
+    kern_return_t kr;
+
+    if (!surface_id || !atomic_load(&pipe_marks.on))
+        return AXM_PIPE_COPY;
+    if (!atomic_load(&pipe_marks.flips)) {
+        axm_pipe_mark(surface_id, true);
+        return AXM_PIPE_COPY;
+    }
+    kr = pipe_connect(&connect);
+    if (kr == KERN_SUCCESS)
+        kr = IOConnectCallScalarMethod(connect, AXM_ARCXE_DOOR_MARK, in, 2, out, &outs);
+    if (kr != KERN_SUCCESS) {
+        extern void axm_error(const char *, ...);
+
+        axm_error("the display pipe took no mark that asks what it will do with a surface (%#x): no more marks", kr);
+        atomic_store(&pipe_marks.on, false);
+        atomic_store(&pipe_marks.flips, false);
+        return AXM_PIPE_COPY;
+    }
+    /* (a kext that answers with one number knows nothing of flips) */
+    if (outs < 2 || out[0])
+        return AXM_PIPE_COPY;
+    return out[1] == AXM_PIPE_FLIP ? AXM_PIPE_FLIP : out[1] == AXM_PIPE_WANTED ? AXM_PIPE_WANTED : AXM_PIPE_COPY;
+}
+
+int axm_pipe_scanout(uint32_t surface_id, uint64_t address, uint32_t width, uint32_t height, uint32_t row_bytes)
+{
+    uint64_t in[5] = { surface_id, address, width, height, row_bytes }, err = 0;
+    uint32_t outs = 1;
+    io_connect_t connect;
+    kern_return_t kr;
+
+    if (!surface_id || !atomic_load(&pipe_marks.flips))
+        return 19;                                              /* ENODEV */
+    kr = pipe_connect(&connect);
+    if (kr == KERN_SUCCESS)
+        kr = IOConnectCallScalarMethod(connect, AXM_ARCXE_DOOR_SCANOUT, in, 5, &err, &outs);
+    if (kr != KERN_SUCCESS) {
+        extern void axm_error(const char *, ...);
+
+        /* a kext that has no such call (an older one), or the pipe went: no flips from here on */
+        axm_error("the display pipe was not to be told where surface %#x's frame is (%#x): frames are copied from here on",
+                  surface_id, kr);
+        atomic_store(&pipe_marks.flips, false);
+        return 19;
+    }
+    return (int)err;
 }

@@ -48,6 +48,8 @@ static const u8 head_slices[XE_DISPLAY_HEADS] = { 0x3, 0xc };       /* slices 1 
 #define FB_GGTT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits */
 #define FB_ALIGN        ((u64)SZ_64K)
 
+static void scanout_reap(struct xe_device *xe);
+
 static inline u32 rd(struct xe_device *xe, u32 reg) { return xe_os_read32(xe->os, reg); }
 static inline void wr(struct xe_device *xe, u32 reg, u32 v) { xe_os_write32(xe->os, reg, v); }
 static inline void rmw(struct xe_device *xe, u32 reg, u32 clr, u32 set)
@@ -737,6 +739,10 @@ static void head_dark(struct xe_device *xe, struct xe_display_head *h)
     fb_release(xe, h);
     h->active = false;
     h->scaled = false;
+    h->flipped = false;
+    h->flip_surf = 0;
+    h->cursor.on = false;                   /* (pipe_off switched the plane off; the picture and the place are kept) */
+    scanout_reap(xe);                       /* (a client's buffer this head still showed is nobody's now) */
     memset(&h->link, 0, sizeof(h->link));
 }
 
@@ -844,7 +850,9 @@ static void write_timings(struct xe_device *xe, unsigned int t, const struct xe_
     wr(xe, XD_TRANS_VSYNC(t), ((u32)(m->vsync_end - 1) << 16) | (u32)(m->vsync_start - 1));
 }
 
-static void write_plane(struct xe_device *xe, const struct xe_display_head *h, bool arm)
+static void cursor_apply(struct xe_device *xe, struct xe_display_head *h, bool force);
+
+static void write_plane(struct xe_device *xe, struct xe_display_head *h, bool arm)
 {
     const struct xe_display_fb *fb = &h->fb;
     const unsigned int pipe = h->pipe;
@@ -871,6 +879,11 @@ static void write_plane(struct xe_device *xe, const struct xe_display_head *h, b
         /* the control register arms itself when the plane was off; the surface register arms the rest */
         wr(xe, XD_PLANE_CTL(pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) | XD_PLANE_CTL_FORMAT_XRGB_8888);
         wr(xe, XD_PLANE_SURF(pipe), fb->ggtt);
+        /* (the head's own framebuffer again, whatever a flip had put there; and the pointer's plane, whose
+         * watermark the lines above have just switched off, as it is wanted) */
+        h->flipped = false;
+        h->flip_surf = fb->ggtt;
+        cursor_apply(xe, h, true);
     }
 }
 
@@ -976,7 +989,8 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
         XD_MBUS_DBOX_B2B_TRANSACTIONS_MAX(16) | XD_MBUS_DBOX_B2B_TRANSACTIONS_DELAY(1) |
         XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN | XD_MBUS_DBOX_BW_CREDIT(2) | XD_MBUS_DBOX_B_CREDIT(12) |
         XD_MBUS_DBOX_A_CREDIT(2));
-    ret = compute_wm(pixel_rate, mode->htotal, fb_w, wm_latency_us(xe), DDB_BLOCKS - DDB_CURSOR, &h->wm);
+    h->latency_us = wm_latency_us(xe);
+    ret = compute_wm(pixel_rate, mode->htotal, fb_w, h->latency_us, DDB_BLOCKS - DDB_CURSOR, &h->wm);
     if (ret) {
         xe_err(xe, "display: no watermark for %ux%u at %u kHz fits the data buffer", fb_w, fb_h, pixel_rate);
         return ret;
@@ -1223,6 +1237,439 @@ int xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms)
     return ret;
 }
 
+/* --- frames shown where they were drawn --------------------------------------------------------------------------- */
+/*
+ * Until ArcXe 0.22.0 every frame of a desktop composited on the card was copied twice: by the card out of the
+ * image it was drawn into, into the memory of the surface macOS presents, and by the CPU from there into the
+ * head's framebuffer, 14.7 MB each time at 2560 x 1440. A plane does not care whose memory it scans out from: with
+ * the image itself made the way the plane reads one (linear, rows of a multiple of 64 bytes, in video memory) and
+ * mapped in the global GTT, a frame is shown by writing its address to PLANE_SURF. Nothing here is Linux's code;
+ * what Linux does for a page flip (intel_atomic_plane.c and skl_universal_plane.c: pin the framebuffer in the
+ * global GTT, write the stride, write the surface register, which arms the update for the next vertical blank) is
+ * followed. The plane's size, format, watermark and share of the data buffer stay what the mode set made them:
+ * a scanout is shown only when it has the size of the head's own framebuffer.
+ */
+
+/* May this piece of a buffer be shown by a plane? 0, or why not. Plain arithmetic: nothing is touched. */
+int xe_display_scanout_check(const struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride)
+{
+    u64 bytes;
+
+    if (!bo || !xe_bo_is_vram(bo))
+        return -XE_EINVAL;                  /* (the display engine of a discrete card reads video memory only) */
+    if (!width || !height || width > 16384 || height > 16384)
+        return -XE_EINVAL;
+    /* rows as the plane takes them: a multiple of 64 bytes, no longer than Linux lets a linear plane's be */
+    if (stride < (u64)width * 4 || (stride & 63) || stride > 32768)
+        return -XE_EINVAL;
+    if (bo_offset & (XE_PAGE_SIZE - 1))
+        return -XE_EINVAL;
+    bytes = ALIGN((u64)stride * height, (u64)XE_PAGE_SIZE);
+    if (bo_offset > bo->size || bytes > bo->size - bo_offset)
+        return -XE_EINVAL;
+    if (bytes > XE_SCANOUT_SLOT_BYTES)
+        return -XE_E2BIG;
+    return 0;
+}
+
+/*
+ * Holds the buffer and maps width x height of it, from bo_offset on, at a place in the global GTT. The slot's
+ * number (0 and up), or a negative error. The buffer is held until xe_display_scanout_unpin.
+ */
+int xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_scanout *s;
+    unsigned int slot;
+    u64 bytes;
+    int ret;
+
+    if (!d->hw_ready)
+        return -XE_ENODEV;
+    ret = xe_display_scanout_check(bo, bo_offset, width, height, stride);
+    if (ret) {
+        d->scanout_refused++;
+        return ret;
+    }
+    scanout_reap(xe);
+    for (slot = 0; slot < XE_SCANOUT_SLOTS && d->scanout[slot].bo; slot++)
+        ;
+    if (slot == XE_SCANOUT_SLOTS) {
+        d->scanout_refused++;
+        return -XE_ENOSPC;
+    }
+    if (!d->scanout_ggtt[slot]) {
+        ret = xe_ggtt_alloc_range(xe, XE_SCANOUT_SLOT_BYTES, &d->scanout_ggtt[slot]);
+        if (ret) {
+            xe_err(xe, "display: no room in the global GTT for a client's frame (error %d)", -ret);
+            d->scanout_ggtt[slot] = 0;
+            d->scanout_refused++;
+            return ret;
+        }
+    }
+    bytes = ALIGN((u64)stride * height, (u64)XE_PAGE_SIZE);
+    ret = xe_ggtt_map_vram(xe, d->scanout_ggtt[slot], bo->vram_offset + bo_offset, bytes);
+    if (ret) {
+        d->scanout_refused++;
+        return ret;
+    }
+    xe_bo_get(bo);
+    s = &d->scanout[slot];
+    s->bo = bo;
+    s->vram_offset = bo->vram_offset + bo_offset;
+    s->bytes = bytes;
+    s->width = width;
+    s->height = height;
+    s->stride = stride;
+    d->scanout_pins++;
+    return (int)slot;
+}
+
+/* Does a plane scan out from this slot's buffer, or is one about to (its registers point there)? */
+static bool scanout_shown(struct xe_device *xe, unsigned int slot)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        const struct xe_display_head *h = &d->head[i];
+
+        if (!h->active)
+            continue;
+        if (h->flipped && h->flip_slot == slot)
+            return true;
+        if ((rd(xe, XD_PLANE_SURFLIVE(h->pipe)) & XD_PLANE_SURF_ADDR_MASK) == d->scanout_ggtt[slot])
+            return true;
+    }
+    return false;
+}
+
+static void scanout_release(struct xe_device *xe, unsigned int slot)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_scanout *s = &d->scanout[slot];
+
+    xe_ggtt_unmap_range(xe, d->scanout_ggtt[slot], (u32)(s->bytes >> XE_PAGE_SHIFT));
+    xe_bo_put(xe, s->bo);
+    memset(s, 0, sizeof(*s));
+    d->scanout_unpins++;
+}
+
+/* The buffers that were let go of while a plane showed them, and that no plane shows any more: now they go. */
+static void scanout_reap(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int slot;
+
+    for (slot = 0; slot < XE_SCANOUT_SLOTS; slot++)
+        if (d->scanout[slot].bo && d->scanout[slot].dying && !scanout_shown(xe, slot))
+            scanout_release(xe, slot);
+}
+
+/*
+ * Lets go of a slot's buffer. One that a plane shows stays held and mapped until the plane shows something else
+ * (the next flip, a frame that is copied, a mode set): its owner is done with it, the picture on the screen is
+ * not, and the head's own framebuffer may hold a frame from long ago. The slot is not given out meanwhile.
+ */
+void xe_display_scanout_unpin(struct xe_device *xe, unsigned int slot)
+{
+    struct xe_display *d = &xe->display;
+
+    if (slot >= XE_SCANOUT_SLOTS || !d->scanout[slot].bo || d->scanout[slot].dying)
+        return;
+    if (d->hw_ready && scanout_shown(xe, slot)) {
+        d->scanout[slot].dying = true;
+        d->scanout_deferred++;
+        return;
+    }
+    scanout_release(xe, slot);
+}
+
+/* Everything goes, now: the display engine is being given up. A head that shows a client's buffer shows its own
+ * framebuffer first, for a whole frame, before the memory can be anybody else's. */
+void xe_display_scanout_fini(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int slot, i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        xe_display_unflip(xe, i, true);
+    for (slot = 0; slot < XE_SCANOUT_SLOTS; slot++)
+        if (d->scanout[slot].bo)
+            scanout_release(xe, slot);
+}
+
+/*
+ * Points a head's plane at a pinned buffer. It is shown from the next vertical blank on (xe_display_flip_done
+ * says when that has been). -XE_ENODEV: the head is not lit by this driver; -XE_ENOENT: nothing is pinned in that
+ * slot; -XE_E2BIG: the buffer is not the size of the head's framebuffer, which is the plane's size.
+ */
+int xe_display_flip(struct xe_device *xe, unsigned int head, unsigned int slot)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    const struct xe_scanout *s;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !d->head[head].active)
+        return -XE_ENODEV;
+    if (slot >= XE_SCANOUT_SLOTS || !d->scanout[slot].bo || d->scanout[slot].dying)
+        return -XE_ENOENT;
+    h = &d->head[head];
+    s = &d->scanout[slot];
+    if (s->width != h->fb.width || s->height != h->fb.height)
+        return -XE_E2BIG;
+    wr(xe, XD_PLANE_STRIDE(h->pipe), s->stride / 64);
+    wr(xe, XD_PLANE_SURF(h->pipe), d->scanout_ggtt[slot]);
+    h->flipped = true;
+    h->flip_slot = (u8)slot;
+    h->flip_surf = d->scanout_ggtt[slot];
+    h->flips++;
+    return 0;
+}
+
+/* Has the plane taken what it was last pointed at? 1: it scans out from there now (or the head is dark and
+ * there is nothing to wait for); 0: not yet, the vertical blank that latches it has not come. */
+int xe_display_flip_done(struct xe_device *xe, unsigned int head)
+{
+    struct xe_display *d = &xe->display;
+    const struct xe_display_head *h;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !d->head[head].active)
+        return 1;
+    h = &d->head[head];
+    if ((rd(xe, XD_PLANE_SURFLIVE(h->pipe)) & XD_PLANE_SURF_ADDR_MASK) != h->flip_surf)
+        return 0;
+    scanout_reap(xe);                       /* (what the plane showed before is free of it) */
+    return 1;
+}
+
+/* The head's own framebuffer on its plane again. With wait: not back before the plane has let go of the buffer it
+ * showed (or 100 ms have passed: a pipe that counts no frames must not hold a buffer for good). */
+void xe_display_unflip(struct xe_device *xe, unsigned int head, bool wait)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    unsigned int n;
+
+    if (head >= XE_DISPLAY_HEADS || !d->head[head].flipped)
+        return;
+    h = &d->head[head];
+    h->flipped = false;
+    h->unflips++;
+    if (!d->hw_ready || !h->active || !h->fb.bytes)
+        return;
+    wr(xe, XD_PLANE_STRIDE(h->pipe), h->fb.stride / 64);
+    wr(xe, XD_PLANE_SURF(h->pipe), h->fb.ggtt);
+    h->flip_surf = h->fb.ggtt;
+    for (n = 0; wait && n < 100 && !xe_display_flip_done(xe, head); n++)
+        xe_os_usleep(1000);
+}
+
+/* Would a head show the slot's buffer if its plane were pointed at it now? The head, or -1. */
+int xe_display_scanout_showable(const struct xe_device *xe, unsigned int slot)
+{
+    const struct xe_display *d = &xe->display;
+    unsigned int i;
+
+    if (!d->hw_ready || slot >= XE_SCANOUT_SLOTS || !d->scanout[slot].bo || d->scanout[slot].dying)
+        return -1;
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active && d->head[i].fb.width == d->scanout[slot].width &&
+            d->head[i].fb.height == d->scanout[slot].height)
+            return (int)i;
+    return -1;
+}
+
+/* --- the cursor plane ---------------------------------------------------------------------------------------------- */
+/*
+ * Follows Linux v6.12 intel_cursor.c (i9xx_cursor_ctl, i9xx_cursor_update_arm, intel_cursor_position) and the
+ * cursor's part of skl_watermark.c. The plane takes a square picture of 64, 128 or 256 pixels, ARGB, linear, rows
+ * of exactly its width; its place may be off the screen to the left and top (sign and magnitude). On this display
+ * engine the control register carries no pipe, gamma or matrix bit, only the mode and Wa_22012358565's arbitration
+ * slots. The writes are in Linux's order: the watermark, the control, the position, the base, which arms the rest.
+ * The pointer's share of the data buffer is the 32 blocks the mode set already keeps at the top (CUR_BUF_CFG).
+ */
+
+/* The smallest side the plane has for a picture of w x h; 0: none (no picture, or one too large). */
+u32 xe_display_cursor_side(u32 w, u32 h)
+{
+    const u32 m = w > h ? w : h;
+
+    if (!w || !h || m > XE_CURSOR_MAX)
+        return 0;
+    return m <= 64 ? 64 : m <= 128 ? 128 : 256;
+}
+
+/*
+ * A picture of w x h pixels (rows of w; 0xAARRGGBB with the colours as they are, the way IOFramebuffer hands a
+ * pointer over) into a square of `side`, the colours multiplied by alpha, the rest see-through. A pixel that
+ * "inverts what is beneath" (alpha 0, colour ffffff: arcxe_cursor.h) is something the plane cannot do; it becomes
+ * half a grey, which is seen on light and on dark.
+ */
+void xe_display_cursor_convert(u32 *dst, u32 side, const u32 *image, u32 w, u32 h)
+{
+    u32 x, y;
+
+    for (y = 0; y < side; y++) {
+        for (x = 0; x < side; x++) {
+            const u32 px = x < w && y < h ? image[(size_t)y * w + x] : 0;
+            const u32 a = px >> 24;
+            u32 out;
+
+            if (a == 0xff) {
+                out = px;
+            } else if (!a) {
+                out = (px & 0x00ffffffu) == 0x00ffffffu ? 0x80808080u : 0;
+            } else {
+                const u32 r = (((px >> 16) & 0xff) * a + 127) / 255, g = (((px >> 8) & 0xff) * a + 127) / 255;
+                const u32 b = ((px & 0xff) * a + 127) / 255;
+
+                out = (a << 24) | (r << 16) | (g << 8) | b;
+            }
+            /* (video memory: one store a pixel, never read back) */
+            *(volatile u32 *)&dst[(size_t)y * side + x] = out;
+        }
+    }
+}
+
+/* CURPOS for a top left corner: sign and magnitude, each in fifteen bits. */
+u32 xe_display_cursor_pos(s32 x, s32 y)
+{
+    u32 pos = 0, ax = (u32)(x < 0 ? -(s64)x : x), ay = (u32)(y < 0 ? -(s64)y : y);
+
+    if (ax > 0x7fff)
+        ax = 0x7fff;
+    if (ay > 0x7fff)
+        ay = 0x7fff;
+    if (x < 0)
+        pos |= XD_CURSOR_POS_X_SIGN;
+    if (y < 0)
+        pos |= XD_CURSOR_POS_Y_SIGN;
+    return pos | (ay << 16) | ax;
+}
+
+/* Is any of a picture of `side` at (x, y) on a screen of that size? One that is not must be switched off: the
+ * plane may not lie wholly outside its pipe. */
+bool xe_display_cursor_on_screen(s32 x, s32 y, u32 side, u32 fb_width, u32 fb_height)
+{
+    return side && (s64)x < (s64)fb_width && (s64)y < (s64)fb_height && (s64)x + side > 0 && (s64)y + side > 0;
+}
+
+/* The plane as the head's cursor state wants it. force: every register, whatever was written before (after a mode
+ * set, whose own writes switch the pointer's watermark off). */
+static void cursor_apply(struct xe_device *xe, struct xe_display_head *h, bool force)
+{
+    struct xe_display_cursor *c = &h->cursor;
+    const unsigned int pipe = h->pipe;
+    bool want;
+
+    if (!h->active) {
+        c->on = false;
+        return;
+    }
+    want = c->visible && c->cpu && xe_display_cursor_on_screen(c->x, c->y, c->size, h->fb.width, h->fb.height);
+    if (want && (!c->on || force)) {
+        /* the pointer's watermark: a plane as wide as its picture, four bytes a pixel, in its 32 blocks */
+        if (compute_wm(pipe_pixel_rate(&h->mode, h->fb.width, h->fb.height), h->mode.htotal, c->size,
+                       h->latency_us ? h->latency_us : 3, DDB_CURSOR, &h->cursor_wm))
+            want = false;
+    }
+    if (!want) {
+        if (c->on || force) {
+            wr(xe, XD_CUR_WM(pipe, 0), 0);
+            wr(xe, XD_CURCNTR(pipe), 0);
+            wr(xe, XD_CURBASE(pipe), 0);
+            if (c->on)
+                c->hidden++;
+        }
+        c->on = false;
+        return;
+    }
+    if (!c->on || force) {
+        wr(xe, XD_CUR_WM(pipe, 0), XD_PLANE_WM_EN | XD_PLANE_WM_LINES(h->cursor_wm.lines) | h->cursor_wm.blocks);
+        wr(xe, XD_CUR_FBC_CTL(pipe), 0);
+        c->shown++;
+    }
+    /* (always the three, in this order: a write to any of them cancels an update that was armed and not yet taken) */
+    wr(xe, XD_CURCNTR(pipe), XD_MCURSOR_ARB_SLOTS(1) | (c->size == 64 ? XD_MCURSOR_MODE_64_ARGB_AX :
+                                                          c->size == 128 ? XD_MCURSOR_MODE_128_ARGB_AX :
+                                                                           XD_MCURSOR_MODE_256_ARGB_AX));
+    wr(xe, XD_CURPOS(pipe), xe_display_cursor_pos(c->x, c->y));
+    wr(xe, XD_CURBASE(pipe), c->ggtt + (c->which ? XE_CURSOR_BYTES : 0));
+    c->on = true;
+}
+
+/*
+ * The pointer's picture for a head: w x h pixels in rows of w, as xe_display_cursor_convert takes them; NULL or a
+ * size the plane has not: no picture, and the plane is off until one comes. The head need not be lit: the picture
+ * is kept and shown when it is. 0 or a negative error (no memory for it).
+ */
+int xe_display_cursor_image(struct xe_device *xe, unsigned int head, const u32 *image, u32 w, u32 h)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_cursor *c;
+    const u32 side = image ? xe_display_cursor_side(w, h) : 0;
+    int ret;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
+        return -XE_ENODEV;
+    c = &d->head[head].cursor;
+    c->images++;
+    if (!side) {
+        c->size = 0;
+        cursor_apply(xe, &d->head[head], false);
+        return 0;
+    }
+    if (!c->cpu) {
+        u64 offset;
+        u32 ggtt = 0;
+        void *cpu;
+
+        ret = xe_ttm_vram_mgr_alloc(xe, 2 * XE_CURSOR_BYTES, SZ_64K, XE_VRAM_ALLOC_VISIBLE, &offset);
+        if (ret)
+            return ret;
+        cpu = xe_os_vram_map(xe->os, offset, 2 * XE_CURSOR_BYTES);
+        ret = cpu ? xe_ggtt_alloc_range(xe, 2 * XE_CURSOR_BYTES, &ggtt) : -XE_ENOMEM;
+        if (!ret)
+            ret = xe_ggtt_map_vram(xe, ggtt, offset, 2 * XE_CURSOR_BYTES);
+        if (ret) {
+            if (cpu)
+                xe_os_vram_unmap(xe->os, cpu, 2 * XE_CURSOR_BYTES);
+            xe_ttm_vram_mgr_free(xe, offset, 2 * XE_CURSOR_BYTES);
+            xe_err(xe, "display: no place for the pointer's picture (error %d)", -ret);
+            return ret;
+        }
+        c->vram_offset = offset;
+        c->cpu = cpu;
+        c->ggtt = ggtt;
+        c->which = 0;
+    }
+    /* into the half the plane does not show; the base register's write then swaps the two at a vertical blank */
+    c->which ^= 1;
+    xe_display_cursor_convert(c->cpu + (c->which ? XE_CURSOR_BYTES / 4 : 0), side, image, w, h);
+    c->size = side;
+    /* (a picture of another side is another mode: every register) */
+    cursor_apply(xe, &d->head[head], true);
+    return 0;
+}
+
+/* Where the pointer's top left corner is on a head's framebuffer, and whether it is wanted there at all. */
+int xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 y, bool visible)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_cursor *c;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
+        return -XE_ENODEV;
+    c = &d->head[head].cursor;
+    c->x = x;
+    c->y = y;
+    c->visible = visible;
+    c->moves++;
+    cursor_apply(xe, &d->head[head], false);
+    return 0;
+}
+
 /* --- a head's own place ------------------------------------------------------------------------------------------- */
 /*
  * `bytes` of video memory the CPU reaches, kept for a head's framebuffers until the display engine is given up:
@@ -1322,7 +1769,16 @@ void xe_display_fini(struct xe_device *xe)
     if (!d->hw_ready)
         return;
     xe_display_disable(xe);
+    xe_display_scanout_fini(xe);            /* (no plane shows a client's buffer now: they are let go of) */
     for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        struct xe_display_cursor *c = &d->head[i].cursor;
+
+        if (c->cpu) {
+            xe_ggtt_unmap_range(xe, c->ggtt, (2 * XE_CURSOR_BYTES) >> XE_PAGE_SHIFT);
+            xe_os_vram_unmap(xe->os, c->cpu, 2 * XE_CURSOR_BYTES);
+            xe_ttm_vram_mgr_free(xe, c->vram_offset, 2 * XE_CURSOR_BYTES);
+            memset(c, 0, sizeof(*c));
+        }
         /* (a place the memory manager kept from the start was never the allocator's) */
         if (d->head[i].place_bytes && !(xe->vram_mgr.place_size && d->head[i].place_offset == xe->vram_mgr.place_start))
             xe_ttm_vram_mgr_free(xe, d->head[i].place_offset, d->head[i].place_bytes);

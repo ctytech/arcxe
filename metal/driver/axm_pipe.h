@@ -25,4 +25,24 @@ void axm_pipe_setup(void);                          /* once, when the device is 
 bool axm_pipe_on(void);                             /* marks are made */
 void axm_pipe_mark(uint32_t surface_id, bool busy); /* busy: the card is to write it; else: its memory holds the frame */
 
+/*
+ * Frames shown where they were drawn (ArcXe 0.22.0, config display-flip=1; kexts/ArcXe/arcxe_pipe.h, "scanouts").
+ *
+ * The frame of a display's surface went from the texture's image into the surface's memory (the card's copy at the
+ * end of every command buffer that wrote it) and from there onto the screen (the pipe's copy). With the image made
+ * the way a display plane reads one (axm_vk.h, axm_image_desc.scanout) the pipe can have the display engine show
+ * the image itself. The driver's part: it asks, with the mark, what the pipe will do with the surface
+ * (axm_pipe_mark_ask); "name it" means the surface is one the pipe shows, and the driver then says which buffer of
+ * the card holds its frame (axm_pipe_scanout); "flip" means the frame will be shown from that buffer, and the
+ * command buffer leaves the copy into the surface's memory out. The surface's memory is then behind its image
+ * until a command buffer copies again.
+ *   ARCXE_METAL_SCANOUT=0   none of it: every frame is copied, as before
+ */
+enum { AXM_PIPE_COPY = 0, AXM_PIPE_FLIP = 1, AXM_PIPE_WANTED = 2 };
+bool axm_pipe_flips(void);                          /* the kext shows frames where they were drawn */
+int  axm_pipe_mark_ask(uint32_t surface_id);        /* marks it busy; AXM_PIPE_* */
+/* The surface's frame is in the buffer at this address of the card's, in this process's address space; address 0:
+ * no longer. 0, or an errno value (the kext did not take it: the frame is copied, as before). */
+int  axm_pipe_scanout(uint32_t surface_id, uint64_t address, uint32_t width, uint32_t height, uint32_t row_bytes);
+
 #endif

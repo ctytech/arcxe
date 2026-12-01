@@ -575,6 +575,7 @@ uint32_t arcxe_core_client_call_size(uint32_t nr)
 
 /* --- mode setting ------------------------------------------------------------------------------------------- */
 _Static_assert(ARCXE_DISPLAY_HEADS == XE_DISPLAY_HEADS, "the bridge and the core count the same heads");
+_Static_assert(ARCXE_SCANOUT_SLOTS == XE_SCANOUT_SLOTS, "the bridge and the core count the same scanout slots");
 
 /* A framebuffer is video memory: nothing can be lit before the manager of it is up (level 4). */
 static bool display_possible(const struct xe_device *xe)
@@ -650,6 +651,103 @@ void arcxe_core_display_off(void *core)
 void arcxe_core_display_head_off(void *core, uint32_t head)
 {
     xe_display_head_off(core, head);
+}
+
+int arcxe_core_scanout_pin(void *core, void *task, uint64_t gpuAddress, uint32_t width, uint32_t height, uint32_t rowBytes)
+{
+    struct xe_device *xe = core;
+    struct xe_bo *bo;
+    u64 offset = 0;
+
+    if (!display_possible(xe) || !xe->display.hw_ready)
+        return -XE_ENODEV;
+    bo = xe_file_bo_at(xe, task, gpuAddress, &offset);
+    if (!bo)
+        return -XE_EINVAL;
+    return xe_display_scanout_pin(xe, bo, offset, width, height, rowBytes);
+}
+
+void arcxe_core_scanout_unpin(void *core, uint32_t slot)
+{
+    xe_display_scanout_unpin(core, slot);
+}
+
+int arcxe_core_display_flip(void *core, uint32_t head, uint32_t slot)
+{
+    struct xe_device *xe = core;
+
+    if (!display_possible(xe))
+        return -XE_ENODEV;
+    return xe_display_flip(xe, head, slot);
+}
+
+int arcxe_core_display_flip_done(void *core, uint32_t head)
+{
+    struct xe_device *xe = core;
+
+    return display_possible(xe) ? xe_display_flip_done(xe, head) : 1;
+}
+
+void arcxe_core_display_unflip(void *core, uint32_t head)
+{
+    xe_display_unflip(core, head, false);
+}
+
+int arcxe_core_display_cursor_image(void *core, uint32_t head, const uint32_t *image, uint32_t w, uint32_t h)
+{
+    struct xe_device *xe = core;
+
+    if (!display_possible(xe))
+        return -XE_ENODEV;
+    return xe_display_cursor_image(xe, head, image, w, h);
+}
+
+int arcxe_core_display_cursor_move(void *core, uint32_t head, int32_t x, int32_t y, int visible)
+{
+    struct xe_device *xe = core;
+
+    if (!display_possible(xe))
+        return -XE_ENODEV;
+    return xe_display_cursor_move(xe, head, x, y, visible != 0);
+}
+
+int arcxe_core_scanout_showable(const void *core, uint32_t slot)
+{
+    const struct xe_device *xe = core;
+
+    return display_possible(xe) ? xe_display_scanout_showable(xe, slot) : -1;
+}
+
+void arcxe_core_display_flip_state(const void *core, struct ArcXeFlipState *out)
+{
+    const struct xe_device *xe = core;
+    const struct xe_display *d = &xe->display;
+    unsigned int i;
+
+    memset(out, 0, sizeof(*out));
+    out->pins = d->scanout_pins;
+    out->unpins = d->scanout_unpins;
+    out->refused = d->scanout_refused;
+    out->deferred = d->scanout_deferred;
+    for (i = 0; i < XE_SCANOUT_SLOTS; i++)
+        out->pinned += d->scanout[i].bo != NULL;
+    for (i = 0; i < XE_DISPLAY_HEADS && i < 2; i++) {
+        const struct xe_display_head *h = &d->head[i];
+
+        out->head[i].active = h->active;
+        out->head[i].flipped = h->flipped;
+        out->head[i].slot = h->flip_slot;
+        out->head[i].flips = h->flips;
+        out->head[i].unflips = h->unflips;
+        out->head[i].cursorOn = h->cursor.on;
+        out->head[i].cursorSide = h->cursor.size;
+        out->head[i].cursorImages = h->cursor.images;
+        out->head[i].cursorMoves = h->cursor.moves;
+        out->head[i].cursorShown = h->cursor.shown;
+        out->head[i].cursorHidden = h->cursor.hidden;
+        out->head[i].cursorX = h->cursor.x;
+        out->head[i].cursorY = h->cursor.y;
+    }
 }
 
 int arcxe_core_display_kept_place(const void *core, uint64_t *vramOffset, uint64_t *bytes)

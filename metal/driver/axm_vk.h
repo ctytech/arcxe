@@ -98,6 +98,9 @@ struct axm_image_desc {
     VkImageAspectFlags aspects;     /* every aspect the format has */
     bool placed;                    /* in a heap, at a place the program named: what lies there is the program's
                                      * (another texture may be meant to lie on it), so the image is not cleared */
+    bool scanout;                   /* made the way a display plane reads a picture (rows one after the other, no
+                                     * compression), in memory of its own whose address on the card can be asked
+                                     * for: the kext's display pipe can then show it where it is (axm_pipe.h) */
 };
 struct axm_image {
     VkImage img;
@@ -105,7 +108,13 @@ struct axm_image {
     struct axm_image_desc d;
     uint64_t alloc;
     bool heap;                      /* the memory is a heap's: not this image's to free */
+    uint64_t scan_address;          /* d.scanout: the card's address of the first pixel in this process's address
+                                     * space, and the bytes of a row; 0: not known, the image is like any other */
+    uint32_t scan_row;
 };
+/* Could an image be made with `scanout` at all, and would the card take one of this format and use? */
+bool axm_vk_scanout_possible(void);
+bool axm_vk_image_ok_linear(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags);
 /* Makes the image, gives it memory on the card, puts it into VK_IMAGE_LAYOUT_GENERAL and clears it to zeroes (a
  * command buffer of its own, waited for). Why zeroes: Metal does not say what a new texture holds, and Apple's
  * device hands out memory that is zero unless the process itself just let go of it; the card's driver hands a

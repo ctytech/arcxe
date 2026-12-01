@@ -5789,6 +5789,105 @@ and wake with the object there; the copy into the framebuffer. And a frame costs
 most of it finding and mapping two surfaces of 14.7 MB anew for every transaction: a pipe that is shown will
 have to keep its mappings.
 
+### Frames shown where they were drawn
+
+ArcXe 0.22.0 (with ArcXeFB 0.8.0 and the Metal bundle of the same source), behind one key of
+`/Library/ArcXe/config`, `display-flip=1`, which is off unless asked for. *(On branch `zero-copy-frames`; run on
+one PC, [HANDOFF.md](HANDOFF.md), section 0j.)*
+
+**What a frame cost.** The pipe above copies. And before the pipe's copy there is another: a texture on an
+IOSurface has an image of its own on the card, and a command buffer that wrote it ends with the card's copy of
+that image into the surface's memory ([the cost of a frame](#the-cost-of-a-frame)), because the surface's memory
+is what the pipe reads. So a frame of 2560 x 1440 moved 14.7 MB twice after it was drawn: once by the card, from
+video memory into the surface's pages, and once by a processor, from those pages onto the screen (5.0 ms a frame
+on the PC it was measured on). Neither copy is needed for the picture. A display plane scans out of whatever the
+global GTT maps at the address in its surface register, and the image the compositor drew into is video memory
+already.
+
+**What has to be true for a plane to read an image**, and who makes it so:
+
+| | Before | With `display-flip=1` |
+|---|---|---|
+| The image's layout | whatever Mesa chooses for a texture: tiled (Tile 4), with compression metadata beside it | **linear, no compression**: the Metal driver asks Vulkan for `VK_IMAGE_TILING_LINEAR` (`axm_vk.c`, `axm_image_desc.scanout`), for a texture the compositor draws into that covers a plain BGRA surface whose rows are a multiple of 64 bytes, the plane's unit. Mesa is not changed |
+| Where the image is | known to Mesa alone | the Metal driver asks Vulkan for the memory's address on the card (`vkGetDeviceMemoryOpaqueCaptureAddress`, for memory made with an address that can be asked for) and for the row length, and tells the kext: "surface S is the buffer at this address of mine" (`ARCXE_DOOR_SCANOUT`). The kext finds the buffer in that process's own address spaces (`xe_file_bo_at`) |
+| The global GTT | maps each head's own framebuffer | also sixteen slots of 64 MiB that are given out again (the GTT's allocator gives nothing back): a named buffer is held and mapped in one (`xe_display_scanout_pin`) |
+| The plane | points at the head's framebuffer | `PLANE_STRIDE` and `PLANE_SURF` are written for the slot (`xe_display_flip`); the hardware takes both at the next vertical blank. Only a buffer of the head's framebuffer's size is shown, so that the plane's size, format, watermark and share of the data buffer stay what the mode set made them |
+| The pointer | composited by ArcXeFB into the screen's memory, and written into every copied frame's rows | on the **cursor plane** of the pipe: the screen's memory is no part of a frame that is shown from elsewhere |
+
+**Which surfaces.** A compositor draws into many surfaces and the core has sixteen slots, so the driver does
+not name every image it could. The pipe remembers the surfaces it is handed for the screen; the driver asks,
+with the mark it makes at every commit that writes a surface, what the pipe will do with it, and is answered
+"copy", "flip" or "name it" (`arcxe_pipe_mark_answer`). "Name it" is the pipe saying that it has been handed
+this surface: the driver names the image then, that frame is still copied, the next is flipped. On macOS 26.7.3
+a display's surfaces are four that come round again *(run: eight slots in use with two monitors)*.
+
+**A frame, step by step.** WindowServer's compositor commits the command buffer that draws the frame. The Metal
+driver asks the pipe (one call into the kernel, as a mark was before); the kext asks the core whether a head
+this driver lit has a framebuffer of that surface's size, and whether that head's pointer is on its cursor plane,
+and says "flip". The driver then leaves the copy into the surface's memory out of the command buffer, and
+remembers that the surface's memory is behind its image (so that nothing copies that memory back into the image
+later). CoreDisplay presents the surface: a transaction for the pipe, as ever. The pipe's worker waits for the
+driver's mark to go (the card has finished the frame), has the core point the plane at the surface's slot, and
+does not answer yet: the surface shown before is still being scanned out until the vertical blank, and
+CoreDisplay gives it out for drawing again when the transaction is answered. The worker looks at
+`PLANE_SURFLIVE` every millisecond and answers when the plane has the new address (or after 100 ms, counted as
+late).
+
+**When it cannot be flipped.** A transaction that is not all of a surface on all of the screen, a surface with
+no scanout, a head this driver did not light (a firmware's picture that was not taken over, a virtual machine's
+emulated screen), a head whose framebuffer driver has not handed its pointer to the cursor plane: copied as
+before, and after the copy the plane is pointed back at the head's own framebuffer if a flip had moved it. One
+case has nothing right to copy: the pipe said "flip" at the commit, the driver left the copy out, and by the
+time the transaction comes the head has another size (a mode set in between). That transaction is answered
+without anything being shown (`FlipsMissed`: one frame at each mode change *(run)*), and the next mark for a
+surface no head would show is answered "copy".
+
+**A buffer that is let go of while it is on the screen.** The compositor's texture goes (a mode change makes new
+surfaces; WindowServer ends), the driver takes its word back, Mesa frees the memory. The frame is still what the
+monitor shows, and the head's own framebuffer may hold a picture from long ago. So the core keeps such a buffer
+held and mapped, marked as dying and given to no new flip, until no plane's registers and no plane's live
+address point at it; then it goes (`scanout_reap`, at every flip that has landed, at every pin, when a head goes
+dark).
+
+**The cursor plane** *(after Linux v6.12 `intel_cursor.c` and the cursor's part of `skl_watermark.c`)*. A square
+of 64, 128 or 256 pixels, ARGB with the colours already multiplied by alpha, linear, in video memory (the
+display engine of a discrete card reads nothing else), mapped in the global GTT; two such pictures for each head,
+so that a new one is written into the half the plane does not show and the base register's write swaps them at a
+vertical blank. The control register carries the mode and the arbitration slots of Wa_22012358565, no pipe,
+gamma or matrix bit on this display engine; the position is sign and magnitude and may be off the screen to the
+left and top; a picture wholly off the screen switches the plane off. Its watermark is that of a plane as wide as
+the picture in the 32 blocks of the data buffer that the mode set has kept at the top since 0.17.0. The writes
+are in Linux's order (watermark, control, position, base: the base arms the rest), and every mode set writes
+them again. ArcXeFB still receives the pointer from IOFramebuffer as before (an image through
+`convertCursorImage`, a place through `setCursorState`); before it draws it offers both to ArcXe
+(`ARCXE_FN_CURSOR`), and where ArcXe takes them (the key is set, the head is lit by this driver) it takes its own
+pointer off the screen's memory and draws none. A pixel that "inverts what is beneath", which a plane cannot do,
+becomes half a grey.
+
+**What the surface's memory holds now: not the frame.** Nobody copies a flipped frame into it. The driver's own
+texture is right (the image is the texture); screenshots are right *(run: two, read over SSH)*; a process that
+maps a display surface and reads its bytes would read an older frame. None is known. `ARCXE_METAL_SCANOUT=0` in
+a process's environment, or the config without the key, gives the copies back.
+
+**On the model** (`tests/host/test_flip.h`, `mock_display.c`). The model's pipe takes a new surface address at
+the next vertical blank of its own clock and answers `PLANE_SURFLIVE` accordingly; its planes and its cursor say
+what hardware would not forgive (addresses with no video memory behind them, a cursor without a watermark, one
+wholly outside its pipe, one without its arbitration slots). The tests: the table and the answers; a transaction
+flipped, waiting, answered in order, answered late, missed, copied; pins, flips and unflips with every slot in
+use, a buffer let go of while shown, a mode set and a head switched off under a flip, the engine given up with
+buffers pinned; the cursor's pictures, places and registers over mode sets; a client's buffer found by its
+address and held past its connection's end. Eighteen bugs put into the code one at a time: seventeen failed
+checks and one did not compile; the first run had left one (a row length that is no multiple of 64 bytes).
+
+**On the card** *(run; A750, macOS 26.7.3, two monitors of 2560 x 1440, 2026-12-02; [HANDOFF.md](HANDOFF.md),
+section 0j, has every number)*. With the key off the new kexts and bundle do what 0.21.1 does. With it: of
+1,839 frames in seven minutes of the owner's use 1,828 were flipped, none late, two missed (the two mode changes
+that were made on purpose); the pass of the pipe's worker that answers a frame took 6 to 16 us where the copying pass had taken 4.4 to 5 ms; the
+second monitor through a mode change and back, and through an unplug and a replug by the driver's own word;
+restarts with flips under way; the Metal test program's parts as in section 8. The machine's owner looked at
+both screens, pointer and moving windows included, and found them right. **Not measured**: frames a second, and
+what the card pays for drawing into a linear image instead of a tiled one.
+
 ### The security question
 
 **The owner's decision, 2026-11-16.** What follows this paragraph was written for the owner of the machine to

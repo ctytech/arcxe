@@ -36,14 +36,24 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   for minutes each; the machine's owner looked at the screen, a resolution change included, and found it right. In a
   virtual machine macOS still sees the emulated adapter's one
   mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI,
-  sleep and wake, the card's cursor plane, HiDPI or scaled modes, a resolution larger than
+  sleep and wake, the card's cursor plane (in a release: the branch above has it), HiDPI or scaled modes, a resolution larger than
   the memory the firmware's picture left. Both settings are off unless asked for.
 - **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0). With
   `display-heads=2` beside the three settings above, a second DisplayPort monitor that is plugged in at boot
   becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
   the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. A third
   monitor and HDMI are not there.
-- **Hot-plug is the newest** (ArcXe 0.20.0 with ArcXeFB 0.7.0, since release 0.20.0). With `display-hotplug=1` in
+- **Frames shown where they are drawn: on a branch, in no release** (ArcXe 0.22.0 with ArcXeFB 0.8.0 and that
+  branch's Metal bundle; branch `zero-copy-frames`). Until now every frame of the desktop was copied twice: by the
+  card out of the image it was drawn into, into the memory of the surface macOS presents, and by the kernel from
+  there onto the screen (some 5 ms of a processor for each frame of 2560 x 1440). With `display-flip=1` in
+  `/Library/ArcXe/config` beside `desktop=1` and the display settings above, neither copy is made: the Metal driver
+  in WindowServer draws a display's frame into an image the display engine can read, the display pipe points the
+  monitor's plane at that image and answers when the vertical blank has taken it, and the pointer is on the card's
+  cursor plane. Run on one PC with two 2560 x 1440 monitors for minutes, a resolution change and an unplugged
+  monitor included; its owner looked at the screens and found them right. Off unless asked for; a frame that
+  cannot be shown so (a head the driver did not light, a surface that is not the screen's size) is copied as before.
+- **Hot-plug** (ArcXe 0.20.0 with ArcXeFB 0.7.0, since release 0.20.0). With `display-hotplug=1` in
   `/Library/ArcXe/config` beside those settings, a monitor may be unplugged and plugged in while macOS runs, the
   same one or another, into the same port or another, and a second monitor may be plugged in after a boot with
   one: run on that PC for some minutes, cables pulled one at a time and both at once. The driver looks at the

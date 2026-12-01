@@ -171,6 +171,36 @@ u32 xe_file_again_us(const struct xe_device *xe, u32 max_us)
 /* --- open and close ----------------------------------------------------------------------------------------- */
 
 /*
+ * The buffer a process has mapped at a card's address in one of its address spaces, and how far into the buffer
+ * that address is. For the display pipe (ArcXe 0.22.0): the Metal driver in a compositor knows where Mesa put an
+ * image's memory in the address space, not which buffer of which connection that is. Only the process's own
+ * connections are looked at, and a buffer of its own memory (a user pointer) is not answered. NULL: none.
+ */
+struct xe_bo *xe_file_bo_at(struct xe_device *xe, void *task, u64 addr, u64 *bo_offset)
+{
+    struct xe_file *xef;
+    u32 h;
+
+    if (!task)
+        return NULL;
+    for (xef = xe->files; xef; xef = xef->next) {
+        if (xef->task != task)
+            continue;
+        for (h = 1; h <= xef->vms.cap; h++) {
+            const struct xe_vm *vm = xe_handle_lookup(&xef->vms, h);
+            const struct xe_vma *vma = vm ? xe_vm_find_vma(vm, addr) : NULL;
+
+            if (!vma || !vma->bo || (vma->bo->flags & XE_BO_FLAG_USERPTR))
+                continue;
+            if (bo_offset)
+                *bo_offset = vma->bo_offset + (addr - vma->start);
+            return vma->bo;
+        }
+    }
+    return NULL;
+}
+
+/*
  * A new client. task NULL is the driver itself (its own test, before the device serves processes); a process can
  * open only once level 6 has finished.
  */

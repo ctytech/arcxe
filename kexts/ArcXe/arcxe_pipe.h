@@ -21,6 +21,11 @@
  * a second surface the client names (ARCXE_PIPE_SEL_DESTINATION, a selector of the project's own); the firmware
  * framebuffer comes later, and nothing here knows of it.
  *
+ * Since ArcXe 0.22.0 a transaction whose destination is the screen need not be copied at all (config
+ * display-flip=1): where the Metal driver has told the kext which of the card's buffers holds a surface's frame
+ * ("scanouts", below), the pipe has the display engine show that buffer itself and answers the transaction when
+ * the vertical blank has taken it.
+ *
  * Everything is behind one key of /Library/ArcXe/config, pipe=1, which is off unless asked for:
  *   - the AGDC object exists only on request, for a time (sysctl debug.arcxe_agdc=<seconds>), after a bring-up
  *     asked for by hand whose config said pipe=1 and that ended serving, and it goes with the next bring-up. The
@@ -486,6 +491,199 @@ static inline void arcxe_pipe_marks_drop(struct arcxe_pipe_marks *t, uint64_t ow
 }
 
 /* ---------------------------------------------------------------------------------------------------------------
+ * Scanouts: surfaces whose frames the display engine can show where the card drew them (ArcXe 0.22.0).
+ *
+ * A texture on a surface has an image of its own on the card, and until now a frame went from that image into the
+ * surface's memory (the card copies) and from there onto the screen (the pipe copies). The Metal driver in the
+ * compositor now makes such an image the way a plane reads one and names it to the kext: "surface S is the buffer
+ * at this address of mine, so wide, so high, rows so long". The kext holds that buffer mapped for the display
+ * engine (a slot of the core's, xe_display_scanout_pin) and keeps the pair here. A transaction that puts all of S
+ * on all of a screen of S's size is then a flip: the plane is pointed at the buffer.
+ *
+ * What the surface's memory holds is then the driver's to decide, frame by frame: with each mark ("the card is to
+ * write S") the kext answers whether S would be flipped now, and if so the driver leaves the copy into the
+ * surface's memory out. Such a surface's memory is `behind` its image, and a transaction that cannot be flipped
+ * after all (the mode changed in between) has nothing right to copy: it is answered without anything being shown,
+ * the next mark gets a no, and the frame after that is copied as before.
+ * ------------------------------------------------------------------------------------------------------------- */
+
+#define ARCXE_PIPE_SCANOUTS         16          /* the core's slots (arcxe_bridge.h, ARCXE_SCANOUT_SLOTS) */
+
+struct arcxe_pipe_scanout {
+    uint64_t owner;                 /* whose (the process); 0: free */
+    uint32_t surface;
+    uint32_t width, height, row_bytes;
+    uint32_t slot;                  /* the core's */
+    int behind;                     /* the surface's memory does not hold its last frame: only the image does */
+};
+
+struct arcxe_pipe_scanouts {
+    struct arcxe_pipe_scanout s[ARCXE_PIPE_SCANOUTS];
+    uint32_t added, removed, refused, dropped;
+};
+
+static inline struct arcxe_pipe_scanout *arcxe_pipe_scanout_find(struct arcxe_pipe_scanouts *t, uint64_t owner, uint32_t surface)
+{
+    unsigned i;
+
+    for (i = 0; i < ARCXE_PIPE_SCANOUTS; i++)
+        if (owner && surface && t->s[i].owner == owner && t->s[i].surface == surface)
+            return &t->s[i];
+    return NULL;
+}
+
+/* A surface of a process is the buffer in `slot`. Returns an errno value: 17 (EEXIST) when the process has named
+ * that surface already (it is taken off first), 28 when the table is full. */
+static inline int arcxe_pipe_scanout_add(struct arcxe_pipe_scanouts *t, uint64_t owner, uint32_t surface, uint32_t width,
+                                         uint32_t height, uint32_t row_bytes, uint32_t slot)
+{
+    unsigned i;
+
+    if (!owner || !surface || !width || !height || row_bytes < (uint64_t)width * 4 || slot >= ARCXE_PIPE_SCANOUTS) {
+        t->refused++;
+        return 22;
+    }
+    if (arcxe_pipe_scanout_find(t, owner, surface)) {
+        t->refused++;
+        return 17;
+    }
+    for (i = 0; i < ARCXE_PIPE_SCANOUTS && t->s[i].owner; i++)
+        ;
+    if (i == ARCXE_PIPE_SCANOUTS) {
+        t->refused++;
+        return 28;
+    }
+    memset(&t->s[i], 0, sizeof(t->s[i]));
+    t->s[i].owner = owner;
+    t->s[i].surface = surface;
+    t->s[i].width = width;
+    t->s[i].height = height;
+    t->s[i].row_bytes = row_bytes;
+    t->s[i].slot = slot;
+    t->added++;
+    return 0;
+}
+
+/* The surface is no longer that buffer: *slot is the core's slot to let go of. 0, or 2 (ENOENT). */
+static inline int arcxe_pipe_scanout_remove(struct arcxe_pipe_scanouts *t, uint64_t owner, uint32_t surface, uint32_t *slot)
+{
+    struct arcxe_pipe_scanout *e = arcxe_pipe_scanout_find(t, owner, surface);
+
+    if (!e)
+        return 2;
+    *slot = e->slot;
+    memset(e, 0, sizeof(*e));
+    t->removed++;
+    return 0;
+}
+
+/* A process has gone, or everybody (owner 0): its scanouts go with it. slots: the core's slots to let go of;
+ * returns how many. */
+static inline unsigned arcxe_pipe_scanouts_drop(struct arcxe_pipe_scanouts *t, uint64_t owner, uint32_t slots[ARCXE_PIPE_SCANOUTS])
+{
+    unsigned i, n = 0;
+
+    for (i = 0; i < ARCXE_PIPE_SCANOUTS; i++)
+        if (t->s[i].owner && (!owner || t->s[i].owner == owner)) {
+            slots[n++] = t->s[i].slot;
+            memset(&t->s[i], 0, sizeof(t->s[i]));
+            t->dropped++;
+        }
+    return n;
+}
+
+/*
+ * Which surfaces are worth a scanout: the ones that are presented. A compositor draws into many surfaces, and the
+ * core has a few slots; the display's own surfaces are a handful that come round again and again. So the pipe
+ * remembers the last few surfaces it was handed for the screen without a scanout, and a mark for one of them is
+ * answered "name its buffer" (ARCXE_PIPE_MARK_WANTED): that frame is still copied, the next is flipped.
+ */
+#define ARCXE_PIPE_SHOWN            16
+
+struct arcxe_pipe_shown {
+    struct {
+        uint64_t owner;
+        uint32_t surface;
+    } e[ARCXE_PIPE_SHOWN];
+    uint32_t next;
+};
+
+static inline int arcxe_pipe_shown_has(const struct arcxe_pipe_shown *t, uint64_t owner, uint32_t surface)
+{
+    unsigned i;
+
+    for (i = 0; i < ARCXE_PIPE_SHOWN; i++)
+        if (owner && surface && t->e[i].owner == owner && t->e[i].surface == surface)
+            return 1;
+    return 0;
+}
+
+static inline void arcxe_pipe_shown_note(struct arcxe_pipe_shown *t, uint64_t owner, uint32_t surface)
+{
+    if (!owner || !surface || arcxe_pipe_shown_has(t, owner, surface))
+        return;
+    t->e[t->next % ARCXE_PIPE_SHOWN].owner = owner;
+    t->e[t->next % ARCXE_PIPE_SHOWN].surface = surface;
+    t->next++;
+}
+
+/* a process has gone, or everybody (owner 0) */
+static inline void arcxe_pipe_shown_drop(struct arcxe_pipe_shown *t, uint64_t owner)
+{
+    unsigned i;
+
+    for (i = 0; i < ARCXE_PIPE_SHOWN; i++)
+        if (!owner || t->e[i].owner == owner)
+            t->e[i].owner = 0, t->e[i].surface = 0;
+}
+
+/* The second answer of a mark (ARCXE_DOOR_MARK), to a driver that asks for it */
+enum {
+    ARCXE_PIPE_MARK_COPY = 0,       /* the surface's memory must hold the frame: the pipe will copy it from there */
+    ARCXE_PIPE_MARK_FLIP,           /* the frame will be shown from the surface's scanout: its memory need not hold it */
+    ARCXE_PIPE_MARK_WANTED,         /* as COPY; and the surface is one the pipe shows: name its buffer, if it has one */
+};
+
+/* What a mark is answered: e is the surface's scanout or NULL; showable: the core says a head would show it now;
+ * shown: the pipe has been handed the surface for the screen. Sets what the scanout's memory will be. */
+static inline int arcxe_pipe_mark_answer(struct arcxe_pipe_scanout *e, int showable, int shown)
+{
+    if (e) {
+        e->behind = showable ? 1 : 0;
+        return showable ? ARCXE_PIPE_MARK_FLIP : ARCXE_PIPE_MARK_COPY;
+    }
+    return shown ? ARCXE_PIPE_MARK_WANTED : ARCXE_PIPE_MARK_COPY;
+}
+
+/* What a flip may do with a transaction (the answer of arcxe_pipe_ops.flip) */
+enum {
+    ARCXE_PIPE_FLIP_SHOWN = 0,      /* the plane is pointed at the surface's buffer: nothing to copy */
+    ARCXE_PIPE_FLIP_COPY,           /* not a surface or a transaction that can be flipped: copy it, as before */
+    ARCXE_PIPE_FLIP_NOTHING,        /* it cannot be flipped now, and the surface's memory is behind: show nothing */
+};
+
+/* a rectangle of a transaction that is the whole of width x height (one the block left empty is) */
+static inline int arcxe_pipe_rect_whole(const struct arcxe_pipe_rect *r, uint32_t width, uint32_t height)
+{
+    return (r->x == 0 && r->y == 0 && r->w == 0 && r->h == 0) || (r->x == 0 && r->y == 0 && r->w == width && r->h == height);
+}
+
+/*
+ * A transaction puts the rectangle sr of a surface on the rectangle dr of its screen; e is the surface's scanout,
+ * or NULL. SHOWN: try the flip (all of the surface on all of the screen: the plane's size is the screen's, and
+ * whether the screen has the surface's size is the core's to say when it is asked). Else what to do instead.
+ */
+static inline int arcxe_pipe_flip_plan(const struct arcxe_pipe_scanout *e, const struct arcxe_pipe_rect *sr,
+                                       const struct arcxe_pipe_rect *dr)
+{
+    if (!e)
+        return ARCXE_PIPE_FLIP_COPY;
+    if (arcxe_pipe_rect_whole(sr, e->width, e->height) && arcxe_pipe_rect_whole(dr, e->width, e->height))
+        return ARCXE_PIPE_FLIP_SHOWN;
+    return e->behind ? ARCXE_PIPE_FLIP_NOTHING : ARCXE_PIPE_FLIP_COPY;
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
  * The pipe's client: one for each IOServiceOpen of type 4.
  * ------------------------------------------------------------------------------------------------------------- */
 
@@ -576,9 +774,17 @@ struct arcxe_pipe_txn {
     int has_dirty;
     uint64_t ended_us;              /* when selector 8 came */
     uint32_t why;                   /* decided at selector 8 already, or at the copy */
+    uint64_t flipped_us;            /* ARCXE_PIPE_TXN_FLIPPING: when the plane was pointed at the surface */
 };
 
-enum { ARCXE_PIPE_TXN_FREE = 0, ARCXE_PIPE_TXN_OPEN, ARCXE_PIPE_TXN_QUEUED, ARCXE_PIPE_TXN_WAITING /* queued, for the card */ };
+enum { ARCXE_PIPE_TXN_FREE = 0, ARCXE_PIPE_TXN_OPEN, ARCXE_PIPE_TXN_QUEUED, ARCXE_PIPE_TXN_WAITING /* queued, for the card */,
+       ARCXE_PIPE_TXN_FLIPPING /* the plane was pointed at its surface: waiting for the vertical blank to take it */ };
+
+/* A flipped transaction is answered when the plane scans out from its surface: only then may the surface shown
+ * before be drawn into again, and the client gives it out again when it has this answer. Looked at every so
+ * often; a pipe that never says so (it counts no frames) is not waited for longer than the limit. */
+#define ARCXE_PIPE_FLIP_POLL_US     1000u
+#define ARCXE_PIPE_FLIP_LIMIT_US    100000u
 
 struct arcxe_pipe_state {           /* what ARCXE_PIPE_SEL_STATE returns; also the client's counters */
     uint32_t begun, ended, completed, failed, messages, waits, waited_busy, gave_up_busy, refused, dropped;
@@ -603,6 +809,10 @@ struct arcxe_pipe_client {
      * client is handed (ARCXE_PIPE_SEL_STATE): for the driver's own report, which could not say what a failed
      * transaction of WindowServer's had failed on. */
     uint32_t why_count[ARCXE_PIPE_WHY_COUNT];
+    /* frames shown where they were drawn (also not part of the state a client is handed): transactions flipped;
+     * ones that could be neither flipped nor copied, so that nothing was shown; flips the plane did not take
+     * within the limit; copies after which the plane had to be pointed back at the screen's own memory */
+    uint32_t flips, flip_missed, flip_late, unflips;
 };
 
 /* What the caller does for the pipe. One caller at a time for one pipe (the caller's lock). */
@@ -613,6 +823,15 @@ struct arcxe_pipe_ops {
     void (*release)(void *ctx, uint64_t owner, struct arcxe_pipe_image *im);
     /* the eleven words to the client's port; nonzero if they could not be sent */
     int  (*message)(void *ctx, uint64_t owner, const uint64_t words[ARCXE_PIPE_MESSAGE_WORDS]);
+    /* Frames shown where they were drawn; all three NULL for a pipe that only copies. Asked only for a
+     * transaction whose destination is the screen (ARCXE_PIPE_DESTINATION_FB).
+     * flip: show this surface on screen `index` instead of copying it: ARCXE_PIPE_FLIP_*.
+     * flip_done: nonzero when that screen's plane scans out from what it was last pointed at.
+     * unflip: a frame was copied into the screen's own memory: the plane is to show that memory (again). */
+    int  (*flip)(void *ctx, uint64_t owner, uint32_t index, uint32_t surface, const struct arcxe_pipe_rect *sr,
+                 const struct arcxe_pipe_rect *dr);
+    int  (*flip_done)(void *ctx, uint64_t owner, uint32_t index);
+    void (*unflip)(void *ctx, uint64_t owner, uint32_t index);
 };
 
 #define ARCXE_PIPE_MAX_CLIENTS      8u
@@ -798,9 +1017,10 @@ static inline void arcxe_pipe_words(const struct arcxe_pipe_txn *t, uint32_t why
     words[8] = why ? ARCXE_PIPE_FAILED : ARCXE_PIPE_DONE;
 }
 
-/* Does the oldest transaction's copy: 0, or why not. */
+/* Does the oldest transaction's copy, or its flip (*flipped: the plane was pointed at its surface, and the
+ * transaction is over when the plane has taken it): 0, or why not. */
 static inline uint32_t arcxe_pipe_perform(struct arcxe_pipe_client *c, const struct arcxe_pipe_txn *t,
-                                          const struct arcxe_pipe_ops *ops, void *ctx)
+                                          const struct arcxe_pipe_ops *ops, void *ctx, int *flipped)
 {
     struct arcxe_pipe_image src, dst;
     struct arcxe_pipe_rect sr = t->src, dr = t->dst;
@@ -814,6 +1034,19 @@ static inline uint32_t arcxe_pipe_perform(struct arcxe_pipe_client *c, const str
         return ARCXE_PIPE_WHY_NONE;                             /* nothing on the plane: nothing to copy */
     if (!c->destination)
         return ARCXE_PIPE_WHY_NO_DESTINATION;
+    if (c->destination == ARCXE_PIPE_DESTINATION_FB && ops->flip && t->kind == ARCXE_PIPE_PLANE_IOSURFACE) {
+        const int plan = ops->flip(ctx, c->owner, c->index, t->surface, &sr, &dr);
+
+        if (plan == ARCXE_PIPE_FLIP_SHOWN) {
+            *flipped = 1;
+            c->flips++;
+            return ARCXE_PIPE_WHY_NONE;
+        }
+        if (plan == ARCXE_PIPE_FLIP_NOTHING) {
+            c->flip_missed++;
+            return ARCXE_PIPE_WHY_NONE;
+        }
+    }
     memset(&src, 0, sizeof(src));
     memset(&dst, 0, sizeof(dst));
     if (ops->surface(ctx, c->owner, t->surface, 0, &src))
@@ -837,6 +1070,11 @@ static inline uint32_t arcxe_pipe_perform(struct arcxe_pipe_client *c, const str
     c->s.pixels += pixels;
     ops->release(ctx, c->owner, &dst);
     ops->release(ctx, c->owner, &src);
+    /* (the frame is in the screen's own memory: if the plane shows a surface from an earlier flip, no longer) */
+    if (!why && c->destination == ARCXE_PIPE_DESTINATION_FB && ops->unflip) {
+        ops->unflip(ctx, c->owner, c->index);
+        c->unflips++;
+    }
     return why;
 }
 
@@ -858,19 +1096,39 @@ static inline uint32_t arcxe_pipe_work(struct arcxe_pipe_client *c, const struct
         uint64_t words[ARCXE_PIPE_MESSAGE_WORDS];
         uint32_t why;
 
-        if (!t.why && marks && (t.set & ARCXE_PIPE_SET_PLANE0) && t.kind == ARCXE_PIPE_PLANE_IOSURFACE &&
-            arcxe_pipe_marked(marks, t.surface)) {
-            if (now_us - t.ended_us < ARCXE_PIPE_BUSY_LIMIT_US) {
-                if (c->q[0].state == ARCXE_PIPE_TXN_QUEUED) {
-                    c->q[0].state = ARCXE_PIPE_TXN_WAITING;     /* (counted once) */
-                    c->s.waited_busy++;
+        if (t.state == ARCXE_PIPE_TXN_FLIPPING) {
+            /* its surface is on the plane's registers: over when the plane scans out from it */
+            if (ops->flip_done && !ops->flip_done(ctx, c->owner, c->index)) {
+                if (now_us - t.flipped_us < ARCXE_PIPE_FLIP_LIMIT_US) {
+                    *again_us = ARCXE_PIPE_FLIP_POLL_US;
+                    break;
                 }
-                *again_us = 500;
+                c->flip_late++;
+            }
+            why = ARCXE_PIPE_WHY_NONE;
+        } else {
+            int flipped = 0;
+
+            if (!t.why && marks && (t.set & ARCXE_PIPE_SET_PLANE0) && t.kind == ARCXE_PIPE_PLANE_IOSURFACE &&
+                arcxe_pipe_marked(marks, t.surface)) {
+                if (now_us - t.ended_us < ARCXE_PIPE_BUSY_LIMIT_US) {
+                    if (c->q[0].state == ARCXE_PIPE_TXN_QUEUED) {
+                        c->q[0].state = ARCXE_PIPE_TXN_WAITING;     /* (counted once) */
+                        c->s.waited_busy++;
+                    }
+                    *again_us = 500;
+                    break;
+                }
+                c->s.gave_up_busy++;
+            }
+            why = arcxe_pipe_perform(c, &t, ops, ctx, &flipped);
+            if (flipped && ops->flip_done && !ops->flip_done(ctx, c->owner, c->index)) {
+                c->q[0].state = ARCXE_PIPE_TXN_FLIPPING;
+                c->q[0].flipped_us = now_us;
+                *again_us = ARCXE_PIPE_FLIP_POLL_US;
                 break;
             }
-            c->s.gave_up_busy++;
         }
-        why = arcxe_pipe_perform(c, &t, ops, ctx);
         memmove(&c->q[0], &c->q[1], (ARCXE_PIPE_QUEUE - 1) * sizeof(c->q[0]));
         memset(&c->q[ARCXE_PIPE_QUEUE - 1], 0, sizeof(c->q[0]));
         c->queued--;
@@ -992,7 +1250,13 @@ static inline void arcxe_pipe_close(struct arcxe_pipe_client *c)
 
 #define ARCXE_DOOR_AGDC             0x41580010u /* struct in: arcxe_door_agdc + bytes; struct out: the same + answer */
 #define ARCXE_DOOR_AGDC_DIRECT      0x80000000u /* in the attribute: ask the object's own method, not through Apple's base class */
-#define ARCXE_DOOR_MARK             0x41580011u /* scalars in: surface ID, 1 or 0 (mark, unmark) */
+#define ARCXE_DOOR_MARK             0x41580011u /* scalars in: surface ID, 1 or 0 (mark, unmark); out: an errno value,
+                                                 * and, where a second is asked for with a mark (0.22.0), what
+                                                 * the pipe will do with the surface: ARCXE_PIPE_MARK_* */
+/* Scalars in: surface ID, the card's address of the buffer that holds its frame in the caller's address space
+ * (0: the surface has no such buffer any more), width, height, bytes a row. Out: an errno value. Only the display
+ * pipe's own process is listened to, and only with display-flip=1; anybody else is "unsupported". */
+#define ARCXE_DOOR_SCANOUT          0x41580013u /* (0x41580012 is the one-shot grant: arcxe_metal.h) */
 #define ARCXE_DOOR_MAX              0x2000u
 
 struct arcxe_door_agdc {

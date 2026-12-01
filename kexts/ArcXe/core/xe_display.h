@@ -4,8 +4,9 @@
  *
  * What is here is a head, twice: a pipe and its transcoder, one DisplayPort output (single stream, 8b/10b, up to
  * HBR3), the pipe's primary plane on a linear XRGB8888 framebuffer in video memory, and pipe scaler 1 when the
- * framebuffer is not the mode's size. Head 0 is pipe A, head 1 is pipe C (why C and not B: xe_display.c). No HDMI,
- * no hardware cursor plane, no DSC, no MST, no power saving.
+ * framebuffer is not the mode's size. Head 0 is pipe A, head 1 is pipe C (why C and not B: xe_display.c). Since
+ * ArcXe 0.22.0 also the pipe's cursor plane, and the primary plane pointed at a client's buffer instead of the
+ * head's own framebuffer ("scanouts", below). No HDMI, no DSC, no MST, no power saving.
  *
  * Ported from Linux v6.12 drivers/gpu/drm/i915/display (Copyright (c) Intel Corporation, MIT); each file names
  * the functions it follows. The register offsets and bit names below are those of i915_reg.h and of the display
@@ -245,7 +246,15 @@ struct xe_device;
 #define   XD_PS_PHASE_TRIP              1u
 /* primary plane, cursor */
 #define XD_CURCNTR(p)                   XD_PIPE(p, 0x70080)
+#define   XD_MCURSOR_ARB_SLOTS(x)       ((u32)(x) << 28)
+#define   XD_MCURSOR_MODE_128_ARGB_AX   0x22u
+#define   XD_MCURSOR_MODE_256_ARGB_AX   0x23u
+#define   XD_MCURSOR_MODE_64_ARGB_AX    0x27u
 #define XD_CURBASE(p)                   XD_PIPE(p, 0x70084)
+#define XD_CURPOS(p)                    XD_PIPE(p, 0x70088)
+#define   XD_CURSOR_POS_Y_SIGN          (1u << 31)
+#define   XD_CURSOR_POS_X_SIGN          (1u << 15)
+#define XD_CUR_FBC_CTL(p)               XD_PIPE(p, 0x700a0)
 #define XD_CUR_WM(p, level)             XD_PIPE(p, 0x70140 + (level) * 4)
 #define XD_CUR_WM_TRANS(p)              XD_PIPE(p, 0x70168)
 #define XD_CUR_BUF_CFG(p)               XD_PIPE(p, 0x7017c)
@@ -260,6 +269,8 @@ struct xe_device;
 #define XD_PLANE_KEYMSK(p)              XD_PIPE(p, 0x70198)
 #define XD_PLANE_SURF(p)                XD_PIPE(p, 0x7019c)
 #define XD_PLANE_KEYMAX(p)              XD_PIPE(p, 0x701a0)
+#define XD_PLANE_SURFLIVE(p)            XD_PIPE(p, 0x701ac)     /* what the plane scans out from now */
+#define   XD_PLANE_SURF_ADDR_MASK       0xfffff000u
 #define   XD_PLANE_KEYMAX_ALPHA(a)      ((u32)(a) << 24)
 #define XD_PLANE_OFFSET(p)              XD_PIPE(p, 0x701a4)
 #define XD_PLANE_AUX_DIST(p)            XD_PIPE(p, 0x701c0)
@@ -401,6 +412,47 @@ struct xe_display_wm {
 };
 
 /*
+ * A client's buffer the plane of a head can be pointed at, instead of the head's own framebuffer (ArcXe 0.22.0):
+ * a frame the card drew is then shown where it was drawn, and nobody copies it. The buffer is video memory of one
+ * piece, linear, 32 bits a pixel, with rows the plane takes (a multiple of 64 bytes); it is held, and mapped at a
+ * place of its own in the global GTT, from the pin to the unpin. The places are a fixed few ranges that are given
+ * out again: the global GTT's allocator gives nothing back.
+ */
+#define XE_SCANOUT_SLOTS        16              /* (a display's surfaces are four at a time, seen on macOS 26.7.3) */
+#define XE_SCANOUT_SLOT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits, as a head's own framebuffer */
+
+struct xe_bo;
+struct xe_scanout {
+    struct xe_bo *bo;           /* held; NULL: the slot is free */
+    u64 vram_offset;            /* of the first pixel, in video memory */
+    u64 bytes;                  /* mapped: whole pages */
+    u32 width, height, stride;
+    bool dying;                 /* let go of by its owner while a plane showed it: held until no plane does */
+};
+
+/*
+ * The cursor plane of a head: the pointer as the display engine itself draws it over whatever the primary plane
+ * shows. Its picture is system memory in the global GTT, 64, 128 or 256 pixels square, ARGB with the colours
+ * already multiplied by alpha (what the plane wants).
+ */
+#define XE_CURSOR_MAX           256u
+#define XE_CURSOR_BYTES         (XE_CURSOR_MAX * XE_CURSOR_MAX * 4u)    /* one picture: 256 KiB */
+
+struct xe_display_cursor {
+    /* two pictures' worth of video memory the CPU reaches (the display engine of a discrete card scans out of
+     * video memory only), mapped once: a new picture is written into the one the plane does not show */
+    u64  vram_offset;
+    u32 *cpu;                   /* NULL until the first picture comes */
+    u32  ggtt;
+    u8   which;                 /* the half the plane shows: 0 or 1 */
+    u32  size;                  /* the picture's side now: 64, 128 or 256; 0: no picture */
+    s32  x, y;                  /* its top left corner, in the framebuffer's pixels (may be off it) */
+    bool visible;               /* wanted */
+    bool on;                    /* the plane is switched on */
+    u32  images, moves, shown, hidden;      /* for the report */
+};
+
+/*
  * A head: one pipe with its transcoder, lighting one port. Which pipe a head is never changes (xe_display.c,
  * head_pipes): head 0 is pipe A, head 1 is pipe C.
  */
@@ -426,6 +478,15 @@ struct xe_display_head {
      */
     u64  place_offset, place_bytes;
     u32  last_frame_count;      /* PIPE_FRMCOUNT when last looked at */
+
+    /* what the plane shows instead of fb: a scanout (xe_display_flip), until a mode set or xe_display_unflip */
+    bool flipped;
+    u8   flip_slot;
+    u32  flip_surf;             /* the address PLANE_SURF was last given: fb.ggtt, or the scanout's */
+    u32  flips, unflips;
+    struct xe_display_cursor cursor;
+    struct xe_display_wm cursor_wm;
+    u32  latency_us;            /* the memory latency the head's watermarks were computed with */
 };
 
 struct xe_display {
@@ -440,6 +501,11 @@ struct xe_display {
 
     /* what is lit */
     struct xe_display_head head[XE_DISPLAY_HEADS];
+
+    /* clients' buffers a plane can show (xe_display_scanout_pin); a slot's place in the global GTT is kept for good */
+    struct xe_scanout scanout[XE_SCANOUT_SLOTS];
+    u32  scanout_ggtt[XE_SCANOUT_SLOTS];
+    u32  scanout_pins, scanout_unpins, scanout_refused, scanout_deferred;
 
     /* counts, for the report */
     u32  modesets, modeset_failures, aux_transfers, aux_retries, aux_failures, train_failures;
@@ -490,6 +556,22 @@ void xe_display_compute_m_n(u32 bpp, u32 lanes, u32 pixel_clock, u32 link_clock,
                             u32 *link_m, u32 *link_n);
 int  xe_display_compute_wm(const struct xe_mode *mode, u32 fb_width, u32 ddb_blocks, struct xe_display_wm *wm);
 u32  xe_display_cdclk_for(u32 pixel_rate_khz, u16 *waveform);
+/* frames shown where they were drawn (ArcXe 0.22.0) */
+int  xe_display_scanout_check(const struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
+int  xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
+void xe_display_scanout_unpin(struct xe_device *xe, unsigned int slot);
+void xe_display_scanout_fini(struct xe_device *xe);
+int  xe_display_flip(struct xe_device *xe, unsigned int head, unsigned int slot);
+int  xe_display_flip_done(struct xe_device *xe, unsigned int head);
+void xe_display_unflip(struct xe_device *xe, unsigned int head, bool wait);
+int  xe_display_scanout_showable(const struct xe_device *xe, unsigned int slot);
+/* the cursor plane */
+u32  xe_display_cursor_side(u32 w, u32 h);
+void xe_display_cursor_convert(u32 *dst, u32 side, const u32 *image, u32 w, u32 h);
+u32  xe_display_cursor_pos(s32 x, s32 y);
+bool xe_display_cursor_on_screen(s32 x, s32 y, u32 side, u32 fb_width, u32 fb_height);
+int  xe_display_cursor_image(struct xe_device *xe, unsigned int head, const u32 *image, u32 w, u32 h);
+int  xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 y, bool visible);
 
 /* xe_display_hw.c: power, clocks, data buffer, hot-plug, the configuration table */
 int  xe_display_hw_init(struct xe_device *xe);

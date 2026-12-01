@@ -1548,6 +1548,7 @@ static inline bool xe_migrate_ready(const struct xe_device *xe)
 /* xe_file.c: clients, their handles, and the calls a client makes */
 int  xe_file_open(struct xe_device *xe, void *task, bool admin, struct xe_file **out);
 void xe_file_close(struct xe_device *xe, struct xe_file *xef);
+struct xe_bo *xe_file_bo_at(struct xe_device *xe, void *task, u64 addr, u64 *bo_offset);
 int  xe_file_ioctl(struct xe_device *xe, struct xe_file *xef, u32 nr, void *arg, u32 size);
 u32  xe_file_ioctl_size(u32 nr);
 int  xe_handle_alloc(struct xe_device *xe, struct xe_handle_table *t, void *object, u32 *handle);

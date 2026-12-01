@@ -84,6 +84,12 @@
 // (no IOFBDependentID): IOGraphics gives each a controller of its own, so a change of the second monitor's
 // connection is processed for that framebuffer alone and the first display is not built anew with it.
 //
+// The pointer on the card's cursor plane (0.8.0). With display-flip=1 in ArcXe's config a frame of the desktop is
+// shown from the buffer the card drew it into, which this screen's memory is no part of: a pointer drawn into that
+// memory would not be seen. So before the pointer is drawn it is offered to ArcXe (arcxe_bridge.h, ARCXE_FN_CURSOR),
+// which puts it on the head's cursor plane if it lit that head and frames may be flipped; then none is drawn here.
+// Where ArcXe does not take it, everything is as in 0.4.0 to 0.7.0.
+//
 // Hot-plug (0.7.0). A framebuffer that has a monitor's modes is told by ArcXe when that monitor is unplugged
 // (arcxe_bridge.h, ARCXEFB_FN_UNPLUGGED) and when a monitor is on its head again (ARCXEFB_FN_REPLUGGED: the same
 // one or another, lit by ArcXe in the same memory, with its modes and EDID). For the first it answers "nothing
@@ -124,7 +130,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.7.0"
+#define ARCXEFB_VERSION "0.8.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -347,6 +353,15 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     uint64_t fCursorReported = ~0ull;
     uint32_t fCursorTicks = 0;
     uint32_t fCursorWatchRow = 0;
+    // The card's cursor plane (0.8.0; arcxe_bridge.h, ARCXE_FN_CURSOR): ArcXe is asked to take the pointer before
+    // it is drawn here. All of it under fCursorLock, on cursorWork's thread.
+    IOService *fCursorArcXe = nullptr;      // the ArcXe service, retained, once found
+    const OSSymbol *fCursorFn = nullptr;
+    bool fPlanePointer = false;             // the plane has the pointer: none is drawn on the screen's memory
+    uint32_t fPlaneGen = 0;                 // the image ArcXe was last handed (a fCursorGen)
+    bool fPlaneGenValid = false;
+    volatile uint64_t fPlaneTaken = 0, fPlaneNotTaken = 0;
+    bool cursorToPlane(int32_t x, int32_t y, bool visible);
     // The monitor's modes (arcxefb_modes.h), once ArcXe has lit the monitor itself and said so. fModeLock: fDisp,
     // fJoined, fCurIndex and the size in fGeom, for the short time one of them is read or changed. Never held
     // across a call into ArcXe or IOGraphics.
@@ -923,6 +938,9 @@ void ArcXeIntelFramebuffer::cursorTearDown()
     bzero(&fCursorScreen, sizeof(fCursorScreen));
     fCursorBase = nullptr;
     OSSafeReleaseNULL(fCursorMap);
+    OSSafeReleaseNULL(fCursorArcXe);
+    OSSafeReleaseNULL(fCursorFn);
+    fPlanePointer = false;
     if (fCursor) { IOFreeAligned(fCursor, sizeof(arcxe_cursor)); fCursor = nullptr; }
     if (fCursorConv) { IOFreeAligned(fCursorConv, 2 * pixels); fCursorConv = nullptr; }
     if (fCursorStage) { IOFreeAligned(fCursorStage, pixels); fCursorStage = nullptr; }
@@ -1029,10 +1047,54 @@ void ArcXeIntelFramebuffer::cursorWork(thread_call_param_t p0, thread_call_param
     const int32_t x = me->fPendX, y = me->fPendY;
     const bool visible = me->fPendVisible;
     IOSimpleLockUnlock(me->fCursorPend);
-    arcxe_cursor_set(c, &me->fCursorScreen, nullptr, 0, 0, x, y, visible);
+    // (0.8.0) The card's cursor plane, where ArcXe takes the pointer (frames may then be shown from buffers this
+    // screen's memory is no part of): nothing is drawn here, and what was drawn comes off. Else as before.
+    if (!again && me->cursorToPlane(x, y, visible)) {
+        if (!me->fPlanePointer) FBLOG("the pointer: on the card's cursor plane from now on");
+        me->fPlanePointer = true;
+        arcxe_cursor_erase(c, &me->fCursorScreen);
+        c->x = x; c->y = y; c->visible = visible ? 1 : 0;
+    } else if (!again || !me->fPlanePointer) {
+        if (me->fPlanePointer) FBLOG("the pointer: drawn on the screen's memory again");
+        me->fPlanePointer = false;
+        arcxe_cursor_set(c, &me->fCursorScreen, nullptr, 0, 0, x, y, visible);
+    }
     fbSfence();
     IOLockUnlock(me->fCursorLock);
     if (again && me->fCursorCall && !me->fStopping) thread_call_enter(me->fCursorCall);
+}
+
+// Hands the pointer as it is wanted now to ArcXe for the head's cursor plane. True: the plane has it. Called with
+// fCursorLock held, on cursorWork's thread (it may wait: ArcXe enters its core for the registers).
+bool ArcXeIntelFramebuffer::cursorToPlane(int32_t x, int32_t y, bool visible)
+{
+    if (fStopping || !fCursor) return false;
+    if (!fCursorArcXe) fCursorArcXe = copyArcXe();
+    if (!fCursorFn) fCursorFn = OSSymbol::withCString(ARCXE_FN_CURSOR);
+    if (!fCursorArcXe || !fCursorFn) return false;
+    const arcxe_cursor *c = fCursor;
+    const bool have = c->w && c->h && c->w <= ARCXE_CURSOR_MAX && c->h <= ARCXE_CURSOR_MAX;
+    ArcXeCursor io;
+    bzero(&io, sizeof(io));
+    io.version = ARCXE_CURSOR_VERSION;
+    io.head = fHead;
+    io.x = x;
+    io.y = y;
+    io.visible = visible && have ? 1 : 0;
+    io.imageChanged = !fPlanePointer || !fPlaneGenValid || fPlaneGen != fCursorGen ? 1 : 0;
+    io.width = have ? c->w : 0;
+    io.height = have ? c->h : 0;
+    io.image = have ? c->image : nullptr;
+    const bool taken = fCursorArcXe->callPlatformFunction(fCursorFn, false, &io, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+    if (taken) {
+        fPlaneGen = fCursorGen;
+        fPlaneGenValid = true;
+        fPlaneTaken = fPlaneTaken + 1;
+    } else {
+        fPlaneGenValid = false;
+        fPlaneNotTaken = fPlaneNotTaken + 1;
+    }
+    return taken;
 }
 
 // Every vertical blank (the timer's thread). While nobody keeps the pointer on the frames it writes (no display
@@ -1054,15 +1116,17 @@ void ArcXeIntelFramebuffer::cursorTick()
     if (sum == fCursorReported || !IOLockTryLock(fCursorLock)) return;
     fCursorReported = sum;
     const uint64_t paints = fCursor->paints, rows = fCursor->rows, healed = fCursor->healed;
-    const bool drawn = fCursor->drawn != 0;
+    const bool drawn = fCursor->drawn != 0, plane = fPlanePointer;
     const uint32_t w = fCursor->w, h = fCursor->h;
     IOLockUnlock(fCursorLock);
-    char text[224];
+    char text[320];
     snprintf(text, sizeof(text), "images %llu (refused %llu), moves %llu, paints %llu, frame rows with the pointer %llu, "
-             "pixels put back %llu, %ux%u, %s, frames by %s", (unsigned long long)fCursorImages,
-             (unsigned long long)fCursorImagesRefused, (unsigned long long)fCursorMoves, (unsigned long long)paints,
-             (unsigned long long)rows, (unsigned long long)healed, w, h, drawn ? "on the screen" : "not on the screen",
-             fPipeWriter ? "the display pipe" : "nobody this driver knows");
+             "pixels put back %llu, %ux%u, %s, frames by %s; handed to the card's cursor plane %llu times (not taken %llu)",
+             (unsigned long long)fCursorImages, (unsigned long long)fCursorImagesRefused, (unsigned long long)fCursorMoves,
+             (unsigned long long)paints, (unsigned long long)rows, (unsigned long long)healed, w, h,
+             plane ? "on the card's cursor plane" : drawn ? "on the screen" : "not on the screen",
+             fPipeWriter ? "the display pipe" : "nobody this driver knows", (unsigned long long)fPlaneTaken,
+             (unsigned long long)fPlaneNotTaken);
     setProperty("ArcXeFBCursorState", text);
 }
 

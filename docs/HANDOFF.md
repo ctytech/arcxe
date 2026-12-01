@@ -1,4 +1,115 @@
-# ArcXe development handoff — 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, on branch `zero-copy-frames`, not pushed, in no release); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; branch `zero-copy-frames`; committed there, not pushed, in no release)
+
+The owner asked: "Continue on the development of the VRAM management of this driver project, let the driver no
+longer needs to copy every frame, create a new branch for this and test on the physical PC". Asked in a question
+dialog, the owner said the kexts and the bundle may be installed on `<physical-pc>`, `display-flip=1` set and the
+PC restarted "as needed" for this session. What follows was run there (macOS 26.7.3, the two 2560 x 1440 monitors
+of 0f), 10:07 to 10:45, with six restarts. The account is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 9, "Frames
+shown where they were drawn".
+
+- **What a frame cost until now, and what it costs with `display-flip=1`.** A frame of the desktop was copied
+  twice: by the card, out of the image WindowServer's compositor drew it into, into the memory of the IOSurface
+  macOS presents (the last command of every command buffer that wrote the texture), and by the display pipe's
+  worker in the kernel from there onto the screen (14.7 MB of 64-bit stores into write-combining memory: 5.0 ms
+  a frame on average on this PC before the change, 4,279,922 us for 853 frames). Now neither is made: the image
+  is one the display engine can read, the pipe points the head's plane at it and answers the transaction when
+  the vertical blank has taken it. The worker's pass that answers a frame is then 6 to 16 us (the pass before
+  it, which points the plane, is two register writes inside the core and was not timed).
+- **What exists now** (one commit on branch `zero-copy-frames`, on top of `main`'s `656575f`: 28 files changed
+  and `tests/host/test_flip.h` new; made at the owner's word the same morning, "Commit the working tree changes
+  with a sensible message"; **not pushed**, `main` not moved):
+  - *The core* (`kexts/ArcXe/core/xe_display.c`, `.h`). *Scanouts*: a client's buffer (video memory, linear,
+    rows a multiple of 64 bytes, at most 64 MiB) held and mapped at a place of its own in the global GTT, one of
+    sixteen slots that are given out again (`xe_display_scanout_pin`, `_unpin`, `_check`). *The flip*:
+    `PLANE_STRIDE` and `PLANE_SURF` of the head's plane (`xe_display_flip`), taken by the hardware at the next
+    vertical blank, which `xe_display_flip_done` reads from `PLANE_SURFLIVE`; only for a buffer of the head's
+    framebuffer's size, so that the plane's size, format, watermark and share of the data buffer stay what the
+    mode set made them. A buffer let go of while a plane shows it is held until the plane shows something else
+    (`dying`, `scanout_reap`): its owner is done with it, the picture is not. A mode set, a head switched off and
+    `xe_display_unflip` put the head's own framebuffer back. *The cursor plane* (`xe_display_cursor_image`,
+    `_move`; after Linux v6.12 `intel_cursor.c`): two pictures' worth of video memory for each head, a picture of
+    64, 128 or 256 pixels square with the colours multiplied by alpha, the watermark of a plane that wide in the
+    32 blocks the mode set already kept, `CURCNTR` (the mode and Wa_22012358565's slots), `CURPOS` (sign and
+    magnitude), `CURBASE`, which arms the rest; kept while the head is dark, applied again by every mode set.
+    `xe_file.c`: `xe_file_bo_at`, the buffer a process has mapped at an address of the card's.
+  - *The pipe's logic* (`kexts/ArcXe/arcxe_pipe.h`, plain C): the table of scanouts (a surface of a process and
+    the core's slot); the last sixteen surfaces the pipe was handed for the screen; what a mark is answered when
+    the driver asks (`ARCXE_PIPE_MARK_COPY`, `_FLIP`, `_WANTED`); a transaction that is flipped
+    (`arcxe_pipe_ops.flip`), stays in the queue as `ARCXE_PIPE_TXN_FLIPPING` and is answered when `flip_done`
+    says the plane has it (looked at every millisecond, 100 ms at most); `unflip` after a frame that was copied.
+  - *The kext* (`ArcXe.cpp`, 0.22.0): the config key `display-flip=1`; the door's new call
+    `ARCXE_DOOR_SCANOUT` (0x41580013: surface, the card's address, width, height, bytes a row; address 0 takes
+    it back), listened to only from the boot session's WindowServer; `ARCXE_DOOR_MARK` with a second answer;
+    `pipeFlip`, `pipeFlipDone`, `pipeUnflip`; `ARCXE_FN_CURSOR` from the framebuffer driver; frames are flipped
+    only on a head whose pointer its framebuffer has handed to the cursor plane; the report (`ArcXePipe`:
+    `Flips`, `FlipsMissed`, `FlipsLate`, `Scanout...`, `MarksAnswered...`, `FlipFirstHead`, `FlipSecondHead`).
+  - *ArcXeFB 0.8.0*: before it draws the pointer it offers it to ArcXe (`cursorToPlane`); where ArcXe takes it,
+    the pointer it had drawn comes off the screen's memory and none is drawn.
+  - *The Metal driver*: an image "for a display" (`axm_vk.c`: `VK_IMAGE_TILING_LINEAR`, memory with an address
+    that `vkGetDeviceMemoryOpaqueCaptureAddress` gives, the row length from `vkGetImageSubresourceLayout`; no
+    change to Mesa) for a texture the compositor draws into on the whole of a plain BGRA surface whose rows are
+    a multiple of 64 bytes (`AXMResources.m`); `axmPipeFlips:` in `AXMCommands.m` asks the pipe with the mark,
+    names the image when the pipe says the surface is one it shows, and leaves the copy into the surface's
+    memory out when the pipe says "flip"; the surface's memory is then behind the image (`_pagesBehind`) and is
+    not copied back into it. `ARCXE_METAL_SCANOUT=0` switches it off in a process.
+  - *Tests*: `tests/host/test_flip.h` (the pipe's part, the core's part against the model, the cursor plane, a
+    client's buffer found by its address); the model has `PLANE_SURFLIVE` and a cursor plane that says what a
+    cursor armed wrongly would have cost (`mock_display.c`). `tools/arcxe-report.sh` prints the flips.
+- **Checks, on the last build** (`out/zc`). `tests/run.sh`: 103,544 checks, 0 failed (it was 103,174). Eighteen
+  bugs put into the new code one at a time: seventeen failed checks, one did not compile; the first run had left
+  one (a row length that is no multiple of 64), and a check was added. On the card, with the bundle installed
+  and flips on: apps 176, layer 252, texture 785, raster 343, blit 490, bind 47, compute 410, compositor 223,
+  server 174: none failed (the totals of 0h and 0i). Not run: `lost`, `pipe`, `broad`, `frameworks`.
+- **On the PC, as it went.**
+  1. *The new kexts and bundle with the key off* (restart 10:10): the desktop composited on the card as before,
+     307 frames copied in the first minute, the last in 4.4 ms, the pointer drawn by ArcXeFB as before ("handed
+     to the card's cursor plane 0 times (not taken 48)"); apps 176, layer 252, server 174, compositor 223.
+  2. *`display-flip=1`* (10:12): the pointer on the cursor plane from the first move (2,960 hand-overs, all
+     taken), and **no frame flipped**: the Metal driver stopped asking after thirteen marks. With counters and
+     log lines added (10:27): `IOConnectCallScalarMethod` answered `kIOReturnBadArgument` and the kext had
+     counted no call. **The number chosen for `ARCXE_DOOR_SCANOUT`, 0x41580012, was `ARCXE_DOOR_WS_ONCE`'s**
+     (`arcxe_metal.h`). It is 0x41580013 now, and a `_Static_assert` keeps the door's numbers apart.
+  3. *With that* (10:30): 211 of the first 217 frames flipped, on both screens. **The owner, asked in a question
+     dialog to move the pointer over both monitors, drag a window and scroll: "Looks right".** After that: 1,744
+     of 1,751 frames flipped, none late, none missed. The second monitor set to 1920 x 1080 and back
+     (`arcxe-modes -d 1 set ...`): flips went on at each size, one frame at each change was neither flipped nor
+     copied (a surface of the old size after the mode set: `FlipsMissed`, as designed), `check head=1` passed at
+     both. `unplug head=1` and `replug`: the head dark, its buffer let go of; lit again, a new surface named,
+     flips again. WindowServer was the same process throughout; no crash or panic report. Before the next
+     restart: 1,828 of 1,839 flipped (1,568 and 260 on the two screens), 20 pins, 13 unpins, one of them
+     deferred; the worker 1,454,999 us for 1,838 passes, the last 6 us.
+  4. *A restart with flips under way* (10:38; the one path that had not run: WindowServer ends with buffers
+     pinned and shown): no panic report; 333 of the next boot's first 341 frames flipped. **The owner: "Right,
+     screenshot taken"**; the two screenshots (one a monitor), read over SSH, show the desktop whole. (A
+     screenshot is what WindowServer composites, not what a plane scans out; what it shows is that capture works
+     while the display surfaces' memory is behind.)
+  5. *Sixteen slots* (10:43): the report had shown all eight slots of the first design in use (macOS has four
+     surfaces a display). On the last build: 379 of the first 385 frames flipped.
+- **What the PC is left as.** ArcXe 0.22.0 (binary sha256 `672890d3...`) and ArcXeFB 0.8.0 (`e7138f9c...`), the
+  Metal bundle of `out/zc/metal` (`libarcxe_metal.dylib` `b3ae7467...`; translator and Mesa are 0.21.0's), all
+  three the bytes of the last build; `/Library/ArcXe/config` = the eleven lines it had plus `display-flip=1`
+  (before: `config.pre-flip-20261202`). `/Library/ArcXe/backup/20261202-101001` holds 0.21.0's kexts.
+  `~/arcxe-dev/zc` there holds the kexts, the bundle, `package/`, the report and the test program; two
+  screenshots of 10:40 are on the owner's Desktop. **The way back**: take the line `display-flip=1` out of the
+  config and restart (the new kexts and bundle then behave as 0.21.1's: run, step 1); or all of it: `sudo
+  ~/ArcXe-0.21.1/package/install.sh --with-fb`, `sudo ~/ArcXe-0.21.1/package/install_metal.sh --bundle
+  ~/ArcXe-0.21.1/out/metal/ArcXeMTLDriver.bundle`, the config copied back, a restart. OpenCore and the boot
+  arguments: untouched.
+- **Open.** Nothing was measured but the pipe's own time: not the frame rate, not what drawing into a linear
+  image costs the card against the tiled one it had (a tiled image the plane reads, Tile 4 without compression,
+  needs the plane's control word and a watermark for a tiled plane: not built). One frame is lost at each mode
+  change. The vertical blank is still not an interrupt: the pipe looks every millisecond. A display surface's
+  memory no longer holds its frames: nobody was found that reads it (screenshots are right), and nothing looked
+  for one. Minutes, not hours; no sleep; no virtual machine (there the head is not lit by this driver, so
+  frames are copied as before: not run). A pixel of the pointer that "inverts" is half a grey on the plane.
+  Surfaces of more than four bytes a pixel (the 10-bit and float display formats) are copied.
+- **The checks to repeat after any change here:** `tests/run.sh`; on the PC `tools/arcxe-report.sh` ("frames
+  shown where they were drawn": `Flips` near `Completed`, `FlipsLate` 0, `ScanoutCallsFailed` 0, each head's
+  line), `sudo sysctl debug.arcxe_display=check` and `="check head=1"`, a mode change and back with
+  `~/arcxe-modes`, `unplug head=1` / `replug`, the Metal parts as the logged-in user, a restart, and the
+  owner's eyes: pointer, a dragged window, both monitors.
 
 ## 0i. 2026-11-30, late afternoon: a game through Vulkan (MoltenVK) on the card: texture buffers, and varyings joined by name (the Metal bundle only; developed on branch `apps-on-card`, merged into `main` and released the same day as 0.21.1, with the kexts of 0.21.0)
 

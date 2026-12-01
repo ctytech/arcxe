@@ -3,6 +3,7 @@
 #import "AXMDriver.h"
 
 #import <IOSurface/IOSurface.h>
+#import "axm_pipe.h"
 
 #include <float.h>
 #include <mach/mach.h>
@@ -474,6 +475,10 @@ static VkComponentMapping axm_mapping(MTLTextureSwizzleChannels s)
         axm_image_destroy(&_i);
     if (_heap && !_aliasable)
         [_heap axmGiveBack:_heapOffset bytes:_heapBytes];
+    /* (the display pipe is told that the surface's frame is no longer in this image, before the image goes: the
+     * kext holds the memory for as long as a display still shows it) */
+    if (_scanNamed && _surface)
+        axm_pipe_scanout(IOSurfaceGetID(_surface), 0, 0, 0, 0);
     /* (the card lets go of the surface's pages before the surface is let go of) */
     if (_surfaceShared)
         axm_buffer_destroy(&_surfaceBuf);
@@ -500,6 +505,10 @@ static bool axm_seeds_trusted(void)
 
     *seed = root->_surface ? IOSurfaceGetSeed(root->_surface) : 0;
     @synchronized(root) {
+        /* (the image is ahead of the surface's memory: its last frame was shown from the image and never copied
+         * out, axm_pipe.h. What the memory holds is an older frame, which must not come back into the image.) */
+        if (root->_pagesBehind)
+            return false;
         return axm_surface_in_needed(root->_seedKnown, root->_seed, *seed, axm_seeds_trusted());
     }
 }
@@ -1117,6 +1126,11 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
 /* The texture, in memory of its own, or in a heap: where the heap finds room, or (place) where the program says. */
 - (AXMTexture *)axmTextureWithDescriptor:(MTLTextureDescriptor *)d heap:(AXMHeap *)heap place:(const uint64_t *)place
 {
+    return [self axmTextureWithDescriptor:d heap:heap place:place scanout:false];
+}
+
+- (AXMTexture *)axmTextureWithDescriptor:(MTLTextureDescriptor *)d heap:(AXMHeap *)heap place:(const uint64_t *)place scanout:(bool)scanout
+{
     const struct axm_format *f = axm_format(d.pixelFormat);
     const MTLTextureType type = d.textureType;
     struct axm_image_desc id;
@@ -1144,7 +1158,15 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
             failed = true;
         }
     } else if (!failed) {
+        /* an image a display plane can read, if the card makes one of this kind; else, and if that fails, the
+         * image any texture has */
+        id.scanout = scanout && id.type == VK_IMAGE_TYPE_2D && axm_vk_scanout_possible() &&
+                     axm_vk_image_ok_linear(id.format, id.type, id.usage, id.flags);
         failed = axm_image_create(&t->_i, &id, err, sizeof(err)) != 0;
+        if (failed && id.scanout) {
+            id.scanout = false;
+            failed = axm_image_create(&t->_i, &id, err, sizeof(err)) != 0;
+        }
     }
     if (failed) {
         axm_error("no texture: %s (%s, type %lu, %lu x %lu x %lu, %lu levels, %lu slices, %lu samples, usage %#lx)", why ? why : err,
@@ -1276,9 +1298,25 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
     own.storageMode = MTLStorageModePrivate;
     /* (for every use its format allows: a later texture on the same surface may be for another than this one) */
     own.usage = MTLTextureUsageUnknown;
-    AXMTexture *t = [self axmTextureWithDescriptor:own heap:nil place:NULL];
+    /*
+     * Frames shown where they were drawn (axm_pipe.h): in the compositor, with a kext that flips, a texture the
+     * compositor draws into, on the whole of a plain surface of four-byte pixels whose rows a display plane can
+     * take, gets an image that plane can read. Whether the surface is one of a display's is not known here; the
+     * display pipe says so when it has been handed the surface, and only then is the image named to it.
+     */
+    const bool scanout = axm_pipe_flips() && IOSurfaceGetPlaneCount(surface) <= 1 && plane == 0 &&
+                         (d.pixelFormat == MTLPixelFormatBGRA8Unorm || d.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB) &&
+                         (d.usage == MTLTextureUsageUnknown || (d.usage & MTLTextureUsageRenderTarget)) &&
+                         d.width == IOSurfaceGetWidth(surface) && d.height == IOSurfaceGetHeight(surface) &&
+                         d.width * 4 % 64 == 0 && d.mipmapLevelCount <= 1 && d.sampleCount <= 1;
+    AXMTexture *t = [self axmTextureWithDescriptor:own heap:nil place:NULL scanout:scanout];
     if (!t)
         return nil;
+    t->_scanCapable = t->_i.d.scanout && t->_i.scan_address && t->_i.scan_row >= t->_width * 4 && t->_i.scan_row % 64 == 0;
+    if (scanout)
+        axm_trace("texture %p on IOSurface %#x: %s (rows of %u bytes)", t, IOSurfaceGetID(surface),
+                  t->_scanCapable ? "its image is one a display plane can read" : "no image a display plane can read was made",
+                  t->_i.scan_row);
     t->_usage = axm_texture_usage(d.usage);
     t->_options = d.resourceOptions;
     t->_surface = (IOSurfaceRef)CFRetain(surface);

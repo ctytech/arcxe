@@ -1415,9 +1415,11 @@ In the order they depend on each other:
    first mode set of a take-over fails; (c) hot-plug as an interrupt (since 0.20.0 the pins are looked at four
    times a second, `display-hotplug=1`, and a link is trained anew when the monitor asks, by a full mode set:
    [HANDOFF.md](HANDOFF.md), section 0g; what is left of (c) is the interrupt, and a retraining without the dark
-   of a mode set); (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines, and DDC over GMBUS); (e) the
-   cursor plane, a flip instead of a copy, the vertical blank interrupt (the framebuffer's vertical blank is a
-   timer at the mode's rate, not the pipe's); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
+   of a mode set); (d) HDMI (the PLL tables of `intel_snps_phy.c` are 1,300 lines, and DDC over GMBUS); (e) the vertical blank interrupt (the framebuffer's vertical blank is a
+   timer at the mode's rate, not the pipe's; **the cursor plane and a flip instead of a copy are there on branch
+   `zero-copy-frames`**, ArcXe 0.22.0 with `display-flip=1`, run on one PC and in no release:
+   [HANDOFF.md](HANDOFF.md), section 0j; what that leaves is an image the plane reads that is tiled, not linear,
+   the formats beyond four bytes a pixel, and a number for what it buys); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
    colour from macOS; (g) sleep and wake, and holding the card's power state, which nothing does
    yet. **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
    framebuffer, a second screen of the display pipe; [HANDOFF.md](HANDOFF.md), section 0f, for what ran): two

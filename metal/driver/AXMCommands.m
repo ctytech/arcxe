@@ -726,6 +726,9 @@ static bool axm_is_compositor(void)
         for (AXMTexture *t in _outRun) {
             if (!t->_surfaceShared || !_begun)
                 continue;
+            /* (a frame the display pipe will show from the image itself is not copied anywhere: axm_pipe.h) */
+            if ([self axmPipeFlips:t])
+                continue;
             const VkBufferImageCopy copy = [t axmSurfaceCopy];
 
             axm_cmd_barrier(&_c);
@@ -734,6 +737,68 @@ static bool axm_is_compositor(void)
         }
         [_outRun removeAllObjects];
     }
+}
+
+/*
+ * What the kext's display pipe will do with the surface of a texture this command buffer writes (axm_pipe.h):
+ * asked once for a command buffer and a surface, with the mark that says "the card is to write it". True: the
+ * frame will be shown from the texture's image, and the copy into the surface's memory is left out. Where the pipe
+ * says the surface is one it shows and the image is one a display plane can read, the image is named to it, for
+ * the frames to come. Called under @synchronized(self).
+ */
+- (bool)axmPipeFlips:(AXMTexture *)t
+{
+    const uint32_t sid = t->_surface ? IOSurfaceGetID(t->_surface) : 0;
+
+    if (!sid || !axm_pipe_on())
+        return false;
+    NSNumber *key = @(sid), *known = _pipeAnswers[key];
+    if (known)
+        return known.boolValue;
+    if (!_pipeMarked)
+        _pipeMarked = [NSMutableArray new];
+    if (!_pipeAnswers)
+        _pipeAnswers = [NSMutableDictionary new];
+    [_pipeMarked addObject:key];
+    const int answer = axm_pipe_mark_ask(sid);
+    bool flips = false;
+    if (answer == AXM_PIPE_WANTED && (!t->_scanCapable || !t->_surfaceShared)) {
+        static _Atomic int said;
+        if (atomic_fetch_add(&said, 1) < 2)
+            axm_error("note: surface %#x is one the display pipe shows, and its texture's image is not one a display plane "
+                      "can read (%u x %u, format %lu, image for a display %d, address %#llx, rows %u, the card has its pages %d)",
+                      sid, t->_width, t->_height, (unsigned long)t->_format, t->_i.d.scanout,
+                      (unsigned long long)t->_i.scan_address, t->_i.scan_row, t->_surfaceShared);
+    }
+    @synchronized(t) {
+        if (answer == AXM_PIPE_WANTED && t->_scanCapable && !t->_scanNamed && t->_surfaceShared &&
+            CACurrentMediaTime() - t->_scanRefusedAt > 2.0) {
+            const int err = axm_pipe_scanout(sid, t->_i.scan_address, t->_width, t->_height, t->_i.scan_row);
+
+            if (!err)
+                t->_scanNamed = true;
+            else
+                t->_scanRefusedAt = CACurrentMediaTime();
+            /* (in the log: the first one that is taken, and the first few that are not. A compositor's log is all
+             * there is to see of it.) */
+            static _Atomic int taken, refused;
+            if (!err && !atomic_exchange(&taken, 1))
+                axm_error("note: the display pipe shows frames where they are drawn from here on (surface %#x, %u x %u, rows "
+                          "of %u bytes, was the first it took)", sid, t->_width, t->_height, t->_i.scan_row);
+            else if (err && atomic_fetch_add(&refused, 1) < 4)
+                axm_error("the display pipe did not take surface %#x's image (%u x %u, rows of %u bytes, at the card's "
+                          "address %#llx): error %d; its frames are copied", sid, t->_width, t->_height, t->_i.scan_row,
+                          (unsigned long long)t->_i.scan_address, err);
+        }
+        flips = answer == AXM_PIPE_FLIP && t->_scanNamed && t->_surfaceShared;
+    }
+    _pipeAnswers[key] = @(flips);
+    if (flips) {
+        if (!_flipped)
+            _flipped = [NSMutableSet new];
+        [_flipped addObject:t];
+    }
+    return flips;
 }
 
 /*
@@ -878,14 +943,26 @@ static void scratch_put(NSArray<AXMBuffer *> *buffers)
     for (AXMTexture *t in _linearWritten) {
         if (status == MTLCommandBufferStatusCompleted && !t->_surfaceShared)
             [t axmLinearOut];
-        else if (status == MTLCommandBufferStatusCompleted && t->_surface) {
+        else if (status == MTLCommandBufferStatusCompleted && t->_surface && [_flipped containsObject:t]) {
+            /* (its frame is in the image and is shown from there: the surface's memory was not written, and is
+             * behind since this command buffer's commit) */
+            axm_stat(AXM_STAT_SURFACE_OUT_SKIPPED, 1);
+        } else if (status == MTLCommandBufferStatusCompleted && t->_surface) {
             /* (the card has written the surface's pages: the surface's seed moves on for whoever else holds it) */
             axm_stat(AXM_STAT_SURFACE_OUT, 1);
             [t axmSurfaceWritten];
+            /* ... and the memory holds the image again, unless a later command buffer has left its copy out */
+            @synchronized(t) {
+                if ([[_commitSeqs objectForKey:t] unsignedLongLongValue] > t->_behindSeq)
+                    t->_pagesBehind = false;
+            }
         }
         atomic_fetch_sub(&t->_linearWriters, 1);
     }
     _linearWritten = nil;
+    _flipped = nil;
+    _commitSeqs = nil;
+    _pipeAnswers = nil;
     /* (the surfaces hold what was drawn, or the command buffer failed and nothing more will come: the display
      * pipe need not wait for them any longer) */
     for (NSNumber *sid in _pipeMarked)
@@ -993,10 +1070,35 @@ static NSError *axm_lost_error(bool first, const char *when)
 
                 if (!sid)
                     continue;
+                /* (one the run's end asked the pipe about is marked already: axmPipeFlips) */
+                if (_pipeAnswers[@(sid)])
+                    continue;
                 if (!_pipeMarked)
                     _pipeMarked = [NSMutableArray new];
                 [_pipeMarked addObject:@(sid)];
                 axm_pipe_mark(sid, true);
+            }
+        }
+    }
+    /*
+     * Each texture on a surface that it writes takes a number, in the order of the commits; one whose copy into
+     * the surface's memory was left out (the frame is shown from the image: axm_pipe.h) has that memory behind
+     * its image from here on, until a command buffer with a later number has copied.
+     */
+    @synchronized(self) {
+        for (AXMTexture *t in _linearWritten) {
+            if (!t->_surface)
+                continue;
+            if (!_commitSeqs)
+                _commitSeqs = [NSMapTable strongToStrongObjectsMapTable];
+            @synchronized(t) {
+                const uint64_t seq = ++t->_commitSeq;
+
+                [_commitSeqs setObject:@(seq) forKey:t];
+                if ([_flipped containsObject:t]) {
+                    t->_behindSeq = seq;
+                    t->_pagesBehind = true;
+                }
             }
         }
     }

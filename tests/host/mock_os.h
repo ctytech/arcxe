@@ -127,6 +127,12 @@ struct mock_pipe {
     bool pipe_frozen, pipe_never_starts, plane_on;
     u64  pipe_start_us, scan_vram;
     u32  frames_at_stop, pipe_status, pipe_enables, pipe_disables, plane_arms;
+    /* what the plane scans out from (PLANE_SURFLIVE): what PLANE_SURF was given, from the vertical blank after */
+    u32  surf_live, surf_pending, surf_pending_frame;
+    bool surf_is_pending;
+    /* the cursor plane, as its base register's write armed it */
+    bool cursor_on;
+    u32  cursor_arms, cursor_mode, cursor_base, cursor_pos;
 };
 
 struct mock_display {

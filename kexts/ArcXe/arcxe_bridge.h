@@ -301,6 +301,47 @@ int  arcxe_core_display_link_check(void *core, uint32_t head);
 uint32_t arcxe_core_display_heads_lit(const void *core);
 
 /*
+ * Frames shown where they were drawn (ArcXe 0.22.0; core/xe_display.c). A process's buffer that holds a frame the
+ * way a plane reads one (video memory, linear, 32 bits a pixel, rows a multiple of 64 bytes) is pinned: held, and
+ * mapped for the display engine, in one of a few slots. A head's plane is then pointed at a slot instead of at the
+ * head's own framebuffer, and shows that buffer from the next vertical blank on. All of it in the core, like every
+ * call here.
+ */
+#define ARCXE_SCANOUT_SLOTS     16
+/* The buffer `task` has mapped at `gpuAddress` in an address space of its own: the slot (0 and up), or a negative
+ * errno (-EINVAL: no such buffer, or not one a plane can show; -ENOSPC: every slot is in use; -ENODEV: no display). */
+int  arcxe_core_scanout_pin(void *core, void *task, uint64_t gpuAddress, uint32_t width, uint32_t height, uint32_t rowBytes);
+/* Lets go of a slot's buffer. One a plane shows is held until the plane shows something else. */
+void arcxe_core_scanout_unpin(void *core, uint32_t slot);
+/* 0: the head's plane shows the slot's buffer from the next vertical blank on. -ENODEV: the head is not lit by
+ * this driver (never, as things are: copy); -ENOENT, -E2BIG: no such buffer, or not the screen's size (not now). */
+int  arcxe_core_display_flip(void *core, uint32_t head, uint32_t slot);
+/* 1: the plane scans out from what it was last pointed at; 0: the vertical blank that latches it has not come. */
+int  arcxe_core_display_flip_done(void *core, uint32_t head);
+/* The head's own framebuffer on its plane again (nothing if it is there already). */
+void arcxe_core_display_unflip(void *core, uint32_t head);
+/*
+ * The pointer on the card's cursor plane: its picture (w x h pixels of 0xAARRGGBB, colours not multiplied by
+ * alpha, rows of w; NULL: none), and where its top left corner is on the head's framebuffer. Kept while the head
+ * is dark and shown when it is lit. 0 or a negative errno.
+ */
+int  arcxe_core_display_cursor_image(void *core, uint32_t head, const uint32_t *image, uint32_t w, uint32_t h);
+int  arcxe_core_display_cursor_move(void *core, uint32_t head, int32_t x, int32_t y, int visible);
+/* Would a head show the slot's buffer if its plane were pointed at it now: the head (0 and up), or -1 (no head
+ * that this driver lit has a framebuffer of that size, or nothing is pinned there). */
+int  arcxe_core_scanout_showable(const void *core, uint32_t slot);
+struct ArcXeFlipState {
+    uint32_t pins, unpins, refused, pinned;     /* scanouts: pinned so far, let go of, refused; pinned now */
+    uint32_t deferred;                          /* let go of by their owner while a plane showed them */
+    struct {
+        uint32_t active, flipped, slot, flips, unflips;
+        uint32_t cursorOn, cursorSide, cursorImages, cursorMoves, cursorShown, cursorHidden;
+        int32_t  cursorX, cursorY;
+    } head[2];
+};
+void arcxe_core_display_flip_state(const void *core, struct ArcXeFlipState *out);
+
+/*
  * A firmware's framebuffer as a place for this driver's own (ArcXe 0.18.0): where in video memory the plane the
  * firmware lit scans out from, and how many bytes from there were kept out of the allocator with it. 0, or a
  * negative error when no firmware lit a plain 32-bit plane the CPU reaches.
@@ -470,6 +511,30 @@ struct arcxefb_cursor_share {
     uint32_t attach;                /* in */
     void *lock;                     /* out: an IOLock */
     struct arcxe_cursor *cursor;    /* out */
+};
+
+/*
+ * The pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0; config display-flip=1).
+ *
+ * The pointer ArcXeFB draws lives in the screen's own memory. A frame that is shown from the buffer it was drawn
+ * into (arcxe_pipe.h, "scanouts") never passes through that memory, so the pointer would not be on it. The display
+ * engine has a plane for exactly this, and the framebuffer hands the pointer to it: before it draws,
+ * callPlatformFunction(ARCXE_FN_CURSOR, false, &ArcXeCursor, 0, 0, 0) on the ArcXe service, from the thread that
+ * would draw. kIOReturnSuccess: the head's cursor plane has the pointer, and the framebuffer takes its own off the
+ * screen's memory and draws none. Anything else (no display-flip=1, a head this driver did not light, an older
+ * ArcXe): the framebuffer draws it itself, as before. Asked again with every change, so the answer may change
+ * with a mode set or a take-over.
+ */
+#define ARCXE_FN_CURSOR                 "ArcXeCursor"
+#define ARCXE_CURSOR_VERSION            1u
+struct ArcXeCursor {
+    uint32_t version;               /* in: ARCXE_CURSOR_VERSION */
+    uint32_t head;                  /* in: the asking framebuffer's head */
+    int32_t  x, y;                  /* in: the picture's top left corner on that screen (may be off it) */
+    uint32_t visible;               /* in: wanted on the screen */
+    uint32_t imageChanged;          /* in: the picture below is another than at the last call that succeeded */
+    uint32_t width, height;         /* in: the picture, at most 256 x 256; 0: none */
+    const uint32_t *image;          /* in: 0xAARRGGBB, colours not multiplied by alpha, rows of `width`; NULL: none */
 };
 
 #ifdef __cplusplus

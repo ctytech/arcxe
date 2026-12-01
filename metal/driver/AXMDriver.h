@@ -71,6 +71,7 @@ enum axm_stat {
     AXM_STAT_SURFACE_IN_SKIPPED,    /* ... not copied, because the surface's seed had not moved */
     AXM_STAT_SURFACE_IN_CPU,        /* of the copies: through the CPU (a surface whose pages the card has not) */
     AXM_STAT_SURFACE_OUT,           /* a texture's image copied into its surface */
+    AXM_STAT_SURFACE_OUT_SKIPPED,   /* ... not copied: the display pipe shows the frame from the image (axm_pipe.h) */
     AXM_STAT_STORE_HIT,             /* a translated shader taken from the store on disk */
     AXM_STAT_STORE_MISS,            /* ... not there: translated */
     AXM_STAT_STORE_BAD,             /* ... there and not usable (damaged, another's file): translated, and written anew */
@@ -157,6 +158,8 @@ void axm_absent(id object, NSInvocation *inv);
 @interface AXMDevice (Textures)
 /* A texture in memory of its own (heap nil), or in a heap: where the heap finds room, or at *place. */
 - (AXMTexture *)axmTextureWithDescriptor:(MTLTextureDescriptor *)d heap:(AXMHeap *)heap place:(const uint64_t *)place;
+/* (scanout: an image a display plane can read, where the card makes one: axm_vk.h) */
+- (AXMTexture *)axmTextureWithDescriptor:(MTLTextureDescriptor *)d heap:(AXMHeap *)heap place:(const uint64_t *)place scanout:(bool)scanout;
 @end
 
 /*
@@ -268,6 +271,17 @@ void axm_argument_hooks(void);
      * not known after this driver wrote the surface itself. Read and written under @synchronized(the texture). */
     bool _seedKnown;
     uint32_t _seed;
+    /* Frames shown where they were drawn (axm_pipe.h). _scanCapable: the image was made the way a display plane
+     * reads one, and where it lies is known. _scanNamed: the kext's display pipe has been told so for this surface
+     * (taken back when the texture goes). _pagesBehind: the last command buffer that wrote the texture left the
+     * copy into the surface's memory out, so the image holds the frame and the surface's memory an older one:
+     * nothing is copied from that memory into the image while this holds. Each command buffer that writes the
+     * texture takes a number at its commit (_commitSeq); _behindSeq is the number of the last one that left the
+     * copy out, so that an earlier one that copied and ends later does not say "the memory is whole again".
+     * The four under @synchronized(the texture). */
+    bool _scanCapable, _scanNamed, _pagesBehind;
+    uint64_t _commitSeq, _behindSeq;
+    double _scanRefusedAt;              /* when the kext last did not take it (CACurrentMediaTime) */
     bool _framebufferOnly, _drawable;   /* what a layer's descriptor says of a drawable's texture */
     _Atomic int _linearWriters;         /* command buffers that write it and have not ended */
     uint64_t _number;                   /* its gpuResourceID: its slot in the heap of all textures, marked (axm_argbuf.h) */
@@ -600,6 +614,11 @@ enum { AXM_ICB_NONE = 0, AXM_ICB_DRAW, AXM_ICB_DRAW_INDEXED, AXM_ICB_GROUPS, AXM
     uint32_t _passLayers;               /* while a pass is being set up: its renderTargetArrayLength, then how many
                                          * of them every attachment has (0: not a layered pass) */
     NSMutableArray<NSNumber *> *_pipeMarked;    /* the surfaces it marked for the kext's display pipe (axm_pipe.h) */
+    /* Frames shown where they were drawn (axm_pipe.h): what the pipe answered for each surface this command buffer
+     * writes (asked once, with the mark), and the textures whose copy into the surface's memory it left out. */
+    NSMutableDictionary<NSNumber *, NSNumber *> *_pipeAnswers;
+    NSMutableSet<AXMTexture *> *_flipped;
+    NSMapTable<AXMTexture *, NSNumber *> *_commitSeqs;  /* the number each written texture's commit took */
     /* Events (axm_events.h): the command buffer is cut where one stands. _c is always the run of commands that is
      * being recorded, and at commit the last one. */
     struct axm_cmd *_segs;              /* the runs of commands before its events, in order */

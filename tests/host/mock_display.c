@@ -433,6 +433,76 @@ static void arm_plane(struct xe_os *os, unsigned int m, u32 surf)
         d->pipe_status |= XD_PIPE_STATUS_UNDERRUN;
 }
 
+/* The plane's surface register was written: the plane scans out from there after the next vertical blank (at once
+ * on a pipe that does not run). */
+static void arm_surf(struct xe_os *os, unsigned int m, u32 surf)
+{
+    struct mock_pipe *d = &D(os)->pipe[m];
+
+    if (!transcoder_running(os, model_pipes[m])) {
+        d->surf_live = surf & XD_PLANE_SURF_ADDR_MASK;
+        d->surf_is_pending = false;
+        return;
+    }
+    d->surf_pending = surf & XD_PLANE_SURF_ADDR_MASK;
+    d->surf_pending_frame = frame_count(os, m);
+    d->surf_is_pending = true;
+}
+
+static u32 surf_live(struct xe_os *os, unsigned int m)
+{
+    struct mock_pipe *d = &D(os)->pipe[m];
+
+    if (d->surf_is_pending && (!transcoder_running(os, model_pipes[m]) || frame_count(os, m) != d->surf_pending_frame)) {
+        d->surf_live = d->surf_pending;
+        d->surf_is_pending = false;
+    }
+    return d->surf_live;
+}
+
+/* The cursor's base register was written: the cursor plane takes its control, position and base. */
+static void arm_cursor(struct xe_os *os, unsigned int m, u32 base)
+{
+    struct mock_pipe *d = &D(os)->pipe[m];
+    const unsigned int p = model_pipes[m];
+    const u32 ctl = mock_peek32(os, XD_CURCNTR(p)), mode = ctl & 0x3f, pos = mock_peek32(os, XD_CURPOS(p));
+    const u32 side = mode == XD_MCURSOR_MODE_64_ARGB_AX ? 64 : mode == XD_MCURSOR_MODE_128_ARGB_AX ? 128 :
+                     mode == XD_MCURSOR_MODE_256_ARGB_AX ? 256 : 0;
+    const u32 src = mock_peek32(os, XD_PIPESRC(p)), w = (src >> 16) + 1, h = (src & 0xffff) + 1;
+    const s64 x = (pos & XD_CURSOR_POS_X_SIGN) ? -(s64)(pos & 0x7fff) : (s64)(pos & 0x7fff);
+    const s64 y = (pos & XD_CURSOR_POS_Y_SIGN) ? -(s64)((pos >> 16) & 0x7fff) : (s64)((pos >> 16) & 0x7fff);
+    const u32 wm0 = mock_peek32(os, XD_CUR_WM(p, 0)), cfg = mock_peek32(os, XD_CUR_BUF_CFG(p));
+    u64 a;
+
+    d->cursor_arms++;
+    d->cursor_mode = mode;
+    d->cursor_base = base;
+    d->cursor_pos = pos;
+    if (!mode) {
+        d->cursor_on = false;
+        return;
+    }
+    d->cursor_on = true;
+    if (!side)
+        violation(os, "a cursor armed in a mode that is no ARGB mode");
+    if (!main_well(os, XD_PW_IDX_PW_A + p) || !transcoder_running(os, p))
+        violation(os, "a cursor armed on a pipe that does not run");
+    if (!(ctl & XD_MCURSOR_ARB_SLOTS(1)))
+        violation(os, "a cursor armed without its arbitration slots (Wa_22012358565)");
+    if (x >= (s64)w || y >= (s64)h || x + side <= 0 || y + side <= 0)
+        violation(os, "a cursor armed wholly outside its pipe");
+    if (!(wm0 & XD_PLANE_WM_EN) || (wm0 & 0xfff) >= ((cfg >> 16) & 0xfff) + 1 - (cfg & 0xfff))
+        violation(os, "a cursor armed without a watermark its share of the data buffer holds");
+    for (a = base; side && a < (u64)base + (u64)side * side * 4; a += 0x1000) {
+        const u64 pte = mock_peek_pte(os, a);
+
+        if (!(pte & XE_PAGE_PRESENT) || !(pte & XE_GGTT_PTE_DM)) {
+            violation(os, "a cursor armed on global GTT addresses with no video memory behind them");
+            break;
+        }
+    }
+}
+
 /* --- the two hooks of the register model --------------------------------------------------------------------------- */
 static void follow_wells(struct xe_os *os, u32 off, u32 value)
 {
@@ -554,6 +624,11 @@ bool mock_display_read(struct xe_os *os, u32 off, u32 *v)
         case 0x70058:
             *v = d->pipe[m].pipe_status;
             return true;
+        case 0x701ac:                       /* PLANE_SURFLIVE */
+            if (!d->model_pipe)
+                return false;
+            *v = surf_live(os, (unsigned int)m);
+            return true;
         default:
             break;
         }
@@ -653,6 +728,14 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
             if (d->model_pipe) {
                 mock_poke32(os, off, value);
                 arm_plane(os, (unsigned int)m, value);
+                arm_surf(os, (unsigned int)m, value);
+                return true;
+            }
+            return false;
+        case 0x70084:                       /* CURBASE */
+            if (d->model_pipe) {
+                mock_poke32(os, off, value);
+                arm_cursor(os, (unsigned int)m, value);
                 return true;
             }
             return false;

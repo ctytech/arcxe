@@ -64,6 +64,15 @@ desktop() {
         [ -n "$why" ] && no "the display pipe was not made: $why"
         v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels|CopyPasses|CopyMicroseconds|CopyLastMicroseconds|CopyMaxMicroseconds|ScreenMiBReadMicroseconds|ScreenMiBWriteMicroseconds|ScreenMiBWordWriteMicroseconds|SourceMiBReadMicroseconds)"=' | tr '\n' ' ')
         [ -n "$v" ] && echo "  display pipe, frames so far: $v"
+        # (ArcXe 0.22.0, display-flip=1: frames shown where they were drawn instead of copied)
+        f=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(FlipConfigured|Flips|FlipsMissed|FlipsLate|FlipsUndoneByACopy|FlipsRefusedByTheCore|ScanoutsNow|ScanoutPins|ScanoutUnpins|ScanoutCallsFailed|ScanoutCallsNotListenedTo|MarksAnsweredFlip|MarksAnsweredCopy|CursorPlaneCalls|CursorPlaneTaken)"=' | tr '\n' ' ')
+        case "$f" in *'"FlipConfigured"=Yes'*)
+            echo "  frames shown where they were drawn (display-flip=1): $f"
+            ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | grep -o '"Flip[A-Za-z]*Head"="[^"]*"' | sed 's/^/    /'
+            fl=$(printf '%s' "$f" | sed -n 's/.*"Flips"=\([0-9]*\).*/\1/p'); cp=$(printf '%s' "$v" | sed -n 's/.*"Completed"=\([0-9]*\).*/\1/p')
+            [ "${cp:-0}" -gt 50 ] && [ "${fl:-0}" -eq 0 ] && no "display-flip=1 is set and no frame was shown where it was drawn (every one was copied): the Metal bundle is older than the kext, or the framebuffer driver did not hand the pointer to the cursor plane (the two lines above say which)"
+            ;;
+        esac
         a=$(printf '%s' "$v" | sed -n 's/.*"CopyLastMicroseconds"=\([0-9]*\).*/\1/p')
         [ "${a:-0}" -gt 100000 ] && no "the last frame took $((a / 1000)) ms to copy to the screen: ScreenMiBWriteMicroseconds and SourceMiBReadMicroseconds above say which side is slow (a MiB of write-combining or ordinary memory takes well under a millisecond). If it is the screen on an AMD processor, see the Fix PAT kernel patch in README.md"
         v=$(ioreg -r -c IOFramebuffer -l -w0 2>/dev/null | sed -n 's/.*"ArcXeFBCursorState" = "\(.*\)"$/\1/p' | head -1)

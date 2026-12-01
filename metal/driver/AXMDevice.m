@@ -820,6 +820,7 @@ AXM_YES(supportsInt64)                              /* compute.arith (64-bit int
     static NSString *const names[AXM_STAT_COUNT] = {
         [AXM_STAT_SURFACE_IN] = @"surface-in", [AXM_STAT_SURFACE_IN_SKIPPED] = @"surface-in-skipped",
         [AXM_STAT_SURFACE_IN_CPU] = @"surface-in-cpu", [AXM_STAT_SURFACE_OUT] = @"surface-out",
+        [AXM_STAT_SURFACE_OUT_SKIPPED] = @"surface-out-skipped",
         [AXM_STAT_STORE_HIT] = @"store-hit", [AXM_STAT_STORE_MISS] = @"store-miss", [AXM_STAT_STORE_BAD] = @"store-bad",
         [AXM_STAT_STORE_WRITTEN] = @"store-written", [AXM_STAT_TRANSLATED] = @"translated", [AXM_STAT_DRAWS] = @"draws",
         [AXM_STAT_SETS] = @"sets", [AXM_STAT_COMMAND_BUFFERS] = @"command-buffers", [AXM_STAT_NS_DRAW] = @"ns-draw",

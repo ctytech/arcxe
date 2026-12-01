@@ -111,6 +111,15 @@
 //                      that pulses its pin has its link checked and trained anew if it lost it. No display
 //                      interrupt is taken. The sysctl's words are "hotplug" (one look now), "unplug head=1" (that
 //                      head's monitor is treated as unplugged until "replug") and "replug"
+//   display-flip=1     with display-takeover=1 and desktop=1 (0.22.0; arcxe_pipe.h "scanouts", core/xe_display.c):
+//                      a frame the desktop's compositor drew on the card is shown where it was drawn. Its Metal
+//                      driver names the card's buffer that holds a display surface's frame, the display pipe points
+//                      the head's plane at that buffer instead of copying the frame onto the screen, and answers
+//                      when the vertical blank has taken it; the copy the card made of every frame into the
+//                      surface's own memory is left out too. The pointer is then on the card's cursor plane
+//                      (ArcXeFB 0.8.0 hands its picture and its place over, ARCXE_FN_CURSOR). A head this driver
+//                      did not light, a surface that is not the screen's size, a transaction that is not all of
+//                      one on all of the other: copied as before
 //   `sudo sysctl debug.arcxe_display=<words>` does the same by hand at any time after such a bring-up:
 //                      "on" (the preferred mode), "2560x1440" or "2560x1440@144", "off", "detect", "check"; and with
 //                      a mode: "port=B", "bpc=10", "fb=2560x1600" (a framebuffer of that size, scaled by the pipe),
@@ -169,7 +178,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.21.0"
+#define ARCXE_VERSION "0.22.0"
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -467,6 +476,8 @@ class ArcXe : public IOService {
         IOService *cursorFb = nullptr;
         uint32_t modeWidth = 0, modeHeight = 0;     // the mode the AGDC object answers with for this framebuffer
         uint64_t copies = 0;                // transactions of this screen's pipe that were copied
+        bool flipped = false;               // the head's plane was last pointed at a client's buffer by this pipe
+        uint64_t flips = 0;                 // transactions of this screen's pipe that were shown so
     };
     PipeScreen fScreen[ARCXE_DISPLAY_HEADS];
     uint64_t fPipeCopyUs = 0, fPipeCopyLastUs = 0, fPipeCopyMaxUs = 0, fPipeCopyPasses = 0;    // under fPipeLock
@@ -496,10 +507,39 @@ public:
 private:
     uint16_t fDeviceID = 0;
     arcxe_pipe_marks fPipeMarks {};
+    // Frames shown where they were drawn (0.22.0, config display-flip=1; arcxe_pipe.h "scanouts"). The table is
+    // under fPipeLock; the core's slots it names are pinned and let go of inside the core, without that lock.
+    bool fFlipCfg = false;                          // config: display-flip=1
+    arcxe_pipe_scanouts fScanouts {};
+    arcxe_pipe_shown fPipeShown {};                 // the surfaces the pipe was handed for the screen (fPipeLock)
+    uint32_t fFlipAnswers[3] = {};                  // marks answered: copy it, it will be flipped, name its buffer (fPipeLock)
+    uint32_t fFlipCoreRefused = 0;                  // flips the core did not make (fPipeLock)
+    int fFlipCoreLastError = 0;
+    volatile SInt32 fCursorPlaneCalls = 0, fCursorPlaneShown = 0;
+    // What became of the calls that name a scanout (ARCXE_DOOR_SCANOUT), for the report: how many came, how many
+    // were not listened to and why (a bit each: 1 no display-flip=1, 2 no boot pipe, 4 the pipe is not ready, 8 not
+    // the session's process, 16 arguments), the last error of one that was, and what the last one asked for.
+    volatile SInt32 fScanoutCalls = 0, fScanoutCallsRefused = 0, fScanoutCallsFailed = 0;
+    volatile UInt32 fScanoutRefusedWhy = 0;
+    volatile SInt32 fScanoutLastError = 0;
+    uint64_t fScanoutLastAddress = 0;
+    uint32_t fScanoutLastWidth = 0, fScanoutLastHeight = 0, fScanoutLastRow = 0;
+    // A head's pointer is on its cursor plane: what its framebuffer was last answered (cursorForFb). Only such a
+    // head's frames are flipped: a pointer drawn into the screen's own memory is on no frame shown from elsewhere,
+    // and a framebuffer driver that never asks (an older ArcXeFB, arcxefbcursor=0) draws it there.
+    volatile bool fCursorOnPlane[ARCXE_DISPLAY_HEADS] = {};
+    void scanoutsDrop(task_t task);                 // not called with fPipeLock held, nor in the core
+    IOReturn cursorForFb(struct ArcXeCursor *io);
+public:
+    int pipeFlip(task_t task, int pid, uint32_t index, uint32_t surface, const arcxe_pipe_rect *sr, const arcxe_pipe_rect *dr);
+    int pipeFlipDone(uint32_t index);
+    void pipeUnflip(uint32_t index);
+private:
     ArcXePipeClient *fPipeClients[ARCXE_PIPE_MAX_CLIENTS] {};
     arcxe_pipe_state fPipeClosed {};                // the sum of what closed clients did
     uint32_t fPipeClosedWhy[ARCXE_PIPE_WHY_COUNT] = {};     // ... and why their transactions ended
     uint64_t fPipeClosedUnknownSets = 0;            // ... and the bits of what they set that this pipe does not know
+    uint32_t fPipeClosedFlips[4] = {};              // ... and their flips, missed flips, late flips, unflips
     uint32_t fPipeOpens = 0, fPipeOpensRefused = 0, fAgdcClassRefusals = 0;
     char fAgdcWhyNot[96] {};
     static const arcxe_metal_ops sAgdcOps;
@@ -1035,6 +1075,7 @@ void ArcXe::bringUp()
     int metalAtBoot = -1, windowServerAtBoot = -1, pipeAtBoot = -1, rehearsal = 0, heartbeatS = 0, bootAer = 0;
     int desktop = 0, displayCfg = 0, displayMirror = 0, displayTakeover = 0, displayModes = 0, displayHeads = 1;
     int displayHotplug = 0;
+    int displayFlip = 0;
     ArcXeDisplayRequest displayReq = {};
     displayReq.port = -1;
     bool bootMetal = false;
@@ -1117,6 +1158,7 @@ void ArcXe::bringUp()
             displayModes = arcxe_config_int(text, len, "display-modes=", 0);
             displayHeads = arcxe_config_int(text, len, "display-heads=", 1);
             displayHotplug = arcxe_config_int(text, len, "display-hotplug=", 0);
+            displayFlip = arcxe_config_int(text, len, "display-flip=", 0);
             if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
                 len = arcxe_config_without(text, len, "metal-at-boot=");
                 len = arcxe_config_without(text, len, "windowserver-at-boot=");
@@ -1195,6 +1237,7 @@ void ArcXe::bringUp()
     // asked for only where that can happen and macOS can then be told (a take-over with the framebuffer's modes).
     fDisplayHeadsCfg = displayHeads;
     fHotplugCfg = !manual ? displayHotplug == 1 : fHotplugCfg;
+    fFlipCfg = !manual ? displayFlip == 1 : fFlipCfg;
     if (!manual && displayHeads >= 2) {
         const bool willRun = fLevel >= 4 && autoRun && (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
         const char *whyNot = displayHeads > ARCXE_DISPLAY_HEADS ? "this driver has two heads" :
@@ -3812,6 +3855,7 @@ void ArcXe::pipeReset(const char *why)
         fScreen[h].mapBytes = 0;
     }
     IOLockUnlock(fPipeLock);
+    scanoutsDrop(nullptr);              // (no surface's buffer is shown or held any more; nothing if there was none)
     cursorAttach(false);                // (the pointer is ArcXeFB's alone again; nothing if it was never shared)
     reapWithdrawn();
     setProperty("ArcXePipeReady", kOSBooleanFalse);
@@ -4457,9 +4501,12 @@ void ArcXe::pipeReport()
     for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] = fPipeClosedWhy[w];
     uint64_t unknownSets = fPipeClosedUnknownSets;
     uint32_t open = 0, queuedNow = 0, lastWhy = 0;
+    uint32_t flipSum[4] = { fPipeClosedFlips[0], fPipeClosedFlips[1], fPipeClosedFlips[2], fPipeClosedFlips[3] };
     for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
         if (!fPipeClients[i]) continue;
         const arcxe_pipe_state *c = &fPipeClients[i]->fPipe.s;
+        flipSum[0] += fPipeClients[i]->fPipe.flips; flipSum[1] += fPipeClients[i]->fPipe.flip_missed;
+        flipSum[2] += fPipeClients[i]->fPipe.flip_late; flipSum[3] += fPipeClients[i]->fPipe.unflips;
         for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] += fPipeClients[i]->fPipe.why_count[w];
         unknownSets |= fPipeClients[i]->fPipe.unknown_sets;
         queuedNow += c->queued;
@@ -4478,9 +4525,24 @@ void ArcXe::pipeReport()
     const bool second = fScreen[1].image.base != nullptr, secondFb = fSecondFb != nullptr;
     const bool bootPipe = fPipeBoot;
     const bool agdcGoing = fAgdcGoing != nullptr;
+    // (frames shown where they were drawn, 0.22.0)
+    const arcxe_pipe_scanouts scanouts = fScanouts;
+    const uint64_t flips0 = fScreen[0].flips, flips1 = fScreen[1].flips;
+    const uint32_t flipYes = fFlipAnswers[ARCXE_PIPE_MARK_FLIP], flipNo = fFlipAnswers[ARCXE_PIPE_MARK_COPY];
+    const uint32_t flipWanted = fFlipAnswers[ARCXE_PIPE_MARK_WANTED], flipCoreRefused = fFlipCoreRefused;
+    const int flipCoreLastError = fFlipCoreLastError;
+    const uint64_t scanLastAddress = fScanoutLastAddress;
+    const uint32_t scanLastW = fScanoutLastWidth, scanLastH = fScanoutLastHeight, scanLastRow = fScanoutLastRow;
     ArcXeGraphicsDeviceControl *d = fAgdc;
     if (d) d->retain();
     IOLockUnlock(fPipeLock);
+    ArcXeFlipState flipState;
+    bzero(&flipState, sizeof(flipState));
+    if (fFlipCfg && fOS.coreLock && !fOS.stopping) {
+        coreEnter();
+        if (fCoreUsed) arcxe_core_display_flip_state(fCore, &flipState);
+        coreLeave();
+    }
     bootReport();
     arcxe_agdc desc;
     bzero(&desc, sizeof(desc));
@@ -4554,6 +4616,61 @@ void ArcXe::pipeReport()
         setNumber(dict, "CopyMicroseconds", fPipeCopyUs, 64);
         setNumber(dict, "CopyLastMicroseconds", fPipeCopyLastUs, 64);
         setNumber(dict, "CopyMaxMicroseconds", fPipeCopyMaxUs, 64);
+        // Frames shown where they were drawn (display-flip=1): how many transactions were, how many could be
+        // neither flipped nor copied, how many flips the plane was not seen to take; the scanouts named and held;
+        // what the marks were answered; and each head's plane and cursor plane as the core has them.
+        dict->setObject("FlipConfigured", fFlipCfg ? kOSBooleanTrue : kOSBooleanFalse);
+        if (fFlipCfg) {
+            uint32_t named = 0;
+            for (unsigned i = 0; i < ARCXE_PIPE_SCANOUTS; i++) named += scanouts.s[i].owner != 0;
+            setNumber(dict, "Flips", flipSum[0], 32);
+            setNumber(dict, "FlipsMissed", flipSum[1], 32);
+            setNumber(dict, "FlipsLate", flipSum[2], 32);
+            setNumber(dict, "FlipsUndoneByACopy", flipSum[3], 32);
+            setNumber(dict, "FlipsFirstScreen", flips0, 64);
+            setNumber(dict, "FlipsSecondScreen", flips1, 64);
+            setNumber(dict, "FlipsRefusedByTheCore", flipCoreRefused, 32);
+            if (flipCoreRefused) setNumber(dict, "FlipsRefusedLastError", (uint32_t)-flipCoreLastError, 32);
+            setNumber(dict, "MarksAnsweredFlip", flipYes, 32);
+            setNumber(dict, "MarksAnsweredCopy", flipNo, 32);
+            setNumber(dict, "MarksAnsweredNameIt", flipWanted, 32);
+            setNumber(dict, "ScanoutCalls", (uint32_t)fScanoutCalls, 32);
+            setNumber(dict, "ScanoutCallsNotListenedTo", (uint32_t)fScanoutCallsRefused, 32);
+            if (fScanoutCallsRefused) setNumber(dict, "ScanoutCallsNotListenedToWhyBits", fScanoutRefusedWhy, 32);
+            setNumber(dict, "ScanoutCallsFailed", (uint32_t)fScanoutCallsFailed, 32);
+            if (fScanoutCallsFailed) setNumber(dict, "ScanoutCallsLastError", (uint32_t)fScanoutLastError, 32);
+            if (scanLastAddress) {
+                char text[96];
+                snprintf(text, sizeof(text), "%ux%u, rows of %u bytes, at the card's address %#llx", scanLastW, scanLastH,
+                         scanLastRow, (unsigned long long)scanLastAddress);
+                setString(dict, "ScanoutLastNamed", text);
+            }
+            setNumber(dict, "ScanoutsNow", named, 32);
+            setNumber(dict, "ScanoutsAdded", scanouts.added, 32);
+            setNumber(dict, "ScanoutsRemoved", scanouts.removed, 32);
+            setNumber(dict, "ScanoutsRefused", scanouts.refused, 32);
+            setNumber(dict, "ScanoutsDropped", scanouts.dropped, 32);
+            setNumber(dict, "ScanoutPins", flipState.pins, 32);
+            setNumber(dict, "ScanoutUnpins", flipState.unpins, 32);
+            setNumber(dict, "ScanoutPinsRefused", flipState.refused, 32);
+            setNumber(dict, "ScanoutsPinnedNow", flipState.pinned, 32);
+            setNumber(dict, "ScanoutUnpinsDeferred", flipState.deferred, 32);
+            setNumber(dict, "CursorPlaneCalls", (uint32_t)fCursorPlaneCalls, 32);
+            setNumber(dict, "CursorPlaneTaken", (uint32_t)fCursorPlaneShown, 32);
+            for (unsigned h = 0; h < 2; h++) {
+                char text[200];
+                snprintf(text, sizeof(text), "%s; the plane shows %s (flips %u, back to its own %u); the cursor plane is %s "
+                         "(%u px, at %d,%d; pictures %u, moves %u, on %u, off %u)%s",
+                         flipState.head[h].active ? "lit by this driver" : "not lit by this driver",
+                         flipState.head[h].flipped ? "a surface's buffer" : "the head's own framebuffer",
+                         flipState.head[h].flips, flipState.head[h].unflips, flipState.head[h].cursorOn ? "on" : "off",
+                         flipState.head[h].cursorSide, flipState.head[h].cursorX, flipState.head[h].cursorY,
+                         flipState.head[h].cursorImages, flipState.head[h].cursorMoves, flipState.head[h].cursorShown,
+                         flipState.head[h].cursorHidden,
+                         fCursorOnPlane[h] ? "" : "; the framebuffer has not handed it the pointer: frames are copied");
+                setString(dict, h ? "FlipSecondHead" : "FlipFirstHead", text);
+            }
+        }
         setNumber(dict, "Marked", marks.marked, 32);
         setNumber(dict, "Unmarked", marks.unmarked, 32);
         setNumber(dict, "MarksRefused", marks.refused, 32);
@@ -4810,6 +4927,8 @@ void ArcXe::pipeClientClose(ArcXePipeClient *client)
         fPipeClosed.refused += c->refused; fPipeClosed.dropped += c->dropped; fPipeClosed.pixels += c->pixels;
         for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) fPipeClosedWhy[w] += client->fPipe.why_count[w];
         fPipeClosedUnknownSets |= client->fPipe.unknown_sets;
+        fPipeClosedFlips[0] += client->fPipe.flips; fPipeClosedFlips[1] += client->fPipe.flip_missed;
+        fPipeClosedFlips[2] += client->fPipe.flip_late; fPipeClosedFlips[3] += client->fPipe.unflips;
     }
     IOLockUnlock(fPipeLock);
 }
@@ -5014,7 +5133,130 @@ static int pipeOpMessage(void *ctx, uint64_t, const uint64_t words[ARCXE_PIPE_ME
     return ((ArcXePipeClient *)ctx)->sendWords(words);
 }
 
-const arcxe_pipe_ops ArcXe::sPipeOps = { &pipeOpSurface, &pipeOpRelease, &pipeOpMessage };
+// Frames shown where they were drawn (arcxe_pipe.h): the three are asked with the pipe lock held.
+static int pipeOpFlip(void *ctx, uint64_t, uint32_t index, uint32_t surface, const struct arcxe_pipe_rect *sr,
+                      const struct arcxe_pipe_rect *dr)
+{
+    ArcXePipeClient *client = (ArcXePipeClient *)ctx;
+    return client && client->owner() ? client->owner()->pipeFlip(client->task(), client->pid(), index, surface, sr, dr) :
+                                       ARCXE_PIPE_FLIP_COPY;
+}
+
+static int pipeOpFlipDone(void *ctx, uint64_t, uint32_t index)
+{
+    ArcXePipeClient *client = (ArcXePipeClient *)ctx;
+    return client && client->owner() ? client->owner()->pipeFlipDone(index) : 1;
+}
+
+static void pipeOpUnflip(void *ctx, uint64_t, uint32_t index)
+{
+    ArcXePipeClient *client = (ArcXePipeClient *)ctx;
+    if (client && client->owner()) client->owner()->pipeUnflip(index);
+}
+
+const arcxe_pipe_ops ArcXe::sPipeOps = { &pipeOpSurface, &pipeOpRelease, &pipeOpMessage, &pipeOpFlip, &pipeOpFlipDone,
+                                         &pipeOpUnflip };
+_Static_assert(ARCXE_PIPE_SCANOUTS == ARCXE_SCANOUT_SLOTS, "the pipe's table has a place for each of the core's slots");
+_Static_assert(ARCXE_DOOR_SCANOUT != ARCXE_DOOR_WS_ONCE && ARCXE_DOOR_SCANOUT != ARCXE_DOOR_MARK && ARCXE_DOOR_SCANOUT != ARCXE_DOOR_AGDC &&
+               ARCXE_DOOR_MARK != ARCXE_DOOR_WS_ONCE && ARCXE_DOOR_AGDC != ARCXE_DOOR_WS_ONCE,
+               "each of the door's calls has a number of its own");
+
+// A transaction of the boot session's WindowServer puts a surface on screen `index`: shown where the card drew it,
+// if the Metal driver has named the buffer (a scanout) and the head can be pointed at it. Called with the pipe lock
+// held; the core is entered under it (nothing takes the two the other way round).
+int ArcXe::pipeFlip(task_t task, int pid, uint32_t index, uint32_t surface, const arcxe_pipe_rect *sr, const arcxe_pipe_rect *dr)
+{
+    if (!fFlipCfg || index >= ARCXE_DISPLAY_HEADS || !fPipeBoot || !fPipeReady || !fScreen[index].image.base ||
+        (index == 0 && fScreenForeign) || !bootOwns(task, pid))
+        return ARCXE_PIPE_FLIP_COPY;
+    arcxe_pipe_scanout *e = arcxe_pipe_scanout_find(&fScanouts, (uint64_t)(uintptr_t)task, surface);
+    // (a surface the pipe is handed for the screen and has no buffer named for: its next mark says so)
+    if (!e) arcxe_pipe_shown_note(&fPipeShown, (uint64_t)(uintptr_t)task, surface);
+    const int plan = arcxe_pipe_flip_plan(e, sr, dr);
+    if (plan != ARCXE_PIPE_FLIP_SHOWN) return plan;
+    int r = -ENODEV;
+    if (fCursorOnPlane[index]) {            // (else the pointer is in the screen's own memory: frames go there)
+        coreEnter();
+        if (fCoreUsed) r = arcxe_core_display_flip(fCore, index, e->slot);
+        coreLeave();
+    }
+    if (!r) {
+        fScreen[index].flipped = true;
+        fScreen[index].flips++;
+        return ARCXE_PIPE_FLIP_SHOWN;
+    }
+    fFlipCoreRefused++;
+    fFlipCoreLastError = r;
+    return e->behind ? ARCXE_PIPE_FLIP_NOTHING : ARCXE_PIPE_FLIP_COPY;
+}
+
+int ArcXe::pipeFlipDone(uint32_t index)
+{
+    if (index >= ARCXE_DISPLAY_HEADS) return 1;
+    coreEnter();
+    const int done = fCoreUsed ? arcxe_core_display_flip_done(fCore, index) : 1;
+    coreLeave();
+    return done;
+}
+
+// A frame was copied into the screen's own memory: the plane shows that memory, not the buffer of an earlier flip.
+void ArcXe::pipeUnflip(uint32_t index)
+{
+    if (index >= ARCXE_DISPLAY_HEADS || !fScreen[index].flipped) return;
+    fScreen[index].flipped = false;
+    coreEnter();
+    if (fCoreUsed) arcxe_core_display_unflip(fCore, index);
+    coreLeave();
+}
+
+// A process's scanouts go (it closed the connection it named them through, or ended), or everybody's (task NULL:
+// the pipe is taken away). The core lets go of each buffer; a head that shows one shows its own framebuffer first.
+void ArcXe::scanoutsDrop(task_t task)
+{
+    if (!fPipeLock) return;
+    uint32_t slots[ARCXE_PIPE_SCANOUTS];
+    IOLockLock(fPipeLock);
+    const unsigned n = arcxe_pipe_scanouts_drop(&fScanouts, (uint64_t)(uintptr_t)task, slots);
+    arcxe_pipe_shown_drop(&fPipeShown, (uint64_t)(uintptr_t)task);
+    if (n) for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) fScreen[h].flipped = false;
+    IOLockUnlock(fPipeLock);
+    if (!n || !fOS.coreLock) return;
+    coreEnter();
+    if (fCoreUsed) for (unsigned i = 0; i < n; i++) arcxe_core_scanout_unpin(fCore, slots[i]);
+    coreLeave();
+}
+
+// The pointer, from ArcXeFB (arcxe_bridge.h, ARCXE_FN_CURSOR): onto the head's cursor plane, when frames may be
+// shown from buffers the software pointer is not in. Success: the plane has it. Anything else: the framebuffer
+// draws the pointer itself, as before.
+IOReturn ArcXe::cursorForFb(ArcXeCursor *io)
+{
+    if (!io || io->version != ARCXE_CURSOR_VERSION || io->head >= ARCXE_DISPLAY_HEADS) return kIOReturnBadArgument;
+    if (!fFlipCfg || !fDisplayLock || fOS.stopping) {
+        fCursorOnPlane[io->head] = false;
+        return kIOReturnUnsupported;
+    }
+    if (io->image && (!io->width || !io->height || io->width > 256 || io->height > 256)) return kIOReturnBadArgument;
+    OSIncrementAtomic(&fCursorPlaneCalls);
+    coreEnter();
+    int r = -ENODEV;
+    if (fCoreUsed) {
+        ArcXeFlipState st;
+        arcxe_core_display_flip_state(fCore, &st);
+        if (st.head[io->head].active) {
+            r = 0;
+            // (also when the core has none: it was made anew since the framebuffer last handed one over)
+            if (io->imageChanged || !st.head[io->head].cursorSide)
+                r = arcxe_core_display_cursor_image(fCore, io->head, io->image, io->width, io->height);
+            if (!r) r = arcxe_core_display_cursor_move(fCore, io->head, io->x, io->y, io->visible != 0);
+        }
+    }
+    coreLeave();
+    fCursorOnPlane[io->head] = r == 0;
+    if (r) return r == -ENODEV ? kIOReturnNotReady : kIOReturnError;
+    OSIncrementAtomic(&fCursorPlaneShown);
+    return kIOReturnSuccess;
+}
 
 // The boot session's one Metal device grant (arcxe_boot.h), asked for by the bundle's gate in WindowServer through
 // the accelerator's client. Its windowserver-at-boot=1 mark was removed before anything was published; nothing is
@@ -5154,6 +5396,7 @@ void ArcXe::pipeMarksDrop(task_t task)
     IOLockLock(fPipeLock);
     arcxe_pipe_marks_drop(&fPipeMarks, (uint64_t)(uintptr_t)task);
     IOLockUnlock(fPipeLock);
+    if (task) scanoutsDrop(task);       // (what it named through the same door goes with it)
     pipeKick();
 }
 
@@ -5165,14 +5408,116 @@ IOReturn ArcXe::door(uint32_t selector, IOExternalMethodArguments *args, task_t 
         if (args->scalarInputCount != 2 || !args->scalarInput || args->scalarOutputCount < 1 || !args->scalarOutput)
             return kIOReturnBadArgument;
         // (the test's pipe, or the boot session's: its WindowServer's Metal driver marks what the card still writes)
+        const uint64_t owner = (uint64_t)(uintptr_t)task;
+        const uint32_t surface = (uint32_t)args->scalarInput[0];
+        const bool wantsFlip = args->scalarOutputCount >= 2 && args->scalarInput[1];
         IOLockLock(fPipeLock);
         const bool allowed = fPipeAllowed || fPipeBoot;
-        const int err = allowed ? arcxe_pipe_mark(&fPipeMarks, (uint64_t)(uintptr_t)task, (uint32_t)args->scalarInput[0],
-                                                  args->scalarInput[1] ? 1 : -1) : 0;
+        const int err = allowed ? arcxe_pipe_mark(&fPipeMarks, owner, surface, args->scalarInput[1] ? 1 : -1) : 0;
+        // (0.22.0) The card is to write a surface, and the driver asks what the pipe will do with it. One that has
+        // a scanout: will its frame be shown from there? That is the core's to say, which knows what each head
+        // shows now; it is asked without this lock. One that has none and that the pipe has been handed: "name it".
+        const bool asks = allowed && !err && wantsFlip && fFlipCfg;
+        const arcxe_pipe_scanout *e = asks ? arcxe_pipe_scanout_find(&fScanouts, owner, surface) : nullptr;
+        const bool named = e != nullptr;
+        const uint32_t slot = e ? e->slot : 0;
+        const bool shown = asks && !named && arcxe_pipe_shown_has(&fPipeShown, owner, surface);
         IOLockUnlock(fPipeLock);
         if (!allowed) return kIOReturnUnsupported;
+        int answer = ARCXE_PIPE_MARK_COPY;
+        if (asks) {
+            bool showable = false;
+            if (named) {
+                coreEnter();
+                const int head = fCoreUsed ? arcxe_core_scanout_showable(fCore, slot) : -1;
+                coreLeave();
+                // (... and only on a head whose pointer is on its cursor plane: pipeFlip says the same)
+                showable = head >= 0 && head < (int)ARCXE_DISPLAY_HEADS && fCursorOnPlane[head];
+            }
+            IOLockLock(fPipeLock);
+            arcxe_pipe_scanout *now = named ? arcxe_pipe_scanout_find(&fScanouts, owner, surface) : nullptr;
+            if (now && now->slot != slot) now = nullptr;            // (it went meanwhile, and came again elsewhere)
+            answer = named && !now ? ARCXE_PIPE_MARK_COPY : arcxe_pipe_mark_answer(now, showable, shown);
+            fFlipAnswers[answer]++;
+            IOLockUnlock(fPipeLock);
+        }
         if (!err && args->scalarInput[1]) *marked = true;
         if (!err && !args->scalarInput[1]) pipeKick();              // a transaction may have waited for this
+        args->scalarOutput[0] = (uint64_t)err;
+        if (args->scalarOutputCount >= 2) {
+            args->scalarOutput[1] = (uint64_t)answer;
+            args->scalarOutputCount = 2;
+        } else {
+            args->scalarOutputCount = 1;
+        }
+        return kIOReturnSuccess;
+    }
+    if (selector == ARCXE_DOOR_SCANOUT) {
+        // The boot session's compositor names the card's buffer that holds a display surface's frame, or takes
+        // the word back (address 0). Five scalars in, one out (an errno value).
+        OSIncrementAtomic(&fScanoutCalls);
+        if (args->scalarInputCount != 5 || !args->scalarInput || args->scalarOutputCount < 1 || !args->scalarOutput) {
+            OSIncrementAtomic(&fScanoutCallsRefused);
+            OSBitOrAtomic(16, &fScanoutRefusedWhy);
+            return kIOReturnBadArgument;
+        }
+        const uint64_t owner = (uint64_t)(uintptr_t)task;
+        const uint64_t address = args->scalarInput[1];
+        if (args->scalarInput[0] > 0xffffffffull || !args->scalarInput[0] || args->scalarInput[2] > 16384 ||
+            args->scalarInput[3] > 16384 || args->scalarInput[4] > 0xffffffffull) {
+            OSIncrementAtomic(&fScanoutCallsRefused);
+            OSBitOrAtomic(16, &fScanoutRefusedWhy);
+            return kIOReturnBadArgument;
+        }
+        const uint32_t surface = (uint32_t)args->scalarInput[0], width = (uint32_t)args->scalarInput[2];
+        const uint32_t height = (uint32_t)args->scalarInput[3], rowBytes = (uint32_t)args->scalarInput[4];
+        uint32_t oldSlot = 0;
+        IOLockLock(fPipeLock);
+        const uint32_t whyNot = (fFlipCfg ? 0 : 1u) | (fPipeBoot ? 0 : 2u) | (fPipeReady ? 0 : 4u) |
+                                (bootOwns(task, proc_selfpid()) ? 0 : 8u);
+        const bool allowed = !whyNot;
+        const bool had = allowed && arcxe_pipe_scanout_remove(&fScanouts, owner, surface, &oldSlot) == 0;
+        if (address) {
+            fScanoutLastAddress = address;
+            fScanoutLastWidth = width; fScanoutLastHeight = height; fScanoutLastRow = rowBytes;
+        }
+        IOLockUnlock(fPipeLock);
+        if (!allowed) {
+            OSIncrementAtomic(&fScanoutCallsRefused);
+            OSBitOrAtomic(whyNot, &fScanoutRefusedWhy);
+            return kIOReturnUnsupported;
+        }
+        int err = 0, slot = -1;
+        coreEnter();
+        if (!fCoreUsed) {
+            err = ENODEV;
+        } else {
+            if (had) arcxe_core_scanout_unpin(fCore, oldSlot);
+            if (address) {
+                slot = arcxe_core_scanout_pin(fCore, task, address, width, height, rowBytes);
+                if (slot < 0) err = -slot;
+            } else if (!had) {
+                err = ENOENT;
+            }
+        }
+        coreLeave();
+        if (!err && address) {
+            IOLockLock(fPipeLock);
+            // (the pipe may have gone between the two locks: then nothing is kept)
+            err = fPipeBoot && fPipeReady ? arcxe_pipe_scanout_add(&fScanouts, owner, surface, width, height, rowBytes, (uint32_t)slot) : ENODEV;
+            IOLockUnlock(fPipeLock);
+            if (err) {
+                coreEnter();
+                if (fCoreUsed) arcxe_core_scanout_unpin(fCore, (uint32_t)slot);
+                coreLeave();
+            } else {
+                *marked = true;         // (this connection's end takes them away: pipeMarksDrop)
+            }
+        }
+        if (err) {
+            OSIncrementAtomic(&fScanoutCallsFailed);
+            fScanoutLastError = err;
+        }
         args->scalarOutput[0] = (uint64_t)err;
         args->scalarOutputCount = 1;
         return kIOReturnSuccess;
@@ -5822,6 +6167,7 @@ IOReturn ArcXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, vo
         return req->state == kArcXeBootDisplayNotReady ? kIOReturnUnsupported : kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo(ARCXE_FN_DISPLAY_SET_MODE)) return displaySetModeForFb((ArcXeDisplaySetMode *)p1);
+    if (fn && fn->isEqualTo(ARCXE_FN_CURSOR)) return cursorForFb((ArcXeCursor *)p1);
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
 }
 
@@ -6294,7 +6640,7 @@ IOReturn ArcXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
         return fOwner->windowServerOnce(args, fTask, fPid, &fGrant);
     }
     // the door to the display pipe (arcxe_pipe.h): two selectors of ArcXe's own, far from Linux's numbers
-    if (selector == ARCXE_DOOR_AGDC || selector == ARCXE_DOOR_MARK) {
+    if (selector == ARCXE_DOOR_AGDC || selector == ARCXE_DOOR_MARK || selector == ARCXE_DOOR_SCANOUT) {
         if (!fClient) return kIOReturnNotReady;
         return fOwner->door(selector, args, fTask, fAdmin, &fMarked);
     }

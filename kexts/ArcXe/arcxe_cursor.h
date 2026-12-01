@@ -21,8 +21,9 @@
  * no longer what was drawn, takes them for the new "beneath" and draws the pointer on them again.
  *
  * It is a software cursor by the hardware cursor's interface. The card's own cursor plane (a register write per
- * move and no pixel copied) needs watermarks and a buffer allocation in the display engine, which nothing here
- * programs yet; the interface to IOFramebuffer is the one it will use.
+ * move and no pixel copied) is programmed since ArcXe 0.22.0 (core/xe_display.c) and takes the pointer where
+ * frames are shown from buffers this memory is no part of (config display-flip=1; arcxe_bridge.h, ARCXE_FN_CURSOR):
+ * what is here then draws nothing, and draws again whenever the plane does not take the pointer.
  *
  * Pixels: the screen is XRGB8888 (a little-endian 32-bit word 0x00RRGGBB, the top byte ignored); an image pixel
  * is 0xAARRGGBB with straight (not premultiplied) alpha; alpha 0 with colour ffffff inverts what is beneath (the

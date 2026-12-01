@@ -39,7 +39,8 @@
     X(vkGetPhysicalDeviceProperties2) X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) \
     X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetBufferDeviceAddress)
 /* (of extensions: there if the driver has them) */
-#define VK_OPTIONAL(X) X(vkCmdSetSampleLocationsEXT) X(vkCmdSetSampleLocationsEnableEXT)
+#define VK_OPTIONAL(X) X(vkCmdSetSampleLocationsEXT) X(vkCmdSetSampleLocationsEnableEXT) \
+    X(vkGetImageSubresourceLayout) X(vkGetDeviceMemoryOpaqueCaptureAddress)
 
 static struct {
     void *lib;
@@ -719,6 +720,21 @@ static void to_general(struct axm_cmd *c, void *ctx)
     }
 }
 
+/* Can an image for a display be made at all (axm_vk.h, axm_image_desc.scanout): the two calls that say where it
+ * lies, and a card whose driver gives its memory an address that can be asked for. */
+bool axm_vk_scanout_possible(void)
+{
+    return vk.up && vk.info.f12.bufferDeviceAddress && vk.vkGetImageSubresourceLayout && vk.vkGetDeviceMemoryOpaqueCaptureAddress;
+}
+
+bool axm_vk_image_ok_linear(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags)
+{
+    VkImageFormatProperties p;
+
+    return vk.up && format != VK_FORMAT_UNDEFINED &&
+           vk.vkGetPhysicalDeviceImageFormatProperties(vk.phys, format, type, VK_IMAGE_TILING_LINEAR, usage, flags, &p) == VK_SUCCESS;
+}
+
 static const VkImageCreateInfo *image_info(VkImageCreateInfo *ici, const struct axm_image_desc *d)
 {
     memset(ici, 0, sizeof(*ici));
@@ -730,7 +746,8 @@ static const VkImageCreateInfo *image_info(VkImageCreateInfo *ici, const struct 
     ici->mipLevels = d->levels;
     ici->arrayLayers = d->layers;
     ici->samples = (VkSampleCountFlagBits)d->samples;
-    ici->tiling = VK_IMAGE_TILING_OPTIMAL;
+    /* (an image a display plane is to read: rows one after the other, and so no compression beside it) */
+    ici->tiling = d->scanout ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL;
     ici->usage = d->usage;
     ici->sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ici->initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -742,6 +759,7 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
                         char *err, size_t errlen)
 {
     VkImageCreateInfo ici;
+    VkMemoryAllocateFlagsInfo flags;
     VkMemoryRequirements req;
     VkResult r;
 
@@ -750,6 +768,8 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
         return fail(err, errlen, "the Vulkan driver is not up", VK_SUCCESS);
     if (!d->width || !d->height || !d->depth || !d->levels || !d->layers || !d->samples)
         return fail(err, errlen, "an image of no size", VK_SUCCESS);
+    if (d->scanout && (m || !axm_vk_scanout_possible() || d->levels != 1 || d->layers != 1 || d->samples != 1))
+        return fail(err, errlen, "an image for a display: not in a heap, one level, one layer, one sample", VK_SUCCESS);
     if ((r = note(vk.vkCreateImage(vk.dev, image_info(&ici, d), NULL, &i->img))) != VK_SUCCESS)
         return fail(err, errlen, "vkCreateImage", r);
     i->d = *d;
@@ -762,7 +782,9 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
             return fail(err, errlen, "the image does not fit the heap's memory at that place (its kind of memory, its alignment or its size)",
                         VK_SUCCESS);
         }
-    } else if ((r = allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL, &i->mem)) != VK_SUCCESS) {
+    } else if ((r = allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, d->scanout ? addressable(&flags, NULL) : NULL,
+                             &i->mem)) != VK_SUCCESS) {
+        /* (a display's image: memory with an address that can be asked for, as a buffer's has) */
         axm_image_destroy(i);
         return fail(err, errlen, "no memory on the card for the image", r);
     }
@@ -771,6 +793,23 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
         (r = run_now(to_general, i)) != VK_SUCCESS) {
         axm_image_destroy(i);
         return fail(err, errlen, "the image could not be set up", r);
+    }
+    if (d->scanout) {
+        /* where the picture lies: the card's address of its first pixel in this process's address space, and
+         * how long its rows are. Whether a plane can read that is the kext's to say. */
+        const VkImageSubresource sub = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0 };
+        const VkDeviceMemoryOpaqueCaptureAddressInfo info = { .sType = VK_STRUCTURE_TYPE_DEVICE_MEMORY_OPAQUE_CAPTURE_ADDRESS_INFO,
+                                                              .memory = i->mem };
+        VkSubresourceLayout layout;
+        uint64_t address;
+
+        memset(&layout, 0, sizeof(layout));
+        vk.vkGetImageSubresourceLayout(vk.dev, i->img, &sub, &layout);
+        address = vk.vkGetDeviceMemoryOpaqueCaptureAddress(vk.dev, &info);
+        if (address && layout.rowPitch && layout.rowPitch <= UINT32_MAX) {
+            i->scan_address = address + layout.offset;
+            i->scan_row = (uint32_t)layout.rowPitch;
+        }
     }
     return 0;
 }
