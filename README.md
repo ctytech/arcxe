@@ -19,7 +19,7 @@ also under macOS 26.7.3 (25G342):
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; of what those families name, tessellation is not there yet, and indirect command buffers only as far as the processor fills them |
 | Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list. **The list may say "every program"** (since release 0.21.0: its kext and its Metal bundle): on one PC a desktop session and 38 of macOS's own applications ran so, each with a Metal device, for minutes ("Programs on the card" below says what that showed and what is still missing) |
-| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own copies each frame to the screen. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (5 ms to copy a frame, the pointer drawn by the driver; first minutes only, so far). **Since release 0.22.0 a frame need not be copied at all** (`display-flip=1`, off unless asked for: the display's plane is pointed at the image the frame was drawn into, and the pointer is on the card's cursor plane; one PC, two monitors, minutes) |
+| The desktop | **WindowServer composites on the card**, and a display pipe of the project's own brings each frame to the screen: by copying it, as installed, or, since release 0.22.0 and with one setting, by showing it where it was drawn. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (copied: 5 ms a frame, the pointer drawn by the driver; first minutes only, so far). **With `display-flip=1` no frame is copied** (off unless asked for: the display's plane is pointed at the image the frame was drawn into, and the pointer is on the card's cursor plane; that PC, two monitors, minutes) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
 state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
@@ -66,8 +66,12 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
 - **The accelerated desktop is new on real hardware.** On the first physical PC it was tried on, the card itself
   dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there.
   On a second PC it runs on the card's own firmware-lit display; that has been watched for minutes, not days.
-- **Every frame is copied.** The compositor draws into a surface, the kernel copies it to the screen's memory.
-  Fine for a desktop, not what the card can do.
+- **Every frame is copied, unless you ask otherwise.** As installed, the compositor draws into a surface, the card
+  copies the frame into that surface's memory and the kernel copies it from there to the screen's memory: fine for
+  a desktop, not what the card can do. Since release 0.22.0 the line `display-flip=1` in `/Library/ArcXe/config`
+  switches both copies off where the driver itself lit the monitor ("Frames shown where they are drawn", above):
+  it is not the default because one PC has run it, for minutes. In a virtual machine, and on a firmware's picture
+  that was not taken over, frames are copied with or without it.
 - **GPU family Mac2 and no more.** Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a
   "no", and of what Mac2 names, tessellation is not there, nor an indirect command buffer that a shader fills
   on the card: a program that uses them is told so at the call. A shader the translator cannot translate gives
@@ -117,8 +121,8 @@ Use a machine or a virtual machine kept for this.
   VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB.
 - macOS 26 (x86_64) booted by OpenCore; in the firmware, Above 4G Decoding on and CSM off.
 - **On an AMD processor: a different "Fix PAT" kernel patch.** Both of the usual AMD patch sets' (Algrey's and
-  Shaneee's) leave macOS without write-combining for a card's memory, and the pipe then writes every frame to
-  the screen uncached (0.45 s a frame of 2560 x 1440 was measured; since 0.16.3 an expected 50 ms). Disable both
+  Shaneee's) leave macOS without write-combining for a card's memory, and the pipe then writes every frame it
+  copies to the screen uncached (0.45 s a frame of 2560 x 1440 was measured; since 0.16.3 an expected 50 ms). Disable both
   and add one that is Algrey's with a single byte changed, so that the entry macOS uses for write-combining is
   write-combining, as on Intel: `Kernel > Patch`, Identifier `kernel`, MinKernel `24.0.0`, MaxKernel `25.99.99`,
   Find `89C081E2FFFF00FF81CA000000000F30`, Mask `FFFFFFFFFFFFFFFFFFFF00000000FFFF`,
@@ -307,7 +311,8 @@ sudo package/uninstall.sh
 - **The desktop is still drawn in software** (`BootSet=S`, and it feels like it): `tools/arcxe-report.sh`, the
   section "desktop acceleration". The usual reasons are boot arguments that are not there yet.
 - **The desktop repaints slowly, from the top down**: the same section says how long a frame takes to copy and
-  how fast the screen's memory and a frame's surface are read and written.
+  how fast the screen's memory and a frame's surface are read and written. (With `display-flip=1` it also says
+  how many frames were shown without a copy, and why not if none was.)
 - **WindowServer ends** (the screen flashes back to the login window): the driver withdraws everything it gave it
   within a few hundredths of a second, and the WindowServer that follows is given nothing and composites in
   software until the next boot. The report in `/Library/Logs/DiagnosticReports` says why the first one ended.
@@ -336,7 +341,8 @@ sudo package/uninstall.sh
 ```
 WindowServer -> Metal.framework -> ArcXeMTLDriver.bundle (metal/) -> shader translator (translator/) -> SPIR-V
              -> libvulkan_intel.dylib (Mesa ANV + anv/) -> ArcXeUserClient -> ArcXe.kext -> the card
-WindowServer -> IOPresentment -> the kext's display pipe: each frame's IOSurface copied to the screen's memory
+WindowServer -> IOPresentment -> the kext's display pipe: each frame's IOSurface copied to the screen's memory,
+                                 or (display-flip=1) the display's plane pointed at the image it was drawn into
 ArcXeFB.kext -> the IOFramebuffer on the picture somebody else lit (class ArcXeIntelFramebuffer)
 ```
 

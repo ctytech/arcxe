@@ -1402,7 +1402,9 @@ In the order they depend on each other:
    2560 x 1600, each waiting for the card and then copied by the CPU); the 60 s WindowServer waits at boot in the
    VM. WindowServer chooses its compositor at start and its end ends the login session, so each of these is
    still a boot. An IOAcceleratorFamily2 implementation is still large and unnecessary for a copying-pipe
-   desktop.
+   desktop. (Since release 0.22.0 the pipe need not copy: on a head the driver itself lit, `display-flip=1`
+   has it point the display's plane at the image a frame was drawn into, item 7 (e) and
+   [HANDOFF.md](HANDOFF.md), section 0j. It copies as installed, and always in a virtual machine.)
 7. **Display.** `ArcXeFB` adopts a picture somebody else lit (the firmware's on a PC, the emulated adapter's in
    a virtual machine). Since 0.17.0 the driver can light the card's own DisplayPort
    output itself ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a), and since 0.18.0, on a PC, under the desktop:
