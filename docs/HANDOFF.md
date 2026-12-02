@@ -51,13 +51,145 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
   0.9.0), `20261202-201815` (the first 0.24.0 and 0.9.0). **The way back**: `sudo
   ~/arcxe-dev/pm2/package/install.sh --with-fb --kexts ~/arcxe-dev/hdmi/kexts-final2 --no-firmware` and a
   restart (0.23.0, which has no power driver: the card is left to the PCI device at a sleep, and WindowServer
-  would hang at the wake as above). OpenCore, the boot arguments and KeepingYouAwake: untouched.
-- **Open.** A sleep in which the card loses its power, on a card: it needs this PC to stay asleep (the USB
-  controllers' wake through GP17 is the usual AMD one; stopping it is an OpenCore ACPI change, the owner's to
-  decide). The mappings of video memory processes hold are not taken away during the sleep (what a process writes
-  there between the copy and the wake is lost; WindowServer draws nothing then). A sleep during the bring-up
-  leaves the card wedged at the wake (`LOST`). The monitors keep their signal at display sleep. Hibernation
-  (`hibernatemode` is 0 there). Sleeps with a Metal program or a game running.
+  would hang at the wake as above). The boot arguments and KeepingYouAwake: untouched; OpenCore: the next item.
+- **The USB wake in OpenCore, tried later that night** (the owner: "Prepare the OpenCore change to stop the USB
+  wake", then "Yes, apply it"). Three ACPI patches in the PC's OpenCore config (`ACPI` → `Patch`, Base
+  `\_SB.PCI0.GP17._PRW`, `\_SB.PCI0.GP17.XHC0._PRW`, `\_SB.PCI0.GP17.XHC1._PRW`, `_PRW` → `XPRW`, Count 1)
+  take away the wake method of the only three devices on GPE 0x19. Everything for it is in `~/arcxe-dev/oc-usbwake`
+  on the PC (`apply.sh`, `undo.sh` (the config as before, then a restart), `check.sh`, the diff); the config itself
+  stays out of the repository (it holds the machine's serials). Restarted at 20:45: the rename took (`check.sh`:
+  GP17, XHC0, XHC1 have no wake GPE; macOS arms only GPE 8, 14, 29 and the power button). **It did not keep the
+  PC asleep.** Two sleeps (20:47, `pmset relative wake 180`; 20:50, with nothing sent to the PC from outside for
+  100 s, so not the network): each time "ACPI SLEEP", "ACPI S3 WAKE" about 3 s later, "AppleACPIPlatformPower
+  Wake reason: ?", `pmset` "due to /"; the firmware wakes at once on an event it already sees, now one macOS
+  cannot name. The card kept its power both times ("WOPCM already locked"); ArcXe and ArcXeFB were as before
+  (627 and 685 MiB kept in 678 and 703 ms, back in 246 and 263 ms, heads lit 0x7, error 0; the first framebuffer
+  told after 16 and 17 looks; WindowServer kept its pid; three displays awake; `Granted=Yes`, `BootSet=M`). The
+  30 s between `pmset sleepnow` and the sleep are `wifip2pd`'s "PM notification timeout", not the graphics
+  (WindowServer answered in 128 ms). The shutdown-stall reports (one per restart since 2026-11-29) are older
+  than this work. The patch is still in place; the original config is `config.plist.pre-usb-wake-off-20261202`
+  beside it.
+- **The SSDT, applied** (the owner: "Prepare the SSDT", then "Yes, apply it"; applied 21:02, restart 21:03; it is
+  described in the next item). It loaded ("SSDT ... 00014E (v02 ARCXE GP17_PRW 00001000 ARCX 20261202)", no
+  ACPI errors; the three devices show GPE 25 again, now from it). **The PC still woke at once**: sleep at
+  21:05:01, "ACPI S3 WAKE", "time_slept (0 s 985466 u)", "Wake reason: ?"; the card kept its power ("WOPCM
+  already locked"), ArcXe and ArcXeFB as before (655 MiB kept in 615 ms, back in 245 ms, heads lit 0x7, error 0,
+  WindowServer kept its pid, three displays awake). So neither change reached the wake source. The PC's power log
+  says the instant wake is older than the power driver: on 2026-11-29 (ArcXe without one) an idle sleep woke
+  eight times in a row about 5 s in, seven "due to GP17 XHC0 XHC1", one "due to GPP1 GPP2 GPP5". Both wireless
+  receivers there ("Wireless Device", "MX 2.0S WL Pro") are on the chipset's USB controller PTXH (GPE 8), not on
+  XHC0/XHC1; such receivers are a usual cause of an instant wake. Both OpenCore changes are still in place
+  (`undo-ssdt.sh` or `undo.sh`, then a restart, to take them back).
+- **What the SSDT is** (prepared at "Prepare the SSDT"): `SSDT-GP17-PRW.aml` gives the three
+  devices a `_PRW` again that in macOS answers `{ 0x19, Zero }` (their GPE, no wake from any sleep state; other
+  systems get the firmware's answer through `XPRW`), the usual fix for an instant wake. It is 334 bytes,
+  assembled by a small Python script from the ACPI specification's encoding (no `iasl` on either Mac) and read
+  back into its ASL by a separate decoder, which also reads the PC's iasl-built `SSDT-USB-Reset.aml` and
+  `SSDT-ALIBFix.aml` correctly; it uses the same constructs as `SSDT-USB-Reset.aml` (External in `If (Zero)`,
+  `If (_OSI ("Darwin"))`, Return), which loads on that PC. OpenCore patches the firmware's tables before it adds
+  its own (`OcLoadAcpiSupport`: Delete, Patch, Add), so the renames never reach this table's `_PRW`. The only
+  change to the config is one `ACPI` → `Add` entry. In `~/arcxe-dev/oc-usbwake` on the PC: `apply-ssdt.sh`
+  (refuses unless the live config is the renamed one; keeps `config.plist.pre-prw-ssdt-20261202`),
+  `undo-ssdt.sh` (back to the renames only), `undo.sh` (back to before both), `check.sh` (whether the table
+  loaded, which `_PRW` each device has, ACPI errors at the boot: none with the renames alone), the `.dsl`, the
+  scripts and README.txt. It worked if the PC stays asleep until the RTC wake and the trace no longer says
+  "WOPCM already locked" at the wake.
+- **The receivers unplugged** (the owner: "They're unplugged"; only the Bluetooth radio left on USB): sleep at
+  21:11:14, woken again, "time_slept (2 s 853644 u)", "Wake reason: ?", the card kept its power; the drivers as
+  before (691 MiB kept in 659 ms, back in 260 ms, error 0, three displays awake). So not the receivers. The
+  Bluetooth radio (a third-party module, its firmware loaded by a kext) is on XHC0's port 1, behind GP17: the
+  controller the wakes were named after before the renames. `bluetoothd` aborts after wakes (reports at 20:30:59
+  and 21:11:59 today, and at 17:27, 17:30 and 17:32 during the 2026-11-29 run of instant wakes), so Bluetooth
+  is the suspect now.
+- **Bluetooth off** (the owner: "Bluetooth is off", in Control Center; the module stays on USB): sleep at
+  21:16:14, woken again, "time_slept (2 s 447510 u)", "Wake reason: ?", the card kept its power; the drivers
+  as before (705 MiB kept in 668 ms, back in 264 ms, error 0), no new `bluetoothd` report. Every sleep tonight
+  lasted 1 to 3 s and the card never lost its power, so the board most likely never cut the power at all: a
+  wake event already pending when macOS asks for S3 sends the firmware straight to its resume path.
+- **What wakes it, read by WakeDiag** (the owner: "Write a diagnostic kext"). WakeDiag lives in
+  [tools/wakediag](../tools/wakediag/README.md) and is not part of the driver. It was installed on the PC next to
+  the driver and loaded at 21:33. It reads the chipset's wake registers at four points:
+  - the last sleep action;
+  - the quiesce action, immediately before the S3 write;
+  - the first action after the resume, with interrupts off;
+  - the first wake action.
+
+  The sleep began at 21:34:54 and the PC woke again after 2.1 s. At the wake:
+  - GPE0 status was `0x02000020` and GPE0 enable `0x02004100`: GPE 0x19 was set and armed. The FCH's SCI map
+    routes only XHC0_PME and XHC1_PME to that GPE.
+  - PME_Status was set on XHC0 (`d:0.3`).
+  - PM1 showed only WAK: no power button, no RTC, no PCIe wake. No root port had PME status.
+
+  At quiesce, nothing was pending:
+  - GPE0 status was 0 and GPE0 enable was still only GPE 0. AppleACPIPlatform arms the wake GPEs 08, 0e and 19
+    after the quiesce actions.
+  - PME_En was set on XHC0, XHC1, PTXH and the Ethernet controller.
+
+  So XHC0 raises a PME as the PC goes to sleep. macOS arms GPE 0x19 for it although the SSDT's `_PRW` says
+  `{ 0x19, Zero }`; it seems not to look at `_PRW`'s sleep state.
+
+  XHC0 has only one device: the Realtek Bluetooth radio (`0bda:4853`, the USB half of the RTL8852BE Wi-Fi card).
+  It stays on the bus with Bluetooth off.
+
+  The trace said "WOPCM already locked", which is no sign of the power (below). The drivers behaved as before: 646 MiB kept in 636 ms, back in
+  244 ms, error 0. Seven PCI functions read as all-ones at the first point after the resume. 0.2.0 named them:
+  the functions behind the chipset's PT20 to PT27 ports, including the Wi-Fi card and the Ethernet controller.
+
+  WakeDiag stays installed on the PC; the driver's installer keeps it. To take it out, run
+  `sudo ~/arcxe-dev/wakediag/install.sh --remove`, then restart.
+- **XHC0 and XHC1 disarmed** (the owner: "Yes, disarm XHC0"). WakeDiag 0.2.0 clears PME_En on the functions
+  named in its personality's `DisarmPME` (XHC0, XHC1) at each sleep's quiesce point. In the log it showed as
+  `0103->0003` on both. The next sleep, at 21:41:45, **lasted the full 180 s** and ended with "Wake reason: RTC0
+  (Alarm)". Nothing was pending, and no armed GPE was set at the wake. So XHC0's PME was the only thing waking the
+  PC.
+- **The card loses its power in that sleep, and comes back.** Measured with WakeDiag 0.3.0 (sleep at 21:49:21)
+  and 0.4.0 (sleep at 21:58:30), both 180 s with an RTC wake:
+  - **A real S3.** At the first point after the resume, PM1_CNT read `0c00`: SLP_TYP 3, with SCI_EN cleared. So
+    the firmware was asked for S3 and the PC came back through the firmware's resume path.
+  - **The PCIe side was reset.** These came back with Command 0:
+    - the CPU's root ports GPP0 and GP17;
+    - the card's upstream and downstream ports (VGA, two pci-bridges) and GFX0;
+    - PTXH, PT02, XHC0, XHC1 and HDEF.
+
+    Their bus numbers had been put back by the firmware's resume. The seven functions read as all-ones are the
+    ones behind the chipset's PT20 to PT27 ports, including the Wi-Fi card and the Ethernet controller.
+  - **The power, from sticky bits (0.4.0).** AER's Correctable Error Mask bits survive a PCIe reset and are lost
+    with the power. At quiesce WakeDiag sets one clear bit on every function that has AER, and reads it back after
+    the resume:
+    - **lost** on VGA (`1:0.0`, the card's own upstream port: `e001` became `e000`) and on the NVMe drive, both
+      on the main rails;
+    - **kept** on PTXH, PT01 and PT02, the chipset, which stays on standby power so that USB can wake the PC.
+
+    The PCIe specification also lets a function without aux power clear sticky bits at a fundamental reset, so
+    this is strong evidence rather than proof. Together with a real S3 (an ATX supply's main rails go off) and the
+    NVMe drive losing its bit the same way, **the card lost its power**.
+  - **"WOPCM already locked" says nothing about the power.** Every bring-up on this PC finds WOPCM locked: 76 in
+    the trace, restarts included. The card's own firmware most likely locks it at power-on. Every "the card kept
+    its power" earlier in this section rests on that line only; those were the aborted sleeps of 1 to 3 s.
+
+  The drivers came back from all three 180 s sleeps (21:41, 21:49, 21:58):
+  - the card back in 393, 412 and 405 ms, with 644 to 662 MiB of video memory put back, three heads lit and
+    error 0;
+  - after the last one: WindowServer still the boot's process, `~/arcxe-displays` showed three displays active
+    and awake, and the registry showed Failures 0 and Wedged 0.
+
+  One link came back differently: at 21:49 port B did not light at 270000 kHz x 4 lanes (error 5) and lit at
+  540000 kHz x 2 lanes instead. **So the sleep in which the card loses its power has run on a card.**
+
+  WakeDiag 0.4.0's lines from that boot are missing from `log show`; its registry property (`WakeDiag` →
+  `LastReport`) has the whole report.
+- **Open.**
+  - **The instant wake is only held off by WakeDiag**, a diagnostic. A lasting fix belongs in OpenCore or the
+    firmware: a `_PRW` that names a GPE nothing is routed to, so macOS arms that one instead of 0x19, or the radio's
+    port left out of the USB map. The OpenCore changes made so far did not help and can be taken back (`undo.sh`,
+    a restart). WakeDiag 0.4.0 with `DisarmPME` stays installed, so Bluetooth cannot wake the PC.
+  - Longer and repeated sleeps, and the DisplayPort link that came back slower at 21:49.
+  - The mappings of video memory that processes hold are not taken away during the sleep. What a process writes
+    there between the copy and the wake is lost; WindowServer draws nothing then.
+  - A sleep during the bring-up leaves the card wedged at the wake (`LOST`).
+  - The monitors keep their signal at display sleep.
+  - Hibernation (`hibernatemode` is 0 there).
+  - Sleeps with a Metal program or a game running.
 - **The checks to repeat after any change here:** `tests/run.sh`; on the PC `sudo pmset relative wake 120; sudo
   pmset sleepnow`, then the trace's `== power:` lines, the `fb:` lines (the wake told), `ArcXePower` and
   `ArcXeFBPower` in the registry, `~/arcxe-displays` (three, awake), `tools/arcxe-report.sh` (`Granted=Yes`,
