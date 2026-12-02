@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, on branch `mode-setting`, uncommitted); 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, on branch `mode-setting`, in no release); 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; branch `mode-setting`, uncommitted)
+## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; branch `mode-setting`, committed and pushed, in no release)
 
 The owner asked: "Continue on the development of the sleep and wake support for this project under the
 mode-setting branch, the physical PC is currently running the latest build under this branch and it is ready for
@@ -9,7 +9,9 @@ affects the development, you can adjust the setting or turn it of as needed". Ke
 holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is in
 [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "System sleep and wake".
 
-- **What exists** (uncommitted on `mode-setting`, on top of `6015b4d`): the core's sleep and wake
+- **What exists** (one commit on `mode-setting`, `c6aade5`, on top of `6015b4d`, made at the owner's word "Commit
+  the working tree changes with a sensible message", and pushed at the next, "Update the handoff and push the
+  branch"; 28 files, two of them new): the core's sleep and wake
   (`kexts/ArcXe/core/xe_pm.c`, new, after Linux v6.12 `xe_pm.c`, with what it needs in `xe_exec.c` (clients'
   jobs let finish), `xe_migrate.c` (copies of video memory and its compression metadata to and from system
   memory), `xe_display.c` (the lit heads written down and lit again), `xe_ggtt.c`, `xe_force_wake.c`,
