@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, on branch `zero-copy-frames`, pushed, not merged, in no release); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; branch `zero-copy-frames`; committed there and pushed, not merged, in no release)
+## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; developed on branch `zero-copy-frames`, merged into `main` and released the same day)
 
 The owner asked: "Continue on the development of the VRAM management of this driver project, let the driver no
 longer needs to copy every frame, create a new branch for this and test on the physical PC". Asked in a question
@@ -19,8 +19,8 @@ shown where they were drawn".
   it, which points the plane, is two register writes inside the core and was not timed).
 - **What exists now** (`git log 656575f..67b6f00`: one commit on branch `zero-copy-frames`, on top of `main`'s
   `656575f`: 28 files changed and `tests/host/test_flip.h` new; made at the owner's word the same morning,
-  "Commit the working tree changes with a sensible message", and pushed at the next, "Push the branch"; `main`
-  is not moved and nothing is released):
+  "Commit the working tree changes with a sensible message", and pushed at the next, "Push the branch"; merged
+  and released at a later one, below):
   - *The core* (`kexts/ArcXe/core/xe_display.c`, `.h`). *Scanouts*: a client's buffer (video memory, linear,
     rows a multiple of 64 bytes, at most 64 MiB) held and mapped at a place of its own in the global GTT, one of
     sixteen slots that are given out again (`xe_display_scanout_pin`, `_unpin`, `_check`). *The flip*:
@@ -90,7 +90,7 @@ shown where they were drawn".
      surfaces a display). On the last build: 379 of the first 385 frames flipped.
 - **What the PC is left as.** ArcXe 0.22.0 (binary sha256 `672890d3...`) and ArcXeFB 0.8.0 (`e7138f9c...`), the
   Metal bundle of `out/zc/metal` (`libarcxe_metal.dylib` `b3ae7467...`; translator and Mesa are 0.21.0's), all
-  three the bytes of the last build; `/Library/ArcXe/config` = the eleven lines it had plus `display-flip=1`
+  three the bytes of the last build **and of release 0.22.0** (`~/ArcXe-0.22.0` there is the release, unpacked); `/Library/ArcXe/config` = the eleven lines it had plus `display-flip=1`
   (before: `config.pre-flip-20261202`). `/Library/ArcXe/backup/20261202-101001` holds 0.21.0's kexts.
   `~/arcxe-dev/zc` there holds the kexts, the bundle, `package/`, the report and the test program; two
   screenshots of 10:40 are on the owner's Desktop. **The way back**: take the line `display-flip=1` out of the
@@ -98,6 +98,27 @@ shown where they were drawn".
   ~/ArcXe-0.21.1/package/install.sh --with-fb`, `sudo ~/ArcXe-0.21.1/package/install_metal.sh --bundle
   ~/ArcXe-0.21.1/out/metal/ArcXeMTLDriver.bundle`, the config copied back, a restart. OpenCore and the boot
   arguments: untouched.
+- **Committed, merged and published the same day, each on the owner's word** ("Commit the working tree changes
+  with a sensible message"; "Push the branch"; "Yes, fix and push" for this section's wording; then "merge it
+  into main and publish a release"). So: a docs commit (`78b9503`: README, DEVELOPMENT and HOW-IT-WORKS say
+  "since release 0.22.0"); `zero-copy-frames` fast-forwarded into `main` and both pushed; kexts, translator, Mesa
+  and bundle built anew from `main` (`out/rel-0.22.0`): **the two kexts and all 45 files of the bundle came out
+  the bytes installed on the PC** (the ones every run above was made with), **the translator and Mesa the bytes
+  of 0.21.1's builds**; `tests/run.sh` on `main`: 103,544 checks, 0 failed. Release `v0.22.0` (pre-release, tag
+  on `78b9503`) with `ArcXe-0.22.0-macos-x86_64.tar.gz`, sha256 `7e76045e...de89521`, kept in `out/release/`
+  and, unpacked, in the owner's home folder on the PC (`~/ArcXe-0.22.0`: its kexts and its bundle compared there
+  with the installed ones, file by file); the asset downloaded again has that sum. `install.sh --desktop --dry`,
+  `--desktop --apps --all --dry` and `install_metal.sh --dry` passed on the PC from the unpacked archive. The
+  release's notes (`out/readings/flip-2026-12-02/release-notes-0.22.0.md`) say that the setting is off unless
+  the line is added by hand, that the two kexts and the bundle go together, what was run and that the machine's
+  owner looked, and that no frame rate was measured, with what is known (a display surface's memory no longer
+  holds its frames; a frame dropped at a mode change). Releases 0.16.0 to 0.21.1 are as they were.
+  **One thing about building Mesa on the development Mac now**: `build/build_anv.sh` into an empty folder
+  failed ("Compiler /usr/bin/clang cannot compile programs"): the host tools' link with the toolchain's
+  `ld64.lld` cannot read the newest SDK's `libSystem.tbd` (an architecture `arm64e.x1` it does not know). The
+  build skips that step when `<out>/host` holds `mesa_clc` and `vtn_bindgen2` of the same Mesa base, so
+  `out/rel-0.21.1/anv/host` was copied to `out/rel-0.22.0/anv/host` first, as the release builds before it must
+  have had theirs; the driver then built and came out the bytes of 0.21.1's. Not fixed in the script.
 - **Open.** Nothing was measured but the pipe's own time: not the frame rate, not what drawing into a linear
   image costs the card against the tiled one it had (a tiled image the plane reads, Tile 4 without compression,
   needs the plane's control word and a watermark for a tiled plane: not built). One frame is lost at each mode
