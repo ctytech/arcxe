@@ -18,7 +18,7 @@ also under macOS 26.7.3 (25G342):
 | The card | identified, GuC firmware loaded and authenticated, the render and copy engines running jobs, video memory managed, interrupts, Intel's workarounds, frequency control. Self-tested stage by stage at each start (45 stages) |
 | Vulkan | Mesa's Intel driver (ANV, `mesa-26.3.0-rc3`) built for macOS on top of the kext, without a window system. Of a 252,646-case subset of Khronos's conformance tests, 170,626 pass, 82,017 are not supported, 3 do not pass (none through this driver's doing) |
 | Metal | `ArcXeMTLDriver.bundle`, loaded by Metal.framework itself: what ordinary Metal programs use, compared result for result with an Apple GPU; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it. The device says it is of GPU family Mac2 (and Common1 to Common3), which is what programs ask before they use a device at all; of what those families name, tessellation is not there yet, and indirect command buffers only as far as the processor fills them |
-| Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list. **The list may say "every program"** (since release 0.21.0: its kext and its Metal bundle): on one PC a desktop session and 38 of macOS's own applications ran so, each with a Metal device, for minutes ("Programs on the card" below says what that showed and what is still missing). **WebKit's GPU process** (Safari, every web view) draws WebGL and WebGPU on the card too when the bundle is installed with `--webkit` (ArcXe 0.25.0, on the branch `apps-on-card`, not in a release yet; tried with one program's web view) |
+| Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list. **The list may say "every program"** (since release 0.21.0: its kext and its Metal bundle): on one PC a desktop session and 38 of macOS's own applications ran so, each with a Metal device, for minutes ("Programs on the card" below says what that showed and what is still missing). **WebKit's GPU process** (Safari, every web view) draws WebGL and WebGPU on the card too when the bundle is installed with `--webkit` (since release 0.25.0: its kext and its Metal bundle; tried with one program's web view) |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own brings each frame to the screen: by copying it, as installed, or, since release 0.22.0 and with one setting, by showing it where it was drawn. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (copied: 5 ms a frame, the pointer drawn by the driver; first minutes only, so far). **With `display-flip=1` no frame is copied** (off unless asked for: the display's plane is pointed at the image the frame was drawn into, and the pointer is on the card's cursor plane; that PC, two monitors, minutes) |
 
 How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
@@ -108,8 +108,8 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   not: a function the translator cannot translate draws nothing, and a call that is not there answers nil.
   Known to be missing for them: tessellation (a Memoji), writing an sRGB texture from a kernel (the same),
   binary archives, and what is listed under "Programs on the card". **Safari and every program that shows web
-  pages through WebKit stay off the card** unless the bundle is installed with `--webkit` (ArcXe 0.25.0, not in
-  a release yet: "WebKit" under "Programs on the card"); that has been tried with one test program's web view, for
+  pages through WebKit stay off the card** unless the bundle is installed with `--webkit` (since release 0.25.0:
+  "WebKit" under "Programs on the card"); that has been tried with one test program's web view, for
   seconds, not with Safari itself. WindowServer is still told
   GPU family Common1: Core Animation chooses other shaders for Mac2, one of which the shader translator cannot
   translate yet.
@@ -300,8 +300,8 @@ by order (the game builds its texture atlas with a pair that needs it). With bot
 the world and found it right. No other Vulkan program was started, and nothing was measured.
 [docs/HANDOFF.md](docs/HANDOFF.md), section 0i.
 
-**WebKit: Safari, Mail and every web view.** (ArcXe 0.25.0 and its Metal bundle, on the branch `apps-on-card`;
-not in a release yet.) WebKit draws in a process of its own, `com.apple.WebKit.GPU`, whose sandbox maps code only
+**WebKit: Safari, Mail and every web view.** (Since release 0.25.0: ArcXe 0.25.0 and its Metal bundle.) WebKit
+draws in a process of its own, `com.apple.WebKit.GPU`, whose sandbox maps code only
 from folders of the system: from `/Library/GPUBundles` it may read the bundle and not load it. With
 
 ```bash

@@ -4645,7 +4645,7 @@ the two that read a texture buffer and the pair above.
 
 ### WebKit's GPU process
 
-*2026-12-02, night (the branch `apps-on-card`; ArcXe 0.25.0 and a new Metal bundle), on the second physical PC
+*2026-12-02, night (release 0.25.0: ArcXe 0.25.0 and a new Metal bundle), on the second physical PC
 (macOS 26.7.3).* Safari, Mail's messages and every program that shows a web view draw through WebKit, and WebKit
 draws in a process of its own, `com.apple.WebKit.GPU`, one for each program that shows web content. With every
 program on the list it was the one process that stayed off the card. What stood in the way, in the order it was
