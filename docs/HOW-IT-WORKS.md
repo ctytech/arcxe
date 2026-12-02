@@ -891,6 +891,8 @@ test machine also lost the card at boot with this driver idle), so the driver si
 
 ### System sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0)
 
+*(On `main` and in release 0.24.0; run on one PC, [HANDOFF.md](HANDOFF.md), section 0l.)*
+
 In a system sleep (S3) the card loses its power: configuration space, every register, the GuC, the display engine
 and all of its video memory, with the global GTT's entries (they live in video memory) and the compression
 metadata. System memory is kept, and with it the contexts' images and rings, the status pages, the GuC's buffers
@@ -917,7 +919,8 @@ card's state (above) and marks it off: the interrupt handler and the timer leave
 the display requests and ArcXeFB's calls are refused, hot-plug looks stop. Trace lines are held in memory from the
 start of the sleep (the disk may sleep first, and a synchronous write could hold the sleep up) and written three
 seconds after the wake. `setPowerState(1)` puts it back. Both are synchronous; a sleep takes about 0.7 s for
-700 MiB of video memory in use, a wake about 0.26 s when the card kept its power. Hot-plug looks stay off for 10 s
+700 MiB of video memory in use. A wake takes about 0.26 s when the card kept its power (a sleep the machine left
+at once), and about 0.4 s after a sleep in which it lost its power, because the monitors' links are trained anew. Hot-plug looks stay off for 10 s
 after a wake. The registry's `ArcXePower` says what the last sleep and wake came to.
 
 **The framebuffers.** At a system sleep IOFramebuffer clears `pagingState` on every framebuffer, and every call

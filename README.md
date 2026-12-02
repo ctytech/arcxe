@@ -35,16 +35,15 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   (`display-modes=1`): run on one PC with one monitor (2560 x 1440, 60 to 250 Hz, and its smaller modes), over a few boots and
   for minutes each; the machine's owner looked at the screen, a resolution change included, and found it right. In a
   virtual machine macOS still sees the emulated adapter's one
-  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI (in a
-  release: the branch below has it), sleep and wake, HiDPI or scaled modes, a resolution larger than
-  the memory the firmware's picture left. Both settings are off unless asked for.
+  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HiDPI or scaled
+  modes, a resolution larger than the memory the firmware's picture left. Both settings are off unless asked for.
 - **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0). With
   `display-heads=2` beside the three settings above, a second DisplayPort monitor that is plugged in at boot
   becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
   the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. A third
-  monitor and HDMI are in no release (the branch below).
-- **HDMI and a third monitor: on a branch, in no release** (ArcXe 0.23.0 with ArcXeFB 0.9.0; branch
-  `mode-setting`). With `display-heads=3` beside the settings above, a third monitor that is plugged in at boot
+  monitor and HDMI came with release 0.24.0 (below).
+- **HDMI and a third monitor** (ArcXe 0.23.0 with ArcXeFB 0.9.0 and a fix to the Metal bundle; since release
+  0.24.0). With `display-heads=3` beside the settings above, a third monitor that is plugged in at boot
   becomes a third display in macOS, and a monitor on one of the card's HDMI connectors is lit as well: its EDID
   read over DDC, the clock taken from Linux's tables, at most 340 MHz of TMDS (no scrambling, so no 4K at 60 Hz),
   in HDMI mode with an AVI infoframe to an HDMI monitor and in DVI mode to a DVI one; no audio, no deep colour.
@@ -53,8 +52,17 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   owner looked at the HDMI monitor and found it right (an earlier HDMI monitor had flickered in DVI mode). On that PC the
   HDMI connector's hot-plug pin never says a monitor is there, so the config names the port
   (`display-force-port=3`); unplugging the HDMI monitor while macOS runs has not been tried.
-- **Frames shown where they are drawn are the newest** (since release 0.22.0: ArcXe 0.22.0 with ArcXeFB 0.8.0 and
-  that release's Metal bundle; the three go together). Until then every frame of the desktop was copied twice: by the
+- **System sleep and wake are the newest** (ArcXe 0.24.0 with ArcXeFB 0.10.0; since release 0.24.0; nothing to
+  switch on). The driver lets the machine sleep and brings the card back after it. Before the sleep it copies the
+  video memory in use to system memory and writes down which heads are lit. After the sleep it loads the GuC
+  again, puts the video memory back at the same places, and lights the same monitors. WindowServer and the
+  programs carry on with their buffers as they were. Run on one PC with three monitors: sleeps of a few seconds,
+  in which the card kept its power, and three 3-minute sleeps in which it lost its power. The card was back about
+  0.4 s into the wake, with some 650 MiB of video memory put back and all three monitors lit, and the desktop
+  carried on. That PC woke within seconds of every sleep until a diagnostic kext (`tools/wakediag`) stopped its
+  CPU's USB controllers from waking it ("Sleep is new", below).
+- **Frames shown where they are drawn** (since release 0.22.0: ArcXe 0.22.0 with ArcXeFB 0.8.0 and that release's
+  Metal bundle; the three go together). Until then every frame of the desktop was copied twice: by the
   card out of the image it was drawn into, into the memory of the surface macOS presents, and by the kernel from
   there onto the screen (some 5 ms of a processor for each frame of 2560 x 1440). With `display-flip=1` in
   `/Library/ArcXe/config` beside `desktop=1` and the display settings above, neither copy is made: the Metal driver
@@ -82,6 +90,12 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   switches both copies off where the driver itself lit the monitor ("Frames shown where they are drawn", above):
   it is not the default because one PC has run it, for minutes. In a virtual machine, and on a firmware's picture
   that was not taken over, frames are copied with or without it.
+- **Sleep is new.** It has run on one PC, for a handful of sleeps of up to three minutes. Not done or not tried:
+  hibernation; a sleep with a Metal program or a game running; taking away the mappings of video memory that
+  processes hold (what a process writes there between the copy and the wake is lost; WindowServer draws nothing
+  then); a sleep while the driver is still bringing the card up (the card is left wedged at the wake). Display
+  sleep does not switch the monitors off. A machine that wakes again at once is the firmware's doing, not the
+  driver's: [docs/HANDOFF.md](docs/HANDOFF.md), section 0l, says how that PC's wake source was found.
 - **GPU family Mac2 and no more.** Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a
   "no", and of what Mac2 names, tessellation is not there, nor an indirect command buffer that a shader fills
   on the card: a program that uses them is told so at the call. A shader the translator cannot translate gives
