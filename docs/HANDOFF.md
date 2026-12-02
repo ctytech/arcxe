@@ -1,6 +1,6 @@
 # ArcXe development handoff — 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; branch `mode-setting`, committed, not pushed, in no release)
+## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; branch `mode-setting`, committed and pushed, in no release)
 
 The owner asked: "Finalise the development of the HDMI and third monitor support for this project under the
 mode-setting branch, all the implementation should be done(see the diff) but some extra modification for the test
@@ -11,8 +11,9 @@ dialog, the owner said the kexts may be installed on `<physical-pc>`, `display-h
 written in an earlier session the same day (its installs on the PC are the backups of 14:33 to 14:59); the account
 of the design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a, "HDMI" and "A third monitor".
 
-- **What exists** (one commit on `mode-setting` on top of `main`'s `b501688`, made at the owner's word "Commit the
-  changes and install the fixed Metal bundle"; not pushed: 28 files changed and four
+- **What exists** (one commit on `mode-setting`, `25fb028`, on top of `main`'s `b501688`, made at the owner's word
+  "Commit the changes and install the fixed Metal bundle", and pushed at the next, "Push the branch" (the remote
+  branch fast-forwarded from `1cc8623`, 0.20.0's handoff, which it had stayed at): 28 files changed and four
   new, `kexts/ArcXe/core/xe_gmbus.c`, `kexts/ArcXe/core/xe_hdmi.c`, `tests/host/test_hdmi.h`,
   `tools/arcxe-displays.c`):
   - *HDMI* (core): DDC over GMBUS (`xe_gmbus.c`, after Linux v6.12 `intel_gmbus.c`); Linux's 44 `dg2_hdmi_*`
