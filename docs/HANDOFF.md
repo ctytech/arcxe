@@ -1,6 +1,6 @@
-# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, on branch `mode-setting`, in no release); 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, released); 2026-12-02, evening: HDMI and a third monitor (0.23.0, released as part of 0.24.0); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; branch `mode-setting`, committed and pushed, in no release)
+## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; developed on branch `mode-setting`, merged into `main` and released as v0.24.0)
 
 The owner asked: "Continue on the development of the sleep and wake support for this project under the
 mode-setting branch, the physical PC is currently running the latest build under this branch and it is ready for
@@ -47,7 +47,8 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
   and matrices WindowServer sends at boot and at every display wake), not of the sleep.
 - **What the PC is left as.** ArcXe 0.24.0 and ArcXeFB 0.10.0 (`~/arcxe-dev/pm2/kexts` there, installed with
   `sudo ~/arcxe-dev/pm2/package/install.sh --with-fb --kexts ~/arcxe-dev/pm2/kexts --no-firmware`); the Metal
-  bundle and `/Library/ArcXe/config` as at 0k. Backups: `/Library/ArcXe/backup/20261202-195638` (0.23.0 and
+  bundle and `/Library/ArcXe/config` as at 0k. All three are the bytes of release 0.24.0 (below); `~/ArcXe-0.24.0`
+  there is the release, unpacked. Backups: `/Library/ArcXe/backup/20261202-195638` (0.23.0 and
   0.9.0), `20261202-201815` (the first 0.24.0 and 0.9.0). **The way back**: `sudo
   ~/arcxe-dev/pm2/package/install.sh --with-fb --kexts ~/arcxe-dev/hdmi/kexts-final2 --no-firmware` and a
   restart (0.23.0, which has no power driver: the card is left to the PCI device at a sleep, and WindowServer
@@ -178,6 +179,34 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
 
   WakeDiag 0.4.0's lines from that boot are missing from `log show`; its registry property (`WakeDiag` →
   `LastReport`) has the whole report.
+- **Committed, merged and published the same night, each on the owner's word.** The words were "Commit the
+  working tree changes with a sensible message" (`1a8a6b8`, WakeDiag and this section), "Push it", and then
+  "merge it into main and publish a release". What that last one did:
+  - **A docs commit**, `b9fbf43`: README, DEVELOPMENT and HOW-IT-WORKS say "since release 0.24.0" for HDMI, the
+    third monitor and sleep and wake. The README gets a bullet for sleep and one under "What does not" ("Sleep
+    is new").
+  - **The branches:** `mode-setting` fast-forwarded into `main`, and both pushed.
+  - **The build:** the kexts and the Metal bundle built anew from `main` into `out/rel-0.24.0`. **The two kexts
+    and all 45 files of the bundle came out the bytes installed on the PC**, which every run in 0k and 0l was
+    made with. Mesa and the translator are 0.22.0's builds (`out/rel-0.22.0`): nothing under `anv/` or
+    `translator/` changed since, and only `metal/ArcXeMTLDriver.m` under `metal/`. `tests/run.sh` on `main`:
+    104,174 checks, 0 failed.
+  - **The release:** `v0.24.0`, a pre-release with its tag on `b9fbf43`, titled "ArcXe 0.24.0 (experimental)".
+    Its archive, `ArcXe-0.24.0-macos-x86_64.tar.gz` (sha256 `fa09ff10...405866d`), is kept in `out/release/`.
+    Unpacked, it is in the owner's home folder on the PC, where its kexts and bundle were compared with the
+    installed ones. The asset downloaded again has the same sum.
+  - **On the PC, from the unpacked archive:** `install.sh --desktop --dry`, `--desktop --apps --all --dry` and
+    `install_metal.sh --dry` passed.
+  - **The notes** (`out/readings/sleep-2026-12-02/release-notes-0.24.0.md`) say:
+    - HDMI and the third monitor are off unless their lines are added by hand, and sleep is always on;
+    - the gate fix;
+    - what was run, including the three sleeps in which the card lost its power;
+    - that nobody looked at the screens after a wake;
+    - what is known (mappings during a sleep, a sleep during bring-up, display sleep, a link that came back at 2
+      lanes, a machine that wakes at once).
+
+  0.23.0 never had a release of its own. WakeDiag is in the repository, not in the archive. Releases 0.16.0 to
+  0.22.0 are as they were.
 - **Open.**
   - **The instant wake is only held off by WakeDiag**, a diagnostic. A lasting fix belongs in OpenCore or the
     firmware: a `_PRW` that names a GPE nothing is routed to, so macOS arms that one instead of 0x19, or the radio's
@@ -195,7 +224,7 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
   `ArcXeFBPower` in the registry, `~/arcxe-displays` (three, awake), `tools/arcxe-report.sh` (`Granted=Yes`,
   `BootSet=M`, flips going on), and no new `WindowServer_*` report in `/Library/Logs/DiagnosticReports`.
 
-## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; branch `mode-setting`, committed and pushed, in no release)
+## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; developed on branch `mode-setting`; no release of its own, released as part of v0.24.0)
 
 The owner asked: "Finalise the development of the HDMI and third monitor support for this project under the
 mode-setting branch, all the implementation should be done(see the diff) but some extra modification for the test
