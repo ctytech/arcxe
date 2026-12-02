@@ -1,12 +1,13 @@
-# ArcXe development handoff — 2026-12-02, late night: WebKit's GPU process on the card (0.25.0, on branch `apps-on-card`, not released); 2026-12-02, night: system sleep and wake (0.24.0, released); 2026-12-02, evening: HDMI and a third monitor (0.23.0, released as part of 0.24.0); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, late night: WebKit's GPU process on the card (0.25.0, released); 2026-12-02, night: system sleep and wake (0.24.0, released); 2026-12-02, evening: HDMI and a third monitor (0.23.0, released as part of 0.24.0); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
 
-## 0m. 2026-12-02, late night: WebKit's GPU process on the card (ArcXe 0.25.0 and a new Metal bundle; branch `apps-on-card`, not pushed, not released)
+## 0m. 2026-12-02, late night: WebKit's GPU process on the card (ArcXe 0.25.0 and a new Metal bundle; developed on branch `apps-on-card`, merged into `main` and released as v0.25.0)
 
 The owner asked: "Continue on the development of the WebKit acceleration for this project under the apps-on-card
 branch (this branch has some commits behind main, so make sure it is up to date), the physical PC is on the latest
 build and it is ready for development&testing". `apps-on-card` was fast-forwarded to `main` (`8d8179f`); it is
 12 commits ahead of `origin/apps-on-card`. Everything below is one commit on top of that, made at the owner's word
-"Commit the working tree changes with a sensible message"; not pushed. The design and what was found are in [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "WebKit's GPU process" (section 8).
+"Commit the working tree changes with a sensible message" (`e785f95`); pushed, merged and released afterwards
+(below). The design and what was found are in [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "WebKit's GPU process" (section 8).
 
 - **Result.** WebKit's own GPU process (`com.apple.WebKit.GPU`, the process Safari's and every web view's
   drawing happens in) gets a Metal device of this driver's and draws a 2D canvas, WebGL 1 and 2 and WebGPU (a
@@ -40,17 +41,42 @@ build and it is ready for development&testing". `apps-on-card` was fast-forwarde
   `~/arcxe-dev/webkit`; `ArcXeMTLDriver` `4485adcc...`, `libarcxe_metal.dylib` `ee0dae91...`,
   `libvulkan_intel.dylib` `a322ab61...`, the translator release 0.22.0's `d4aa1277...`), installed with
   `--webkit`: `/Library/GPUBundles/ArcXeMTLDriver.bundle` is a link into CoreTypes' folder. The list and
-  `/Library/ArcXe/config` are unchanged. Backup of the kexts it replaced: `/Library/ArcXe/backup/20261202-225955`.
+  `/Library/ArcXe/config` are unchanged. The kexts and all 45 files of the bundle are the bytes of release 0.25.0
+  (below); `~/ArcXe-0.25.0` there is the release, unpacked. Backup of the kexts it replaced:
+  `/Library/ArcXe/backup/20261202-225955`.
   `~/arcxe-dev/webkit` there holds the scripts, the test programs (`arcxe-metal`, `arcxe-webkit`, `arcxe-client`,
   the page scripts), the bundles `w1` to `w5`, the kexts and `package/`. **The way back** to release 0.24.0:
   `sudo ~/arcxe-dev/webkit/package/install_metal.sh --bundle ~/ArcXe-0.24.0/out/metal/ArcXeMTLDriver.bundle` (this
   installer, without `--webkit`: it puts a real bundle in `/Library/GPUBundles` and removes CoreTypes' folder),
   `sudo ~/ArcXe-0.24.0/package/install.sh --with-fb --no-firmware`, a restart. Either half alone works: the new
   bundle calls an older kext by the old numbers, and the new kext still answers them.
+- **Pushed, merged and published the same night, each on the owner's word**: "Push it", then "Merge it into main
+  and publish a release". What that last one did:
+  - **A docs commit**, `e60ba4c`: README, DEVELOPMENT and HOW-IT-WORKS say "since release 0.25.0" for WebKit's
+    GPU process.
+  - **The branches:** `apps-on-card` fast-forwarded into `main`, and both pushed.
+  - **The build:** Mesa, the kexts and the Metal bundle built anew from `main` into `out/rel-0.25.0` (Mesa
+    because `anv/` changed; the translator is 0.22.0's build, `out/rel-0.22.0`: nothing under `translator/`
+    changed since). **The two kexts and all 45 files of the bundle came out the bytes installed on the PC**, which
+    the runs above were made with. `tests/run.sh` on `main`: 104,174 checks, 0 failed.
+  - **The release:** `v0.25.0`, a pre-release with its tag on `e60ba4c`, titled "ArcXe 0.25.0 (experimental)".
+    Its archive, `ArcXe-0.25.0-macos-x86_64.tar.gz` (sha256 `9d135b11...2ca4f1`), is kept in
+    `out/rel-0.25.0/release/`. Unpacked, it is in the owner's home folder on the PC. The asset downloaded again
+    has the same sum.
+  - **On the PC, from the unpacked archive:** `install.sh --desktop --dry`, `--desktop --apps --all --webkit
+    --dry`, `install_metal.sh --dry` and `install_metal.sh --webkit --dry` passed.
+  - **The notes** (`out/readings/webkit-2026-12-02/release-notes-0.25.0.md`) say:
+    - WebKit's GPU process is off unless installed with `--webkit`, which needs SIP's filesystem protection off;
+    - a macOS update may empty CoreTypes' folder, and then the installer has to run again;
+    - ArcXe 0.25.0's calls by number, and that the bundle works with an older kext (every call logged);
+    - what was run: one test program's web view, 19 checks, and the test program inside WebKit's profile;
+    - that Safari itself, Mail, pages from the web and the windows were not tried.
+
+  ArcXeFB is 0.10.0, the bytes of 0.24.0. Releases 0.16.0 to 0.24.0 are as they were.
 - **Open.** Safari itself, Mail, pages from the web and the windows (nobody has looked: the test's window is off
   the screen); long sessions; the four Apple-side log lines; whether a macOS update empties CoreTypes' folder (it
   would leave `/Library/GPUBundles` with a link to nothing, and programs without a device until the installer runs
-  again); a release (0.25.0).
+  again).
 
 ## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; developed on branch `mode-setting`, merged into `main` and released as v0.24.0)
 
