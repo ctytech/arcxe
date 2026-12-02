@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 /*
  * What a monitor says about itself: the EDID's base block, a CTA-861 extension and a DisplayID extension, read
- * for the timings the driver can program. Plain parsing; nothing here touches the card.
+ * for the timings the driver can program, and (since ArcXe 0.23.0) the CTA extension's HDMI blocks: whether the
+ * monitor is an HDMI one, the TMDS clock it takes, whether it has status registers. Plain parsing; nothing here
+ * touches the card.
  *
  * The layouts are VESA's (E-EDID 1.4, DisplayID 1.3 and 2.0) and CTA-861's; the few fixed timings named by number
  * are from CTA-861 and VESA DMT, as Linux lists them (drivers/gpu/drm/drm_edid.c: edid_cea_modes_1, drm_dmt_modes).
@@ -115,6 +117,22 @@ static const struct fixed_mode established_modes[] = {
     FM(0x13, 65000, 1024, 1048, 1184, 1344,  768,  771,  777,  806, 0),                             /* byte 36 bit 3 */
 };
 
+/* The CTA-861 number of a mode's timing (Linux's drm_match_cea_mode, for the codes listed above), 0: none. */
+u8 xe_edid_cta_vic(const struct xe_mode *m)
+{
+    unsigned int n;
+
+    for (n = 0; n < sizeof(cta_modes) / sizeof(cta_modes[0]); n++) {
+        const struct xe_mode *c = &cta_modes[n].mode;
+
+        if (c->clock == m->clock && c->hdisplay == m->hdisplay && c->vdisplay == m->vdisplay &&
+            c->htotal == m->htotal && c->vtotal == m->vtotal && c->hsync_start == m->hsync_start &&
+            c->vsync_start == m->vsync_start)
+            return cta_modes[n].id;
+    }
+    return 0;
+}
+
 static void parse_cta(const u8 *ext, struct xe_edid_info *out)
 {
     const unsigned int dtd_start = ext[2];
@@ -139,6 +157,23 @@ static void parse_cta(const u8 *ext, struct xe_edid_info *out)
                     if (cta_modes[n].id == vic)
                         add_mode(out, &cta_modes[n].mode);
             }
+        } else if (tag == 3 && len >= 3) {  /* vendor-specific data block: the vendor's IEEE number, then its own */
+            const u32 oui = (u32)ext[i + 1] | ((u32)ext[i + 2] << 8) | ((u32)ext[i + 3] << 16);
+
+            /* (drm_edid.c: drm_detect_hdmi_monitor, drm_parse_hdmi_vsdb_video, drm_parse_hdmi_forum_scds) */
+            if (oui == 0x000c03) {          /* HDMI Licensing's: an HDMI monitor; byte 7, the TMDS limit in 5 MHz */
+                out->hdmi = true;
+                if (len >= 7 && ext[i + 7] && !out->max_tmds)
+                    out->max_tmds = ext[i + 7] * 5000u;
+            } else if (oui == 0xc45dd8 && len >= 6) {   /* HDMI Forum's: the limit above 340 MHz, SCDC */
+                const u32 max = ext[i + 5] * 5000u;
+
+                if (max > 340000)
+                    out->max_tmds = max;
+                out->scdc = ext[i + 6] & 0x80;
+            }
+        } else if (tag == 7 && len >= 2 && ext[i + 1] == 0) {     /* video capability block (extended tag 0) */
+            out->rgb_qs = ext[i + 2] & 0x40;                    /* QS (drm_parse_vcdb, EDID_CEA_VCDB_QS) */
         }
         i += 1 + len;
     }

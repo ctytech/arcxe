@@ -233,7 +233,7 @@ static void test_pipe_agdc(void)
         const uint64_t second = os->pipe_fb_object + 0x1000;
 
         CHECK(arcxe_agdc_fbs(&b) == 1 && arcxe_agdc_fb_width(&b, 1) == 2560);
-        arcxe_agdc_second(&b, second, 0, 0);
+        arcxe_agdc_extra(&b, 1, second, 0, 0);
         CHECK(arcxe_agdc_valid(&b) && arcxe_agdc_fbs(&b) == 2);
         memset(out, 0xa5, sizeof(out));
         size = ARCXE_AGDC_FBS_BYTES;
@@ -249,7 +249,7 @@ static void test_pipe_agdc(void)
         size = ARCXE_AGDC_ENDPOINT_BYTES;
         CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
         CHECK(arcxe_rd32(out, 0x44) == 2560 && arcxe_rd32(out, 0x54) == 1440);
-        arcxe_agdc_second(&b, second, 1920, 1080);
+        arcxe_agdc_extra(&b, 1, second, 1920, 1080);
         CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
         CHECK(arcxe_rd32(out, 0x44) == 1920 && arcxe_rd32(out, 0x54) == 1080 && arcxe_rd32(out, 0x1c) == 1920);
         arcxe_wr32(in, 0, 0);
@@ -273,6 +273,45 @@ static void test_pipe_agdc(void)
             CHECK(arcxe_rd32(pout, 0x0c + 0x24) == 1440 && arcxe_rd32(pout, 0x0c + 0x24 + 4) == 2560);
             arcxe_wr32(pin, 0, 2);
             CHECK(arcxe_agdc_attribute(&b, 0x711, pin, sizeof(pin), pout, &psize) == ARCXE_KIO_BAD_ARGUMENT);
+        }
+    }
+
+    /* a third (a third monitor's, 0.23.0): the third entry, framebuffer 2; and none counted after a gap */
+    {
+        struct arcxe_agdc b = a;
+        const uint64_t second = os->pipe_fb_object + 0x1000, third = os->pipe_fb_object + 0x2000;
+
+        arcxe_agdc_extra(&b, 2, third, 1920, 1080);
+        CHECK(arcxe_agdc_fbs(&b) == 1);                             /* (no second: the third is not counted) */
+        arcxe_agdc_extra(&b, 1, second, 0, 0);
+        arcxe_agdc_extra(&b, 3, second, 0, 0);                      /* (no fourth place: nothing) */
+        CHECK(arcxe_agdc_valid(&b) && arcxe_agdc_fbs(&b) == 3);
+        memset(out, 0xa5, sizeof(out));
+        size = ARCXE_AGDC_FBS_BYTES;
+        CHECK(arcxe_agdc_attribute(&b, 0x980, NULL, 0, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd64(out, 0) == 14 && arcxe_rd64(out, 8) == 14 && arcxe_rd64(out, 0x10) == 14 && arcxe_rd64(out, 0x18) == 14);
+        CHECK(arcxe_rd32(out, 0x20) == 3 && arcxe_rd32(out, 0x30) == 3);
+        CHECK(arcxe_rd64(out, 0x3c) == os->pipe_fb_object && arcxe_rd64(out, 0x44) == second && arcxe_rd64(out, 0x4c) == third &&
+              pipe_all(out, 0x54, 0xdc, 0));
+        memset(in, 0, sizeof(in));
+        arcxe_wr32(in, 0, 2);
+        size = ARCXE_AGDC_ENDPOINT_BYTES;
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd32(out, 0x44) == 1920 && arcxe_rd32(out, 0x54) == 1080);
+        arcxe_wr32(in, 0, 1);
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+        CHECK(arcxe_rd32(out, 0x44) == 2560 && arcxe_rd32(out, 0x54) == 1440);
+        arcxe_wr32(in, 0, 3);
+        CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_UNSUPPORTED);
+        /* a client chooses among the three pipes */
+        {
+            struct arcxe_pipe_client c;
+            uint64_t id = 9;
+
+            arcxe_pipe_client_init(&c, 7);
+            c.pipes = arcxe_agdc_fbs(&b);
+            CHECK(arcxe_pipe_set_index(&c, 2, &id) == ARCXE_KIO_OK && c.index == 2 && id == 0);
+            CHECK(arcxe_pipe_set_index(&c, 3, &id) == ARCXE_KIO_BAD_ARGUMENT && c.index == 2);
         }
     }
     mock_destroy(os);

@@ -102,12 +102,22 @@ struct mock_engine {
     int  contexts_run, batches_executed, tlb_flushes;
 };
 
-/* The display engine and up to two DisplayPort monitors (mock_display.c). */
-#define MOCK_SINKS  2
-#define MOCK_PIPES  2               /* the two pipes that are modelled: A and C, the driver's two heads */
+/* The display engine and up to three monitors, DisplayPort or HDMI (mock_display.c). */
+#define MOCK_SINKS  3
+#define MOCK_PIPES  3               /* the pipes that are modelled: A, C and D, the driver's three heads */
 
 struct mock_sink {
     int  sink_ddi, sink_aux;        /* the port (its DDI index) the monitor is on, -1: none; its AUX channel */
+    /* an HDMI monitor: no AUX channel; its EDID and status registers on the DDC pins `ddc_pin` */
+    bool hdmi;
+    int  ddc_pin;
+    u8   hdmi_level;                /* the transmitter row its port must be at to lock (the board's) */
+    bool hpd_low;                   /* its pin stays down while it is plugged in (its DDC still answers) */
+    bool ddc_deaf;                  /* its DDC pins do not answer */
+    bool scdc;                      /* it answers at the status registers' address (0x54) */
+    u8   scdc_tmds_config;          /* SCDC 0x20 as it stands: a monitor left scrambling (0x3) sees no unscrambled TMDS */
+    u32  scdc_writes;
+    u32  hdmi_locks;                /* looks at which it had a picture (the model counts them, mock_display_hdmi_signal) */
     const u8 *edid;
     u32  edid_len;
     u8   edid_segment, edid_offset;
@@ -154,6 +164,15 @@ struct mock_display {
     /* faults */
     u32  stuck_well;                /* 1 + the index of a main power well that never comes up (0: none) */
     bool pll_never_locks, cdclk_never_locks, no_idle_done;
+    /* the I2C controller of the DDC pins (GMBUS) */
+    struct {
+        bool active, nak, wait_phase;
+        u8   addr;
+        bool read;
+        u32  remaining;             /* bytes of the read cycle not yet taken from GMBUS3 */
+        u32  at;                    /* where the next byte comes from (the target's own offset) */
+        u32  transfers, stops, naks, bytes;
+    } gmbus;
     /* what the driver did that hardware would not forgive */
     u32  violations;
     char first_violation[120];
@@ -540,6 +559,13 @@ void  mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len);
 void  mock_display_unplug(struct xe_os *os, unsigned int sink);
 void  mock_display_replug(struct xe_os *os, unsigned int sink, int ddi, int aux_ch, const u8 *edid, u32 edid_len);
 void  mock_display_pulse(struct xe_os *os, unsigned int sink, bool long_pulse);
+/* An HDMI monitor as sink `sink`: on the port with that DDI index, its EDID on DDC pins `ddc_pin`, locking only to
+ * TMDS sent at transmitter row `level`. */
+void  mock_display_plug_hdmi(struct xe_os *os, unsigned int sink, int ddi, int ddc_pin, u8 level, const u8 *edid,
+                             u32 edid_len);
+/* Is an HDMI monitor getting a picture now: TMDS from a running transcoder in HDMI or DVI mode, at the clock its
+ * timings say, through a port at its level, with the board's lanes? */
+bool  mock_display_hdmi_signal(struct xe_os *os, unsigned int sink);
 void  mock_destroy(struct xe_os *os);
 bool  mock_user_view_live(const struct xe_os *os, const void *task, u64 addr);
 void  mock_set_firmware(struct xe_os *os, const void *data, size_t size);

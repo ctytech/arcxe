@@ -1197,7 +1197,7 @@ later.
   modes (`display-modes=1` is where it starts). A boot with no monitor at all is not helped: the first
   framebuffer adopts the firmware's picture, and a firmware that lit nothing leaves none. A monitor whose
   preferred mode does not fit the head's place (5K on the second head's 32 MiB) gets the first of its modes
-  that does. No HDMI, as before. `sudo sysctl debug.arcxe_display=hotplug` makes one look by hand;
+  that does. (HDMI was not driven then; since 0.23.0 it is, below.) `sudo sysctl debug.arcxe_display=hotplug` makes one look by hand;
   `="unplug head=1"` treats that head's monitor as unplugged (its pin is taken for low) until `=replug`, which
   is how the whole path is run without a hand on a cable. `ioreg -r -c ArcXe -d 1` has `ArcXeHotplug`: whether
   the pins are looked at, which are up, the two control registers, and counts of what was done.
@@ -1206,6 +1206,89 @@ By hand (`sudo sysctl debug.arcxe_display=...`), on any machine whose first head
 lights the next free monitor on pipe C with the test picture (black, if ArcXeFB's second framebuffer is there
 to be drawn on), `2560x1440@144 head=1`, `check head=1`, `off head=1`, and `modes head=1` hands a lit second
 monitor to the second framebuffer. `ioreg -r -c ArcXe -d 1` has the second head under `ArcXeDisplaySecond`.
+
+**HDMI (ArcXe 0.23.0).** The card's configuration table names the board's connectors. On the A750 this was
+written with it has four: ports A, B and D are DisplayPort (A also "HDMI", a dual-mode DisplayPort connector), and
+port C is **HDMI only**, which until 0.23.0 was logged as "not driven by this driver". Now a port the table calls
+HDMI only is driven as HDMI; a DisplayPort connector still takes only a DisplayPort monitor (an HDMI monitor through
+a passive adapter on one is not looked for).
+
+- *What a monitor on it says comes over its DDC pins*, an I2C bus the card's GMBUS controller drives
+  (`core/xe_gmbus.c`, after Linux's `intel_gmbus.c`): the EDID at 0x50 behind the segment pointer at 0x30, block
+  by block, through the same assembly the AUX channel's EDID uses (`xe_dp_edid_assemble`). Which pins are the
+  port's is the table's entry (`ddc_pin`, which a discrete card uses as it is), else the port's own (1 to 4, 9 for
+  TC1). The controller is polled, as Linux polls it where it has no interrupt. An HDMI port has no AUX channel,
+  and its AUX power is never asked for.
+- *The EDID's CTA extension says what kind of monitor it is* (`core/xe_edid.c`): HDMI Licensing's vendor block
+  makes it an HDMI monitor and gives its TMDS limit, HDMI Forum's block a limit above 340 MHz and whether it has
+  status registers (SCDC). A monitor without HDMI's block is a DVI one, which without a limit of its own is taken
+  at single-link DVI's 165 MHz (`intel_hdmi_max_tmds_clock`).
+- *The clock is the PLL's, and Linux has only 44 settings for it.* There is no link to choose. The port's PLL
+  (the Synopsys PHY's MPLLB) runs at the TMDS clock, which at 8 bits a colour is the pixel clock, and Linux v6.12
+  does not compute its dividers for HDMI: it has a table of 44 settings (`dg2_hdmi_25_175` to `dg2_hdmi_593407`)
+  and refuses every other clock. So does this driver (`core/xe_hdmi.c`: the same register words, generated from
+  Linux's file and each checked by Linux's own formula for the clock a setting gives). The 2560 x 1440 at 60 Hz
+  of a reduced-blanking timing (241.5 MHz), 1080p (148.5), 720p, 480p and 640 x 480 are among them; a 2560 x
+  1440 at 60.000 Hz of 241.7 MHz, say, is not, and such a mode is not offered to macOS.
+  The highest is also this driver's own: no TMDS clock above 340 MHz, which would need HDMI 2.0's scrambling,
+  switched on in the monitor over its status registers. Not done.
+- *HDMI mode to an HDMI monitor, DVI mode to a DVI one.* To a monitor with HDMI's vendor block the transcoder
+  sends HDMI, as Linux does: the general control packet (empty: nothing to say at 8 bits a colour) and an AVI
+  infoframe (`xe_hdmi_avi_infoframe`, after `drm_hdmi_avi_infoframe_from_display_mode`): RGB, the mode's CTA
+  number and its picture aspect, and full range, which is what macOS composites. Full range is said outright
+  (Q = full) where the monitor lets the range be chosen (its video capability block's QS) or where it is the
+  mode's default anyway (an IT timing, 640 x 480); otherwise Q stays "default", as CTA-861 requires. Without an
+  infoframe some monitors guess the range anew all the time. To a DVI monitor (no HDMI block), or by hand
+  (`dvi` in the sysctl), DVI mode: TMDS with no data islands at all. No audio, no deep colour (8 bits a colour
+  only: deeper would be a faster TMDS clock), no scrambling.
+- *Lit in Linux's order for HDMI*, which is not DisplayPort's (`light()` in `core/xe_display.c`;
+  `intel_ddi_pre_enable_hdmi`, `intel_enable_ddi_hdmi`): the PLL at the mode's clock, the port's lane power, the
+  transcoder's clock from the port's PHY, every data island off and then the ones this monitor gets written
+  (`hsw_set_infoframes`, `hsw_write_infoframe`: the AVI infoframe's 32 bytes with its enable off, then its
+  enable), the transcoder's DDI function in HDMI or DVI mode with the sync polarities; the timings, pipe, plane and
+  watermark as for DisplayPort (no link ratios: TMDS has none); the transcoder enabled; and only then the port:
+  a monitor that can scramble is told to stop where somebody left it scrambling (SCDC 0x20), every lane's
+  transmitter at **the table's row for HDMI** (the port entry's `hdmi_level_shifter_value`, which Linux takes as
+  it is on this display version; the last row, the strongest, where the table gives none; `level=<0..9>` in the
+  sysctl by hand), and the port's buffer, with the board's lane reversal, which must leave idle within 1.2 ms. Off
+  is the same as DisplayPort's but for the data islands and the AUX channel.
+- *Checked without a link.* DisplayPort's check reads the monitor's lane status over AUX. TMDS has nothing like
+  it below 340 MHz: the check is that the pipe counts frames without an underrun and the port's buffer is out of
+  idle, and, where the monitor has status registers, what it says it locked to (SCDC `Status_Flags_0`: the clock
+  seen, channels 0 to 2 locked), which is read and reported, not judged. A short pulse on an HDMI port's pin has
+  no link to check.
+- *A pin that stays low.* Linux, and this driver, read an HDMI port only while its hot-plug pin is up. For a
+  monitor whose pin does not come up, the sysctl's `force port=C` takes that pin as up (as Linux's connector
+  forced "on"), `unforce port=C` takes it back, and `detect port=C` reads that one port anew; none of the three
+  for a port a head shows. From the boot on, `display-force-port=<1..5 for A, B, C, D, TC1>` in the config does
+  the same for one port. On the A750 this was written with, port C's pin (SDEISR bit 18) has never been seen up,
+  with two different HDMI monitors on it, while its DDC pins answer and a head lit on it reaches the monitor: that PC
+  runs with `display-force-port=3`. A forced port's monitor is taken as gone only when its EDID stops answering.
+
+**A third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0; config `display-heads=3`).** A third head, a third framebuffer,
+a third screen for the display pipe, each the second's done once more.
+
+- *The third head is pipe D*, and the data buffer is why its arrival changes something of the second's. Pipes C
+  and D share slices 3 and 4 behind their memory bus; with both running Linux gives C slice 3 and D slice 4
+  (`dg2_allowed_dbufs`). This driver does so **always**, whether the other runs or not: head 1 has slice 3 (blocks
+  0 to 1023 of that bus), head 2 slice 4 (1024 to 2047), so neither's share has to shrink under the other's
+  running picture, which is what kept the second head off pipe B. Half a pair is plenty: a level-0 watermark of
+  2560 x 1440 at 240 Hz takes a few dozen blocks. Head 0 keeps slices 1 and 2. The cursor's 32 blocks are at the
+  top of each head's own. The core clock carries the fastest of three pipes, raised under running ones as before.
+- *Which monitor a head takes* when it is told none (`xe_display_auto_port`): the first in port order that no
+  other head has, **DisplayPort before HDMI**. So the two DisplayPort monitors that `display-heads=2` put on heads 0
+  and 1 stay there, and an HDMI monitor beside them is the third; with one DisplayPort monitor the HDMI one is
+  the second. The firmware's port still goes first for head 0.
+- *Its framebuffer.* ArcXe asks ArcXeFB for it as for the second (`ARCXEFB_FN_SECOND_HEAD`, request version 2,
+  which names head 2; head 1 is still asked for with version 1, so that a mismatched ArcXeFB still makes the
+  second), early at boot, only once the second was made: the AGDC object lists them in order and pipe `n` is
+  framebuffer `n` of that list, so a gap would point a pipe at the wrong screen. Its screen is the 32 MiB right
+  behind the second's: the core keeps both from the bring-up on (`ArcXeOptions.displayPlaceBytes` is 64 MiB, and
+  `xe_display_kept_place` gives head `h` its `h`-th part). The AGDC object's answer to attribute 0x980 names
+  three framebuffers (masks 0xe, counts 3); a pipe client chooses among three pipes.
+- *The rest is the second head's, with a head number*: `displayLightHead`, `displayJoin`, `screenAttachHead`,
+  hot-plug's heads (a further head's first monitor comes as at boot), flips and the cursor plane on pipe D,
+  `ArcXeDisplayThird` in the registry, `head=2` (or `third`) in the sysctl.
 
 **Tests** (`tests/host/test_display.h`, model in `tests/host/mock_display.c`). The model has the display
 engine's registers behave (wells that come up, PLLs that lock, the flash, hot-plug pins) and a monitor behind an

@@ -173,6 +173,13 @@ report() {
   "/g' -e 's/^"/  "/'
         echo
     fi
+    # (a third monitor, on the driver's third head: ArcXe 0.23.0, config display-heads=3, or lit by hand)
+    if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeDisplayThird"'; then
+        echo "== mode setting, the third monitor (ArcXeDisplayThird)"
+        ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplayThird"' | sed -e 's/^ *"ArcXeDisplayThird" = {//' -e 's/}$//' -e 's/,"/\
+  "/g' -e 's/^"/  "/'
+        echo
+    fi
     # (hot-plug: ArcXe 0.20.0, config display-hotplug=1. Reading the sysctl above brought its counts up to date)
     if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeHotplug"'; then
         echo "== hot-plug (ArcXeHotplug)"

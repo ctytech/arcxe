@@ -465,7 +465,8 @@ static void test_flip_cursor(void)
     /* no display engine: nothing */
     CHECK(xe_display_cursor_image(&xe, 0, image, 3, 2) == -XE_ENODEV && xe_display_cursor_move(&xe, 0, 1, 1, true) == -XE_ENODEV);
     CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
-    CHECK(xe_display_cursor_image(&xe, 2, image, 3, 2) == -XE_ENODEV && xe_display_cursor_move(&xe, 2, 1, 1, true) == -XE_ENODEV);
+    CHECK(xe_display_cursor_image(&xe, XE_DISPLAY_HEADS, image, 3, 2) == -XE_ENODEV &&
+          xe_display_cursor_move(&xe, XE_DISPLAY_HEADS, 1, 1, true) == -XE_ENODEV);
 
     /* a picture and a place for a head that is dark: kept, no register written */
     for (i = 0; i < 32 * 32; i++)

@@ -163,7 +163,8 @@ static inline const char *arcxefb_display_check_place(const struct ArcXeFBDispla
     if (d->version != ARCXE_DISPLAY_LINK_VERSION)
         return "another version of the interface";
     if (d->head != head)
-        return head ? "not the second head's monitor" : "not the first head's monitor";
+        return head == 1 ? "not the second head's monitor" : head == 2 ? "not the third head's monitor" :
+                           "not the first head's monitor";
     if (!physical || d->screen.physical != physical || d->screen.capacity != capacity)
         return "the screen is not the memory this framebuffer was made with";
     if (d->screen.width < 640 || d->screen.height < 480 || d->screen.width > 16384 || d->screen.height > 16384)
@@ -184,11 +185,6 @@ static inline const char *arcxefb_display_check_place(const struct ArcXeFBDispla
     if (m->width != d->screen.width || m->height != d->screen.height)
         return "the mode that is lit has another size than the screen";
     return NULL;
-}
-
-static inline const char *arcxefb_display_check_second(const struct ArcXeFBDisplay *d, uint64_t physical, uint64_t capacity)
-{
-    return arcxefb_display_check_place(d, 1, physical, capacity);
 }
 
 /*

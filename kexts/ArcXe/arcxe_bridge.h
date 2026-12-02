@@ -123,8 +123,10 @@ struct ArcXeOptions {
     uint32_t irqOff, irqNoGuc, irqNoEngine;                                                 /* level 7 */
     uint32_t waNoGt, waNoWhitelist, waNoLrc, noMocs, pcNoStart, pcGucRc, noJobTimer, gucRegsetLinux;   /* level 8 */
     uint32_t stateGoOn, pcWaitMs;
-    /* mode setting: video memory kept out of use for the second head's framebuffers from the start (0: none) */
+    /* mode setting: video memory kept out of use for the further heads' framebuffers from the start (0: none) */
     uint64_t displayPlaceOffset, displayPlaceBytes;
+    /* ports whose hot-plug pin is taken as up from the start, a bit per port (config display-force-port=) */
+    uint32_t displayForcePorts;
 };
 
 size_t arcxe_core_size(void);
@@ -199,7 +201,8 @@ int arcxe_core_boot_display(const void *core, struct ArcXeBootDisplay *out);
 #define ARCXE_DISPLAY_PORTS     5
 
 struct ArcXeDisplayRequest {
-    int32_t  port;                  /* 0..4 = A, B, C, D, TC1; -1: the first DisplayPort monitor found */
+    int32_t  port;                  /* 0..4 = A, B, C, D, TC1; -1: the first monitor no other head has, DisplayPort
+                                       before HDMI */
     uint32_t width, height;         /* 0: the monitor's preferred mode */
     uint32_t refreshHz;             /* 0: up to 60 Hz of that size */
     uint32_t fbWidth, fbHeight;     /* 0: the mode's size; else scaled by the pipe */
@@ -210,6 +213,8 @@ struct ArcXeDisplayRequest {
     /* the framebuffer in a place the caller names (core/xe_display.h, fb_fixed): where a firmware's was */
     uint32_t fbFixed;
     uint64_t fbVramOffset, fbCapacity;
+    /* HDMI, by hand (0.23.0): the transmitter row + 1 (0: the configuration table's); DVI mode to an HDMI monitor */
+    uint32_t hdmiLevel, hdmiDvi;
 };
 
 /* flags: bit 0 the preferred mode, bits 1 and 2 positive horizontal and vertical sync, bit 3 it can be lit (a
@@ -225,7 +230,8 @@ struct ArcXeDisplayMode {
 
 struct ArcXeDisplayState {
     uint32_t ready, vbtValid, tookOver, cdclk;
-    uint32_t connected, sinks;      /* a bit per port: something plugged in; a DisplayPort monitor with an EDID */
+    uint32_t connected, sinks;      /* a bit per port: something plugged in; a monitor with an EDID (either kind) */
+    uint32_t hdmiSinks;             /* a bit per port: of those, an HDMI (or DVI) monitor on an HDMI port */
     uint32_t reversed;              /* a bit per port whose lanes the configuration table says are reversed */
     uint32_t heads;                 /* a bit per head that is lit */
     uint32_t cdclkLiveChanges;      /* the core clock raised under the other head's running pipe */
@@ -241,6 +247,13 @@ struct ArcXeDisplayState {
     uint32_t widthMm, heightMm;     /* the monitor's picture, as its EDID says (0: it does not) */
     uint32_t modesets, failures, trainFailures, auxTransfers, auxRetries, auxFailures, frameCount;
     int32_t  lastError;
+    /* HDMI (ArcXe 0.23.0): the head drives TMDS, not DisplayPort (linkRate is then the TMDS clock, lanes 0) */
+    uint32_t hdmi, hdmiLevel, scdcStatus;
+    uint32_t hdmiMode;              /* ... in HDMI mode with an AVI infoframe (else DVI); avi: its PB0 to PB5 */
+    uint8_t  avi[6];
+    uint32_t gmbusTransfers, gmbusNaks, gmbusTimeouts, hpdIsr;
+    /* the monitor's (below): on an HDMI port; an HDMI monitor (else DVI); the TMDS clock it may be sent, kHz */
+    uint32_t sinkHdmiPort, sinkHdmi, sinkMaxTmds, sinkScdc;
     /* the monitor on `port` when active, else on the first port with one that no other head has lit */
     uint32_t monitorPort, sinkMaxRate, sinkMaxLanes, dpcdRev, nmodes;
     char monitor[16];
@@ -248,8 +261,9 @@ struct ArcXeDisplayState {
 };
 
 /* How many outputs this driver lights at once (core/xe_display.h): head 0 is the one a firmware's picture is on,
- * head 1 a second monitor. Every call below that lights, checks or describes something names its head. */
-#define ARCXE_DISPLAY_HEADS     2
+ * head 1 a second monitor (pipe C), head 2 a third (pipe D, ArcXe 0.23.0). Every call below that lights, checks or
+ * describes something names its head. */
+#define ARCXE_DISPLAY_HEADS     3
 
 int  arcxe_core_display_up(void *core);                 /* the engine, then a look at every port: monitors found */
 int  arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req);
@@ -263,9 +277,10 @@ const char *arcxe_core_display_port_name(uint32_t port);
 uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, uint32_t cap);
 /* What a framebuffer of this size takes in video memory, and its row length (core/xe_display.c). */
 uint64_t arcxe_core_display_fb_bytes(uint32_t width, uint32_t height, uint32_t *rowBytes);
-/* The place kept for the second head since the bring-up (ArcXeOptions.displayPlaceOffset): 0 and where it is and
- * how large, or a negative error when none was asked for or it could not be kept. */
-int  arcxe_core_display_kept_place(const void *core, uint64_t *vramOffset, uint64_t *bytes);
+/* A head's part of the place kept since the bring-up (ArcXeOptions.displayPlaceOffset; ARCXE_SECOND_PLACE_BYTES for
+ * each head from 1 on): 0 and where it is and how large, or a negative error when none was asked for, it could not
+ * be kept, or it holds no part for that head. */
+int  arcxe_core_display_kept_place(const void *core, uint32_t head, uint64_t *vramOffset, uint64_t *bytes);
 /* The port the firmware's picture goes out of, 0..4, or -1 when no firmware lit one. */
 int  arcxe_core_display_boot_port(const void *core);
 /*
@@ -284,6 +299,7 @@ struct ArcXeHotplugPins {
     uint32_t live;                  /* the pin says something is plugged in now */
     uint32_t longPulse, shortPulse; /* pulses the card latched since the last look */
     uint32_t controlDdi, controlTc; /* the two hot-plug control registers as read */
+    uint32_t hdmiPorts;             /* ports the configuration table calls HDMI only (taken last by hot-plug) */
 };
 void arcxe_core_display_hotplug_look(void *core, struct ArcXeHotplugPins *out);
 /* One port's monitor read anew, the other ports left alone. 1: a monitor that can be lit; 0: none; -ARCXE_EAGAIN:
@@ -299,6 +315,9 @@ int  arcxe_core_display_monitor(const void *core, uint32_t port, struct ArcXeDis
 int  arcxe_core_display_link_check(void *core, uint32_t head);
 /* A bit per head that is lit. */
 uint32_t arcxe_core_display_heads_lit(const void *core);
+/* A port's hot-plug pin taken as up whatever it says (on), or as it says again (off): for a monitor whose pin stays
+ * down, by hand (Linux's connector forced "on"). The ports forced now, a bit per port. */
+uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on);
 
 /*
  * Frames shown where they were drawn (ArcXe 0.22.0; core/xe_display.c). A process's buffer that holds a frame the
@@ -337,7 +356,7 @@ struct ArcXeFlipState {
         uint32_t active, flipped, slot, flips, unflips;
         uint32_t cursorOn, cursorSide, cursorImages, cursorMoves, cursorShown, cursorHidden;
         int32_t  cursorX, cursorY;
-    } head[2];
+    } head[ARCXE_DISPLAY_HEADS];
 };
 void arcxe_core_display_flip_state(const void *core, struct ArcXeFlipState *out);
 
@@ -376,7 +395,8 @@ static inline uint64_t arcxe_display_boot_fb_keep(uint64_t bytes)
     return ((bytes + 0x1fffffull) & ~0x1fffffull) + (16ull << 20);
 }
 
-/* The second monitor's screen: this much video memory, for every mode's framebuffer (3840 x 2160 fits). */
+/* A further monitor's screen (the second's, the third's): this much video memory each, for every mode's framebuffer
+ * (3840 x 2160 fits). The third's is right behind the second's. */
 #define ARCXE_SECOND_PLACE_BYTES        (32ull << 20)
 
 /* A framebuffer's row length for a width: a multiple of 64 bytes, the plane's unit. Both kexts and the core
@@ -438,17 +458,22 @@ struct ArcXeDisplaySetMode {
  * ARCXE_FN_DISPLAY_SET_MODE with head 1.
  * The two framebuffers do not say they depend on each other (no IOFBDependentID): each has a controller of its
  * own in IOGraphics, so a change of one's connection is not a change of the other's.
+ *
+ * A third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0; config display-heads=3): the same request again, version 2, naming
+ * head 2, for a third framebuffer whose screen is the next ARCXE_SECOND_PLACE_BYTES of BAR 2. Version 1 (head 1, the
+ * field `head` reserved and 0) is still what is asked for the second, so that a pair of kexts that do not match
+ * still gives a second monitor; head 2 is asked for only once head 1's framebuffer was made.
  */
 #define ARCXEFB_FN_SECOND_HEAD          "ArcXeFBSecondHead"
-#define ARCXEFB_SECOND_HEAD_VERSION     1u
+#define ARCXEFB_SECOND_HEAD_VERSION     2u
 struct ArcXeFBSecondHead {
-    uint32_t version;               /* in: ARCXEFB_SECOND_HEAD_VERSION */
-    uint32_t reserved;
-    uint64_t physical;              /* in: the second monitor's screen, a CPU physical address in the card's BAR 2 */
+    uint32_t version;               /* in: 1 (head 1) or ARCXEFB_SECOND_HEAD_VERSION */
+    uint32_t head;                  /* in, version 2: which head, 1 or 2 (version 1: reserved, 0, and the head is 1) */
+    uint64_t physical;              /* in: that monitor's screen, a CPU physical address in the card's BAR 2 */
     uint64_t capacity;              /* in: bytes there for any mode's framebuffer */
-    void *framebuffer;              /* out: the second framebuffer (an IOService), not retained */
+    void *framebuffer;              /* out: the head's framebuffer (an IOService), not retained */
 };
-#define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0, or 1 on the second */
+#define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0, 1 or 2 */
 
 /*
  * Hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; config display-hotplug=1).

@@ -7,8 +7,10 @@
  *
  * Follows Linux v6.12 drivers/gpu/drm/i915/display/intel_bios.c (intel_bios_is_valid_vbt, parse_general_definitions,
  * dvo_port_to_port with xelpd_port_mapping, map_aux_ch, parse_bdb_230_dp_max_link_rate) and intel_vbt_defs.h
- * (struct vbt_header, bdb_header, bdb_general_definitions, child_device_config). Copyright (c) Intel Corporation.
- * Only the general definitions block is read, and of a port only what the first line names.
+ * (struct vbt_header, bdb_header, bdb_general_definitions, child_device_config), and for HDMI map_ddc_pin (direct
+ * on a discrete card), intel_bios_hdmi_level_shift and _intel_bios_hdmi_max_tmds_clock. Copyright (c) Intel
+ * Corporation. Only the general definitions block is read, and of a port only what the first line names, its
+ * DDC pins and the two HDMI settings.
  */
 #include <string.h>
 #include "xe_display.h"
@@ -21,7 +23,9 @@
 
 /* offsets in struct child_device_config */
 #define CHILD_DEVICE_TYPE       2
+#define CHILD_HDMI              7       /* hdmi_level_shifter_value:5 (BDB 158 and later) hdmi_max_data_rate:3 (204) */
 #define CHILD_DVO_PORT          16
+#define CHILD_DDC_PIN           19
 #define CHILD_FLAGS             23      /* efp_routed:1 lane_reversal:1 lspcon:1 iboost:1 hpd_invert:1
                                            use_vbt_vswing:1 dp_max_lane_count:2 */
 #define CHILD_AUX_CHANNEL       25
@@ -58,6 +62,21 @@ static int aux_index(u8 vbt_aux)
     case 0x50: return 8;        /* DP_AUX_E: AUX_CH_E_XELPD */
     case 0x60: return 3;        /* DP_AUX_F: AUX_CH_USBC1 */
     default:   return -1;
+    }
+}
+
+/* hdmi_max_data_rate (HDMI_MAX_DATA_RATE_*) -> kHz, 0: the platform's */
+static u32 hdmi_max_tmds(unsigned int bdb_version, u8 field)
+{
+    if (bdb_version < 204)
+        return 0;
+    switch (field) {
+    case 1: return 297000;
+    case 2: return 165000;
+    case 3: return 594000;
+    case 4: return 340000;
+    case 5: return 300000;
+    default: return 0;
     }
 }
 
@@ -158,6 +177,12 @@ int xe_vbt_parse(const u8 *vbt, size_t len, struct xe_vbt_port ports[XE_PORT_COU
                 v->present = true;
                 v->dp = dp;
                 v->hdmi = hdmi;
+                v->bdb = (u16)bdb_version;
+                v->child_len = (u8)(child_size < sizeof(v->child) ? child_size : sizeof(v->child));
+                memcpy(v->child, c, v->child_len);
+                v->ddc_pin = c[CHILD_DDC_PIN] ? c[CHILD_DDC_PIN] : d->ddc_pin;     /* 0: the platform's */
+                v->hdmi_level = bdb_version >= 158 ? (s8)(c[CHILD_HDMI] & 0x1f) : -1;
+                v->hdmi_max_tmds = hdmi_max_tmds(bdb_version, (u8)(c[CHILD_HDMI] >> 5));
                 v->lane_reversal = (c[CHILD_FLAGS] >> 1) & 1;
                 if (bdb_version >= 244 && (c[CHILD_FLAGS] >> 6))
                     v->max_lanes = (u8)((c[CHILD_FLAGS] >> 6) + 1);

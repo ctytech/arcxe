@@ -2,15 +2,18 @@
 /*
  * Mode setting: the card's display engine, driven by this driver instead of adopted from a firmware.
  *
- * What is here is a head, twice: a pipe and its transcoder, one DisplayPort output (single stream, 8b/10b, up to
- * HBR3), the pipe's primary plane on a linear XRGB8888 framebuffer in video memory, and pipe scaler 1 when the
- * framebuffer is not the mode's size. Head 0 is pipe A, head 1 is pipe C (why C and not B: xe_display.c). Since
+ * What is here is a head, three times: a pipe and its transcoder, one output, the pipe's primary plane on a linear
+ * XRGB8888 framebuffer in video memory, and pipe scaler 1 when the framebuffer is not the mode's size. Head 0 is
+ * pipe A, head 1 pipe C, head 2 pipe D (why not B: xe_display.c). The output is DisplayPort (single stream, 8b/10b,
+ * up to HBR3) or, since ArcXe 0.23.0, HDMI on a port the configuration table calls HDMI only (TMDS up to 340 MHz,
+ * at the pixel clocks Linux has PLL settings for, 8 bits a colour: HDMI mode with an AVI infoframe to an HDMI
+ * monitor, DVI mode to a DVI one; no audio, no scrambling, no deep colour). Since
  * ArcXe 0.22.0 also the pipe's cursor plane, and the primary plane pointed at a client's buffer instead of the
- * head's own framebuffer ("scanouts", below). No HDMI, no DSC, no MST, no power saving.
+ * head's own framebuffer ("scanouts", below). No DSC, no MST, no power saving.
  *
  * Ported from Linux v6.12 drivers/gpu/drm/i915/display (Copyright (c) Intel Corporation, MIT); each file names
  * the functions it follows. The register offsets and bit names below are those of i915_reg.h and of the display
- * headers beside it (intel_display_power_well.h, intel_dp_aux_regs.h, intel_snps_phy_regs.h,
+ * headers beside it (intel_display_power_well.h, intel_dp_aux_regs.h, intel_snps_phy_regs.h, intel_gmbus_regs.h,
  * skl_universal_plane_regs.h, skl_watermark_regs.h, intel_vbt_defs.h); they are written out here because those
  * headers do not compile outside Linux.
  */
@@ -109,6 +112,28 @@ struct xe_device;
 #define   XD_ICP_TC_HPD_SHORT_DETECT(tc) (0x1u << ((tc) * 4))
 #define XD_SHPD_FILTER_CNT              0xc4038
 #define   XD_SHPD_FILTER_CNT_250        0x000f8
+/* the I2C controller of the DDC pins (GMBUS), at the south display's base 0xc0000 */
+#define XD_GMBUS0                       0xc5100         /* rate and pin pair */
+#define   XD_GMBUS_RATE_100KHZ          (0u << 8)
+#define XD_GMBUS1                       0xc5104         /* command */
+#define   XD_GMBUS_SW_CLR_INT           (1u << 31)
+#define   XD_GMBUS_SW_RDY               (1u << 30)
+#define   XD_GMBUS_CYCLE_WAIT           (1u << 25)
+#define   XD_GMBUS_CYCLE_INDEX          (2u << 25)
+#define   XD_GMBUS_CYCLE_STOP           (4u << 25)
+#define   XD_GMBUS_BYTE_COUNT(n)        ((u32)(n) << 16)
+#define   XD_GMBUS_INDEX(i)             ((u32)(i) << 8)
+#define   XD_GMBUS_ADDR(a)              ((u32)(a) << 1)
+#define   XD_GMBUS_READ                 1u
+#define XD_GMBUS2                       0xc5108         /* status */
+#define   XD_GMBUS_INUSE                (1u << 15)
+#define   XD_GMBUS_HW_WAIT_PHASE        (1u << 14)
+#define   XD_GMBUS_HW_RDY               (1u << 11)
+#define   XD_GMBUS_SATOER               (1u << 10)      /* the target did not acknowledge */
+#define   XD_GMBUS_ACTIVE               (1u << 9)
+#define XD_GMBUS3                       0xc510c         /* four bytes of data, the first in the low byte */
+#define XD_GMBUS4                       0xc5110         /* interrupt mask */
+#define XD_GMBUS5                       0xc5120         /* a two-byte index */
 /* port */
 #define XD_DDI_BUF_CTL(port)            (0x64000 + (port) * 0x100)
 #define   XD_DDI_BUF_CTL_ENABLE         (1u << 31)
@@ -142,6 +167,7 @@ struct xe_device;
 #define XD_SNPS_PHY_MPLLB_SSCEN(phy)    XD_SNPS_PHY(phy, 0x168014)
 #define XD_SNPS_PHY_MPLLB_SSCSTEP(phy)  XD_SNPS_PHY(phy, 0x168018)
 #define XD_SNPS_PHY_MPLLB_DIV2(phy)     XD_SNPS_PHY(phy, 0x16801c)
+#define   XD_SNPS_PHY_MPLLB_HDMI_DIV_MASK (7u << 15)
 #define XD_SNPS_PHY_REF_CONTROL(phy)    XD_SNPS_PHY(phy, 0x168188)
 #define   XD_SNPS_PHY_REF_CONTROL_REF_RANGE (0x1fu << 27)
 #define XD_SNPS_PHY_TX_EQ(ln, phy)      XD_SNPS_PHY(phy, 0x168300 + (ln) * 0x10)
@@ -176,17 +202,31 @@ struct xe_device;
 #define   XD_TRANS_DDI_PORT_MASK        (0xfu << 27)
 #define   XD_TRANS_DDI_PORT_OF(v)       ((((v) >> 27) & 0xf) - 1)
 #define   XD_TRANS_DDI_MODE_SELECT_MASK (7u << 24)
+#define   XD_TRANS_DDI_MODE_SELECT_HDMI (0u << 24)
+#define   XD_TRANS_DDI_MODE_SELECT_DVI  (1u << 24)
 #define   XD_TRANS_DDI_MODE_SELECT_DP_SST (2u << 24)
+#define   XD_TRANS_DDI_MODE_OF(v)       (((v) >> 24) & 7)
 #define   XD_TRANS_DDI_BPC_8            (0u << 20)
 #define   XD_TRANS_DDI_BPC_10           (1u << 20)
 #define   XD_TRANS_DDI_PVSYNC           (1u << 17)
 #define   XD_TRANS_DDI_PHSYNC           (1u << 16)
+#define   XD_TRANS_DDI_HIGH_TMDS_CHAR_RATE (1u << 4)
+#define   XD_TRANS_DDI_HDMI_SCRAMBLING  (1u << 0)
 #define XD_TRANS_DDI_FUNC_CTL2(t)       XD_TRANS(t, 0x60404)
 #define XD_TRANS_MSA_MISC(t)            XD_TRANS(t, 0x60410)
 #define   XD_MSA_MISC_SYNC_CLOCK        (1u << 0)
 #define   XD_MSA_MISC_8_BPC             (1u << 5)
 #define   XD_MSA_MISC_10_BPC            (2u << 5)
 #define XD_TRANS_VRR_CTL(t)             XD_TRANS(t, 0x60420)
+/* the transcoder's data islands (infoframes and packets) on an HDMI output */
+#define XD_HSW_TVIDEO_DIP_CTL(t)        XD_TRANS(t, 0x60200)
+#define   XD_VIDEO_DIP_ENABLES          ((1u << 28) | (1u << 23) | (1u << 20) | (1u << 16) | (1u << 12) | (1u << 8) | \
+                                         (1u << 4) | (1u << 0))    /* DRM, AS, VSC, GCP, AVI, VS, GMP, SPD */
+#define   XD_VIDEO_DIP_ENABLE_GCP_HSW   (1u << 16)
+#define   XD_VIDEO_DIP_ENABLE_AVI_HSW   (1u << 12)
+#define XD_HSW_TVIDEO_DIP_GCP(t)        XD_TRANS(t, 0x60210)
+#define XD_HSW_TVIDEO_DIP_AVI_DATA(t, i) XD_TRANS(t, 0x60220 + (i) * 4)
+#define   XD_VIDEO_DIP_DATA_SIZE        32u
 #define XD_DP_TP_CTL(t)                 XD_TRANS(t, 0x60540)
 #define   XD_DP_TP_CTL_ENABLE           (1u << 31)
 #define   XD_DP_TP_CTL_ENHANCED_FRAME_ENABLE (1u << 18)
@@ -300,6 +340,7 @@ struct xe_port_desc {
     u8 phy;                     /* index of the Synopsys PHY, of its PLL and of TRANS_CLK_SEL's select */
     u8 hpd_ddi;                 /* hot-plug pin on the DDI register, or 0xff: the pin is TC pin 0 */
     u8 vbt_dp, vbt_hdmi;        /* the configuration table's names for it (DVO_PORT_DPx, DVO_PORT_HDMIx) */
+    u8 ddc_pin;                 /* its DDC pins' number on the I2C controller when the table names none */
 };
 extern const struct xe_port_desc xe_port_descs[XE_PORT_COUNT];
 
@@ -333,6 +374,10 @@ struct xe_edid_info {
     u8  width_cm, height_cm;
     u8  bpc;                    /* bits a colour the panel says it takes (0: it does not say) */
     u8  extensions;             /* blocks the base block announces */
+    bool hdmi;                  /* a CTA extension with HDMI's vendor block: an HDMI monitor, not a DVI one */
+    bool scdc;                  /* HDMI Forum's block says the monitor has the status registers (SCDC) */
+    bool rgb_qs;                /* its video capability block: the RGB range can be chosen by the AVI infoframe's Q */
+    u32 max_tmds;               /* kHz of TMDS clock the HDMI blocks allow, 0: they do not say */
     struct xe_mode modes[XE_MAX_MODES];
     u32 nmodes;
 };
@@ -340,6 +385,7 @@ struct xe_edid_info {
 /* xe_edid.c: plain parsing, no card */
 bool xe_edid_block_valid(const u8 *block);
 int  xe_edid_parse(const u8 *edid, size_t len, struct xe_edid_info *out);
+u8   xe_edid_cta_vic(const struct xe_mode *m);     /* the CTA-861 number of a mode's timing, 0: none this code knows */
 
 /* --- what the configuration table says about a port ------------------------------------------------------------ */
 struct xe_vbt_port {
@@ -349,10 +395,40 @@ struct xe_vbt_port {
     u8   aux_ch;                /* AUX channel register index */
     u8   max_lanes;             /* 0: no limit given */
     u32  max_rate;              /* kHz of the link, 0: no limit given */
+    u8   ddc_pin;               /* the DDC pins' number on the I2C controller (GMBUS) */
+    s8   hdmi_level;            /* the row of the transmitter table an HDMI output takes, -1: the table's default */
+    u32  hdmi_max_tmds;         /* kHz, 0: no limit given */
+    u8   child[40];             /* the table's entry for the port as it was read (for the log) */
+    u8   child_len;
+    u16  bdb;                   /* the version of the table's data block it was read from */
 };
 
 /* xe_vbt.c */
 int  xe_vbt_parse(const u8 *vbt, size_t len, struct xe_vbt_port ports[XE_PORT_COUNT], char *why, size_t why_len);
+
+/* --- HDMI ------------------------------------------------------------------------------------------------------ */
+/* A TMDS clock this driver can put on an HDMI port: one of the PLL's settings, up to what needs no scrambling. */
+#define XE_HDMI_MIN_TMDS        25000u
+#define XE_HDMI_MAX_TMDS        340000u         /* above: HDMI 2.0's scrambling and the SCDC, not done */
+#define XE_HDMI_SOURCE_MAX_TMDS 594000u         /* what the port could do (intel_hdmi_source_max_tmds_clock) */
+
+/* One setting of a Synopsys PHY's PLL (MPLLB): the register words Linux's tables give, and the clock, kHz. */
+struct xe_mpllb_state {
+    u32 clock;
+    u32 cp, div, div2, fracn1, fracn2, sscen, sscstep;
+};
+
+/* xe_hdmi.c */
+const struct xe_mpllb_state *xe_hdmi_pll_state(u32 clock);
+unsigned int xe_hdmi_pll_states(const struct xe_mpllb_state **states);
+u32  xe_mpllb_clock(const struct xe_mpllb_state *s);
+u32  xe_hdmi_max_tmds(const struct xe_vbt_port *vbt, const struct xe_edid_info *info);
+bool xe_hdmi_clock_ok(const struct xe_vbt_port *vbt, const struct xe_edid_info *info, u32 clock);
+unsigned int xe_hdmi_level(const struct xe_vbt_port *vbt);
+/* The AVI infoframe for RGB at full range of mode m to that monitor, as the DIP registers take it (header, a hole,
+ * the checksum and the 13 data bytes: 18 bytes, 32 written) */
+#define XE_HDMI_AVI_BYTES       18u
+void xe_hdmi_avi_infoframe(const struct xe_edid_info *info, const struct xe_mode *m, u8 out[XE_HDMI_AVI_BYTES]);
 
 /* --- DisplayPort ----------------------------------------------------------------------------------------------- */
 #define XE_DP_MAX_LANES     4
@@ -380,6 +456,7 @@ struct xe_display_port {
     struct xe_vbt_port vbt;
     bool connected;             /* hot-plug pin live */
     bool dp_sink;               /* a DisplayPort receiver answered on the AUX channel */
+    bool hdmi_sink;             /* an HDMI (or DVI) monitor's EDID came over the DDC pins */
     struct xe_dp_sink sink;
     u8   edid[XE_EDID_BLOCK * XE_EDID_MAX_BLOCKS];
     u32  edid_len;
@@ -454,15 +531,19 @@ struct xe_display_cursor {
 
 /*
  * A head: one pipe with its transcoder, lighting one port. Which pipe a head is never changes (xe_display.c,
- * head_pipes): head 0 is pipe A, head 1 is pipe C.
+ * head_pipes): head 0 is pipe A, head 1 is pipe C, head 2 is pipe D.
  */
-#define XE_DISPLAY_HEADS    2
+#define XE_DISPLAY_HEADS    3
 
 struct xe_display_head {
     bool active;
     u8   pipe;                  /* the pipe and transcoder this head is */
     u8   port;                  /* enum xe_port_id */
     u8   bpc;                   /* 8 or 10 */
+    bool hdmi;                  /* the port sends TMDS, not DisplayPort: there is no link */
+    bool hdmi_mode;             /* ... in HDMI mode, with an AVI infoframe and the general control packet (else DVI) */
+    u8   hdmi_level;            /* the transmitter table's row it was lit with */
+    u8   avi[XE_HDMI_AVI_BYTES];    /* the AVI infoframe sent (HDMI mode) */
     struct xe_mode mode;
     struct xe_dp_link link;
     struct xe_display_fb fb;
@@ -509,13 +590,18 @@ struct xe_display {
 
     /* counts, for the report */
     u32  modesets, modeset_failures, aux_transfers, aux_retries, aux_failures, train_failures;
+    u32  gmbus_transfers, gmbus_naks, gmbus_timeouts;
+    u32  hpd_isr;               /* SDEISR as the pins were last looked at (every pin, the table's ports or not) */
+    u32  hpd_force;             /* ports whose pin is taken as up whatever it says (by hand: a monitor whose pin stays
+                                   down, as Linux's connector forced "on"); a bit per enum xe_port_id */
     u32  cdclk_live_changes;    /* the core clock raised while another head's pipe ran */
     int  last_error;
 };
 
 /* what to light */
 struct xe_display_request {
-    int  port;                  /* enum xe_port_id, or -1: the first connected DisplayPort output no other head has */
+    int  port;                  /* enum xe_port_id, or -1: the first port with a monitor no other head has, DisplayPort
+                                   before HDMI (xe_display_auto_port) */
     u32  width, height;         /* 0: the monitor's preferred mode; else the mode of that size (and refresh) */
     u32  refresh_hz;            /* 0: the highest the list has for that size, up to 60 Hz if there is one */
     u32  fb_width, fb_height;   /* 0: the mode's size; else a framebuffer of this size, scaled to the mode */
@@ -532,6 +618,9 @@ struct xe_display_request {
      */
     bool fb_fixed;
     u64  fb_vram_offset, fb_capacity;
+    /* HDMI, by hand: the transmitter row (+1; 0: the table's), and DVI instead of HDMI mode to an HDMI monitor */
+    u8   hdmi_level_plus1;
+    bool hdmi_dvi;
 };
 
 /* xe_display.c */
@@ -547,7 +636,11 @@ void xe_display_fini(struct xe_device *xe);
 int  xe_display_plane_on(struct xe_device *xe, unsigned int head);
 int  xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms);
 int  xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *offset);
+#define XE_HEAD_PLACE_BYTES     (32ull << 20)   /* a head's part of a kept place that holds more than one (3840 x 2160) */
+bool xe_display_kept_place(const struct xe_device *xe, unsigned int head, u64 *start, u64 *bytes);
 int  xe_display_boot_port(const struct xe_device *xe);
+bool xe_display_port_usable(const struct xe_display_port *port);
+int  xe_display_auto_port(const struct xe_display *d, const struct xe_display_head *h);
 const struct xe_mode *xe_display_pick_mode(const struct xe_edid_info *info, u32 width, u32 height, u32 refresh_hz);
 bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, const struct xe_mode *mode);
 u64  xe_display_fb_bytes(u32 width, u32 height, u32 *stride);
@@ -580,6 +673,7 @@ int  xe_display_power_well(struct xe_device *xe, u32 reg, unsigned int idx, bool
 int  xe_display_set_cdclk(struct xe_device *xe, u32 cdclk);
 int  xe_display_dbuf_slices(struct xe_device *xe, u32 mask);
 u32  xe_display_hpd_live(struct xe_device *xe);
+void xe_hex(char *out, const u8 *in, unsigned int n, char sep);
 bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out);
 int  xe_display_read_vbt(struct xe_device *xe);
 
@@ -589,9 +683,23 @@ int  xe_dp_aux_native_write(struct xe_device *xe, unsigned int aux_ch, u32 addr,
 int  xe_dp_read_sink(struct xe_device *xe, unsigned int aux_ch, struct xe_dp_sink *sink);
 int  xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max, u32 *len);
 int  xe_dp_mpllb_enable(struct xe_device *xe, unsigned int phy, u32 rate);
+int  xe_mpllb_enable(struct xe_device *xe, unsigned int phy, const struct xe_mpllb_state *s);
 void xe_dp_mpllb_disable(struct xe_device *xe, unsigned int phy);
+void xe_snps_set_level(struct xe_device *xe, unsigned int phy, unsigned int level);
 int  xe_dp_link_train(struct xe_device *xe, enum xe_port_id port, unsigned int transcoder,
                       const struct xe_dp_sink *sink, struct xe_dp_link *link);
 void xe_dp_link_stop(struct xe_device *xe, enum xe_port_id port, unsigned int transcoder);
+int  xe_dp_edid_assemble(struct xe_device *xe, int (*read_block)(struct xe_device *xe, unsigned int bus,
+                         unsigned int block, u8 *buf), unsigned int bus, u8 *edid, u32 max, u32 *len);
+
+/* xe_gmbus.c: the DDC pins (I2C over the card's GMBUS controller): an HDMI monitor's EDID and its status registers */
+#define XE_DDC_ADDR             0x50
+#define XE_DDC_SEGMENT_ADDR     0x30
+#define XE_SCDC_ADDR            0x54
+int  xe_gmbus_read(struct xe_device *xe, unsigned int pin, u8 addr, u8 index, u8 *buf, unsigned int len);
+int  xe_gmbus_write(struct xe_device *xe, unsigned int pin, u8 addr, const u8 *buf, unsigned int len);
+int  xe_scdc_tmds_config(struct xe_device *xe, unsigned int pin, bool scrambling, bool high_ratio);
+int  xe_gmbus_read_edid(struct xe_device *xe, unsigned int pin, u8 *edid, u32 max, u32 *len);
+bool xe_gmbus_pin_valid(unsigned int pin);
 
 #endif

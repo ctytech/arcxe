@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: MIT
 /*
- * The model's display engine, and up to two DisplayPort monitors on its ports.
+ * The model's display engine, and up to three monitors on its ports: DisplayPort, or HDMI (since ArcXe 0.23.0).
  *
  * It answers what a DG2's display registers answer to the sequence xe_display.c runs: power wells that come up
  * when asked, PLLs that lock, a data buffer, the flash with the configuration table, hot-plug pins, an AUX
  * channel with a receiver behind it (its capability registers, its EDID over I2C, and a link-training state
  * machine that wants the lanes the way the board has them and the voltage levels the test names), pipes that
  * count frames at the rate their timings and their link ratio give, and planes that must be armed on mapped
- * memory. Two pipes are modelled, A and C: the two the driver's heads are. A monitor gets its signal from
- * whichever of their transcoders has the monitor's port selected.
+ * memory. Three pipes are modelled, A, C and D: the three the driver's heads are. A monitor gets its signal from
+ * whichever of their transcoders has the monitor's port selected. An HDMI monitor has no AUX channel: its EDID and
+ * its status registers (SCDC) are behind the DDC pins, which the card's I2C controller (GMBUS) drives; it gets a
+ * picture from TMDS at the clock its transcoder's timings ask for, sent at the transmitter level its board needs.
  *
  * And it keeps count of what real hardware punishes without saying so: a port buffer enabled before its PLL has
  * locked, a transcoder enabled without power, a core clock taken below what a running pipe needs, a slice of the
@@ -22,7 +24,7 @@
 
 #define D(os) (&(os)->disp)
 
-static const unsigned int model_pipes[MOCK_PIPES] = { 0, 2 };       /* pipe A, pipe C */
+static const unsigned int model_pipes[MOCK_PIPES] = { 0, 2, 3 };    /* pipe A, pipe C, pipe D */
 
 static void violation(struct xe_os *os, const char *what)
 {
@@ -32,7 +34,7 @@ static void violation(struct xe_os *os, const char *what)
         snprintf(d->first_violation, sizeof(d->first_violation), "%s", what);
 }
 
-/* The model's number for a pipe (0: A, 1: C), or -1 for a pipe that is not modelled. */
+/* The model's number for a pipe (0: A, 1: C, 2: D), or -1 for a pipe that is not modelled. */
 static int model_of_pipe(unsigned int pipe)
 {
     unsigned int i;
@@ -132,13 +134,37 @@ static u32 cdclk_khz(struct xe_os *os, u32 pll, u32 squash)
     return (pll & XD_DE_PLL_RATIO_MASK) * 38400u / 2 * n / 16;
 }
 
-/* The pixel clock a running transcoder's timings and link ratio give, kHz. */
+/* The clock a PHY's PLL makes by its registers (the formula of intel_mpllb_calc_port_clock), kHz. */
+static u32 pll_clock(struct xe_os *os, unsigned int phy)
+{
+    struct xe_mpllb_state st;
+
+    memset(&st, 0, sizeof(st));
+    st.div = mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV(phy));
+    st.div2 = mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV2(phy));
+    st.fracn1 = mock_peek32(os, XD_SNPS_PHY_MPLLB_FRACN1(phy));
+    st.fracn2 = mock_peek32(os, XD_SNPS_PHY_MPLLB_FRACN2(phy));
+    return xe_mpllb_clock(&st);
+}
+
+/* A transcoder that sends TMDS (HDMI or DVI mode) rather than DisplayPort. */
+static bool transcoder_tmds(struct xe_os *os, unsigned int t)
+{
+    return XD_TRANS_DDI_MODE_OF(mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(t))) <= 1;
+}
+
+/* The pixel clock a running transcoder's timings give, kHz: by its link ratio on DisplayPort, the PLL's own on
+ * HDMI (8 bits a colour: the TMDS clock is the pixel clock). */
 static u32 pipe_clock_khz(struct xe_os *os, unsigned int t)
 {
     const struct xe_port_desc *pd = desc_by_ddi((int)XD_TRANS_DDI_PORT_OF(mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(t))));
     const u32 link_m = mock_peek32(os, XD_PIPE_LINK_M1(t)), link_n = mock_peek32(os, XD_PIPE_LINK_N1(t));
 
-    if (!pd || !link_n)
+    if (!pd)
+        return 0;
+    if (transcoder_tmds(os, t))
+        return pll_locked(os, pd->phy) ? pll_clock(os, pd->phy) : 0;
+    if (!link_n)
         return 0;
     return (u32)((u64)link_m * pll_rate(os, pd->phy) / link_n);
 }
@@ -149,7 +175,17 @@ static struct mock_sink *sink_on_aux(struct xe_os *os, unsigned int ch)
     unsigned int i;
 
     for (i = 0; i < MOCK_SINKS; i++)
-        if (D(os)->sink[i].sink_ddi >= 0 && D(os)->sink[i].sink_aux == (int)ch)
+        if (D(os)->sink[i].sink_ddi >= 0 && !D(os)->sink[i].hdmi && D(os)->sink[i].sink_aux == (int)ch)
+            return &D(os)->sink[i];
+    return NULL;
+}
+
+static struct mock_sink *sink_on_ddc(struct xe_os *os, unsigned int pin)
+{
+    unsigned int i;
+
+    for (i = 0; i < MOCK_SINKS; i++)
+        if (D(os)->sink[i].sink_ddi >= 0 && D(os)->sink[i].hdmi && D(os)->sink[i].ddc_pin == (int)pin)
             return &D(os)->sink[i];
     return NULL;
 }
@@ -376,6 +412,178 @@ static void aux_transaction(struct xe_os *os, unsigned int ch, unsigned int n)
     mock_poke32(os, ctl, XD_AUX_DONE | XD_AUX_MESSAGE_SIZE(rn));
 }
 
+/* --- HDMI ----------------------------------------------------------------------------------------------------------- */
+/*
+ * Does an HDMI monitor get a picture: its port's buffer sending, with the board's lanes, at the transmitter row it
+ * needs on every lane, from a PLL running at one of HDMI's settings, selected as the clock of a transcoder that
+ * runs in HDMI or DVI mode with this port.
+ */
+static bool hdmi_signal(struct xe_os *os, const struct mock_sink *k)
+{
+    static const struct { u8 vswing, pre, post; } trans[] = {
+        { 25, 0, 0 }, { 32, 0, 6 }, { 35, 0, 10 }, { 43, 0, 17 }, { 35, 0, 0 },
+        { 45, 0, 8 }, { 48, 0, 14 }, { 47, 0, 0 }, { 55, 0, 7 }, { 62, 0, 0 },
+    };
+    const struct xe_port_desc *pd = k->hdmi ? desc_by_ddi(k->sink_ddi) : NULL;
+    const int t = pd ? transcoder_of_ddi(os, k->sink_ddi) : -1;
+    const u32 buf = pd ? mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) : 0;
+    unsigned int ln;
+
+    if (!pd || t < 0 || !(buf & XD_DDI_BUF_CTL_ENABLE) || !ddi_well(os, pd->ddi) || !pll_locked(os, pd->phy))
+        return false;
+    if (!!(buf & XD_DDI_BUF_PORT_REVERSAL) != D(os)->board_lanes_reversed)
+        return false;
+    if (!(mock_peek32(os, XD_SNPS_PHY_MPLLB_DIV2(pd->phy)) & XD_SNPS_PHY_MPLLB_HDMI_DIV_MASK) || !pll_clock(os, pd->phy))
+        return false;                       /* (a DisplayPort setting: no TMDS clock) */
+    if (!transcoder_running(os, (unsigned int)t) || !transcoder_tmds(os, (unsigned int)t) ||
+        !(mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(t)) & XD_TRANS_DDI_FUNC_ENABLE) ||
+        XD_TRANS_CLK_SEL_OF(mock_peek32(os, XD_TRANS_CLK_SEL(t))) != pd->phy)
+        return false;
+    if (k->scdc_tmds_config & 0x3)
+        return false;                       /* (it expects scrambled TMDS at a 1/40 clock ratio, which is not sent) */
+    for (ln = 0; ln < 4; ln++)
+        if (mock_peek32(os, XD_SNPS_PHY_TX_EQ(ln, pd->phy)) != (XD_SNPS_PHY_TX_EQ_MAIN(trans[k->hdmi_level].vswing) |
+            XD_SNPS_PHY_TX_EQ_PRE(trans[k->hdmi_level].pre) | XD_SNPS_PHY_TX_EQ_POST(trans[k->hdmi_level].post)))
+            return false;
+    return true;
+}
+
+bool mock_display_hdmi_signal(struct xe_os *os, unsigned int sink)
+{
+    struct mock_sink *k = &D(os)->sink[sink < MOCK_SINKS ? sink : 0];
+    const bool on = sink < MOCK_SINKS && hdmi_signal(os, k);
+
+    if (on)
+        k->hdmi_locks++;
+    return on;
+}
+
+/* A byte of an HDMI monitor's status registers (SCDC): Status_Flags_0 says what it locked to, TMDS_Config what it
+ * was told; the rest read 0. */
+static u8 scdc_reg(struct xe_os *os, const struct mock_sink *k, u32 reg)
+{
+    if (reg == 0x20)
+        return k->scdc_tmds_config;
+    return reg == 0x40 && hdmi_signal(os, k) ? 0x0f : 0;
+}
+
+/*
+ * The I2C controller (GMBUS): a command register write starts a cycle on the pins GMBUS0 names. A target that is
+ * not there, or will not answer, refuses (SATOER) until the software clear. A read cycle's bytes come four at a time
+ * from GMBUS3, each set announced by HW_RDY; after the last, and after a write, the cycle waits (HW_WAIT_PHASE) for
+ * the next one or the stop. The EDID's segment pointer falls back to 0 at a stop, as E-DDC has it.
+ */
+static void gmbus_command(struct xe_os *os, u32 v)
+{
+    struct mock_display *d = D(os);
+    const unsigned int pin = mock_peek32(os, XD_GMBUS0) & 0x1f, cycle = (v >> 25) & 7;
+    struct mock_sink *k = sink_on_ddc(os, pin);
+    const u8 addr = (u8)((v >> 1) & 0x7f);
+    const u32 count = (v >> 16) & 0x1ff;
+
+    mock_poke32(os, XD_GMBUS1, v);
+    if (v & XD_GMBUS_SW_CLR_INT) {
+        d->gmbus.nak = d->gmbus.active = d->gmbus.wait_phase = false;
+        d->gmbus.remaining = 0;
+        return;
+    }
+    if (!(v & XD_GMBUS_SW_RDY))
+        return;
+    if (cycle == 4) {                       /* the stop */
+        d->gmbus.active = d->gmbus.wait_phase = false;
+        d->gmbus.remaining = 0;
+        d->gmbus.stops++;
+        if (k)
+            k->edid_segment = 0;
+        return;
+    }
+    if (!(mock_peek32(os, XD_GMBUS0) & 0x1f))
+        violation(os, "a GMBUS cycle with no pins selected");
+    d->gmbus.active = true;
+    d->gmbus.wait_phase = false;
+    d->gmbus.remaining = 0;
+    d->gmbus.transfers++;
+    if (d->gmbus.nak)
+        return;
+    if (!k || k->ddc_deaf || (addr != XE_DDC_ADDR && addr != XE_DDC_SEGMENT_ADDR && addr != XE_SCDC_ADDR) ||
+        (addr == XE_SCDC_ADDR && !k->scdc) || (addr == XE_DDC_ADDR && !k->edid)) {
+        d->gmbus.nak = true;
+        d->gmbus.naks++;
+        return;
+    }
+    if (cycle & 2) {                        /* an index cycle: the register first */
+        if (addr == XE_DDC_ADDR)
+            k->edid_offset = (u8)(v >> 8);
+        d->gmbus.at = (v >> 8) & 0xff;
+    }
+    if (!(v & XD_GMBUS_READ)) {
+        const u32 data = mock_peek32(os, XD_GMBUS3);
+
+        if (count > 4 || (cycle & 2))
+            violation(os, "a GMBUS write the model does not have (more than four bytes, or indexed)");
+        if (addr == XE_DDC_SEGMENT_ADDR)
+            k->edid_segment = (u8)data;
+        else if (addr == XE_DDC_ADDR)
+            k->edid_offset = (u8)data;
+        else if (addr == XE_SCDC_ADDR && count == 2 && (u8)data == 0x20) {
+            k->scdc_tmds_config = (u8)(data >> 8);
+            k->scdc_writes++;
+        }
+        d->gmbus.wait_phase = true;
+        return;
+    }
+    d->gmbus.addr = addr;
+    d->gmbus.read = true;
+    d->gmbus.remaining = count;
+    if (addr == XE_DDC_ADDR)
+        d->gmbus.at = (u32)k->edid_segment * 256 + k->edid_offset;
+    else if (addr == XE_DDC_SEGMENT_ADDR)
+        violation(os, "a read of the EDID's segment pointer");
+    if (!count)
+        d->gmbus.wait_phase = true;
+}
+
+static u32 gmbus_status(struct xe_os *os)
+{
+    const struct mock_display *d = D(os);
+    u32 v = d->gmbus.active ? XD_GMBUS_ACTIVE : 0;
+
+    if (d->gmbus.nak)
+        v |= XD_GMBUS_SATOER;
+    else if (d->gmbus.remaining)
+        v |= XD_GMBUS_HW_RDY;
+    else if (d->gmbus.wait_phase)
+        v |= XD_GMBUS_HW_WAIT_PHASE;
+    return v;
+}
+
+static u32 gmbus_data(struct xe_os *os)
+{
+    struct mock_display *d = D(os);
+    struct mock_sink *k = sink_on_ddc(os, mock_peek32(os, XD_GMBUS0) & 0x1f);
+    u32 v = 0;
+    unsigned int i;
+
+    if (!d->gmbus.remaining || !k)
+        return 0;
+    for (i = 0; i < 4 && d->gmbus.remaining; i++, d->gmbus.remaining--) {
+        u8 b = 0;
+
+        if (d->gmbus.addr == XE_DDC_ADDR) {
+            b = d->gmbus.at < k->edid_len ? k->edid[d->gmbus.at] : 0;
+            k->edid_offset++;
+        } else if (d->gmbus.addr == XE_SCDC_ADDR) {
+            b = scdc_reg(os, k, d->gmbus.at);
+        }
+        v |= (u32)b << (8 * i);
+        d->gmbus.at++;
+        d->gmbus.bytes++;
+    }
+    if (!d->gmbus.remaining)
+        d->gmbus.wait_phase = true;
+    return v;
+}
+
 /* --- the pipes ----------------------------------------------------------------------------------------------------- */
 /* Frames since the transcoder was enabled, at the rate its timings and its link ratio give. */
 static u32 frame_count(struct xe_os *os, unsigned int m)
@@ -398,12 +606,15 @@ static void arm_plane(struct xe_os *os, unsigned int m, u32 surf)
 {
     struct mock_pipe *d = &D(os)->pipe[m];
     const unsigned int p = model_pipes[m];
-    const unsigned int slice = m * 2;       /* pipe A: slices 1 and 2; pipe C: slices 3 and 4 */
+    const unsigned int bus = p <= 1 ? 0 : 2;    /* pipes A and B: slices 1 and 2; pipes C and D: slices 3 and 4 */
     const u32 ctl = mock_peek32(os, XD_PLANE_CTL(p));
     const u32 stride = mock_peek32(os, XD_PLANE_STRIDE(p)) * 64, size = mock_peek32(os, XD_PLANE_SIZE(p));
     const u32 w = (size & 0xffff) + 1, h = (size >> 16) + 1;
     const u32 wm0 = mock_peek32(os, XD_PLANE_WM(p, 0)), cfg = mock_peek32(os, XD_PLANE_BUF_CFG(p));
     const u32 ddb = ((cfg >> 16) & 0xfff) + 1 - (cfg & 0xfff);
+    const u32 start = cfg & 0xfff, end = (cfg >> 16) & 0xfff;
+    bool starve = false;
+    unsigned int b, q;
     u64 a;
 
     if (!(ctl & XD_PLANE_CTL_ENABLE)) {
@@ -425,12 +636,25 @@ static void arm_plane(struct xe_os *os, unsigned int m, u32 surf)
         }
     }
     d->scan_vram = mock_peek_pte(os, surf) & ~0xfffull;
-    /* a watermark the buffer cannot hold, or none, or too few slices, or blocks beyond the pipe's two slices:
-     * the pipe starves */
-    if (!(wm0 & XD_PLANE_WM_EN) || (wm0 & 0xfff) >= ddb || ((cfg >> 16) & 0xfff) >= 2048 ||
-        !(mock_peek32(os, XD_DBUF_CTL_S(slice)) & XD_DBUF_POWER_STATE) ||
-        (ddb > 1024 && !(mock_peek32(os, XD_DBUF_CTL_S(slice + 1)) & XD_DBUF_POWER_STATE)))
+    /* a watermark the buffer cannot hold, or none, or blocks beyond the bus's two slices or in a slice without
+     * power: the pipe starves */
+    if (!(wm0 & XD_PLANE_WM_EN) || (wm0 & 0xfff) >= ddb || start > end || end >= 2048)
+        starve = true;
+    for (b = start / 1024; !starve && b <= end / 1024; b++)
+        if (!(mock_peek32(os, XD_DBUF_CTL_S(bus + b)) & XD_DBUF_POWER_STATE))
+            starve = true;
+    if (starve)
         d->pipe_status |= XD_PIPE_STATUS_UNDERRUN;
+    /* another pipe on the same bus whose plane is on with some of the same blocks: both read garbage */
+    for (q = 0; q < MOCK_PIPES; q++) {
+        const unsigned int op = model_pipes[q];
+        const u32 ocfg = mock_peek32(os, XD_PLANE_BUF_CFG(op));
+
+        if (q == m || (op <= 1 ? 0u : 2u) != bus || !D(os)->pipe[q].plane_on)
+            continue;
+        if (start <= ((ocfg >> 16) & 0xfff) && (ocfg & 0xfff) <= end)
+            violation(os, "two pipes' planes given the same blocks of the data buffer");
+    }
 }
 
 /* The plane's surface register was written: the plane scans out from there after the next vertical blank (at once
@@ -579,10 +803,16 @@ bool mock_display_read(struct xe_os *os, u32 off, u32 *v)
     case 0xc4034:
         *v = raw | d->hpd_latch_tc;
         return true;
+    case XD_GMBUS2:
+        *v = gmbus_status(os);
+        return true;
+    case XD_GMBUS3:
+        *v = gmbus_data(os);
+        return true;
     case 0xc4000:
         *v = 0;
         for (s = 0; s < MOCK_SINKS; s++) {
-            if (d->sink[s].sink_ddi < 0)
+            if (d->sink[s].sink_ddi < 0 || d->sink[s].hpd_low)
                 continue;
             for (p = 0; p < XE_PORT_COUNT; p++) {
                 const struct xe_port_desc *pd = &xe_port_descs[p];
@@ -672,6 +902,9 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
     case 0x102080:
         d->spi_addr = value;
         return false;
+    case XD_GMBUS1:
+        gmbus_command(os, value);
+        return true;
     case 0xc4030:
     case 0xc4034: {
         /* the enables are kept; a detect bit written as 1 is cleared (0x3 of each pin's four bits) */
@@ -705,12 +938,28 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
                     violation(os, "a transcoder enabled without a core clock");
                 if (!(func & XD_TRANS_DDI_FUNC_ENABLE) || !pd)
                     violation(os, "a transcoder enabled before its DDI function");
-                else if (!(mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) & XD_DDI_BUF_CTL_ENABLE) || !pll_locked(os, pd->phy))
+                else if (transcoder_tmds(os, t) ? !pll_locked(os, pd->phy) :
+                         !(mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) & XD_DDI_BUF_CTL_ENABLE) || !pll_locked(os, pd->phy))
                     violation(os, "a transcoder enabled on a port that is not running");
                 if (mock_peek32(os, XD_PLANE_CTL(t)) & XD_PLANE_CTL_ENABLE)
                     violation(os, "a transcoder enabled with its plane already on");
-                if (!mock_peek32(os, XD_PIPE_LINK_N1(t)) || !mock_peek32(os, XD_PIPE_DATA_N1(t)))
+                if (!transcoder_tmds(os, t) && (!mock_peek32(os, XD_PIPE_LINK_N1(t)) || !mock_peek32(os, XD_PIPE_DATA_N1(t))))
                     violation(os, "a transcoder enabled without its link ratios");
+                if (XD_TRANS_DDI_MODE_OF(func) == 1 && (mock_peek32(os, XD_HSW_TVIDEO_DIP_CTL(t)) & XD_VIDEO_DIP_ENABLES))
+                    violation(os, "a DVI transcoder enabled with data islands on");
+                if (XD_TRANS_DDI_MODE_OF(func) == 0 && (mock_peek32(os, XD_HSW_TVIDEO_DIP_CTL(t)) & XD_VIDEO_DIP_ENABLE_AVI_HSW)) {
+                    /* an AVI infoframe a monitor takes: its header, and bytes that sum to 0 (the hole at 3 aside) */
+                    u8 b[32], sum = 0;
+                    unsigned int k;
+
+                    for (k = 0; k < 32; k++)
+                        b[k] = (u8)(mock_peek32(os, XD_HSW_TVIDEO_DIP_AVI_DATA(t, k / 4)) >> (8 * (k % 4)));
+                    for (k = 0; k < 18; k++)
+                        if (k != 3)
+                            sum = (u8)(sum + b[k]);
+                    if (b[0] != 0x82 || b[1] != 2 || b[2] != 13 || b[3] || sum)
+                        violation(os, "an HDMI transcoder enabled with an AVI infoframe no monitor takes");
+                }
                 if (cdclk_khz(os, mock_peek32(os, 0x46070), mock_peek32(os, 0x46008)) < (pipe_clock_khz(os, t) + 1) / 2)
                     violation(os, "a transcoder enabled with a core clock too slow for its pixel rate");
                 mp->pipe_start_us = xe_os_time_us();
@@ -748,10 +997,19 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
     }
     for (s = 0; s < 4; s++) {
         if (off == (u32)XD_DBUF_CTL_S(s)) {
-            /* (slices 1 and 2 are pipe A's, 3 and 4 pipe C's) */
-            if (d->model_pipe && !(value & XD_DBUF_POWER_REQUEST) && (mock_peek32(os, off) & XD_DBUF_POWER_STATE) &&
-                transcoder_running(os, model_pipes[s / 2]) && d->pipe[s / 2].plane_on)
-                violation(os, "a slice of the data buffer switched off under the pipe that uses it");
+            /* (slices 1 and 2 are on pipe A's bus, 3 and 4 on the bus of pipes C and D) */
+            if (d->model_pipe && !(value & XD_DBUF_POWER_REQUEST) && (mock_peek32(os, off) & XD_DBUF_POWER_STATE)) {
+                unsigned int q;
+
+                for (q = 0; q < MOCK_PIPES; q++) {
+                    const unsigned int op = model_pipes[q], bus = op <= 1 ? 0 : 2;
+                    const u32 cfg = mock_peek32(os, XD_PLANE_BUF_CFG(op));
+
+                    if (transcoder_running(os, op) && d->pipe[q].plane_on && s >= bus + (cfg & 0xfff) / 1024 &&
+                        s <= bus + ((cfg >> 16) & 0xfff) / 1024)
+                        violation(os, "a slice of the data buffer switched off under the pipe that uses it");
+                }
+            }
             mock_poke32(os, off, (value & ~XD_DBUF_POWER_STATE) | ((value & XD_DBUF_POWER_REQUEST) ? XD_DBUF_POWER_STATE : 0));
             return true;
         }
@@ -793,6 +1051,7 @@ void mock_display_reset(struct xe_os *os)
     for (s = 0; s < MOCK_SINKS; s++) {
         d->sink[s].sink_ddi = -1;
         d->sink[s].sink_aux = -1;
+        d->sink[s].ddc_pin = -1;
         memcpy(d->sink[s].dpcd, base, sizeof(base));
         memcpy(d->sink[s].dpcd_ext, ext, sizeof(ext));
     }
@@ -821,6 +1080,20 @@ void mock_display_plug(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u3
 void mock_display_plug_second(struct xe_os *os, int ddi, int aux_ch, const u8 *edid, u32 edid_len)
 {
     plug(os, 1, ddi, aux_ch, edid, edid_len);
+}
+
+void mock_display_plug_hdmi(struct xe_os *os, unsigned int sink, int ddi, int ddc_pin, u8 level, const u8 *edid,
+                            u32 edid_len)
+{
+    struct mock_sink *k;
+
+    if (sink >= MOCK_SINKS)
+        return;
+    k = &D(os)->sink[sink];
+    plug(os, sink, ddi, -1, edid, edid_len);
+    k->hdmi = true;
+    k->ddc_pin = ddc_pin;
+    k->hdmi_level = level < 10 ? level : 9;
 }
 
 void mock_display_set_vbt(struct xe_os *os, const u8 *vbt, u32 len)

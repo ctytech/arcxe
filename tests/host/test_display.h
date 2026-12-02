@@ -85,6 +85,11 @@ static u32 disp_make_vbt(u8 *out, bool reversed, unsigned int bdb_version)
         c[16] = child[k].dvo_port;
         c[23] = (u8)(0xc0 | (reversed ? 0x02 : 0));     /* four lanes; lane_reversal */
         c[25] = child[k].aux;
+        if (child[k].dvo_port == 2) {
+            c[7] = 7;                                   /* the HDMI port: transmitter row 7 (not the default 9), the
+                                                         * platform's TMDS limit */
+            c[19] = 3;                                  /* its DDC pins */
+        }
     }
     return 48 + bdb_size;
 }
@@ -839,8 +844,9 @@ static void test_display_two_heads(void)
     CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 2);
     CHECK(d->ports[XE_PORT_B].dp_sink && d->ports[XE_PORT_D].dp_sink && xe_display_boot_port(&xe) == -1);
     /* a head that is none */
-    CHECK(xe_display_modeset(&xe, 2, &req) == -XE_ENODEV && xe_display_check(&xe, 2, 10) == -XE_ENODEV);
-    CHECK(xe_display_plane_on(&xe, 2) == -XE_ENODEV && xe_display_place(&xe, 2, SZ_2M, &place) == -XE_ENODEV);
+    CHECK(xe_display_modeset(&xe, XE_DISPLAY_HEADS, &req) == -XE_ENODEV && xe_display_check(&xe, XE_DISPLAY_HEADS, 10) == -XE_ENODEV);
+    CHECK(xe_display_plane_on(&xe, XE_DISPLAY_HEADS) == -XE_ENODEV &&
+          xe_display_place(&xe, XE_DISPLAY_HEADS, SZ_2M, &place) == -XE_ENODEV);
 
     /* head 0 takes the first monitor, as it always did; nothing of pipe C is touched */
     CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].port == XE_PORT_B && d->head[0].pipe == 0);
@@ -863,11 +869,14 @@ static void test_display_two_heads(void)
     CHECK((mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(XD_PW_IDX_PW_A)));
     CHECK((mock_peek32(os, 0x45454) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45454) & XD_PWR_WELL_REQ(1)));
     CHECK((mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(7)) && (mock_peek32(os, 0x45444) & XD_PWR_WELL_REQ(1)));
-    /* slices 3 and 4 for pipe C beside 1 and 2 for pipe A; a plane's blocks counted from its own bus's first slice */
+    /* slices 3 and 4 powered for pipe C (Linux's rule), of which it uses slice 3's blocks (slice 4's are pipe D's),
+     * beside 1 and 2 for pipe A; a plane's blocks counted from its own bus's first slice, the cursor's 32 at the top
+     * of the head's own */
     CHECK((xe_os_read32(os, 0x45008) & (1u << 30)) && (xe_os_read32(os, 0x44fe8) & (1u << 30)));
     CHECK((xe_os_read32(os, 0x44300) & (1u << 30)) && (xe_os_read32(os, 0x44304) & (1u << 30)));
-    CHECK(mock_peek32(os, 0x7227c) == (2015u << 16) && mock_peek32(os, 0x7027c) == (2015u << 16));
-    CHECK(mock_peek32(os, 0x7217c) == mock_peek32(os, 0x7017c) && mock_peek32(os, 0x72240) == mock_peek32(os, 0x70240));
+    CHECK(mock_peek32(os, 0x7227c) == (991u << 16) && mock_peek32(os, 0x7027c) == (2015u << 16));
+    CHECK(mock_peek32(os, 0x7217c) == ((1023u << 16) | 992u) && mock_peek32(os, 0x7017c) == ((2047u << 16) | 2016u));
+    CHECK(mock_peek32(os, 0x72240) == mock_peek32(os, 0x70240));
     /* its own timings and link ratios, its own framebuffer behind its own range of the global GTT */
     CHECK(mock_peek32(os, 0x62000) == mock_peek32(os, 0x60000) && mock_peek32(os, 0x6200c) == mock_peek32(os, 0x6000c));
     CHECK(mock_peek32(os, 0x62040) == mock_peek32(os, 0x60040) && mock_peek32(os, 0x6201c) == 0x09ff059f);
@@ -882,6 +891,8 @@ static void test_display_two_heads(void)
     arcxe_core_display_state(&xe, 0, &st);
     CHECK(st.active && st.port == XE_PORT_B && st.monitorPort == XE_PORT_B && st.heads == 3 && !st.cdclkLiveChanges);
     arcxe_core_display_state(&xe, 2, &st);
+    CHECK(!st.active && st.ready && !st.nmodes && st.heads == 3);             /* (no monitor is left for head 2) */
+    arcxe_core_display_state(&xe, XE_DISPLAY_HEADS, &st);
     CHECK(!st.active && !st.ready && !st.nmodes);
     /* the port head 1 has lit is not head 0's either */
     req.port = XE_PORT_D;
@@ -941,10 +952,12 @@ static void test_display_two_heads(void)
     CHECK(xe_display_place(&xe, 1, 40 * (u64)SZ_1M, &place2) == -XE_EBUSY);
     CHECK(xe_display_place(&xe, 1, 65 * (u64)SZ_1M, &place2) == -XE_E2BIG && d->head[1].place_offset == place);
 
-    /* head 0 dark with head 1 lit: pipe C alone keeps its slices and the clock */
+    /* head 0 dark with head 1 lit: pipe C alone keeps its slices and the clock; slice 1 stays on (Linux keeps it on
+     * always), slice 2 goes */
     xe_display_head_off(&xe, 0);
     CHECK(!d->head[0].active && d->head[1].active && xe_display_check(&xe, 1, 50) == 0 && os->disp.pipe[1].plane_on);
-    CHECK(!(xe_os_read32(os, 0x45008) & (1u << 30)) && (xe_os_read32(os, 0x44300) & (1u << 30)) && d->cdclk == 489600);
+    CHECK((xe_os_read32(os, 0x45008) & (1u << 30)) && !(xe_os_read32(os, 0x44fe8) & (1u << 30)) &&
+          (xe_os_read32(os, 0x44300) & (1u << 30)) && d->cdclk == 489600);
     CHECK(!(mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(XD_PW_IDX_PW_A)) && (mock_peek32(os, 0x45404) & XD_PWR_WELL_REQ(7)));
     /* ... and head 0 again beside it, on the monitor that is free */
     req = (struct xe_display_request){ .port = -1 };
@@ -983,7 +996,7 @@ static void test_display_two_heads(void)
         mock_display_plug(os, 1, 1, disp_edid, sizeof(disp_edid));
         mock_display_plug_second(os, 7, 7, disp_edid, sizeof(disp_edid));
         live0 = xe.vram_mgr.live;
-        CHECK(arcxe_core_display_kept_place(&xe, &at, &n) == 0 && at == kept.display_place_offset && n == ARCXE_SECOND_PLACE_BYTES);
+        CHECK(arcxe_core_display_kept_place(&xe, 1, &at, &n) == 0 && at == kept.display_place_offset && n == ARCXE_SECOND_PLACE_BYTES);
         /* nobody else is given any of it */
         CHECK(xe_ttm_vram_mgr_alloc(&xe, 200 * (u64)SZ_1M, SZ_2M, XE_VRAM_ALLOC_VISIBLE, &got) != 0);
         CHECK(xe_ttm_vram_mgr_alloc(&xe, 4 * (u64)SZ_1M, SZ_2M, XE_VRAM_ALLOC_VISIBLE, &got) == 0);
@@ -1005,7 +1018,7 @@ static void test_display_two_heads(void)
         os = up_to_stage(&xe, XE_STAGE_MEM_REBIND, &bad_place);
         if (!os)
             return;
-        CHECK(arcxe_core_display_kept_place(&xe, &at, &n) == -XE_ENODEV && xe.vram_mgr.place_size == 0);
+        CHECK(arcxe_core_display_kept_place(&xe, 1, &at, &n) == -XE_ENODEV && xe.vram_mgr.place_size == 0);
         mock_destroy(os);
     }
 
@@ -1158,29 +1171,34 @@ static void test_fb_modes(void)
 
     /* the second framebuffer adopted nothing: what ArcXe lit on its head 1 is its first picture, if it is whole */
     bad = disp;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the first head's is not the second's) */
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the first head's is not the second's) */
     bad.head = 1;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) == NULL && arcxefb_display_check(&bad, &geom) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) == NULL && arcxefb_display_check(&bad, &geom) != NULL);
+    /* (a third framebuffer's, ArcXeFB 0.9.0: the word for head 2, and only for head 2) */
+    bad.head = 2;
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL &&
+          arcxefb_display_check_place(&bad, 2, disp.screen.physical, disp.screen.capacity) == NULL);
+    bad.head = 1;
     /* (the memory it was made with, and no other: macOS has had that mapped since WindowServer started) */
     bad.screen.physical += 0x200000;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
     bad = disp; bad.head = 1;
-    CHECK(arcxefb_display_check_second(&bad, 0, disp.screen.capacity) != NULL);
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity + 0x200000) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, 0, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity + 0x200000) != NULL);
     bad = disp; bad.head = 1; bad.screen.rowBytes = 10304;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
     bad = disp; bad.head = 1; bad.screen.capacity = 10240ull * 1440 - 1;
-    CHECK(arcxefb_display_check_second(&bad, bad.screen.physical, bad.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, bad.screen.physical, bad.screen.capacity) != NULL);
     bad = disp; bad.head = 1; bad.screen.scaled = 1;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
     bad = disp; bad.head = 1; bad.screen.modeIndex = 0;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
     bad = disp; bad.head = 1; bad.screen.width = 1920; bad.screen.rowBytes = 7680; bad.screen.height = 1080;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the mode lit is 2560 x 1440) */
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);              /* (the mode lit is 2560 x 1440) */
     bad = disp; bad.head = 1; bad.edidBytes = 100;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
     bad = disp; bad.head = 1; bad.version = 1;
-    CHECK(arcxefb_display_check_second(&bad, disp.screen.physical, disp.screen.capacity) != NULL);
+    CHECK(arcxefb_display_check_place(&bad, 1, disp.screen.physical, disp.screen.capacity) != NULL);
 
     /* a monitor plugged in again (ArcXeFB 0.7.0): either framebuffer takes what is lit in the memory it has had,
      * of another size than the picture before too, which the first word's check would not */
@@ -1422,6 +1440,7 @@ static void test_hotplug_decide(void)
     unsigned int i;
 
     memset(&s, 0, sizeof(s));
+    memset(heads, 0, sizeof(heads));        /* (a third head, 0.23.0: not usable unless a test says so) */
     /* two heads that show the monitors on B and D, both pins up: nothing, look after look */
     heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 1 };
     heads[1] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 3 };
@@ -1622,6 +1641,28 @@ static void test_hotplug_decide(void)
     heads[1] = (struct arcxe_hotplug_head){ .usable = 0, .lit = 1, .port = 9 };
     arcxe_hotplug_decide(&s, 0, ~0u, ~0u, heads, 1, &step);
     CHECK(!step.todo[0] && !step.todo[1]);
+
+    /* three heads (0.23.0): two that show nothing, monitors on C (an HDMI port: late) and D. DisplayPort first, as at
+     * boot: the first free head takes D, the next C; and a head comes to a late port when nothing else is free */
+    {
+        const u32 C = 1u << 2;
+
+        memset(&s, 0, sizeof(s));
+        s.late = C;
+        heads[0] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 1, .port = 1 };
+        heads[1] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 0, .port = 0 };
+        heads[2] = (struct arcxe_hotplug_head){ .usable = 1, .lit = 0, .port = 0 };
+        arcxe_hotplug_decide(&s, B | C | D, 0, 0, heads, 1, &step);
+        CHECK(step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 3 && step.todo[2] == ARCXE_HOTPLUG_COME && step.port[2] == 2);
+        CHECK(!step.todo[0]);
+        heads[2].usable = 0;
+        arcxe_hotplug_decide(&s, B | C, 0, 0, heads, 1, &step);
+        CHECK(step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 2);
+        /* ... a head's own last port first, even a late one */
+        arcxe_hotplug_lit(&s, 1, 2);
+        arcxe_hotplug_decide(&s, B | C | D, 0, 0, heads, 1, &step);
+        CHECK(step.todo[1] == ARCXE_HOTPLUG_COME && step.port[1] == 2);
+    }
 }
 
 #endif

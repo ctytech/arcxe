@@ -1,4 +1,92 @@
-# ArcXe development handoff — 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; branch `mode-setting`, committed, not pushed, in no release)
+
+The owner asked: "Finalise the development of the HDMI and third monitor support for this project under the
+mode-setting branch, all the implementation should be done(see the diff) but some extra modification for the test
+may also include, so please review the implementation, make sure it is clean, all three monitors(include the HDMI
+one) are plugged in the A750 on the physical PC and it is ready for developmnt&testing". Asked in a question
+dialog, the owner said the kexts may be installed on `<physical-pc>`, `display-heads=3` set (with
+`display-force-port=3` kept) and the PC restarted "as needed", for that session. The work under review had been
+written in an earlier session the same day (its installs on the PC are the backups of 14:33 to 14:59); the account
+of the design is [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a, "HDMI" and "A third monitor".
+
+- **What exists** (one commit on `mode-setting` on top of `main`'s `b501688`, made at the owner's word "Commit the
+  changes and install the fixed Metal bundle"; not pushed: 28 files changed and four
+  new, `kexts/ArcXe/core/xe_gmbus.c`, `kexts/ArcXe/core/xe_hdmi.c`, `tests/host/test_hdmi.h`,
+  `tools/arcxe-displays.c`):
+  - *HDMI* (core): DDC over GMBUS (`xe_gmbus.c`, after Linux v6.12 `intel_gmbus.c`); Linux's 44 `dg2_hdmi_*`
+    MPLLB settings (`xe_hdmi.c`; Linux 6.12 computes none); the configuration table's DDC pin, transmitter level
+    and HDMI clock limit for each port; the CTA blocks' HDMI and HDMI Forum data blocks; a head lit in Linux's
+    order for HDMI (transcoder before `DDI_BUF_CTL`), in HDMI mode with a general control packet and an AVI
+    infoframe to an HDMI monitor and in DVI mode to a DVI one (or by hand: `dvi`), up to 340 MHz of TMDS,
+    SCDC scrambling switched off where a monitor had it on; the transmitter level from the table or `level=`.
+  - *A third head* (core and kexts): pipe D, data buffer slice 4 (the second head keeps slice 3 alone), 32 MiB of
+    video memory kept for each further head; the kext's per-head arrays, the AGDC object naming three
+    framebuffers, ArcXeFB making the third from a version 2 request; DisplayPort monitors taken before HDMI ones.
+  - *A pin that stays low*: port C's hot-plug pin (SDEISR bit 18) never rises on this PC with the HDMI monitor on,
+    so `display-force-port=<1..5>` in the config and `force` / `unforce` / `detect port=C` in the sysctl.
+  - `tools/arcxe-displays.c`: macOS's displays as CoreGraphics sees them (mirror sets, the main one), and
+    `unmirror` / `main <n>`. `tools/arcxe-report.sh` prints the third head.
+- **What this session changed in it.** Review found the design and the register sequences right; what changed is
+  cleanup: one hex writer (`xe_hex`) for the EDID, table and infoframe dumps; the alias `port_usable` and two
+  wrappers kept for the old "second" names gone (`arcxe_agdc_second`, `arcxe_display_check_second`); words that
+  still said every HDMI head is sent as DVI; ArcXeFB's log lines for the second and third framebuffers say which;
+  every status line of a head now says "HDMI 148500 kHz" for HDMI (four of them printed "x 0", the lanes of a
+  DisplayPort link, after a `check head=2`), through one helper (`linkWords`); the registry's `Output` for DVI mode
+  says "HDMI in DVI mode". Tests: the third head's check of a framebuffer's place. `tests/run.sh`: **103,873 checks,
+  0 failed** (it was 103,544 at 0j).
+- **A fault found on the PC, not of this branch's making, fixed in the Metal bundle's gate.** At the first boot (18:32)
+  the three monitors lit, but WindowServer's gate in the Metal bundle answered "no device" with "card ready 0"
+  at 18:32:00.153: the kernel had made the pipe ready at .145 and its third screen at .151, so the bring-up ended
+  as the gate looked. The gate read `ArcXeServing` and then `ArcXeBringUpEnded`, which the kernel sets in the other
+  order, so a bring-up that ended between the two reads looked like one that ended without serving. CoreDisplay,
+  with the AGDC object opened and no Metal device, then aborted (`__assert_rtn` in
+  `CoreDisplay_CreateDisplayForCGXDisplayDevice`, `WindowServer-2026-12-02-183210.ips`); the WindowServer launchd
+  started next was refused the session, which was still bound to the dead one, and composited in software
+  (`BootSet=S`, no flips). The twenty boots before it in the trace all took the grant, so this is a narrow race,
+  as likely with two monitors. `metal/ArcXeMTLDriver.m` now reads `ArcXeBringUpEnded` first and logs the reason
+  in public (it was `<private>`). The bundle built with it (`out/hdmi-metal`, from release 0.22.0's Mesa and
+  translator) differs from release 0.22.0's in that one file of 45 (`Contents/MacOS/ArcXeMTLDriver`, sha256
+  `7e576682...`); no warnings. Installed on the PC at the owner's word (above) with
+  `install_metal.sh --bundle`, the list left as it was. The race itself was not made to happen again: it is a
+  matter of microseconds.
+- **On the PC, as it went.** 18:32: the build reviewed (`b0118472...`), `display-heads=3` added: three heads lit,
+  the fault above. 18:38, a restart alone: the grant, `BootSet=M`, 204 frames flipped in the first minute (179, 15
+  and 10 on the three screens). 18:42, the last build: as at 18:38; `check`, `check head=1` and `check head=2`
+  passed; macOS lists three displays, none mirrored: G25H4 (port B, pipe A, main, at 0,0), the AOC 24P2W1DG5
+  (port C, HDMI, pipe D, 1920 x 1080 at 60 Hz, HDMI mode, AVI PB0-5 `25 12 28 00 10 00`, transmitter level 9,
+  at 2560,0) and MAG 273Q X24 (port D, pipe C, at 4480,0). **Asked in a question dialog afterwards whether the
+  HDMI monitor shows a steady picture, the owner said "It looks right"** (the AOC with the desktop, in HDMI mode;
+  the test picture's grey ramp was not put on it). In the earlier session, on another HDMI monitor (2880 x 1920),
+  the owner had seen the desktop in DVI mode as a flickering blue screen with white lines at 1920 x 1080,
+  flickering still at 1280 x 720, and the driver's test picture there with steady colour bars and checkerboard but
+  a grey ramp that flashed as a whole; the MAG through pipe D was steady, that monitor through pipe C was not.
+  HDMI mode with the AVI infoframe was written for that; that monitor is no longer plugged in and was not seen in
+  HDMI mode. 18:50, the fixed gate installed: its line "a device: WindowServer one-shot mark consumed (claim
+  error 0, card ready 1 ...)", the grant, `BootSet=M`, flips on the three heads (160, 22 and 13 in the first
+  minute), the three checks passed, three displays as before; other programs still given devices by the list,
+  loginwindow and SecurityAgent still kept off.
+- **What the PC is left as.** ArcXe 0.23.0 (binary sha256 `344466e9...`) and ArcXeFB 0.9.0 (`e4d582ee...`), the
+  bytes of the last build (`out/hdmi-final2`; in `~/arcxe-dev/hdmi/kexts-final2` there); the Metal bundle of
+  `out/hdmi-metal` (`~/arcxe-dev/hdmi/metal` there: release 0.22.0's but for the gate); `/Library/ArcXe/config` = 0.22.0's lines with `display-heads=3` (was 2)
+  and `display-force-port=3` (before: `config.pre-hdmi-20261202`, and `config.pre-heads3-20261202` with only the
+  heads line different). `/Library/ArcXe/backup/20261202-142755` holds 0.22.0's kexts. **The way back**:
+  `display-heads=2` and no `display-force-port` line, then a restart, for two DisplayPort monitors as before (the
+  new kexts); or all of it: `sudo ~/ArcXe-0.22.0/package/install.sh --with-fb`, `sudo
+  ~/ArcXe-0.22.0/package/install_metal.sh --bundle ~/ArcXe-0.22.0/out/metal/ArcXeMTLDriver.bundle`,
+  `config.pre-hdmi-20261202` copied back, a restart. OpenCore and the boot arguments: untouched.
+- **Open.** The test picture's grey ramp on the AOC, and the earlier 2880 x 1920 monitor in HDMI mode (above;
+  the test picture by hand, `sudo sysctl debug.arcxe_display="1920x1080@60 head=2 port=C"`, needs the head free
+  of macOS: `display-heads=2` and a restart first, as the earlier session did); should a monitor flicker, `dvi`,
+  `level=` and the infoframe's quantisation range are the knobs that exist. Whether the TC1 pin (SDEISR bit 25,
+  always up here) follows the HDMI connector: someone must pull the cable while it is read. HDMI hot-plug as a whole (the forced port's monitor goes only when DDC stops answering).
+  Scrambling above 340 MHz, audio, deep colour; an HDMI monitor on a DisplayPort connector through a passive
+  adapter (not looked for). Minutes, not hours; no sleep; no virtual machine.
+- **The checks to repeat after any change here:** `tests/run.sh`; on the PC `tools/arcxe-report.sh` (three heads,
+  `Granted=Yes`, `BootSet=M`, each head's flip line), `sudo sysctl debug.arcxe_display=check`, `="check head=1"`,
+  `="check head=2"`, `~/arcxe-displays` (three, none mirrored), a mode change on the HDMI display with
+  `~/arcxe-modes -d 2`, a restart, and the owner's eyes on all three monitors.
 
 ## 0j. 2026-12-02: frames shown where they are drawn: no copy of a frame, and the pointer on the card's cursor plane (ArcXe 0.22.0, ArcXeFB 0.8.0 and a new Metal bundle; developed on branch `zero-copy-frames`, merged into `main` and released the same day)
 

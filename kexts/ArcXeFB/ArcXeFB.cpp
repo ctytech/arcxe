@@ -84,6 +84,10 @@
 // (no IOFBDependentID): IOGraphics gives each a controller of its own, so a change of the second monitor's
 // connection is processed for that framebuffer alone and the first display is not built anew with it.
 //
+// A third monitor (0.9.0): ArcXe's config display-heads=3 asks the first framebuffer for a third object as it asks
+// for the second (the request names head 2, and its memory is the 32 MiB behind the second's), and everything said of
+// the second above holds for it. The first one keeps both; a third is made only once the second is there.
+//
 // The pointer on the card's cursor plane (0.8.0). With display-flip=1 in ArcXe's config a frame of the desktop is
 // shown from the buffer the card drew it into, which this screen's memory is no part of: a pointer drawn into that
 // memory would not be seen. So before the pointer is drawn it is offered to ArcXe (arcxe_bridge.h, ARCXE_FN_CURSOR),
@@ -130,7 +134,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.8.0"
+#define ARCXEFB_VERSION "0.9.0"
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -319,15 +323,19 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     volatile bool fStopping = false;
     arcxefb_geom fGeom {};
     // Which of ArcXe's heads this framebuffer shows: 0, the one on the picture a firmware lit (matched by IOKit),
-    // or 1, the second monitor's (made by the first: makeSecondHead). The second is offline until ArcXe has lit
-    // its monitor and said so; fOnline is what IOGraphics is told of the connection.
+    // or 1 or 2, a further monitor's (made by the first: makeSecondHead). A further one is offline until ArcXe has
+    // lit its monitor and said so; fOnline is what IOGraphics is told of the connection.
     uint32_t fHead = 0;
     volatile bool fOnline = true;
     volatile bool fStarted = false;             // start() has ended well
-    ArcXeIntelFramebuffer *fSecond = nullptr;   // on the first: the second, once it was asked for (retained)
-    bool fSecondMaking = false;                 // ... and that somebody is making it now (both under fModeLock)
+    static const uint32_t kHeads = 3;           // (ARCXE_DISPLAY_HEADS)
+    ArcXeIntelFramebuffer *fExtra[kHeads] = {}; // on the first: the further ones by head, once asked for (retained)
+    bool fExtraMaking[kHeads] = {};             // ... and that somebody is making one now (both under fModeLock)
     IOReturn makeSecondHead(ArcXeFBSecondHead *req);
-    uint64_t fPlaceCapacity = 0;                // on the second: how much memory its screen has for any mode
+    uint64_t fPlaceCapacity = 0;                // on a further one: how much memory its screen has for any mode
+    const char *headWord() const { return fHead == 1 ? "second" : fHead == 2 ? "third" : "first"; }
+    // (what begins a log line of a further monitor's framebuffer, so that the trace says which of three it is)
+    const char *tag() const { return fHead == 1 ? "second monitor: " : fHead == 2 ? "third monitor: " : ""; }
     bool fEngineConfirmed = false;      // ArcXe's display read agreed (a confirmation, not a prerequisite)
     IOPCIDevice *fConsoleAdapter = nullptr;     // the other adapter the console is on (arcxefb=2), retained
     bool fPowerRegistered = false;      // the power driver is registered (enableController)
@@ -661,7 +669,7 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     if (fHead == 0) {
         if (!adoptFirmwareFramebuffer(pci)) return false;
     } else {
-        // The second monitor's: no picture yet, but the memory its screen will be in (makeSecondHead set where:
+        // A further monitor's: no picture yet, but the memory its screen will be in (makeSecondHead set where:
         // CoreDisplay maps a framebuffer's video memory when WindowServer starts, connected or not). A size for
         // the one placeholder mode it has until ArcXe lights its monitor; nothing is ever shown at it.
         const uint64_t phys = fGeom.phys;
@@ -674,8 +682,8 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
         fGeom.resolved = 1;
         fOnline = false;
         if (!phys || (phys & PAGE_MASK) || fPlaceCapacity < fGeom.bytes || fPlaceCapacity > (1ull << 30)) return false;
-        FBLOG("the second monitor's framebuffer: no picture adopted, %llu KiB at %#llx for its screen, offline until "
-              "ArcXe lights its monitor", (unsigned long long)(fPlaceCapacity >> 10), (unsigned long long)phys);
+        FBLOG("the %s monitor's framebuffer: no picture adopted, %llu KiB at %#llx for its screen, offline until "
+              "ArcXe lights its monitor", headWord(), (unsigned long long)(fPlaceCapacity >> 10), (unsigned long long)phys);
     }
     // What was adopted, for ArcXe's display pipe (arcxe_bridge.h), before the framebuffer is registered.
     setProperty("ArcXeFBVersion", ARCXEFB_VERSION);
@@ -724,27 +732,30 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
         FBLOG("%s: %ux%u published, vblank %s", ARCXEFB_VERSION, fGeom.width, fGeom.height,
               fVblCall ? "timer at 60 Hz" : "NOT available");
     else
-        FBLOG("%s: the second monitor's framebuffer published, offline, vblank %s", ARCXEFB_VERSION,
+        FBLOG("%s: the %s monitor's framebuffer published, offline, vblank %s", ARCXEFB_VERSION, headWord(),
               fVblCall ? "timer at 60 Hz" : "NOT available");
     return true;
 }
 
-// ArcXe asks for the second monitor's framebuffer (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD): a second object of this
-// class on the same PCI device, started and registered here as IOKit starts and registers the first. Asked again,
-// the one there is answered. Only the first framebuffer makes one, and only where its picture is the card's own.
+// ArcXe asks for a further monitor's framebuffer (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD): a second (head 1) or
+// third (head 2, 0.9.0) object of this class on the same PCI device, started and registered here as IOKit starts and
+// registers the first. Asked again, the one there is answered. Only the first framebuffer makes one, only where its
+// picture is the card's own, and head 2's only once head 1's is there.
 IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
 {
-    if (!req || req->version != ARCXEFB_SECOND_HEAD_VERSION) return kIOReturnBadArgument;
+    if (!req || (req->version != 1 && req->version != ARCXEFB_SECOND_HEAD_VERSION)) return kIOReturnBadArgument;
+    const uint32_t head = req->version == 1 ? 1u : req->head;
     IOService **out = (IOService **)&req->framebuffer;
     *out = nullptr;
+    if (head < 1 || head >= kHeads) return kIOReturnBadArgument;
     if (fHead != 0 || fStopping || !fModeLock || !fStarted) return kIOReturnNotReady;
-    // The second screen's memory: whole pages inside the BAR this framebuffer's own picture is in, and no part
-    // of that picture.
+    // The screen's memory: whole pages inside the BAR this framebuffer's own picture is in, no part of that picture,
+    // and no part of another further head's.
     {
         IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, getProvider());
         const uint64_t at = req->physical, n = req->capacity;
         uint64_t barAt = 0, barLen = 0;
-        bool bar = false;
+        bool bar = false, overlap = false;
         // (the card's memory range this framebuffer's own picture begins in, as IOPCIFamily recorded it)
         for (UInt32 i = 0; pci && !fGeom.foreign && !bar && i < pci->getDeviceMemoryCount(); i++) {
             if (IODeviceMemory *m = pci->getDeviceMemoryWithIndex(i)) {
@@ -753,10 +764,18 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
                 bar = fGeom.phys >= barAt && fGeom.phys - barAt < barLen;
             }
         }
+        IOLockLock(fModeLock);
+        for (uint32_t h = 1; h < kHeads; h++) {
+            const ArcXeIntelFramebuffer *o = fExtra[h];
+            if (o && h != head && at < o->fGeom.phys + o->fPlaceCapacity && o->fGeom.phys < at + n) overlap = true;
+        }
+        IOLockUnlock(fModeLock);
         if (!bar || !n || (at & PAGE_MASK) || (n & PAGE_MASK) || n > (1ull << 30) || at < barAt || at - barAt > barLen ||
-            n > barLen - (at - barAt) || fGeom.phys < barAt || (at < fGeom.phys + fGeom.bytes && fGeom.phys < at + n)) {
-            FBLOG("no second framebuffer: %llu KiB at %#llx is not memory of the card's beside this picture",
-                  (unsigned long long)(n >> 10), (unsigned long long)at);
+            n > barLen - (at - barAt) || fGeom.phys < barAt || (at < fGeom.phys + fGeom.bytes && fGeom.phys < at + n) ||
+            overlap) {
+            FBLOG("no %s framebuffer: %llu KiB at %#llx is not memory of the card's beside this picture%s",
+                  head == 1 ? "second" : "third", (unsigned long long)(n >> 10), (unsigned long long)at,
+                  overlap ? " and the other further screen" : "");
             return kIOReturnBadArgument;
         }
     }
@@ -767,12 +786,14 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
     // needs the controller that only its first open makes), so a second caller waits for the first one's result
     // ("not ready": ask again) instead of making one of its own to throw away.
     IOLockLock(fModeLock);
-    ArcXeIntelFramebuffer *second = fSecond;
-    const bool busy = !second && fSecondMaking;
-    if (!second && !busy) fSecondMaking = true;
+    ArcXeIntelFramebuffer *made = fExtra[head];
+    const bool busy = !made && fExtraMaking[head];
+    const bool order = head == 1 || fExtra[head - 1] != nullptr;    // (no third without a second: no gap)
+    if (!made && !busy && order) fExtraMaking[head] = true;
     IOLockUnlock(fModeLock);
     if (busy) return kIOReturnNotReady;
-    if (!second) {
+    if (!made && !order) return kIOReturnNotPermitted;
+    if (!made) {
         IOReturn why = kIOReturnSuccess;
         ArcXeIntelFramebuffer *fb = OSTypeAlloc(ArcXeIntelFramebuffer);
         if (!fb) {
@@ -781,34 +802,35 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
             why = kIOReturnNoMemory;
             OSSafeReleaseNULL(fb);
         } else {
-            fb->fHead = 1;
+            fb->fHead = head;
             fb->fOnline = false;
             fb->fGeom.phys = req->physical;
             fb->fPlaceCapacity = req->capacity;
-            fb->setLocation("1");                           // (a path of its own beside the first one's)
+            fb->setLocation(head == 1 ? "1" : "2");         // (a path of its own beside the first one's)
             if (!fb->attach(provider)) {
                 why = kIOReturnError;
                 OSSafeReleaseNULL(fb);
             } else if (!fb->start(provider)) {
-                FBLOG("the second monitor's framebuffer did not start");
+                FBLOG("the %s monitor's framebuffer did not start", head == 1 ? "second" : "third");
                 fb->detach(provider);
                 why = kIOReturnError;
                 OSSafeReleaseNULL(fb);
             }
         }
         IOLockLock(fModeLock);
-        fSecond = fb;
-        fSecondMaking = false;
+        fExtra[head] = fb;
+        fExtraMaking[head] = false;
         IOLockUnlock(fModeLock);
         if (!fb) return why;
-        second = fb;
+        made = fb;
         // (IOFramebuffer's start has registered it, as it registers the first)
-        setProperty("ArcXeFBSecondHead", kOSBooleanTrue);
-        FBLOG("a second framebuffer for a second monitor is made and registered (ArcXe asked: display-heads=2)");
+        setProperty(head == 1 ? "ArcXeFBSecondHead" : "ArcXeFBThirdHead", kOSBooleanTrue);
+        FBLOG("a framebuffer for a %s monitor is made and registered (ArcXe asked: display-heads=%u)",
+              head == 1 ? "second" : "third", head + 1);
     }
     // (asked again: the one there, if it is the one asked for)
-    if (second->fGeom.phys != req->physical || second->fPlaceCapacity != req->capacity) return kIOReturnBusy;
-    *out = second;
+    if (made->fGeom.phys != req->physical || made->fPlaceCapacity != req->capacity) return kIOReturnBusy;
+    *out = made;
     return kIOReturnSuccess;
 }
 
@@ -961,7 +983,7 @@ void ArcXeIntelFramebuffer::free()
     if (fDisp) { IOFree(fDisp, sizeof(ArcXeFBDisplay)); fDisp = nullptr; }
     if (fNext) { IOFree(fNext, sizeof(ArcXeFBDisplay)); fNext = nullptr; }
     if (fModeLock) { IOLockFree(fModeLock); fModeLock = nullptr; }
-    OSSafeReleaseNULL(fSecond);
+    for (uint32_t h = 0; h < kHeads; h++) OSSafeReleaseNULL(fExtra[h]);
     IOFramebuffer::free();
 }
 
@@ -1050,12 +1072,12 @@ void ArcXeIntelFramebuffer::cursorWork(thread_call_param_t p0, thread_call_param
     // (0.8.0) The card's cursor plane, where ArcXe takes the pointer (frames may then be shown from buffers this
     // screen's memory is no part of): nothing is drawn here, and what was drawn comes off. Else as before.
     if (!again && me->cursorToPlane(x, y, visible)) {
-        if (!me->fPlanePointer) FBLOG("the pointer: on the card's cursor plane from now on");
+        if (!me->fPlanePointer) FBLOG("%sthe pointer: on the card's cursor plane from now on", me->tag());
         me->fPlanePointer = true;
         arcxe_cursor_erase(c, &me->fCursorScreen);
         c->x = x; c->y = y; c->visible = visible ? 1 : 0;
     } else if (!again || !me->fPlanePointer) {
-        if (me->fPlanePointer) FBLOG("the pointer: drawn on the screen's memory again");
+        if (me->fPlanePointer) FBLOG("%sthe pointer: drawn on the screen's memory again", me->tag());
         me->fPlanePointer = false;
         arcxe_cursor_set(c, &me->fCursorScreen, nullptr, 0, 0, x, y, visible);
     }
@@ -1142,7 +1164,7 @@ IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionNam
         IOLockUnlock(fCursorLock);
         share->lock = fCursorLock;
         share->cursor = fCursor;
-        FBLOG("the pointer: the display pipe %s", share->attach ? "writes the frames now and keeps it on them" :
+        FBLOG("%sthe pointer: the display pipe %s", tag(), share->attach ? "writes the frames now and keeps it on them" :
               "has stopped writing frames");
         return kIOReturnSuccess;
     }
@@ -1213,13 +1235,15 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
     // that started anew may have its second head's framebuffers elsewhere; macOS has this one's address mapped.)
     if (fJoined) {
         if (in->screen.physical == fGeom.phys) return kIOReturnSuccess;
-        FBLOG("the monitor's modes from ArcXe are not taken: this framebuffer has a monitor already, on another screen");
+        FBLOG("%sthe monitor's modes from ArcXe are not taken: this framebuffer has a monitor already, on another screen",
+              tag());
         return kIOReturnNotPermitted;
     }
-    // The first framebuffer: is it the picture adopted here? The second: it has none, and takes what is whole.
-    const char *why = fHead == 0 ? arcxefb_display_check(in, &fGeom) : arcxefb_display_check_second(in, fGeom.phys, fPlaceCapacity);
+    // The first framebuffer: is it the picture adopted here? A further one: it has none, and takes what is whole.
+    const char *why = fHead == 0 ? arcxefb_display_check(in, &fGeom) :
+                      arcxefb_display_check_place(in, fHead, fGeom.phys, fPlaceCapacity);
     if (why) {
-        FBLOG("the monitor's modes from ArcXe are not taken: %s", why);
+        FBLOG("%sthe monitor's modes from ArcXe are not taken: %s", tag(), why);
         return kIOReturnNotPermitted;
     }
     ArcXeFBDisplay *copy = (ArcXeFBDisplay *)IOMalloc(sizeof(ArcXeFBDisplay));
@@ -1227,7 +1251,7 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
     memcpy(copy, in, sizeof(*copy));
     copy->monitor[sizeof(copy->monitor) - 1] = 0;
     if (fHead != 0) {
-        // The second monitor's screen: the memory this framebuffer was made with (checked), with the size that
+        // A further monitor's screen: the memory this framebuffer was made with (checked), with the size that
         // is lit. (IOFramebuffer has not asked for the aperture yet: the framebuffer is offline until joinWork
         // says otherwise.)
         IOLockLock(fModeLock);
@@ -1251,7 +1275,7 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
         if (!map || !map->getVirtualAddress() || map->getLength() < copy->screen.capacity) {
             OSSafeReleaseNULL(map);
             IOFree(copy, sizeof(ArcXeFBDisplay));
-            FBLOG("the monitor's modes from ArcXe are not taken: the screen could not be mapped for every mode");
+            FBLOG("%sthe monitor's modes from ArcXe are not taken: the screen could not be mapped for every mode", tag());
             return kIOReturnNoMemory;
         }
         IOLockLock(fCursorLock);
@@ -1282,8 +1306,9 @@ IOReturn ArcXeIntelFramebuffer::displayJoined(const ArcXeFBDisplay *in)
         IOFree(copy, sizeof(ArcXeFBDisplay));
         return kIOReturnSuccess;
     }
-    FBLOG("%s \"%s\", %u modes, %u bytes of EDID, %llu KiB for a framebuffer; lit %ux%u at "
-          "%u.%03u Hz. macOS is told %s", fHead ? "the second monitor is lit by ArcXe:" : "the monitor is ArcXe's now:",
+    FBLOG("%s%s%s \"%s\", %u modes, %u bytes of EDID, %llu KiB for a framebuffer; lit %ux%u at "
+          "%u.%03u Hz. macOS is told %s", fHead ? "the " : "", fHead ? headWord() : "",
+          fHead ? " monitor is lit by ArcXe:" : "the monitor is ArcXe's now:",
           copy->monitor, copy->nmodes, copy->edidBytes,
           (unsigned long long)(copy->screen.capacity >> 10), copy->screen.width, copy->screen.height,
           copy->screen.refreshMilliHz / 1000, copy->screen.refreshMilliHz % 1000,
@@ -1387,14 +1412,15 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
     const char *what = can ? "telling IOGraphics that the connection changed" :
                        "no connection interrupt is registered, so nobody is told";
     if (now)
-        FBLOG("%s: %u of %u offered, mode %#x lit, the %s mode's number stands for it; %s",
-              me->fHead ? "the second monitor is online with its modes" : "the modes are the monitor's from here", offered,
+        FBLOG("%s%s%s: %u of %u offered, mode %#x lit, the %s mode's number stands for it; %s",
+              me->fHead ? "the " : "", me->fHead ? me->headWord() : "",
+              me->fHead ? " monitor is online with its modes" : "the modes are the monitor's from here", offered,
               nmodes, current, me->fHead ? "placeholder" : "adopted", what);
     else if (replaced)
-        FBLOG("a monitor is plugged in again: \"%s\", %u of %u modes offered, mode %#x lit at %ux%u; connected; %s",
-              monitor, offered, nmodes, current, width, height, what);
+        FBLOG("%sa monitor is plugged in again: \"%s\", %u of %u modes offered, mode %#x lit at %ux%u; connected; %s",
+              me->tag(), monitor, offered, nmodes, current, width, height, what);
     else
-        FBLOG("the monitor is %s; %s", online ? "connected" : "unplugged: nothing connected from here", what);
+        FBLOG("%sthe monitor is %s; %s", me->tag(), online ? "connected" : "unplugged: nothing connected from here", what);
     if (can) proc(target, ref);
 }
 
@@ -1459,11 +1485,11 @@ IOReturn ArcXeIntelFramebuffer::displayReplugged(const ArcXeFBDisplay *in)
     if (dropped) IOFree(dropped, sizeof(ArcXeFBDisplay));
     if (why) {
         IOFree(copy, sizeof(ArcXeFBDisplay));
-        FBLOG("a monitor plugged in again is not taken from ArcXe: %s", why);
+        FBLOG("%sa monitor plugged in again is not taken from ArcXe: %s", tag(), why);
         return kIOReturnNotPermitted;
     }
-    FBLOG("ArcXe has lit a monitor on this framebuffer again: \"%s\", %u modes, %u bytes of EDID, %ux%u at %u.%03u Hz",
-          monitor, in->nmodes, in->edidBytes, in->screen.width, in->screen.height,
+    FBLOG("%sArcXe has lit a monitor on this framebuffer again: \"%s\", %u modes, %u bytes of EDID, %ux%u at %u.%03u Hz",
+          tag(), monitor, in->nmodes, in->edidBytes, in->screen.width, in->screen.height,
           in->screen.refreshMilliHz / 1000, in->screen.refreshMilliHz % 1000);
     if (fServerAt) joinSchedule();
     else thread_call_enter(fJoinCall);      // (no WindowServer has connected: joinWork waits for one)
@@ -1476,7 +1502,8 @@ IOReturn ArcXeIntelFramebuffer::newUserClient(task_t owningTask, void *security_
     const IOReturn r = IOFramebuffer::newUserClient(owningTask, security_id, type, handler);
     if (r == kIOReturnSuccess && type == kIOFBServerConnectType && !fStopping) {
         fServerAt = mach_absolute_time();
-        FBLOG("a WindowServer opened its connection%s%s", fHead ? " to the second monitor's framebuffer" : "",
+        FBLOG("a WindowServer opened its connection%s%s%s%s", fHead ? " to the " : "", fHead ? headWord() : "",
+              fHead ? " monitor's framebuffer" : "",
               fJoined ? (fNext ? ": the monitor that was plugged in follows in five seconds" : "") :
               fDisp ? ": the monitor's modes follow in five seconds" : "");
         joinSchedule();
@@ -1614,7 +1641,7 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
     if (!arcxe || !fn) {
         OSSafeReleaseNULL(arcxe);
         OSSafeReleaseNULL(fn);
-        FBLOG("mode %#x asked for, and ArcXe is not there to set it", (unsigned)mode);
+        FBLOG("%smode %#x asked for, and ArcXe is not there to set it", tag(), (unsigned)mode);
         return kIOReturnNotReady;
     }
     ArcXeDisplaySetMode io;
@@ -1649,7 +1676,7 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
     setProperty("ArcXeFBCurrentMode", (unsigned long long)nowId, 32);
     setProperty("ArcXeFBModeSets", (unsigned long long)sets, 32);
     setProperty("ArcXeFBModeSetFailures", (unsigned long long)failures, 32);
-    FBLOG("mode %#x asked for: %s (%#x); the screen is %ux%u, rows of %u, at %u.%03u Hz (mode %#x)", (unsigned)mode,
+    FBLOG("%smode %#x asked for: %s (%#x); the screen is %ux%u, rows of %u, at %u.%03u Hz (mode %#x)", tag(), (unsigned)mode,
           r == kIOReturnSuccess ? "set" : "NOT set", r, fGeom.width, fGeom.height, fGeom.rowBytes,
           io.screen.refreshMilliHz / 1000, io.screen.refreshMilliHz % 1000, nowId);
     return r;

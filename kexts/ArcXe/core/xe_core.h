@@ -1052,6 +1052,7 @@ struct xe_options {
     /* mode setting: video memory kept out of use from the start for the second head's framebuffers, so that a
      * framebuffer driver can be told where a second monitor's screen will be before the card is touched (0: none) */
     u64 display_place_offset, display_place_bytes;
+    u32 display_force_ports;        /* ports whose hot-plug pin is taken as up (xe_display.hpd_force) */
 };
 
 struct xe_device {

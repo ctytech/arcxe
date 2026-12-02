@@ -324,7 +324,13 @@ stop:
 }
 
 /* The base block and as many extension blocks as it announces and `max` holds; *len is what was read, whole. */
-int xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max, u32 *len)
+/*
+ * A monitor's EDID, block by block, through `read_block` on `bus` (an AUX channel, or the DDC pins of an HDMI port):
+ * the base block (three tries; it must be one), then the extensions it announces as far as `max` holds them. A
+ * block that cannot be read ends the EDID there and the blocks before it stand (drm_edid.c, _drm_do_get_edid).
+ */
+int xe_dp_edid_assemble(struct xe_device *xe, int (*read_block)(struct xe_device *xe, unsigned int bus,
+                        unsigned int block, u8 *buf), unsigned int bus, u8 *edid, u32 max, u32 *len)
 {
     static const u8 header[8] = { 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00 };
     unsigned int try, block, blocks;
@@ -334,7 +340,7 @@ int xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max
     if (max < XE_EDID_BLOCK)
         return -XE_EINVAL;
     for (try = 0; try < 3; try++) {
-        ret = edid_read_block(xe, aux_ch, 0, edid);
+        ret = read_block(xe, bus, 0, edid);
         if (!ret && !memcmp(edid, header, sizeof(header)) && xe_edid_block_valid(edid))
             break;
         if (!ret)
@@ -353,7 +359,7 @@ int xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max
         u8 *at = edid + block * XE_EDID_BLOCK;
 
         for (try = 0; try < 3; try++) {
-            ret = edid_read_block(xe, aux_ch, block, at);
+            ret = read_block(xe, bus, block, at);
             if (!ret && xe_edid_block_valid(at))
                 break;
             if (!ret)
@@ -367,6 +373,11 @@ int xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max
         *len += XE_EDID_BLOCK;
     }
     return 0;
+}
+
+int xe_dp_read_edid(struct xe_device *xe, unsigned int aux_ch, u8 *edid, u32 max, u32 *len)
+{
+    return xe_dp_edid_assemble(xe, edid_read_block, aux_ch, edid, max, len);
 }
 
 /* --- what the receiver can do ----------------------------------------------------------------------------------- */
@@ -442,12 +453,7 @@ int xe_dp_read_sink(struct xe_device *xe, unsigned int aux_ch, struct xe_dp_sink
 #define FRACN_REM(x)        ((u32)(x) << 16)
 #define FRACN_QUOT(x)       ((u32)(x))
 
-struct mpllb_state {
-    u32 clock;
-    u32 cp, div, div2, fracn1, fracn2, sscen, sscstep;
-};
-
-static const struct mpllb_state dg2_dp_100[] = {
+static const struct xe_mpllb_state dg2_dp_100[] = {
     {   /* dg2_dp_rbr_100 */
         .clock = 162000,
         .cp = CP_INT(4) | CP_PROP(20) | CP_INT_GS(65) | CP_PROP_GS(127),
@@ -481,16 +487,19 @@ static const struct mpllb_state dg2_dp_100[] = {
 
 int xe_dp_mpllb_enable(struct xe_device *xe, unsigned int phy, u32 rate)
 {
-    const struct mpllb_state *s = NULL;
-    const u32 enable_reg = XD_DG2_PLL_ENABLE(phy);
     unsigned int i;
-    u32 v;
 
     for (i = 0; i < ARRAY_SIZE(dg2_dp_100); i++)
         if (dg2_dp_100[i].clock == rate)
-            s = &dg2_dp_100[i];
-    if (!s)
-        return -XE_EINVAL;
+            return xe_mpllb_enable(xe, phy, &dg2_dp_100[i]);
+    return -XE_EINVAL;
+}
+
+/* The PLL of a PHY at one of Linux's settings (DisplayPort's above, HDMI's in xe_hdmi.c): intel_mpllb_enable. */
+int xe_mpllb_enable(struct xe_device *xe, unsigned int phy, const struct xe_mpllb_state *s)
+{
+    const u32 enable_reg = XD_DG2_PLL_ENABLE(phy);
+    u32 v;
 
     wr(xe, XD_SNPS_PHY_MPLLB_CP(phy), s->cp);
     wr(xe, XD_SNPS_PHY_MPLLB_DIV(phy), s->div);
@@ -506,7 +515,7 @@ int xe_dp_mpllb_enable(struct xe_device *xe, unsigned int phy, u32 rate)
      */
     wr(xe, XD_SNPS_PHY_MPLLB_DIV(phy), s->div | XD_SNPS_PHY_MPLLB_FORCE_EN);
     if (wait_reg(xe, enable_reg, XD_PLL_LOCK, XD_PLL_LOCK, 5000, &v)) {
-        xe_err(xe, "display: PHY %c's PLL did not lock at %u kHz (enable register %#x)", 'A' + phy, rate, v);
+        xe_err(xe, "display: PHY %c's PLL did not lock at %u kHz (enable register %#x)", 'A' + phy, s->clock, v);
         return -XE_ETIMEDOUT;
     }
     return 0;
@@ -548,6 +557,19 @@ static unsigned int trans_level(unsigned int vs, unsigned int pe)
     if (pe > 3 - vs)
         pe = 3 - vs;
     return first[vs] + pe;
+}
+
+/* Every lane of a PHY at one row of the table: what an HDMI output takes (intel_snps_phy_set_signal_levels with
+ * intel_ddi_hdmi_level, which is one level for all four lanes). */
+void xe_snps_set_level(struct xe_device *xe, unsigned int phy, unsigned int level)
+{
+    unsigned int ln;
+
+    if (level >= ARRAY_SIZE(dg2_snps_trans))
+        level = ARRAY_SIZE(dg2_snps_trans) - 1;
+    for (ln = 0; ln < 4; ln++)
+        wr(xe, XD_SNPS_PHY_TX_EQ(ln, phy), XD_SNPS_PHY_TX_EQ_MAIN(dg2_snps_trans[level].vswing) |
+           XD_SNPS_PHY_TX_EQ_PRE(dg2_snps_trans[level].pre) | XD_SNPS_PHY_TX_EQ_POST(dg2_snps_trans[level].post));
 }
 
 static void set_signal_levels(struct xe_device *xe, unsigned int phy, const struct xe_dp_link *link)

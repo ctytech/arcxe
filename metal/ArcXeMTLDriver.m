@@ -86,6 +86,12 @@ static bool gate_wait_for_card(mach_port_t port, const char **why)
         CFRelease(expected);
     *why = "the card was not ready in time";
     for (unsigned int i = 0; i < 4000 && !ready && !hopeless; i++) {
+        /* ArcXeBringUpEnded before ArcXeServing: the kernel sets ArcXeServing first and ArcXeBringUpEnded last
+         * (kernel 0.14.0), so an end read here makes the ArcXeServing read after it final. Read the other way round,
+         * a bring-up that ended between the two reads looked like one that ended without serving: WindowServer was
+         * refused its device the moment the card came (a boot of 2026-12-02), and CoreDisplay then aborted on the
+         * AGDC object it had already opened. */
+        CFTypeRef ended = IORegistryEntryCreateCFProperty(parent, CFSTR("ArcXeBringUpEnded"), kCFAllocatorDefault, 0);
         CFTypeRef serving = IORegistryEntryCreateCFProperty(parent, CFSTR("ArcXeServing"), kCFAllocatorDefault, 0);
         CFTypeRef pipe = pipeExpected ?
             IORegistryEntryCreateCFProperty(parent, CFSTR("ArcXePipeReady"), kCFAllocatorDefault, 0) : NULL;
@@ -95,16 +101,12 @@ static bool gate_wait_for_card(mach_port_t port, const char **why)
                                        gate_string_starts(parent, CFSTR("ArcXePipeState"), "withdrawn"))) {
             hopeless = true;
             *why = "the boot session's display pipe failed";
-        } else if (!ready && serving != kCFBooleanTrue) {
-            /* ArcXeBringUpEnded is set last, after ArcXeServing (kernel 0.14.0) */
-            CFTypeRef ended = IORegistryEntryCreateCFProperty(parent, CFSTR("ArcXeBringUpEnded"), kCFAllocatorDefault, 0);
-            if (ended == kCFBooleanTrue) {
-                hopeless = true;
-                *why = "the bring-up ended without serving";
-            }
-            if (ended)
-                CFRelease(ended);
+        } else if (!ready && serving != kCFBooleanTrue && ended == kCFBooleanTrue) {
+            hopeless = true;
+            *why = "the bring-up ended without serving";
         }
+        if (ended)
+            CFRelease(ended);
         if (serving)
             CFRelease(serving);
         if (pipe)
@@ -191,7 +193,7 @@ static Class gate_load_driver(void)
         if (once && setenv(ARCXE_MTL_HEADLESS_ENV, "0", 1))
             environmentError = errno;
         answer = once && !environmentError ? ARCXE_GATE_WINDOWSERVER_ONCE : ARCXE_GATE_WINDOWSERVER;
-        os_log(OS_LOG_DEFAULT, "ArcXeMTL gate: %{public}s (%d): %{public}s (claim error %#x, card ready %d%s%s, "
+        os_log(OS_LOG_DEFAULT, "ArcXeMTL gate: %{public}s (%d): %{public}s (claim error %#x, card ready %d%{public}s%{public}s, "
                "environment error %d)", name, getpid(), arcxe_gate_words(answer), claimError, ready,
                notReady[0] ? ": " : "", notReady, environmentError);
     } else if (arcxe_gate_early(name, getenv(ARCXE_MTL_ENV), &answer)) {

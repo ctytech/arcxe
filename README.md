@@ -35,14 +35,24 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   (`display-modes=1`): run on one PC with one monitor (2560 x 1440, 60 to 250 Hz, and its smaller modes), over a few boots and
   for minutes each; the machine's owner looked at the screen, a resolution change included, and found it right. In a
   virtual machine macOS still sees the emulated adapter's one
-  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI,
-  sleep and wake, HiDPI or scaled modes, a resolution larger than
+  mode, and the desktop is copied to the card's output (`display-mirror=1`). What it does not do: HDMI (in a
+  release: the branch below has it), sleep and wake, HiDPI or scaled modes, a resolution larger than
   the memory the firmware's picture left. Both settings are off unless asked for.
 - **A second monitor is newer still** (ArcXe 0.19.0 with ArcXeFB 0.6.0). With
   `display-heads=2` beside the three settings above, a second DisplayPort monitor that is plugged in at boot
   becomes a second display in macOS, with its own resolutions and refresh rates, composited on the card like
   the first: run on one PC with two 2560 x 1440 monitors, over three boots and for minutes each. A third
-  monitor and HDMI are not there.
+  monitor and HDMI are in no release (the branch below).
+- **HDMI and a third monitor: on a branch, in no release** (ArcXe 0.23.0 with ArcXeFB 0.9.0; branch
+  `mode-setting`). With `display-heads=3` beside the settings above, a third monitor that is plugged in at boot
+  becomes a third display in macOS, and a monitor on one of the card's HDMI connectors is lit as well: its EDID
+  read over DDC, the clock taken from Linux's tables, at most 340 MHz of TMDS (no scrambling, so no 4K at 60 Hz),
+  in HDMI mode with an AVI infoframe to an HDMI monitor and in DVI mode to a DVI one; no audio, no deep colour.
+  DisplayPort monitors are taken first. Run on one PC with two 2560 x 1440 DisplayPort monitors and a 1920 x 1080
+  HDMI one, over a few boots and for minutes, with frames shown where they are drawn on all three; the machine's
+  owner looked at the HDMI monitor and found it right (an earlier HDMI monitor had flickered in DVI mode). On that PC the
+  HDMI connector's hot-plug pin never says a monitor is there, so the config names the port
+  (`display-force-port=3`); unplugging the HDMI monitor while macOS runs has not been tried.
 - **Frames shown where they are drawn are the newest** (since release 0.22.0: ArcXe 0.22.0 with ArcXeFB 0.8.0 and
   that release's Metal bundle; the three go together). Until then every frame of the desktop was copied twice: by the
   card out of the image it was drawn into, into the memory of the surface macOS presents, and by the kernel from

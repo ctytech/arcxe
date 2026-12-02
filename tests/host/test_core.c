@@ -4089,6 +4089,7 @@ static void test_real_firmware_level5(const char *path)
 #include "arcxe_hotplug.h"
 #include "test_display.h"
 #include "test_flip.h"
+#include "test_hdmi.h"
 
 #define RUN(t)                                              \
     do {                                                    \
@@ -4255,6 +4256,10 @@ int main(int argc, char **argv)
     RUN(test_flip_display());
     RUN(test_flip_cursor());
     RUN(test_flip_client());
+    RUN(test_hdmi_tables());
+    RUN(test_hdmi_edid_and_table());
+    RUN(test_display_three_heads());
+    RUN(test_display_hdmi_alone());
     RUN(test_hotplug_decide());
     RUN(test_pipe_clients());
     RUN(test_boot_session());

@@ -66,6 +66,7 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .pc_wait_ms = opt->pcWaitMs,
         .display_place_offset = opt->displayPlaceOffset,
         .display_place_bytes = opt->displayPlaceBytes,
+        .display_force_ports = opt->displayForcePorts,
     };
 
     xe_device_set_options(core, &o);
@@ -576,6 +577,7 @@ uint32_t arcxe_core_client_call_size(uint32_t nr)
 /* --- mode setting ------------------------------------------------------------------------------------------- */
 _Static_assert(ARCXE_DISPLAY_HEADS == XE_DISPLAY_HEADS, "the bridge and the core count the same heads");
 _Static_assert(ARCXE_SCANOUT_SLOTS == XE_SCANOUT_SLOTS, "the bridge and the core count the same scanout slots");
+_Static_assert(ARCXE_SECOND_PLACE_BYTES == XE_HEAD_PLACE_BYTES, "a head's part of the kept place is one size on both sides");
 
 /* A framebuffer is video memory: nothing can be lit before the manager of it is up (level 4). */
 static bool display_possible(const struct xe_device *xe)
@@ -626,6 +628,7 @@ int arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisp
         .fb_width = req->fbWidth, .fb_height = req->fbHeight, .bpc = (u8)req->bpc, .max_rate = req->maxRate,
         .max_lanes = (u8)req->maxLanes, .plane_off = req->planeOff != 0, .mode_index = req->modeIndex,
         .fb_fixed = req->fbFixed != 0, .fb_vram_offset = req->fbVramOffset, .fb_capacity = req->fbCapacity,
+        .hdmi_level_plus1 = (u8)(req->hdmiLevel <= 10 ? req->hdmiLevel : 0), .hdmi_dvi = req->hdmiDvi != 0,
     };
 
     if (!display_possible(xe) || !xe->display.hw_ready)
@@ -731,7 +734,7 @@ void arcxe_core_display_flip_state(const void *core, struct ArcXeFlipState *out)
     out->deferred = d->scanout_deferred;
     for (i = 0; i < XE_SCANOUT_SLOTS; i++)
         out->pinned += d->scanout[i].bo != NULL;
-    for (i = 0; i < XE_DISPLAY_HEADS && i < 2; i++) {
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
         const struct xe_display_head *h = &d->head[i];
 
         out->head[i].active = h->active;
@@ -750,14 +753,15 @@ void arcxe_core_display_flip_state(const void *core, struct ArcXeFlipState *out)
     }
 }
 
-int arcxe_core_display_kept_place(const void *core, uint64_t *vramOffset, uint64_t *bytes)
+int arcxe_core_display_kept_place(const void *core, uint32_t head, uint64_t *vramOffset, uint64_t *bytes)
 {
     const struct xe_device *xe = core;
+    u64 at, n;
 
-    if (!display_possible(xe) || !xe->vram_mgr.place_size)
+    if (!display_possible(xe) || !xe_display_kept_place(xe, head, &at, &n))
         return -XE_ENODEV;
-    *vramOffset = xe->vram_mgr.place_start;
-    *bytes = xe->vram_mgr.place_size;
+    *vramOffset = at;
+    *bytes = n;
     return 0;
 }
 
@@ -810,7 +814,7 @@ uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, 
     if (port >= XE_PORT_COUNT || !out)
         return 0;
     p = &xe->display.ports[port];
-    if (!p->dp_sink || !p->info.nmodes || !p->edid_len || p->edid_len > cap || p->edid_len > sizeof(p->edid))
+    if (!xe_display_port_usable(p) || !p->edid_len || p->edid_len > cap || p->edid_len > sizeof(p->edid))
         return 0;
     memcpy(out, p->edid, p->edid_len);
     return p->edid_len;
@@ -830,6 +834,10 @@ static void fill_monitor(const struct xe_device *xe, const struct xe_display_hea
     out->sinkMaxRate = mon->sink.max_rate;
     out->sinkMaxLanes = mon->sink.max_lanes;
     out->dpcdRev = mon->sink.dpcd[0];
+    out->sinkHdmiPort = mon->hdmi_sink;
+    out->sinkHdmi = mon->info.hdmi;
+    out->sinkScdc = mon->info.scdc;
+    out->sinkMaxTmds = mon->hdmi_sink ? xe_hdmi_max_tmds(&mon->vbt, &mon->info) : 0;
     out->nmodes = mon->info.nmodes < ARCXE_DISPLAY_MAX_MODES ? mon->info.nmodes : ARCXE_DISPLAY_MAX_MODES;
     for (i = 0; i < sizeof(out->monitor) - 1 && mon->info.name[i]; i++)
         out->monitor[i] = mon->info.name[i];
@@ -855,6 +863,7 @@ void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDispl
     const struct xe_display_head *h = &d->head[head < XE_DISPLAY_HEADS ? head : 0];
     const struct xe_display_port *mon = NULL;
     unsigned int p, i;
+    int auto_port;
 
     memset(out, 0, sizeof(*out));
     if (head >= XE_DISPLAY_HEADS)
@@ -867,18 +876,16 @@ void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDispl
     for (i = 0; i < XE_DISPLAY_HEADS; i++)
         if (d->head[i].active)
             out->heads |= 1u << i;
+    /* this head's monitor: the one it has lit, else the first that no other head has, DisplayPort before HDMI */
+    auto_port = h->active ? (int)h->port : xe_display_auto_port(d, h);
     for (p = 0; p < XE_PORT_COUNT; p++) {
-        bool others = false;
-
         if (d->ports[p].connected)
             out->connected |= 1u << p;
-        for (i = 0; i < XE_DISPLAY_HEADS; i++)
-            if (&d->head[i] != h && d->head[i].active && d->head[i].port == p)
-                others = true;
-        if (d->ports[p].dp_sink && d->ports[p].info.nmodes) {
+        if (xe_display_port_usable(&d->ports[p])) {
             out->sinks |= 1u << p;
-            /* this head's monitor: the one it has lit, else the first that the other head has not */
-            if ((h->active && h->port == p) || (!h->active && !mon && !others)) {
+            if (d->ports[p].hdmi_sink)
+                out->hdmiSinks |= 1u << p;
+            if ((int)p == auto_port) {
                 mon = &d->ports[p];
                 out->monitorPort = p;
             }
@@ -917,6 +924,18 @@ void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDispl
     out->auxFailures = d->aux_failures;
     out->frameCount = h->last_frame_count;
     out->lastError = d->last_error;
+    out->hdmi = h->active && h->hdmi;
+    out->hdmiLevel = h->hdmi_level;
+    out->hdmiMode = h->active && h->hdmi && h->hdmi_mode;
+    for (i = 0; i < 6; i++)
+        out->avi[i] = h->avi[4 + i];
+    out->scdcStatus = h->hdmi ? h->link.status[0] : 0;
+    if (out->hdmi)
+        out->linkRate = h->mode.clock;
+    out->gmbusTransfers = d->gmbus_transfers;
+    out->gmbusNaks = d->gmbus_naks;
+    out->gmbusTimeouts = d->gmbus_timeouts;
+    out->hpdIsr = d->hpd_isr;
     if (mon)
         fill_monitor(xe, h, mon, out);
 }
@@ -936,7 +955,7 @@ int arcxe_core_display_monitor(const void *core, uint32_t port, struct ArcXeDisp
     if (port >= XE_PORT_COUNT)
         return -XE_ENODEV;
     mon = &xe->display.ports[port];
-    if (!mon->dp_sink || !mon->info.nmodes)
+    if (!xe_display_port_usable(mon))
         return -XE_ENODEV;
     out->ready = xe->display.hw_ready;
     out->monitorPort = port;
@@ -960,6 +979,16 @@ void arcxe_core_display_hotplug_look(void *core, struct ArcXeHotplugPins *out)
     out->shortPulse = hpd.pulse_short;
     out->controlDdi = hpd.ctl_ddi;
     out->controlTc = hpd.ctl_tc;
+    {
+        unsigned int p;
+
+        for (p = 0; p < XE_PORT_COUNT; p++) {
+            const struct xe_vbt_port *v = &xe->display.ports[p].vbt;
+
+            if (v->present && v->hdmi && !v->dp)
+                out->hdmiPorts |= 1u << p;
+        }
+    }
 }
 
 int arcxe_core_display_detect_port(void *core, uint32_t port, uint32_t *changes)
@@ -990,6 +1019,19 @@ uint32_t arcxe_core_display_heads_lit(const void *core)
         if (xe->display.head[i].active)
             lit |= 1u << i;
     return lit;
+}
+
+uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on)
+{
+    struct xe_device *xe = core;
+
+    if (port < XE_PORT_COUNT) {
+        if (on)
+            xe->display.hpd_force |= 1u << port;
+        else
+            xe->display.hpd_force &= ~(1u << port);
+    }
+    return xe->display.hpd_force;
 }
 
 int arcxe_core_display_link_check(void *core, uint32_t head)

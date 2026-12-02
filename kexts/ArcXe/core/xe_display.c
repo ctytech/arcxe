@@ -11,7 +11,11 @@
  *   intel_ddi.c             tgl_ddi_pre_enable_dp, intel_ddi_enable_transcoder_clock,
  *                           intel_ddi_config_transcoder_func, intel_ddi_enable_transcoder_func, intel_enable_ddi,
  *                           intel_ddi_set_dp_msa, intel_ddi_post_disable_hdmi_or_sst, intel_ddi_post_disable_dp,
- *                           disable_ddi_buf, intel_ddi_disable_transcoder_func
+ *                           disable_ddi_buf, intel_ddi_disable_transcoder_func; for HDMI intel_ddi_pre_enable_hdmi,
+ *                           intel_enable_ddi_hdmi, intel_ddi_post_disable_hdmi, intel_wait_ddi_buf_active,
+ *                           intel_ddi_transcoder_func_reg_val_get
+ *   intel_hdmi.c            intel_hdmi_detect (the EDID over the DDC pins), hsw_set_infoframes and
+ *                           hsw_write_infoframe (the AVI infoframe and the general control packet)
  *   intel_dp.c              intel_dp_compute_link_config_wide (lowest rate, fewest lanes that carry the mode),
  *                           intel_dp_link_required, intel_dp_set_power
  *   skl_universal_plane.c   icl_plane_update_noarm, icl_plane_update_arm, icl_plane_disable_arm, skl_plane_ctl,
@@ -22,29 +26,36 @@
  *   intel_plane_initial.c   (the reverse of it: a framebuffer in video memory behind global GTT entries)
  * Copyright (c) Intel Corporation.
  *
- * What Linux computes for a whole atomic state is computed here for the one case this driver has, twice: a pipe,
- * one DisplayPort output, one linear XRGB8888 plane. Only watermark level 0 is enabled: the deeper levels exist
- * for power states this driver never enters.
+ * What Linux computes for a whole atomic state is computed here for the one case this driver has, three times: a
+ * pipe, one output (DisplayPort or HDMI), one linear XRGB8888 plane. Only watermark level 0 is enabled: the deeper
+ * levels exist for power states this driver never enters.
  *
  * Two heads (skl_watermark.c: dg2_allowed_dbufs, skl_crtc_allocate_ddb, mbus_ddb_offset; intel_cdclk.c:
  * intel_cdclk_can_squash, _bxt_set_cdclk). Head 0 is pipe A, where a firmware puts its picture. Head 1 is pipe C
  * and not B, for the data buffer: on this card pipes A and B share slices 1 and 2, one each when both run, so
  * lighting B would shrink A's share under a running picture, which Linux does in step with the vertical blank.
  * Pipe C has slices 3 and 4, behind a memory bus of their own, whether A runs or not. So the second head comes
- * and goes with nothing of the first one's changing, each has the 2048 blocks a pipe alone has, and a plane's
- * blocks are numbered from its own bus's first slice: the same numbers on both heads. The one thing the heads
- * share is the core clock, which must carry the faster of the two: it is raised under a running pipe the way
- * Linux raises it on this card (the squasher's waveform; the PLL stays locked), and lowered only when every pipe
- * is off.
+ * and goes with nothing of the first one's changing, and a plane's blocks are numbered from its own bus's first
+ * slice. The third head (ArcXe 0.23.0) is pipe D, which shares that bus with C: Linux gives C slice 3 and D slice 4
+ * when both run, and so does this driver, always, whether the other runs or not. Head 1 then has the 1024 blocks
+ * of slice 3 (numbered 0 to 1023), head 2 the 1024 of slice 4 (1024 to 2047), and neither's share changes under
+ * the other's picture. A level-0 watermark takes a few dozen blocks even at 2560 x 1440 and 240 Hz: half a pair is
+ * plenty. Head 0 keeps slices 1 and 2. The one thing the heads share is the core clock, which must carry the
+ * fastest of them: it is raised under a running pipe the way Linux raises it on this card (the squasher's
+ * waveform; the PLL stays locked), and lowered only when every pipe is off.
  */
 #include <string.h>
 #include "xe_core.h"
 #include "xe_display.h"
 
-static const u8 head_pipes[XE_DISPLAY_HEADS] = { 0, 2 };            /* pipe A, pipe C */
-static const u8 head_slices[XE_DISPLAY_HEADS] = { 0x3, 0xc };       /* slices 1 and 2; slices 3 and 4 */
-#define DDB_BLOCKS      2048u           /* a head's two slices */
-#define DDB_CURSOR      32u             /* kept for a cursor plane, at the top, as Linux keeps it */
+static const u8 head_pipes[XE_DISPLAY_HEADS] = { 0, 2, 3 };         /* pipe A, pipe C, pipe D */
+/* the slices that are powered while a head runs (Linux's dg2_allowed_dbufs: slices 3 and 4 whenever pipe C or D
+ * runs); which blocks of them a head's planes use is head_ddb_*: pipe C slice 3's, pipe D slice 4's */
+static const u8 head_slices[XE_DISPLAY_HEADS] = { 0x3, 0xc, 0xc };
+/* each head's blocks of its bus's data buffer: [start, start + count) */
+static const u16 head_ddb_start[XE_DISPLAY_HEADS] = { 0, 0, 1024 };
+static const u16 head_ddb_count[XE_DISPLAY_HEADS] = { 2048, 1024, 1024 };
+#define DDB_CURSOR      32u             /* kept for a cursor plane, at the top of a head's blocks, as Linux keeps it */
 #define FB_GGTT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits */
 #define FB_ALIGN        ((u64)SZ_64K)
 
@@ -302,6 +313,9 @@ bool xe_display_mode_possible(const struct xe_device *xe, unsigned int port, con
         return false;
     if (mode->hdisplay < 64 || mode->vdisplay < 64 || mode->hdisplay > 5120 || mode->vdisplay > 4320)
         return false;
+    if (xe->display.ports[port].hdmi_sink)
+        return xe_hdmi_clock_ok(&xe->display.ports[port].vbt, &xe->display.ports[port].info, mode->clock) &&
+               xe_display_cdclk_for(mode->clock, NULL) != 0;
     return link_choices(&xe->display.ports[port], &none, mode->clock, 24, choices, ARRAY_SIZE(choices)) > 0 &&
            xe_display_cdclk_for(mode->clock, NULL) != 0;
 }
@@ -316,6 +330,11 @@ static struct xe_display_head *head_on_port(struct xe_display *d, unsigned int p
         if (d->head[i].active && d->head[i].port == port)
             return &d->head[i];
     return NULL;
+}
+
+static unsigned int head_index(const struct xe_display *d, const struct xe_display_head *h)
+{
+    return (unsigned int)(h - d->head);
 }
 
 static struct xe_display_head *head_on_pipe(struct xe_display *d, unsigned int pipe)
@@ -334,9 +353,57 @@ static void aux_power(struct xe_device *xe, enum xe_port_id port, bool on)
 }
 
 /*
- * What is plugged into one DisplayPort output, read over its AUX channel into `port` (whose vbt is the port's):
- * the receiver's capabilities and the monitor's EDID. 1 when there is a monitor this driver can light, else 0,
- * with the log saying what was found instead. The caller has seen the port's pin live.
+ * What is plugged into an HDMI port, read over its DDC pins into `port`: the monitor's EDID, and from it whether
+ * it is an HDMI monitor or a DVI one and the TMDS clock it takes (intel_hdmi_detect, intel_hdmi_set_edid). 1 when
+ * there is a monitor with a mode this driver can light, else 0.
+ */
+static int port_read_hdmi(struct xe_device *xe, unsigned int p, struct xe_display_port *port)
+{
+    const struct xe_port_desc *pd = &xe_port_descs[p];
+    const struct xe_mode *m;
+    unsigned int i, possible = 0;
+    int ret;
+
+    ret = xe_gmbus_read_edid(xe, port->vbt.ddc_pin, port->edid, sizeof(port->edid), &port->edid_len);
+    if (ret || xe_edid_parse(port->edid, port->edid_len, &port->info) || !port->info.nmodes) {
+        xe_info(xe, "display: port %s: plugged in, and no usable EDID over DDC pins %u (error %d, %u bytes)",
+                pd->name, port->vbt.ddc_pin, -ret, port->edid_len);
+        port->edid_len = 0;
+        memset(&port->info, 0, sizeof(port->info));
+        return 0;
+    }
+    for (i = 0; i < port->info.nmodes; i++)
+        if (xe_hdmi_clock_ok(&port->vbt, &port->info, port->info.modes[i].clock))
+            possible++;
+    /* (a monitor with no mode this driver can light is no monitor it has: nothing to offer, nothing to choose) */
+    port->hdmi_sink = possible > 0;
+    for (i = 0; i < port->edid_len; i += 64) {
+        char hex[64 * 2 + 1];
+
+        xe_hex(hex, port->edid + i, port->edid_len - i < 64 ? port->edid_len - i : 64, 0);
+        xe_info(xe, "display: port %s: EDID %3u: %s", pd->name, i, hex);
+    }
+    m = xe_display_pick_mode(&port->info, 0, 0, 0);
+    xe_info(xe, "display: port %s: \"%s\", %s, TMDS up to %u kHz%s%s%s; %u modes (%u at clocks this driver can make "
+            "for HDMI), preferred %ux%u at %u.%03u Hz (%u kHz)%s", pd->name, port->info.name,
+            port->info.hdmi ? "HDMI" : "DVI", xe_hdmi_max_tmds(&port->vbt, &port->info),
+            port->info.max_tmds ? "" : " (the monitor gives no limit)", port->info.scdc ? ", status registers (SCDC)" : "",
+            port->info.rgb_qs ? ", RGB range selectable (QS)" : ", RGB range not selectable",
+            port->info.nmodes, possible, m->hdisplay, m->vdisplay, xe_mode_refresh_mhz(m) / 1000,
+            xe_mode_refresh_mhz(m) % 1000, m->clock,
+            xe_hdmi_clock_ok(&port->vbt, &port->info, m->clock) ? "" : " (not one of them)");
+    if (!possible) {
+        port->edid_len = 0;
+        memset(&port->info, 0, sizeof(port->info));
+    }
+    return possible ? 1 : 0;
+}
+
+/*
+ * What is plugged into one port, into `port` (whose vbt is the port's). A DisplayPort output is read over its AUX
+ * channel: the receiver's capabilities and the monitor's EDID. A port the configuration table calls HDMI only is
+ * read over its DDC pins (port_read_hdmi). 1 when there is a monitor this driver can light, else 0, with the log
+ * saying what was found instead. The caller has seen the port's pin live.
  */
 static int port_read(struct xe_device *xe, unsigned int p, struct xe_display_port *port)
 {
@@ -346,15 +413,18 @@ static int port_read(struct xe_device *xe, unsigned int p, struct xe_display_por
     int ret, usable = 0;
 
     port->dp_sink = false;
+    port->hdmi_sink = false;
     port->edid_len = 0;
     memset(&port->info, 0, sizeof(port->info));
-    if (!port->vbt.dp) {
-        xe_info(xe, "display: port %s: something is plugged in, and the port is HDMI only: not driven by this "
-                "driver", pd->name);
-        return 0;
-    }
     if (d->phy_failed & (1u << pd->phy))
         return 0;
+    if (!port->vbt.dp) {
+        if (port->vbt.hdmi && xe_gmbus_pin_valid(port->vbt.ddc_pin))
+            return port_read_hdmi(xe, p, port);
+        xe_info(xe, "display: port %s: something is plugged in, and the port is neither DisplayPort nor HDMI with DDC "
+                "pins this card has", pd->name);
+        return 0;
+    }
 
     /*
      * A port whose AUX channel has power already keeps it: on this display engine a DisplayPort output's main
@@ -395,9 +465,37 @@ static int port_read(struct xe_device *xe, unsigned int p, struct xe_display_por
     return usable;
 }
 
-static bool port_usable(const struct xe_display_port *port)
+/* A monitor of either kind that answered with modes: one a head can light. */
+bool xe_display_port_usable(const struct xe_display_port *port)
 {
-    return port->dp_sink && port->info.nmodes;
+    return (port->dp_sink || port->hdmi_sink) && port->info.nmodes;
+}
+
+/*
+ * The port a head that is not told which lights (and whose monitor the state of an unlit head describes): the
+ * first with a monitor this driver can light that no other head has lit, DisplayPort before HDMI. (So the two
+ * DisplayPort monitors a configuration of two heads had before HDMI was driven stay on the heads they were on, and
+ * an HDMI monitor beside them is the third.) -1: none.
+ */
+int xe_display_auto_port(const struct xe_display *d, const struct xe_display_head *h)
+{
+    unsigned int pass, p, i;
+
+    for (pass = 0; pass < 2; pass++) {
+        for (p = 0; p < XE_PORT_COUNT; p++) {
+            const struct xe_display_port *port = &d->ports[p];
+            bool others = false;
+
+            if (!xe_display_port_usable(port) || port->hdmi_sink != (pass == 1))
+                continue;
+            for (i = 0; i < XE_DISPLAY_HEADS; i++)
+                if (&d->head[i] != h && d->head[i].active && d->head[i].port == p)
+                    others = true;
+            if (!others)
+                return (int)p;
+        }
+    }
+    return -1;
 }
 
 /*
@@ -421,6 +519,7 @@ int xe_display_detect(struct xe_device *xe)
         /* (a pin of a port the board does not have floats: only the table's ports count) */
         port->connected = port->vbt.present && ((live >> p) & 1);
         port->dp_sink = false;
+        port->hdmi_sink = false;
         port->edid_len = 0;
         port->silent = 0;
         memset(&port->info, 0, sizeof(port->info));
@@ -430,6 +529,8 @@ int xe_display_detect(struct xe_device *xe)
     }
     if (!usable)
         xe_info(xe, "display: nothing this driver can light is plugged in (hot-plug pins %#x)", live);
+    xe_info(xe, "display: hot-plug pins: SDEISR %#x, SHOTPLUG_CTL_DDI %#x, SHOTPLUG_CTL_TC %#x", d->hpd_isr,
+            rd(xe, XD_SHOTPLUG_CTL_DDI), rd(xe, XD_SHOTPLUG_CTL_TC));
     return usable;
 }
 
@@ -455,13 +556,13 @@ int xe_display_detect_port(struct xe_device *xe, unsigned int p)
     if (!d->hw_ready || p >= XE_PORT_COUNT)
         return -XE_ENODEV;
     port = &d->ports[p];
-    had = port_usable(port);
+    had = xe_display_port_usable(port);
     if (!port->vbt.present || !((xe_display_hpd_live(xe) >> p) & 1)) {
         if (had) {
             port->changes++;
             xe_info(xe, "display: port %s: \"%s\" is unplugged", xe_port_descs[p].name, port->info.name);
         }
-        port->connected = port->dp_sink = false;
+        port->connected = port->dp_sink = port->hdmi_sink = false;
         port->edid_len = 0;
         port->silent = 0;
         memset(&port->info, 0, sizeof(port->info));
@@ -485,6 +586,7 @@ int xe_display_detect_port(struct xe_device *xe, unsigned int p)
         port->changes++;
     port->connected = true;
     port->dp_sink = seen->dp_sink;
+    port->hdmi_sink = seen->hdmi_sink;
     port->sink = seen->sink;
     memcpy(port->edid, seen->edid, sizeof(port->edid));
     port->edid_len = seen->edid_len;
@@ -507,7 +609,7 @@ u64 xe_display_monitor_key(const struct xe_device *xe, unsigned int p)
     if (p >= XE_PORT_COUNT)
         return 0;
     port = &xe->display.ports[p];
-    if (!port_usable(port) || !port->edid_len || port->edid_len > sizeof(port->edid))
+    if (!xe_display_port_usable(port) || !port->edid_len || port->edid_len > sizeof(port->edid))
         return 0;
     for (i = 0; i < port->edid_len; i++)
         key = (key ^ port->edid[i]) * 0x100000001b3ull;
@@ -539,6 +641,8 @@ int xe_display_link_check(struct xe_device *xe, unsigned int head)
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !d->head[head].active)
         return -XE_ENODEV;
     h = &d->head[head];
+    if (h->hdmi)
+        return 0;                           /* (TMDS has no link to lose: nothing to read back below 340 MHz) */
     aux = d->ports[h->port].vbt.aux_ch;
     /* 0x200 sink count, 0x201 the interrupt vector, 0x202.. lane status, alignment, sink status */
     if (xe_dp_aux_native_read(xe, aux, 0x200, st, sizeof(st)) < 0)
@@ -696,11 +800,16 @@ static void pipe_off(struct xe_device *xe, unsigned int pipe)
     wr(xe, XD_PS_WIN_SZ(pipe), 0);
 
     if (pd) {
+        const bool hdmi = ours ? h->hdmi : func != ~0u && (func & XD_TRANS_DDI_FUNC_ENABLE) &&
+                                           XD_TRANS_DDI_MODE_OF(func) <= 1;
         u8 d3 = 0x02;
 
         /* the receiver may sleep (DPCD SET_POWER D3), if there is one: a monitor that was unplugged is not asked */
-        if (ours && h->link.trained && ((xe_display_hpd_live(xe) >> port_id) & 1))
+        if (ours && !hdmi && h->link.trained && ((xe_display_hpd_live(xe) >> port_id) & 1))
             (void)xe_dp_aux_native_write(xe, d->ports[port_id].vbt.aux_ch, 0x600, &d3, 1);
+        /* an HDMI output's data islands off with it (intel_ddi_post_disable_hdmi: set_infoframes, false) */
+        if (hdmi)
+            rmw(xe, XD_HSW_TVIDEO_DIP_CTL(pipe), XD_VIDEO_DIP_ENABLES, 0);
         v = rd(xe, XD_DDI_BUF_CTL(pd->ddi));
         if (v & XD_DDI_BUF_CTL_ENABLE)
             wr(xe, XD_DDI_BUF_CTL(pd->ddi), v & ~XD_DDI_BUF_CTL_ENABLE);
@@ -710,7 +819,7 @@ static void pipe_off(struct xe_device *xe, unsigned int pipe)
         wr(xe, XD_TRANS_CLK_SEL(pipe), 0);
         (void)xe_display_power_well(xe, XD_ICL_PWR_WELL_CTL_DDI2, pd->ddi, false, false, "DDI IO");
         xe_dp_mpllb_disable(xe, pd->phy);
-        if (ours)
+        if (ours && !hdmi)
             aux_power(xe, (enum xe_port_id)port_id, false);
     } else {
         wr(xe, XD_TRANS_CLK_SEL(pipe), 0);
@@ -722,16 +831,17 @@ static bool pipe_well_up(struct xe_device *xe, unsigned int pipe)
     return rd(xe, XD_HSW_PWR_WELL_CTL2) & XD_PWR_WELL_STATE(XD_PW_IDX_PW_A + pipe);
 }
 
-/* The slices of the data buffer the lit heads have between them; the first one alone when nothing is lit. */
+/* The slices of the data buffer the lit heads have between them, and the first one always (intel_dbuf_enabled_slices:
+ * "we always enable slice S1 as per the Bspec display initialization sequence"). */
 static u32 dbuf_slices_wanted(const struct xe_display *d)
 {
-    u32 mask = 0;
+    u32 mask = 0x1;
     unsigned int i;
 
     for (i = 0; i < XE_DISPLAY_HEADS; i++)
         if (d->head[i].active)
             mask |= head_slices[i];
-    return mask ? mask : 0x1;
+    return mask;
 }
 
 static void head_dark(struct xe_device *xe, struct xe_display_head *h)
@@ -855,7 +965,8 @@ static void cursor_apply(struct xe_device *xe, struct xe_display_head *h, bool f
 static void write_plane(struct xe_device *xe, struct xe_display_head *h, bool arm)
 {
     const struct xe_display_fb *fb = &h->fb;
-    const unsigned int pipe = h->pipe;
+    const unsigned int pipe = h->pipe, hi = head_index(&xe->display, h);
+    const u32 ddb_end = (u32)head_ddb_start[hi] + head_ddb_count[hi];
     unsigned int level;
 
     wr(xe, XD_PLANE_STRIDE(pipe), fb->stride / 64);
@@ -874,7 +985,7 @@ static void write_plane(struct xe_device *xe, struct xe_display_head *h, bool ar
     for (level = 0; level < 8; level++)
         wr(xe, XD_CUR_WM(pipe, level), 0);
     wr(xe, XD_CUR_WM_TRANS(pipe), 0);
-    wr(xe, XD_CUR_BUF_CFG(pipe), XD_PLANE_BUF_END(DDB_BLOCKS - 1) | XD_PLANE_BUF_START(DDB_BLOCKS - DDB_CURSOR));
+    wr(xe, XD_CUR_BUF_CFG(pipe), XD_PLANE_BUF_END(ddb_end - 1) | XD_PLANE_BUF_START(ddb_end - DDB_CURSOR));
     if (arm) {
         /* the control register arms itself when the plane was off; the surface register arms the rest */
         wr(xe, XD_PLANE_CTL(pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) | XD_PLANE_CTL_FORMAT_XRGB_8888);
@@ -906,54 +1017,106 @@ static u32 wm_latency_us(struct xe_device *xe)
     return val & 0xff;
 }
 
+/*
+ * The pipe and its port lit with what the head says (h->hdmi: which kind of output; for DisplayPort the link in
+ * `choice`). DisplayPort in tgl_ddi_pre_enable_dp's order: the port's clock and power, the link trained, then the
+ * transcoder and pipe, which start on a running link. HDMI in intel_ddi_pre_enable_hdmi's and intel_enable_ddi_hdmi's:
+ * the port's clock and power, the transcoder and pipe started, and the port's buffer last, at the transmitter levels
+ * of the configuration table. The plane is armed at the end unless `plane` is false.
+ */
 static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_id port_id, const struct xe_mode *mode,
                  u32 fb_w, u32 fb_h, unsigned int bpc, const struct link_choice *choice, bool plane)
 {
     struct xe_display *d = &xe->display;
     struct xe_display_port *port = &d->ports[port_id];
     const struct xe_port_desc *pd = &xe_port_descs[port_id];
-    const unsigned int pipe = h->pipe, t = h->pipe;
+    const unsigned int pipe = h->pipe, t = h->pipe, hi = head_index(d, h);
     const u32 bpp = bpc * 3;
     const u32 pixel_rate = pipe_pixel_rate(mode, fb_w, fb_h);
     u32 func, v, linetime;
     int ret;
 
-    h->link.rate = choice->rate;
-    h->link.lanes = choice->lanes;
-
     xe_os_checkpoint(xe->os, "display: port clock and power");
-    ret = xe_dp_mpllb_enable(xe, pd->phy, choice->rate);
+    if (h->hdmi) {
+        const struct xe_mpllb_state *pll = xe_hdmi_pll_state(mode->clock);
+
+        memset(&h->link, 0, sizeof(h->link));
+        ret = pll ? xe_mpllb_enable(xe, pd->phy, pll) : -XE_EINVAL;
+    } else {
+        h->link.rate = choice->rate;
+        h->link.lanes = choice->lanes;
+        ret = xe_dp_mpllb_enable(xe, pd->phy, choice->rate);
+    }
     if (ret)
         return ret;
     ret = xe_display_power_well(xe, XD_ICL_PWR_WELL_CTL_DDI2, pd->ddi, true, false, "DDI IO");
     if (ret)
         return ret;
     wr(xe, XD_TRANS_CLK_SEL(t), XD_TRANS_CLK_SEL_PORT(pd->phy));
-    wr(xe, XD_TRANS_DP2_CTL(t), 0);
-    func = XD_TRANS_DDI_SELECT_PORT(pd->ddi) | XD_TRANS_DDI_MODE_SELECT_DP_SST |
-           (bpc == 10 ? XD_TRANS_DDI_BPC_10 : XD_TRANS_DDI_BPC_8) | XD_DDI_PORT_WIDTH(choice->lanes) |
+    func = XD_TRANS_DDI_SELECT_PORT(pd->ddi) | (bpc == 10 ? XD_TRANS_DDI_BPC_10 : XD_TRANS_DDI_BPC_8) |
            ((mode->flags & XE_MODE_PVSYNC) ? XD_TRANS_DDI_PVSYNC : 0) |
            ((mode->flags & XE_MODE_PHSYNC) ? XD_TRANS_DDI_PHSYNC : 0);
-    wr(xe, XD_TRANS_DDI_FUNC_CTL(t), func);
+    if (h->hdmi) {
+        /*
+         * The data islands (hsw_set_infoframes), while the transcoder's DDI function is off: every one off first,
+         * whatever whoever had the transcoder left. To an HDMI monitor HDMI mode, with the general control packet
+         * (nothing to say at 8 bits a colour) and the AVI infoframe: the AVI one's data with its enable off, every
+         * byte of the 32 written so that the hardware's ECC is right, then its enable (hsw_write_infoframe). Without
+         * it some monitors guess the RGB range anew all the time, and a grey ramp flashes. To a DVI monitor, or
+         * when asked, DVI mode: no data islands at all.
+         */
+        rmw(xe, XD_HSW_TVIDEO_DIP_CTL(t), XD_VIDEO_DIP_ENABLES, 0);
+        if (h->hdmi_mode) {
+            u32 dip = rd(xe, XD_HSW_TVIDEO_DIP_CTL(t)), k;
 
-    xe_os_checkpoint(xe->os, "display: link training");
-    ret = xe_dp_link_train(xe, port_id, t, &port->sink, &h->link);
-    if (ret) {
-        d->train_failures++;
-        return ret;
+            wr(xe, XD_HSW_TVIDEO_DIP_GCP(t), 0);
+            dip |= XD_VIDEO_DIP_ENABLE_GCP_HSW;
+            wr(xe, XD_HSW_TVIDEO_DIP_CTL(t), dip);
+            xe_hdmi_avi_infoframe(&port->info, mode, h->avi);
+            for (k = 0; k < XD_VIDEO_DIP_DATA_SIZE; k += 4) {
+                u32 w = 0;
+                unsigned int b;
+
+                for (b = 0; b < 4; b++)
+                    if (k + b < XE_HDMI_AVI_BYTES)
+                        w |= (u32)h->avi[k + b] << (8 * b);
+                wr(xe, XD_HSW_TVIDEO_DIP_AVI_DATA(t, k / 4), w);
+            }
+            wr(xe, XD_HSW_TVIDEO_DIP_CTL(t), dip | XD_VIDEO_DIP_ENABLE_AVI_HSW);
+            func |= XD_TRANS_DDI_MODE_SELECT_HDMI;
+        } else {
+            memset(h->avi, 0, sizeof(h->avi));
+            func |= XD_TRANS_DDI_MODE_SELECT_DVI;
+        }
+        wr(xe, XD_TRANS_DDI_FUNC_CTL(t), func);
+    } else {
+        wr(xe, XD_TRANS_DP2_CTL(t), 0);
+        func |= XD_TRANS_DDI_MODE_SELECT_DP_SST | XD_DDI_PORT_WIDTH(choice->lanes);
+        wr(xe, XD_TRANS_DDI_FUNC_CTL(t), func);
+
+        xe_os_checkpoint(xe->os, "display: link training");
+        ret = xe_dp_link_train(xe, port_id, t, &port->sink, &h->link);
+        if (ret) {
+            d->train_failures++;
+            return ret;
+        }
+        xe_dp_link_stop(xe, port_id, t);
+        wr(xe, XD_TRANS_MSA_MISC(t), XD_MSA_MISC_SYNC_CLOCK | (bpc == 10 ? XD_MSA_MISC_10_BPC : XD_MSA_MISC_8_BPC));
     }
-    xe_dp_link_stop(xe, port_id, t);
-    wr(xe, XD_TRANS_MSA_MISC(t), XD_MSA_MISC_SYNC_CLOCK | (bpc == 10 ? XD_MSA_MISC_10_BPC : XD_MSA_MISC_8_BPC));
 
     xe_os_checkpoint(xe->os, "display: transcoder and pipe");
     wr(xe, XD_PIPESRC(pipe), ((fb_w - 1) << 16) | (fb_h - 1));
     wr(xe, XD_PIPE_MISC(pipe), (bpc == 10 ? XD_PIPE_MISC_BPC_10 : XD_PIPE_MISC_BPC_8) | XD_PIPE_MISC_PIXEL_ROUNDING_TRUNC);
-    xe_display_compute_m_n(bpp, choice->lanes, mode->clock, choice->rate, &h->data_m, &h->data_n, &h->link_m,
-                           &h->link_n);
-    wr(xe, XD_PIPE_DATA_M1(t), XD_TU_SIZE(64) | h->data_m);
-    wr(xe, XD_PIPE_DATA_N1(t), h->data_n);
-    wr(xe, XD_PIPE_LINK_M1(t), h->link_m);
-    wr(xe, XD_PIPE_LINK_N1(t), h->link_n);
+    if (!h->hdmi) {
+        xe_display_compute_m_n(bpp, choice->lanes, mode->clock, choice->rate, &h->data_m, &h->data_n, &h->link_m,
+                               &h->link_n);
+        wr(xe, XD_PIPE_DATA_M1(t), XD_TU_SIZE(64) | h->data_m);
+        wr(xe, XD_PIPE_DATA_N1(t), h->data_n);
+        wr(xe, XD_PIPE_LINK_M1(t), h->link_m);
+        wr(xe, XD_PIPE_LINK_N1(t), h->link_n);
+    } else {
+        h->data_m = h->data_n = h->link_m = h->link_n = 0;
+    }
     write_timings(xe, t, mode);
     wr(xe, XD_TRANS_VRR_CTL(t), 0);
     wr(xe, XD_TRANS_MULT(t), 0);
@@ -990,14 +1153,14 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
         XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN | XD_MBUS_DBOX_BW_CREDIT(2) | XD_MBUS_DBOX_B_CREDIT(12) |
         XD_MBUS_DBOX_A_CREDIT(2));
     h->latency_us = wm_latency_us(xe);
-    ret = compute_wm(pixel_rate, mode->htotal, fb_w, h->latency_us, DDB_BLOCKS - DDB_CURSOR, &h->wm);
+    ret = compute_wm(pixel_rate, mode->htotal, fb_w, h->latency_us, head_ddb_count[hi] - DDB_CURSOR, &h->wm);
     if (ret) {
         xe_err(xe, "display: no watermark for %ux%u at %u kHz fits the data buffer", fb_w, fb_h, pixel_rate);
         return ret;
     }
-    /* (counted from the first slice of the pipe's own memory bus: the same numbers on pipe A and on pipe C) */
-    h->wm.ddb_start = 0;
-    h->wm.ddb_end = DDB_BLOCKS - DDB_CURSOR;
+    /* (counted from the first slice of the pipe's own memory bus; the cursor's blocks above the plane's) */
+    h->wm.ddb_start = head_ddb_start[hi];
+    h->wm.ddb_end = (u16)(head_ddb_start[hi] + head_ddb_count[hi] - DDB_CURSOR);
     write_plane(xe, h, false);
 
     xe_os_checkpoint(xe->os, "display: enable the transcoder");
@@ -1009,6 +1172,25 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
     if (wait_reg(xe, XD_TRANSCONF(t), XD_TRANSCONF_STATE_ENABLE, XD_TRANSCONF_STATE_ENABLE, 100000, &v)) {
         xe_err(xe, "display: pipe %c did not start (TRANSCONF %#x)", 'A' + pipe, v);
         return -XE_ETIMEDOUT;
+    }
+    if (h->hdmi) {
+        /* the port: every lane at the table's level, then its buffer, which must leave idle within 1.2 ms on a
+         * DG2 (intel_wait_ddi_buf_active). The port width and the levels of DisplayPort mean nothing to TMDS. */
+        xe_os_checkpoint(xe->os, "display: the HDMI port's buffer");
+        /* a monitor that can scramble may have been left scrambling at the 1/40 clock ratio by whoever drove it
+         * last: both off, as Linux sets them for a TMDS clock up to 340 MHz (intel_hdmi_handle_sink_scrambling) */
+        if (port->info.scdc && port->info.max_tmds > XE_HDMI_MAX_TMDS) {
+            const int r = xe_scdc_tmds_config(xe, port->vbt.ddc_pin, false, false);
+
+            if (r)
+                xe_info(xe, "display: the monitor on port %s did not take its scrambling off (error %d)", pd->name, -r);
+        }
+        xe_snps_set_level(xe, pd->phy, h->hdmi_level);
+        wr(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_CTL_ENABLE |
+           (port->vbt.lane_reversal ? XD_DDI_BUF_PORT_REVERSAL : 0));
+        /* (Linux waits up to 1.2 ms on a DG2 and goes on whatever it finds: intel_wait_ddi_buf_active) */
+        if (wait_reg(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_IS_IDLE, 0, 1200, &v))
+            xe_err(xe, "display: port %s's buffer stayed idle (DDI_BUF_CTL %#x)", pd->name, v);
     }
     /* underruns of the start-up are not this picture's: the sticky bits are written back to clear them */
     wr(xe, XD_PIPE_STATUS(pipe), rd(xe, XD_PIPE_STATUS(pipe)));
@@ -1025,14 +1207,15 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
 int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_display_request *req)
 {
     struct xe_display *d = &xe->display;
-    const unsigned int bpc = req->bpc == 10 ? 10 : 8;
+    unsigned int bpc = req->bpc == 10 ? 10 : 8;
     struct link_choice choices[12];
     const struct xe_mode *mode;
     struct xe_display_port *port;
     struct xe_display_head *h, *taken;
-    unsigned int nchoices, c, p, i;
+    unsigned int nchoices, c, i;
     u32 fb_w, fb_h, cdclk;
-    bool others = false;
+    bool others = false, hdmi;
+    char running[8] = "";
     int port_id = -1, ret;
 
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
@@ -1040,32 +1223,64 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
     h = &d->head[head];
     h->pipe = head_pipes[head];
     d->modesets++;
-    if (req->port >= 0 && req->port < XE_PORT_COUNT) {
+    if (req->port >= 0 && req->port < XE_PORT_COUNT)
         port_id = req->port;
-    } else {
-        for (p = 0; p < XE_PORT_COUNT && port_id < 0; p++) {
-            taken = head_on_port(d, p);
-            if (d->ports[p].dp_sink && d->ports[p].info.nmodes && (!taken || taken == h))
-                port_id = (int)p;
-        }
-    }
-    if (port_id < 0 || !d->ports[port_id].dp_sink || !d->ports[port_id].info.nmodes) {
+    else
+        port_id = xe_display_auto_port(d, h);
+    if (port_id < 0 || !xe_display_port_usable(&d->ports[port_id])) {
         ret = -XE_ENODEV;
-        xe_err(xe, "display: no DisplayPort monitor with a readable EDID to light%s", port_id >= 0 ? " on that port" :
-               head ? " that the other head has not" : "");
+        xe_err(xe, "display: no monitor with a readable EDID to light%s", port_id >= 0 ? " on that port" :
+               head ? " that the other heads have not" : "");
         goto fail;
     }
     taken = head_on_port(d, (unsigned int)port_id);
     if (taken && taken != h) {
         ret = -XE_EBUSY;
-        xe_err(xe, "display: port %s is lit by the other head", xe_port_descs[port_id].name);
+        xe_err(xe, "display: port %s is lit by head %u", xe_port_descs[port_id].name, head_index(d, taken));
         goto fail;
     }
     port = &d->ports[port_id];
+    hdmi = port->hdmi_sink;
+    if (hdmi && bpc != 8) {
+        /* (deep colour on HDMI is a faster TMDS clock and a general control packet: not done) */
+        xe_info(xe, "display: port %s is HDMI: 8 bits a colour, not %u", xe_port_descs[port_id].name, bpc);
+        bpc = 8;
+    }
     if (req->mode_index)
         mode = req->mode_index <= port->info.nmodes ? &port->info.modes[req->mode_index - 1] : NULL;
     else
         mode = xe_display_pick_mode(&port->info, req->width, req->height, req->refresh_hz);
+    /*
+     * The monitor's preferred mode, asked for by not naming one, that cannot be lit (an HDMI clock the PLL has no
+     * setting for, a mode more than the link carries): the largest that can, at the refresh nearest 60 Hz from
+     * below, as Linux's console takes the first of a list it sorted by size. A mode asked for by its size or its
+     * number is that mode or nothing.
+     */
+    if (mode && !req->mode_index && !req->width && !req->height && !xe_display_mode_possible(xe, (unsigned int)port_id, mode)) {
+        const struct xe_mode *pref = mode, *best = NULL;
+        u32 best_hz = 0;
+        unsigned int k;
+
+        for (k = 0; k < port->info.nmodes; k++) {
+            const struct xe_mode *m = &port->info.modes[k];
+            const u32 hz = (xe_mode_refresh_mhz(m) + 500) / 1000;
+            const u64 area = (u64)m->hdisplay * m->vdisplay, best_area = best ? (u64)best->hdisplay * best->vdisplay : 0;
+
+            if (!xe_display_mode_possible(xe, (unsigned int)port_id, m))
+                continue;
+            if (!best || area > best_area ||
+                (area == best_area && ((hz <= 60 && (best_hz > 60 || hz > best_hz)) || (hz > 60 && best_hz > 60 && hz < best_hz)))) {
+                best = m;
+                best_hz = hz;
+            }
+        }
+        if (best) {
+            mode = best;
+            xe_info(xe, "display: \"%s\"'s preferred %ux%u at %u kHz cannot be lit: %ux%u at %u.%03u Hz (%u kHz) "
+                    "instead", port->info.name, pref->hdisplay, pref->vdisplay, pref->clock, mode->hdisplay,
+                    mode->vdisplay, xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock);
+        }
+    }
     if (!mode) {
         ret = -XE_EINVAL;
         xe_err(xe, "display: \"%s\" lists no %ux%u mode%s", port->info.name, req->width, req->height,
@@ -1089,22 +1304,40 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
                fb_w, fb_h, (unsigned long long)(req->fb_capacity >> 10), (unsigned long long)req->fb_vram_offset);
         goto fail;
     }
-    nchoices = link_choices(port, req, mode->clock, bpc * 3, choices, ARRAY_SIZE(choices));
+    if (hdmi) {
+        /* one try, at the mode's own clock: TMDS has no rates and lanes to choose from */
+        nchoices = xe_hdmi_clock_ok(&port->vbt, &port->info, mode->clock) ? 1 : 0;
+        memset(choices, 0, sizeof(choices));
+    } else {
+        nchoices = link_choices(port, req, mode->clock, bpc * 3, choices, ARRAY_SIZE(choices));
+    }
     cdclk = xe_display_cdclk_for(pipe_pixel_rate(mode, fb_w, fb_h), NULL);
     if (!nchoices || !cdclk) {
         ret = -XE_EINVAL;
-        xe_err(xe, "display: %ux%u at %u kHz and %u bits a colour is more than %s carries", mode->hdisplay,
-               mode->vdisplay, mode->clock, bpc, nchoices ? "the card's display clock" : "the link to this monitor");
+        if (hdmi && !nchoices)
+            xe_err(xe, "display: %ux%u at %u kHz is not a clock this driver makes for HDMI to \"%s\" (25 to %u MHz, "
+                   "one of Linux's PLL settings)", mode->hdisplay, mode->vdisplay, mode->clock, port->info.name,
+                   xe_hdmi_max_tmds(&port->vbt, &port->info) / 1000);
+        else
+            xe_err(xe, "display: %ux%u at %u kHz and %u bits a colour is more than %s carries", mode->hdisplay,
+                   mode->vdisplay, mode->clock, bpc, nchoices ? "the card's display clock" : "the link to this monitor");
         goto fail;
     }
-    /* the core clock carries the faster of the heads */
+    /* the core clock carries the fastest of the heads */
     for (i = 0; i < XE_DISPLAY_HEADS; i++) {
         const struct xe_display_head *o = &d->head[i];
+        size_t n = strlen(running);
         u32 need;
 
         if (o == h || !o->active)
             continue;
         others = true;
+        if (n + 3 <= sizeof(running)) {         /* ("A", "A,C", "A,C,D": for the log) */
+            if (n)
+                running[n++] = ',';
+            running[n++] = (char)('A' + o->pipe);
+            running[n] = 0;
+        }
         need = xe_display_cdclk_for(pipe_pixel_rate(&o->mode, o->fb.width, o->fb.height), NULL);
         if (need > cdclk)
             cdclk = need;
@@ -1125,52 +1358,78 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
         ret = xe_display_set_cdclk(xe, cdclk);
     } else if (d->cdclk < cdclk) {
         /* under the other head's running pipe: up only, by the squasher (intel_cdclk_can_squash) */
-        xe_info(xe, "display: core clock %u kHz -> %u kHz while pipe %c runs", d->cdclk, cdclk,
-                'A' + d->head[head ? 0 : 1].pipe);
+        xe_info(xe, "display: core clock %u kHz -> %u kHz while pipe %s runs", d->cdclk, cdclk, running);
         d->cdclk_live_changes++;
         ret = xe_display_set_cdclk(xe, cdclk);
     }
     if (ret)
         goto fail_dark;
     ret = xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + h->pipe, true, false,
-                                h->pipe == 0 ? "PW_A" : h->pipe == 2 ? "PW_C" : "pipe");
+                                h->pipe == 0 ? "PW_A" : h->pipe == 2 ? "PW_C" : h->pipe == 3 ? "PW_D" : "pipe");
     if (ret)
         goto fail_dark;
-    /* this head's slices beside the ones the other head has */
-    ret = xe_display_dbuf_slices(xe, (others ? dbuf_slices_wanted(d) : 0) | head_slices[head]);
+    /* this head's slices beside the ones the other heads have */
+    ret = xe_display_dbuf_slices(xe, (others ? dbuf_slices_wanted(d) : 0x1) | head_slices[head]);
     if (ret)
         goto fail_dark;
 
     h->active = true;                       /* from here on switching the head off has this driver's own work to undo */
     h->port = (u8)port_id;
     h->bpc = (u8)bpc;
+    h->hdmi = hdmi;
+    h->hdmi_mode = hdmi && port->info.hdmi && !req->hdmi_dvi;
+    h->hdmi_level = (u8)(req->hdmi_level_plus1 && req->hdmi_level_plus1 <= 10 ? req->hdmi_level_plus1 - 1 :
+                         xe_hdmi_level(&port->vbt));
     h->mode = *mode;
     h->scaled = fb_w != mode->hdisplay || fb_h != mode->vdisplay;
-    aux_power(xe, (enum xe_port_id)port_id, true);
+    if (!hdmi)
+        aux_power(xe, (enum xe_port_id)port_id, true);
 
     /* the link Linux would take first; when it does not train, the wider and faster ones that also carry the mode */
     for (c = 0; c < nchoices; c++) {
         ret = light(xe, h, (enum xe_port_id)port_id, mode, fb_w, fb_h, bpc, &choices[c], !req->plane_off);
         if (!ret)
             break;
-        xe_err(xe, "display: port %s did not light at %u kHz x %u lanes (error %d)%s", xe_port_descs[port_id].name,
-               choices[c].rate, choices[c].lanes, -ret, c + 1 < nchoices ? "; trying the next link" : "");
+        if (hdmi)
+            xe_err(xe, "display: port %s did not light as HDMI at %u kHz (error %d)", xe_port_descs[port_id].name,
+                   mode->clock, -ret);
+        else
+            xe_err(xe, "display: port %s did not light at %u kHz x %u lanes (error %d)%s", xe_port_descs[port_id].name,
+                   choices[c].rate, choices[c].lanes, -ret, c + 1 < nchoices ? "; trying the next link" : "");
         /* dark again, keeping the framebuffer and the pipe's power for the next try */
         pipe_off(xe, h->pipe);
         h->link.trained = false;
-        if (c + 1 < nchoices)
+        if (c + 1 < nchoices && !hdmi)
             aux_power(xe, (enum xe_port_id)port_id, true);
     }
     if (ret)
         goto fail_dark;
 
-    xe_info(xe, "display: port %s lit%s: %ux%u at %u.%03u Hz (%u kHz), %u bits a colour, link %u kHz x %u lanes "
-            "(TPS%u, swing %u, pre-emphasis %u, %u+%u tries); framebuffer %ux%u stride %u at video memory %#llx%s, "
-            "GTT %#x%s; core clock %u kHz", xe_port_descs[port_id].name, head ? " on pipe C" : "", mode->hdisplay,
-            mode->vdisplay, xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock, bpc,
-            h->link.rate, h->link.lanes, h->link.pattern, h->link.vswing[0], h->link.preemph[0], h->link.cr_tries,
-            h->link.eq_tries, fb_w, fb_h, h->fb.stride, (unsigned long long)h->fb.vram_offset,
-            h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt, h->scaled ? ", scaled by the pipe" : "", d->cdclk);
+    if (hdmi) {
+        char avi[3 * 6] = "none";
+
+        if (h->hdmi_mode)
+            xe_hex(avi, h->avi + 4, 6, ' ');            /* PB0 (the checksum) to PB5 */
+        xe_info(xe, "display: port %s lit on pipe %c: %ux%u at %u.%03u Hz (%u kHz), 8 bits a colour, %s, TMDS %u kHz, "
+                "transmitter level %u%s; framebuffer %ux%u stride %u at video memory %#llx%s, GTT %#x%s; core clock %u kHz; "
+                "AVI PB0-5 %s", xe_port_descs[port_id].name, 'A' + h->pipe, mode->hdisplay, mode->vdisplay,
+                xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock,
+                h->hdmi_mode ? "HDMI mode with an AVI infoframe" : "DVI mode", mode->clock, h->hdmi_level,
+                port->vbt.lane_reversal ? ", lanes reversed" : "", fb_w, fb_h, h->fb.stride,
+                (unsigned long long)h->fb.vram_offset, h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt,
+                h->scaled ? ", scaled by the pipe" : "", d->cdclk, avi);
+    } else {
+        char on_pipe[] = " on pipe ?";
+
+        on_pipe[sizeof(on_pipe) - 2] = (char)('A' + h->pipe);
+        xe_info(xe, "display: port %s lit%s: %ux%u at %u.%03u Hz (%u kHz), %u bits a colour, link %u kHz x %u lanes "
+                "(TPS%u, swing %u, pre-emphasis %u, %u+%u tries); framebuffer %ux%u stride %u at video memory %#llx%s, "
+                "GTT %#x%s; core clock %u kHz", xe_port_descs[port_id].name, h->pipe ? on_pipe : "", mode->hdisplay,
+                mode->vdisplay, xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock, bpc,
+                h->link.rate, h->link.lanes, h->link.pattern, h->link.vswing[0], h->link.preemph[0], h->link.cr_tries,
+                h->link.eq_tries, fb_w, fb_h, h->fb.stride, (unsigned long long)h->fb.vram_offset,
+                h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt, h->scaled ? ", scaled by the pipe" : "", d->cdclk);
+    }
     d->last_error = 0;
     return 0;
 
@@ -1217,6 +1476,35 @@ int xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms)
         xe_err(xe, "display: pipe %c reports an underrun (status %#x)", 'A' + pipe, status);
         wr(xe, XD_PIPE_STATUS(pipe), status);
         ret = -XE_EIO;
+    }
+    if (h->hdmi) {
+        /*
+         * TMDS has no link the receiver reports on as DisplayPort's does. What there is: the port's buffer is out of
+         * idle, and an HDMI 2.0 monitor with status registers (SCDC) says whether it sees the clock and has locked
+         * each of the three channels (Status_Flags_0, 0x40: clock detected, channels 0 to 2 locked). Read where the
+         * monitor has them; a monitor that does not is judged by the pipe alone.
+         */
+        const struct xe_display_port *port = &d->ports[h->port];
+        const u32 buf = rd(xe, XD_DDI_BUF_CTL(xe_port_descs[h->port].ddi));
+        u8 flags = 0;
+
+        if (!(buf & XD_DDI_BUF_CTL_ENABLE) || (buf & XD_DDI_BUF_IS_IDLE)) {
+            xe_err(xe, "display: port %s's buffer is not sending (DDI_BUF_CTL %#x)", xe_port_descs[h->port].name, buf);
+            ret = -XE_EIO;
+        }
+        if (port->info.scdc) {
+            const int r = xe_gmbus_read(xe, port->vbt.ddc_pin, XE_SCDC_ADDR, 0x40, &flags, 1);
+
+            h->link.status[0] = flags;
+            if (r)
+                xe_info(xe, "display: the monitor on port %s did not answer at its status registers (error %d)",
+                        xe_port_descs[h->port].name, -r);
+            else if ((flags & 0x0f) != 0x0f)
+                xe_err(xe, "display: the monitor on port %s sees the clock %s, channels locked %s%s%s (SCDC status "
+                       "%02x)", xe_port_descs[h->port].name, (flags & 1) ? "yes" : "no", (flags & 2) ? "0" : "",
+                       (flags & 4) ? "1" : "", (flags & 8) ? "2" : "", flags);
+        }
+        return ret;
     }
     if (xe_dp_aux_native_read(xe, d->ports[h->port].vbt.aux_ch, 0x202, st, sizeof(st)) < 0) {
         xe_err(xe, "display: the receiver on port %s does not answer", xe_port_descs[h->port].name);
@@ -1672,6 +1960,30 @@ int xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 y
 
 /* --- a head's own place ------------------------------------------------------------------------------------------- */
 /*
+ * The part of the range the memory manager kept since the bring-up (xe_options: displayPlaceOffset) that is a head's:
+ * all of it for head 1 when it holds one head's place, else XE_HEAD_PLACE_BYTES for each head from 1 on, in order.
+ */
+bool xe_display_kept_place(const struct xe_device *xe, unsigned int head, u64 *start, u64 *bytes)
+{
+    const u64 size = xe->vram_mgr.place_size;
+
+    if (!size || !head || head >= XE_DISPLAY_HEADS)
+        return false;
+    if (size < 2 * XE_HEAD_PLACE_BYTES) {
+        if (head != 1)
+            return false;
+        *start = xe->vram_mgr.place_start;
+        *bytes = size;
+        return true;
+    }
+    if ((u64)head * XE_HEAD_PLACE_BYTES > size)
+        return false;
+    *start = xe->vram_mgr.place_start + (u64)(head - 1) * XE_HEAD_PLACE_BYTES;
+    *bytes = XE_HEAD_PLACE_BYTES;
+    return true;
+}
+
+/*
  * `bytes` of video memory the CPU reaches, kept for a head's framebuffers until the display engine is given up:
  * where a mode set with fb_fixed puts them, so that a framebuffer driver's mapping of the screen stays good over
  * every mode set. (Head 0 on a card a firmware lit has the firmware's framebuffer for that; this is for a head
@@ -1682,7 +1994,7 @@ int xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *of
 {
     struct xe_display *d = &xe->display;
     struct xe_display_head *h;
-    u64 at;
+    u64 at, kept;
     int ret;
 
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !bytes)
@@ -1695,12 +2007,12 @@ int xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *of
         *offset = h->place_offset;
         return 0;
     }
-    /* head 1 where a place was kept for it since the bring-up (xe_options): that one, and no other */
-    if (head == 1 && xe->vram_mgr.place_size) {
-        if (bytes > xe->vram_mgr.place_size)
+    /* a head a place was kept for since the bring-up (xe_options): that one, and no other */
+    if (xe_display_kept_place(xe, head, &at, &kept)) {
+        if (bytes > kept)
             return -XE_E2BIG;
-        h->place_offset = xe->vram_mgr.place_start;
-        h->place_bytes = xe->vram_mgr.place_size;
+        h->place_offset = at;
+        h->place_bytes = kept;
         *offset = h->place_offset;
         return 0;
     }
@@ -1712,8 +2024,8 @@ int xe_display_place(struct xe_device *xe, unsigned int head, u64 bytes, u64 *of
     }
     ret = xe_ttm_vram_mgr_alloc(xe, bytes, (u64)SZ_2M, XE_VRAM_ALLOC_VISIBLE, &at);
     if (ret) {
-        xe_err(xe, "display: no %llu MiB of CPU-reachable video memory for the second head's framebuffers (error %d)",
-               (unsigned long long)(bytes >> 20), -ret);
+        xe_err(xe, "display: no %llu MiB of CPU-reachable video memory for head %u's framebuffers (error %d)",
+               (unsigned long long)(bytes >> 20), head, -ret);
         return ret;
     }
     h->place_offset = at;
@@ -1750,6 +2062,7 @@ int xe_display_init(struct xe_device *xe)
     d->supported = true;
     for (i = 0; i < XE_DISPLAY_HEADS; i++)
         d->head[i].pipe = head_pipes[i];
+    d->hpd_force = xe->opt.display_force_ports & ((1u << XE_PORT_COUNT) - 1);
     ret = xe_display_hw_init(xe);
     if (ret) {
         d->last_error = ret;
@@ -1780,7 +2093,8 @@ void xe_display_fini(struct xe_device *xe)
             memset(c, 0, sizeof(*c));
         }
         /* (a place the memory manager kept from the start was never the allocator's) */
-        if (d->head[i].place_bytes && !(xe->vram_mgr.place_size && d->head[i].place_offset == xe->vram_mgr.place_start))
+        if (d->head[i].place_bytes && !(xe->vram_mgr.place_size && d->head[i].place_offset >= xe->vram_mgr.place_start &&
+                                        d->head[i].place_offset < xe->vram_mgr.place_start + xe->vram_mgr.place_size))
             xe_ttm_vram_mgr_free(xe, d->head[i].place_offset, d->head[i].place_bytes);
         d->head[i].place_offset = d->head[i].place_bytes = 0;
     }

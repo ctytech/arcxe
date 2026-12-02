@@ -25,11 +25,12 @@
 #include "xe_display.h"
 
 const struct xe_port_desc xe_port_descs[XE_PORT_COUNT] = {
-    [XE_PORT_A]   = { "A",   0, 0, 0,    10, 0 },   /* DVO_PORT_DPA, DVO_PORT_HDMIA */
-    [XE_PORT_B]   = { "B",   1, 1, 1,    7,  1 },
-    [XE_PORT_C]   = { "C",   2, 2, 2,    8,  2 },
-    [XE_PORT_D]   = { "D",   7, 3, 3,    9,  3 },   /* PORT_D_XELPD */
-    [XE_PORT_TC1] = { "TC1", 3, 4, 0xff, 13, 14 },  /* DVO_PORT_DPF, DVO_PORT_HDMIF */
+    /* (the DDC pins: gmbus_pins_dg2 and dg1_encoder_to_ddc_pin, GMBUS_PIN_1_BXT .. GMBUS_PIN_4_CNP, _9_TC1_ICP) */
+    [XE_PORT_A]   = { "A",   0, 0, 0,    10, 0,  1 },   /* DVO_PORT_DPA, DVO_PORT_HDMIA */
+    [XE_PORT_B]   = { "B",   1, 1, 1,    7,  1,  2 },
+    [XE_PORT_C]   = { "C",   2, 2, 2,    8,  2,  3 },
+    [XE_PORT_D]   = { "D",   7, 3, 3,    9,  3,  4 },   /* PORT_D_XELPD */
+    [XE_PORT_TC1] = { "TC1", 3, 4, 0xff, 13, 14, 9 },   /* DVO_PORT_DPF, DVO_PORT_HDMIF */
 };
 
 #define CDCLK_REF_KHZ   38400u
@@ -248,13 +249,14 @@ u32 xe_display_hpd_live(struct xe_device *xe)
     u32 live = 0;
     unsigned int p;
 
+    xe->display.hpd_isr = isr;
     for (p = 0; p < XE_PORT_COUNT; p++) {
         const struct xe_port_desc *pd = &xe_port_descs[p];
 
         if (isr & (pd->hpd_ddi == 0xff ? XD_SDE_TC_HOTPLUG_DG2(0) : XD_SDE_DDI_HOTPLUG(pd->hpd_ddi)))
             live |= 1u << p;
     }
-    return live;
+    return live | (xe->display.hpd_force & ((1u << XE_PORT_COUNT) - 1));
 }
 
 /*
@@ -314,6 +316,22 @@ static u32 spi_read(struct xe_device *xe, u32 offset)
     return rd(xe, XD_PRIMARY_SPI_TRIGGER);
 }
 
+/* `n` bytes as hex digits into `out`, `sep` between them (0: none); `out` holds 3n (or 2n) + 1 characters. For the
+ * log: the core has no printf of its own to do it. */
+void xe_hex(char *out, const u8 *in, unsigned int n, char sep)
+{
+    static const char digits[] = "0123456789abcdef";
+    unsigned int k;
+
+    for (k = 0; k < n; k++) {
+        *out++ = digits[in[k] >> 4];
+        *out++ = digits[in[k] & 0xf];
+        if (sep && k + 1 < n)
+            *out++ = sep;
+    }
+    *out = 0;
+}
+
 /*
  * The configuration table, from the card's flash through its registers. That is where Linux finds it on a
  * discrete card whose option ROM the firmware did not map, and the only place it can be found in a virtual
@@ -340,6 +358,8 @@ int xe_display_read_vbt(struct xe_device *xe)
         v->dp = p != XE_PORT_C;
         v->hdmi = true;
         v->aux_ch = xe_port_descs[p].ddi;
+        v->ddc_pin = xe_port_descs[p].ddc_pin;
+        v->hdmi_level = -1;
     }
 
     xe_os_checkpoint(xe->os, "display: read the configuration table from the card's flash");
@@ -378,11 +398,22 @@ int xe_display_read_vbt(struct xe_device *xe)
     d->vbt_valid = true;
     d->vbt_size = (u16)size;
     for (p = 0; p < XE_PORT_COUNT; p++) {
-        d->ports[p].vbt = ports[p];
-        if (ports[p].present)
-            xe_info(xe, "display: port %s: %s%s%s, AUX channel %u%s", xe_port_descs[p].name,
-                    ports[p].dp ? "DisplayPort" : "", ports[p].dp && ports[p].hdmi ? " and " : "",
-                    ports[p].hdmi ? "HDMI" : "", ports[p].aux_ch, ports[p].lane_reversal ? ", lanes reversed" : "");
+        const struct xe_vbt_port *v = &ports[p];
+        char hex[3 * sizeof(v->child) + 1];
+
+        d->ports[p].vbt = *v;
+        if (!v->present)
+            continue;
+        xe_info(xe, "display: port %s: %s%s%s, AUX channel %u%s", xe_port_descs[p].name,
+                v->dp ? "DisplayPort" : "", v->dp && v->hdmi ? " and " : "",
+                v->hdmi ? "HDMI" : "", v->aux_ch, v->lane_reversal ? ", lanes reversed" : "");
+        if (v->hdmi)
+            xe_info(xe, "display: port %s: DDC pins %u%s, HDMI level %d%s, HDMI clock up to %u kHz%s",
+                    xe_port_descs[p].name, v->ddc_pin, xe_gmbus_pin_valid(v->ddc_pin) ? "" : " (not a pin this card has)",
+                    v->hdmi_level, v->hdmi_level < 0 ? " (none given: the last row)" : "",
+                    v->hdmi_max_tmds ? v->hdmi_max_tmds : XE_HDMI_SOURCE_MAX_TMDS, v->hdmi_max_tmds ? "" : " (the port's)");
+        xe_hex(hex, v->child, v->child_len, ' ');
+        xe_info(xe, "display: port %s: the table's entry (BDB %u): %s", xe_port_descs[p].name, v->bdb, hex);
     }
     return 0;
 }

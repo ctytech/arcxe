@@ -18,7 +18,8 @@
  *   COME   a monitor on a port no head shows, its pin up at ARCXE_HOTPLUG_COME_LOOKS looks in a row, and a head
  *          that shows nothing: that head lights it and macOS is told that a display is connected. A head takes
  *          the port it showed last if that one has a monitor again (the same macOS display comes back), else the
- *          lowest free one. A monitor that could not be lit is tried again only after a wait that doubles.
+ *          lowest free one, a "late" one (an HDMI port) only when no other is free. A monitor that could not be
+ *          lit is tried again only after a wait that doubles.
  *
  * Only a head that is usable takes part: one whose framebuffer driver can be told (ArcXe.cpp says which).
  *
@@ -35,7 +36,7 @@
 #include <string.h>
 
 #define ARCXE_HOTPLUG_PORTS         5
-#define ARCXE_HOTPLUG_HEADS         2
+#define ARCXE_HOTPLUG_HEADS         3           /* as ArcXe has (ArcXe.cpp checks) */
 #define ARCXE_HOTPLUG_LOOK_MS       250u
 #define ARCXE_HOTPLUG_GONE_LOOKS    4u          /* a second: monitors take their pin away for less to be read anew */
 #define ARCXE_HOTPLUG_COME_LOOKS    2u
@@ -75,6 +76,8 @@ struct arcxe_hotplug {
     uint8_t refused[ARCXE_HOTPLUG_HEADS];   /* ... and that one more was wanted and not allowed */
     uint16_t cool[ARCXE_HOTPLUG_HEADS];     /* looks until that count is forgotten */
     uint32_t held;                          /* ports whose pin is taken for low, by hand (the sysctl's "unplug") */
+    uint32_t late;                          /* ports a head takes only when no other is free (HDMI-only ports:
+                                               DisplayPort before HDMI, as at boot); the caller's to keep up to date */
     uint32_t looks, gone, read, link, come; /* how often each was decided */
 };
 
@@ -144,8 +147,9 @@ static inline void arcxe_hotplug_decide(struct arcxe_hotplug *s, uint32_t live, 
             s->link++;
         }
     }
-    /* heads that show nothing: first each one's own last port, then the lowest port that is left */
-    for (pass = 0; pass < 2; pass++) {
+    /* heads that show nothing: first each one's own last port, then the lowest port that is left, the late ones
+     * last */
+    for (pass = 0; pass < 3; pass++) {
         for (h = 0; h < ARCXE_HOTPLUG_HEADS; h++) {
             if (!heads[h].usable || heads[h].lit || out->todo[h] != ARCXE_HOTPLUG_NOTHING)
                 continue;
@@ -154,6 +158,8 @@ static inline void arcxe_hotplug_decide(struct arcxe_hotplug *s, uint32_t live, 
                 if (!((live >> p) & 1) || ((taken >> p) & 1) || s->high[p] < come_looks || (s->wait[p] && !now))
                     continue;
                 if (pass == 0 && s->home[h] != p + 1)
+                    continue;
+                if (pass == 1 && ((s->late >> p) & 1))
                     continue;
                 out->todo[h] = ARCXE_HOTPLUG_COME;
                 out->port[h] = p;
