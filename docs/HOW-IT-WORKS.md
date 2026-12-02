@@ -453,7 +453,10 @@ at all, the test says so and goes on without that check.
 
 **On macOS** (`ArcXeUserClient` in `ArcXe.cpp`, `arcxe_uapi.h`): one user client per `IOServiceOpen`. A call is
 `IOConnectCallMethod` with the number of Linux's ioctl as the selector, the call's structure as structure input
-and output, and one scalar coming back: 0 or the `errno` value. Lists a structure points at are read from the
+and output, and one scalar coming back: 0 or the `errno` value. Since 0.25.0 the same call may also be made with
+the selector 256 and the ioctl's number as the one scalar that goes in, for a sandbox that lets through the method
+numbers of Apple's accelerators unreported and reports every other ([section 8](#webkits-gpu-process)); a number
+that is not one byte, or none, is refused. Lists a structure points at are read from the
 calling task with `copyin`, on the thread that makes the call; calls from any task other than the one that opened
 the connection are refused. A process cannot `mmap` a connection, so mapping a buffer is a call of ArcXe's own:
 the driver creates the mapping (the buffer's wired pages, or a piece of BAR 2, write-combined) and removes it
@@ -2301,13 +2304,15 @@ on holding an `int fd`. `intel_arcxe_open()` makes the connection (`IOServiceOpe
 first (type `AXE2`, while that service is published) and on the `ArcXe` service itself otherwise (type `AXE1`):
 a sandbox that lets a process use a GPU names the class `IOAccelerator` and never `ArcXe`
 ([section 8](#a-browsers-gpu-process-on-the-card)). `/dev/null` is opened for reading only, for the same
-reason: nothing is ever read from or written to that descriptor, and such a sandbox refuses the write. Mesa's own virtio layer (`src/intel/dev/virtio`),
+reason: nothing is ever read from or written to that descriptor, and such a sandbox refuses the write. Where a
+sandbox refuses even that (WebKit's GPU process), the descriptor is on the library's own file, which a process
+that loaded it may read ([section 8](#webkits-gpu-process)). Mesa's own virtio layer (`src/intel/dev/virtio`),
 which also reaches a kernel driver by another way than `ioctl`, was the model for where the hooks go.
 
 | What level 9 said the Mesa side must do | How it is done | Where |
 |---|---|---|
 | find and open the `ArcXe` service instead of a DRM device node | `drmGetDevices2` lists the `ArcXe` services of the I/O registry as DRM devices with a render node only; the node's "path" is `arcxe:<registry entry ID>`; PCI IDs and address come from the properties of the PCI device the service is attached to (`vendor-id`, `device-id`, `revision-id`, `reg`). ANV's two `open()` calls become `intel_arcxe_open()`, its three `close()` calls `intel_arcxe_close()`. The runtime's device enumeration, `intel_get_device_info_from_fd` and the kernel-driver detection (`drmGetVersion` must say `xe`) are compiled as they are | `intel_arcxe.c`, `intel_arcxe_drm.c`; `anv_physical_device.c`, `anv_device.c`, `anv_private.h` |
-| every call through `IOConnectCallMethod` | `intel_ioctl()` calls `intel_arcxe_ioctl()`: the selector is the low byte of the request, the structure's size is in the request (BSD's `_IOC` encoding, which `drm.h` uses outside Linux), the one scalar that comes back becomes `errno`. `drmIoctl` is the same call. Mesa's sync provider (`util_sync_provider_drm`) and `vk_drm_syncobj.c` are unchanged, because the `drmSyncobj*` functions they call exist | `intel_gem.h`; `intel_arcxe_drm.c` |
+| every call through `IOConnectCallMethod` | `intel_ioctl()` calls `intel_arcxe_ioctl()`: the selector is the low byte of the request (or, to a kext of interface version 3, ArcXe 0.25.0, the selector 256 with that byte as a scalar, which WebKit's sandbox lets through unreported: [section 8](#webkits-gpu-process)), the structure's size is in the request (BSD's `_IOC` encoding, which `drm.h` uses outside Linux), the one scalar that comes back becomes `errno`. `drmIoctl` is the same call. Mesa's sync provider (`util_sync_provider_drm`) and `vk_drm_syncobj.c` are unchanged, because the `drmSyncobj*` functions they call exist | `intel_gem.h`; `intel_arcxe_drm.c` |
 | map buffers with ArcXe's map call | `xe_gem_mmap` calls `intel_arcxe_bo_mmap()`, `anv_device_unmap_bo` calls `intel_arcxe_bo_munmap()`. ArcXe maps a whole buffer at an address it chooses; ANV maps parts, and the same buffer many times when it holds many small allocations. So a buffer has one view in the process, made at its first mapping and taken away with its last, and ANV's mappings are counted pointers into it. A view outlives its handle, as on Linux | `xe/anv_kmd_backend.c`, `anv_allocator.c`; `intel_arcxe.c` |
 | absolute timeouts and engine timestamps on the driver's clock | in one place, `intel_arcxe_ioctl()`. For `SYNCOBJ_WAIT` and `SYNCOBJ_TIMELINE_WAIT` the absolute time, which Mesa takes from `CLOCK_MONOTONIC`, is turned into what is left of it and added to `CLOCK_UPTIME_RAW` (0, negative and `INT64_MAX` mean the same on both); the structure is copied, so a call that is repeated converts the caller's time again. For `DEVICE_QUERY` `ENGINE_CYCLES` the query is made with `ARCXE_CLOCK_ID` and the CPU time moved to the clock that was asked for by the difference of the two clocks, read between two looks at the driver's | `intel_arcxe.c` |
 | offer nothing that passes file descriptors | the extension table: no `KHR_external_memory_fd`, `_semaphore_fd`, `_fence_fd`, `EXT_external_memory_dma_buf`, `_acquire_unmodified`, `EXT_image_drm_format_modifier`, `EXT_physical_device_drm`, `EXT_queue_family_foreign`, `EXT_map_memory_placed` (and its three features). External buffer and image properties report the two descriptor handle types as unsupported. The sync type has none of its four descriptor functions, from which the runtime derives that semaphores and fences have no external handle type. `EXT_external_memory_host` stays: host pointers work | `anv_physical_device.c`, `anv_formats.c`, `vk_drm_syncobj.c` |
@@ -2354,6 +2359,13 @@ What building for macOS needed besides:
   break was not written at all, and the blocks behind it ran. Compilers that write SPIR-V from GLSL do not
   make that shape; the translator does, of a loop that ANGLE has rewritten
   ([section 8](#a-browsers-gpu-process-on-the-card), item 9). The fix is not specific to this port.
+- **What a sandbox may refuse** (`src/util/os_misc.c`, `rand_xor.c`, `u_debug.h`), found in WebKit's GPU process,
+  whose profile lists the system calls and `sysctl` names a process may use ([section 8](#webkits-gpu-process)):
+  the page size is libSystem's `vm_page_size` and not `sysconf`, which asks `sysctl` for `hw.pagesize` (refused:
+  no page size, no device); the machine's memory is `sysctl`'s `hw.memsize`; the random seed comes from
+  `getentropy`, not `/dev/urandom`; and whether the process is set-user-ID or set-group-ID is `issetugid()`,
+  not a comparison of `getegid()` with `getgid()` (`getegid` was refused, and the process looked set-group-ID,
+  which takes away its environment and its cache).
 
 Not changed: the i915 backend and everything for other generations is still compiled, as in Mesa. The common
 window-system code is compiled with no platform, so there are no surfaces and no swapchains.
@@ -4443,7 +4455,8 @@ browser's window looks right on the PC's screen, said "Looks right".
 `client-any-user=1` any process of any user can open the kext's user client itself, and a browser's GPU
 process draws what web pages send it, with a kext that was written to find out how the card works. A browser
 decodes video on the processor (the card's video engines are not brought up). Safari's GPU process cannot load
-the bundle (`deny(1) file-map-executable`: WebKit's sandbox names the driver bundles it may map).
+the bundle (`deny(1) file-map-executable`: WebKit's sandbox names the driver bundles it may map). *(Since
+ArcXe 0.25.0 it can: ["WebKit's GPU process"](#webkits-gpu-process).)*
 
 ### Every program on the card
 
@@ -4544,7 +4557,7 @@ program that shows web content through WebKit draw as before: its sandbox maps c
 without being allowed to map from it (`com.apple.WebKit.GPUProcess.sb`; `GamePolicyAgent` is refused the same
 way). And even with the bundle mapped, that sandbox filters the calls on an accelerator's user client by their
 numbers. Where a bundle would have to lie for that process, and which of the driver's calls its filter lets
-through, is the next thing to find out. The list is still no lock ([above](#a-browsers-gpu-process-on-the-card)).
+through, is the next thing to find out. *(Found with ArcXe 0.25.0: ["WebKit's GPU process"](#webkits-gpu-process).)* The list is still no lock ([above](#a-browsers-gpu-process-on-the-card)).
 
 ### A game through Vulkan
 
@@ -4629,6 +4642,102 @@ program's bundle identifier). The file is the libraries one after another; each 
 length as 64 bits at offset 16. Cut apart, each goes through `arcxe-xlate` with `ARCXE_METAL_DUMP` set, which
 writes the function's text, the translator's reflection and the module: 175 of them for the game, among them
 the two that read a texture buffer and the pair above.
+
+### WebKit's GPU process
+
+*2026-12-02, night (the branch `apps-on-card`; ArcXe 0.25.0 and a new Metal bundle), on the second physical PC
+(macOS 26.7.3).* Safari, Mail's messages and every program that shows a web view draw through WebKit, and WebKit
+draws in a process of its own, `com.apple.WebKit.GPU`, one for each program that shows web content. With every
+program on the list it was the one process that stayed off the card. What stood in the way, in the order it was
+met:
+
+1. **Where the bundle may lie.** The process's profile is `com.apple.WebKit.GPUProcess.sb` in WebKit's
+   resources (the copy in the OS cryptex, under `/System/Volumes/Preboot/Cryptexes/OS`, is the one Safari's
+   WebKit applies). It may read `/Library/GPUBundles`, where Metal looks for a driver that is not Apple's, and
+   map code only from `/System/Library/Extensions`, `Frameworks`, `PrivateFrameworks`, `CoreServices`,
+   `Components` and `Video/Plug-Ins`, from `/usr/lib` and from the cryptexes: `deny(1) file-map-executable
+   /Library/GPUBundles/ArcXeMTLDriver.bundle/...`. All of those are the sealed system volume but one folder:
+   `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library` is one of macOS's firmlinks
+   (`/usr/share/firmlinks`), a folder of the data volume shown at that place, and the kernel names a file in it
+   by that path, so to the sandbox the bundle is under `/System/Library/CoreServices`. Root may write there when
+   SIP's filesystem protection is off, as it is for the kexts. `package/install_metal.sh --webkit` (or
+   `install.sh --desktop --apps --webkit`) puts the bundle in `.../Contents/Library/ArcXe/ArcXeMTLDriver.bundle`
+   and a link to it where it was, `/Library/GPUBundles/ArcXeMTLDriver.bundle`: Metal finds the driver by the link
+   as before, every other process loads it through the link, and WebKit's maps it at the path it may. (An update
+   of macOS may empty that folder; installing again puts it back. An install without `--webkit` puts a real
+   bundle back in `/Library/GPUBundles` and takes the other away; so do `--remove` and `uninstall.sh`.)
+2. **The profile on the test program.** What else the profile refuses was found by putting the test program
+   in it: `arcxe-metal --sandbox <profile> --sandbox-param NAME=VALUE ...` applies a profile to the program after
+   it has started and before the first part runs, with the parameters WebKit gives it, as the GPU process does
+   (`sandbox-exec` cannot stand in: the profile's list of system calls stops `dyld` before the program runs).
+   `tests/webkit/gpu-sandbox.sh` takes the system's profile as it is, adds `write` for the program's own output
+   and nothing else, runs the program in it and prints what the sandbox said of it. The program has to do two
+   things first that the GPU process has done before its sandbox: start libdispatch's workers (the profile
+   refuses `workq_open`, and the first queue used afterwards hung) and have CFPreferences read directly. What
+   the driver met there, each now done another way:
+   - **`/dev/null`.** Mesa's layer opened it for the descriptor that stands for a connection, and the profile
+     refuses even reading it ("the Vulkan driver found no card"). The descriptor is now on the library's own
+     file where the sandbox refuses `/dev/null`, asked beforehand without a report (`sandbox_check` with
+     `SANDBOX_CHECK_NO_REPORT`, libsystem_sandbox's, as WebKit itself asks): `anv/arcxe/intel_arcxe.c`.
+   - **Four of Mesa's questions to the system** (`anv/anv-macos.patch`): the page size (`sysconf` asks `sysctl`
+     for `hw.pagesize`, which is not on the profile's list: no page size and no device; now libSystem's
+     `vm_page_size`), the machine's memory (now `sysctl`'s `hw.memsize`, which is on it), the random seed (no
+     `/dev/urandom` there: `getentropy`) and whether the process is set-user-ID (`getegid` is not on the list of
+     system calls, and the refusal made the process look set-group-ID, which takes away its environment and its
+     cache: `issetugid`).
+   - **The display pipe's state** in the registry, which only a compositor needs, was read by every process; the
+     profile names the properties a process may read, and every other read is a line in the log. Now in
+     WindowServer and in a test program as root only (`metal/driver/axm_pipe.c`).
+   With those the whole test program passed inside the profile, and does: 2,907 checks, none failed (2,915
+   outside it; eight need what the profile refuses the test program itself).
+3. **WebKit's own GPU process.** `tools/arcxe-webkit.m` is a program with a web view (`WKWebView`, with a data
+   store that is not kept and a window off the screen) that runs the pages of `tests/browser/` in it: a 2D
+   canvas, a WebGL 1 and a WebGL 2 triangle, a WebGPU triangle and a WebGPU kernel, each read back by the page.
+   WebKit draws them in a GPU process of the program's own, the same `com.apple.WebKit.GPU` with the same profile
+   as Safari's. `tests/webkit/webkit.sh` starts it in the logged-in user's session and prints afterwards what
+   the driver and the sandbox said of that process, and whether it left a crash report. With release 0.24.0's
+   bundle in `/Library/GPUBundles`: the canvas right (drawn on the processor), no WebGL context, no WebGPU
+   adapter, the map refused; 7 checks, 2 failed. With the bundle in its place: `ArcXeMTL gate:
+   com.apple.WebKit.GPU (...): a device`, and 19 checks right: both WebGL triangles in all 4,096 pixels, the
+   WebGPU triangle, 1,024 values from the kernel. WebKit tells pages "Apple GPU" as the renderer whatever the
+   GPU is, and the WebGPU adapter "intelr" (from the device's name).
+4. **What the process asked that was not there:** `setOwnerWithIdentity:` of a buffer and of a texture (macOS
+   14.4: the task whose footprint the resource's memory is counted in; WebKit names the web page's process for
+   each). The driver's memory is the kext's, which keeps no count by task: the method is there now, with
+   nothing to do (`metal/driver/AXMResources.m`).
+5. **A report for every call.** The profile lets the process open a client of an `IOAccelerator` and puts a
+   message filter on it: the method numbers of Apple's accelerators go through, any other is let through "with
+   report" and "with telemetry", a line in the system log each time (the sandbox folds only identical lines
+   that come close together). The driver's calls are numbered as Linux's ioctls (`DRM_IOCTL_XE_EXEC` is 73), so
+   those 19 checks left some 2,000 such lines. ArcXe 0.25.0 takes every call also as method 256, which is on the
+   profile's list for every processor, with the call's number as the one scalar that goes in
+   (`ARCXE_SEL_BY_NUMBER`, `kexts/ArcXe/arcxe_uapi.h`; interface version 3). Mesa's layer asks the driver once,
+   at the first connection, whether it has it, and then calls so; with an older kext as before. With 0.25.0 not
+   one of those lines was left.
+6. **The store of translated shaders.** It was not used in that process at all. The store asked the sandbox
+   quietly, as for `/dev/null` above, whether it may make its folder, and asked it of the folder to be made: of
+   a path that is not there yet `sandbox_check` says "refused" whatever the rules, while `mkdir` makes it. It
+   is asked of the folder that would hold it now. The store's check that it can write, a file made and taken away, cannot work
+   there: the profile's list of system calls has neither `unlink` nor `rmdir`, nor `write`, `pwrite` or
+   `utimes` (the process writes files through mappings). So in a process that is in a sandbox the store asks
+   the sandbox instead of trying, writes an entry through `ftruncate` and a mapping (every process does that
+   now), deletes nothing (a bad entry is replaced by the next good one; the stores of old builds stay), sets no
+   times and keeps no cache of Mesa's, which writes with `write`. The folder is the one the system gives that
+   process, `ArcXe` under its `DARWIN_USER_CACHE_DIR` (WebKit gives each program's GPU process a folder of its
+   own there). Seen: 31 entries written in the first run and none afterwards, no file left over, and the second
+   run's pages ready in about half the time (the canvas 65 ms against 129, WebGPU 18 against 31).
+
+**What is still in its log**, per start of the process: one `deny(1) syscall-unix 43` and one `286`
+(`getegid` and `pthread_getugid_np`, from `confstr`'s look-up of the cache folder, which answers all the same),
+`syscall-unix 53` (`sigaltstack`, refused to the system's LLVM inside Apple's Metal compiler, a line for some
+shaders it compiles: Apple's code, refused to it in the same way on any GPU), and
+`iokit-get-properties ... apple-coprocessor-version` (also Apple's).
+
+**What it is not.** One program's web view and a page of each kind, for seconds. Not Safari's own window or
+tabs, not Mail, not a page from the web, and not what WebKit composites into the window: the pages read back
+their own canvases, and the window is off the screen. Video goes as before (decoded on the processor). And the
+bundle in a folder of CoreTypes is a place that macOS keeps for its own use: an update may empty it, and a
+future WebKit may draw its line elsewhere.
 
 ### What did not run
 

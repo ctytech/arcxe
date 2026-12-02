@@ -188,7 +188,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.24.0"
+#define ARCXE_VERSION "0.25.0"
 #define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
@@ -7001,6 +7001,7 @@ public:
 OSDefineMetaClassAndStructors(ArcXeUserClient, IOUserClient)
 
 #define ARCXE_USER_CLIENT_TYPE 0x41584531u      // "AXE1": arcxe_uapi.h, which is C and is not included here
+#define ARCXE_SEL_BY_NUMBER    256u             // a call with its number as the one scalar input (arcxe_uapi.h)
 #define ARCXE_CALL_MAX_BYTES   512u
 
 static IOReturn arcxe_new_accelerator_client(ArcXeAccelerator *accel, task_t owningTask, void *securityID, UInt32 type,
@@ -7111,6 +7112,13 @@ IOReturn ArcXeUserClient::externalMethod(uint32_t selector, IOExternalMethodArgu
         return fOwner->door(selector, args, fTask, fAdmin, &fMarked);
     }
     if (args->scalarOutputCount < 1 || !args->scalarOutput) return kIOReturnBadArgument;
+    // the same call, its number as the scalar: for a sandbox that lists the method numbers it lets through without
+    // a report, as WebKit's GPU process's does (arcxe_uapi.h). A Linux number is one byte, so this never reaches the
+    // doors above.
+    if (selector == ARCXE_SEL_BY_NUMBER) {
+        if (args->scalarInputCount != 1 || !args->scalarInput || args->scalarInput[0] > 0xff) return kIOReturnBadArgument;
+        selector = (uint32_t)args->scalarInput[0];
+    }
     // the call's structure, in and out, the size the call takes and no other; never out of line
     const uint32_t size = arcxe_core_client_call_size(selector);
     int err;

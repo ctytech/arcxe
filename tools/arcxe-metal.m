@@ -61,6 +61,10 @@
  *   --bundle <dir>  FOR DEVELOPMENT, not Metal's way: load this ArcXeMTLDriver.bundle directly and ask its class
  *                   for a device, without the accelerator service and without Metal's loader. The device is then
  *                   not in MTLCopyAllDevices, and part "devices" says so.
+ *   --sandbox <profile.sb> [--sandbox-param NAME=VALUE]...
+ *                   apply this sandbox profile, with these parameters, to the process before the first part runs:
+ *                   the parts then run as they would inside a sandboxed program (tests/webkit/gpu-sandbox.sh runs
+ *                   them inside WebKit's GPU process's own profile)
  *
  * Build: build/build_metal_tests.sh (x86_64 for the machine with the card, and this Mac's own architecture for --ref)
  */
@@ -125,6 +129,80 @@ static NSString *const g_shader_source =
 
 static const char *g_bundle, *g_ppm;
 static int g_frames = 1, g_die_mid, g_ref;
+
+/*
+ * --sandbox: a sandbox profile this process applies to itself before any part runs, after it has started, as
+ * WebKit's GPU process applies its own (tests/webkit/gpu-sandbox.sh gives it WebKit's profile and parameters).
+ * sandbox-exec cannot stand in: it applies the profile before the program starts, and a profile that filters
+ * system calls stops dyld itself. Both calls are libsystem_sandbox's and in no header of the SDK.
+ */
+int sandbox_init_with_parameters(const char *profile, uint64_t flags, const char *const parameters[], char **errorbuf);
+void sandbox_free_error(char *errorbuf);
+
+#define SANDBOX_PARAMS_MAX 32
+static const char *g_sandbox;
+static const char *g_sandbox_params[2 * SANDBOX_PARAMS_MAX + 1];   /* name, value, ..., NULL */
+static int g_sandbox_nparams;
+
+static bool sandbox_param(const char *arg)
+{
+    char *name = strdup(arg), *eq = name ? strchr(name, '=') : NULL;
+
+    if (!eq || eq == name || g_sandbox_nparams >= SANDBOX_PARAMS_MAX) {
+        free(name);
+        return false;
+    }
+    *eq = 0;
+    g_sandbox_params[2 * g_sandbox_nparams] = name;
+    g_sandbox_params[2 * g_sandbox_nparams + 1] = eq + 1;
+    g_sandbox_nparams++;
+    return true;
+}
+
+static bool sandbox_apply(void)
+{
+    NSError *error = nil;
+    NSString *text = [NSString stringWithContentsOfFile:@(g_sandbox) encoding:NSUTF8StringEncoding error:&error];
+    char *why = NULL;
+
+    if (!text) {
+        fprintf(stderr, "sandbox: cannot read %s: %s\n", g_sandbox, error.localizedDescription.UTF8String);
+        return false;
+    }
+    /*
+     * WebKit's services read preferences from the files themselves, and may not change them, from before their
+     * sandbox on (XPCServiceMain: CoreFoundation's "direct mode"): their profiles refuse cfprefsd. A process that
+     * meets the refusal only later switches to that mode by itself and, on macOS 26.7, then waits forever for an
+     * answer from its own connection (Metal's first list of devices asks IOSurface, which reads a preference).
+     */
+    void (*direct)(unsigned char) = (void (*)(unsigned char))dlsym(RTLD_DEFAULT, "_CFPrefsSetDirectModeEnabled");
+    void (*readOnly)(unsigned char) = (void (*)(unsigned char))dlsym(RTLD_DEFAULT, "_CFPrefsSetReadOnly");
+    if (direct)
+        direct(1);
+    if (readOnly)
+        readOnly(1);
+    /*
+     * And what such a process has done long before it applies its profile, which the profile would refuse:
+     * libdispatch's worker threads started (workq_open is on no list; refused, every queue but the main thread's
+     * stood still), and the user's cache and temporary folders asked of confstr, which asks dirhelper and
+     * opendirectoryd once and keeps the answer (WebKit passes both folders to its profile as parameters).
+     */
+    dispatch_group_t started = dispatch_group_create();
+    dispatch_group_async(started, dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{});
+    dispatch_group_wait(started, DISPATCH_TIME_FOREVER);
+    char folder[PATH_MAX];
+    confstr(_CS_DARWIN_USER_CACHE_DIR, folder, sizeof(folder));
+    confstr(_CS_DARWIN_USER_TEMP_DIR, folder, sizeof(folder));
+    if (sandbox_init_with_parameters(text.UTF8String, 0, g_sandbox_params, &why)) {
+        fprintf(stderr, "sandbox: %s was not applied: %s\n", g_sandbox, why ? why : strerror(errno));
+        if (why)
+            sandbox_free_error(why);
+        return false;
+    }
+    printf("sandbox: %s applied with %d parameter(s); from here on this process is in it\n", g_sandbox,
+           g_sandbox_nparams);
+    return true;
+}
 
 struct run {
     id<MTLDevice> device;
@@ -668,7 +746,12 @@ int main(int argc, char **argv)
             g_ppm = argv[++i];
         else if (!strcmp(argv[i], "--bundle") && i + 1 < argc)
             g_bundle = argv[++i];
-        else if (!strcmp(argv[i], "--window"))
+        else if (!strcmp(argv[i], "--sandbox") && i + 1 < argc)
+            g_sandbox = argv[++i];
+        else if (!strcmp(argv[i], "--sandbox-param") && i + 1 < argc) {
+            if (!sandbox_param(argv[++i]))
+                part = -1;
+        } else if (!strcmp(argv[i], "--window"))
             g_window.view = g_window.view ?: "layer";
         else if (!strcmp(argv[i], "--view") && i + 1 < argc)
             g_window.view = argv[++i];
@@ -691,10 +774,13 @@ int main(int argc, char **argv)
                         "                   [--all] [--sub text] [--ref] [--unannounced] [--record file] [--frames n] [--loop n]\n"
                         "                   [--die-mid]\n"
                         "                   [--ppm file] [--bundle <ArcXeMTLDriver.bundle>]\n"
+                        "                   [--sandbox <profile.sb> [--sandbox-param NAME=VALUE]...]\n"
                         "                   [--window [--view layer|mtkview|skview|scnview] [--seconds n] [--size WxH]\n"
                         "                             [--script resize,move,cover,minimize] [--fbonly] [--capture file.png]]\n");
         return 2;
     }
+    if (g_sandbox && !sandbox_apply())
+        return 2;
     /*
      * The parts that play WindowServer's part (Core Animation's renderer on a desktop's layer trees, what a
      * compositor asks beyond it, the display pipe) are told what WindowServer is told: GPU family Common1 and no

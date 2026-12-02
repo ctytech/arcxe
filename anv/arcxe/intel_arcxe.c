@@ -4,6 +4,7 @@
  *
  * How Mesa's Intel drivers reach ArcXe.kext on macOS: see intel_arcxe.h.
  */
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -33,6 +34,11 @@
 
 static _Atomic uint32_t arcxe_conn[ARCXE_MAX_FD];       /* the io_connect_t behind a descriptor, or 0 */
 static uint64_t arcxe_entry[ARCXE_MAX_FD];              /* the registry entry ID of its service */
+
+/* How calls travel (arcxe_uapi.h): each with its own number as the selector, or, to a driver of interface version 3
+ * or later, all with ARCXE_SEL_BY_NUMBER, which WebKit's GPU-process sandbox lets through without reporting each
+ * call. Learnt at the first connection: 1 by number, -1 not (the driver is older), 0 not known yet. */
+static _Atomic int arcxe_by_number;
 
 static io_connect_t
 arcxe_conn_of(int fd)
@@ -210,6 +216,70 @@ arcxe_views_handle_closed(int fd, uint32_t handle)
 
 /* --- open and close ------------------------------------------------------------------------------------------ */
 
+/* Does the process's sandbox, if it has one, refuse to read this file? Asked without a report (a refused open is
+ * a line in the system log). sandbox_check and SANDBOX_CHECK_NO_REPORT are libsystem_sandbox's; without them the
+ * answer is no, and the open itself answers. */
+typedef int (*arcxe_sandbox_check_fn)(pid_t pid, const char *operation, int type, ...);
+static arcxe_sandbox_check_fn arcxe_sandbox_check;
+static const int *arcxe_sandbox_no_report;
+
+static void
+arcxe_sandbox_lookup(void)
+{
+   arcxe_sandbox_check = (arcxe_sandbox_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+   arcxe_sandbox_no_report = (const int *)dlsym(RTLD_DEFAULT, "SANDBOX_CHECK_NO_REPORT");
+}
+
+static bool
+arcxe_sandbox_refuses_read(const char *path)
+{
+   static pthread_once_t once = PTHREAD_ONCE_INIT;
+
+   pthread_once(&once, arcxe_sandbox_lookup);
+   /* (1: SANDBOX_FILTER_PATH; the answer is 1 for a refusal, 0 for none and for a process without a sandbox) */
+   return arcxe_sandbox_check && arcxe_sandbox_no_report &&
+          arcxe_sandbox_check(getpid(), "file-read-data", 1 | *arcxe_sandbox_no_report, path) == 1;
+}
+
+/* A descriptor for a connection: a file this process may open, opened read only. /dev/null if it may (with
+ * O_RDWR the open failed in a browser's GPU process: its sandbox lets it read /dev/null and not write it); else
+ * this library's own file, which every process that has it loaded was allowed to open, since dyld opened it to
+ * map it (WebKit's GPU process may not open /dev/null at all, and a card that had just been opened was "no card"
+ * there). Nothing is ever read from or written to it, and nothing asks what file it is. */
+static int
+arcxe_descriptor(void)
+{
+   int fd = arcxe_sandbox_refuses_read("/dev/null") ? -1 : open("/dev/null", O_RDONLY | O_CLOEXEC);
+   Dl_info self;
+
+   if (fd < 0 && dladdr((const void *)&arcxe_descriptor, &self) && self.dli_fname)
+      fd = open(self.dli_fname, O_RDONLY | O_CLOEXEC);
+   return fd;
+}
+
+/* Does the driver take calls by number? Asked once, with the one call every version has. A driver before version 3
+ * answers the selector ENOTTY; anything else that goes wrong leaves the question open for the next connection. */
+static void
+arcxe_learn_by_number(io_connect_t conn)
+{
+   if (atomic_load_explicit(&arcxe_by_number, memory_order_acquire))
+      return;
+
+   struct drm_arcxe_info info = { 0 };
+   const uint64_t nr = ARCXE_NR(DRM_IOCTL_ARCXE_INFO);
+   uint64_t err = 0;
+   uint32_t nerr = 1;
+   size_t out = sizeof(info);
+   const kern_return_t kr = IOConnectCallMethod(conn, ARCXE_SEL_BY_NUMBER, &nr, 1, &info, sizeof(info), &err, &nerr,
+                                                &info, &out);
+   if (kr != KERN_SUCCESS || nerr < 1)
+      return;
+   if (!err && info.uapi_version >= 3)
+      atomic_store_explicit(&arcxe_by_number, 1, memory_order_release);
+   else if (err == ENOTTY)
+      atomic_store_explicit(&arcxe_by_number, -1, memory_order_release);
+}
+
 int
 intel_arcxe_open(const char *node)
 {
@@ -274,10 +344,10 @@ intel_arcxe_open(const char *node)
       return -1;
    }
 
-   /* (the descriptor is a number to find the connection by and nothing is ever read from or written to it. Read
-    * only: a sandbox that lets a process use a GPU lets it read /dev/null and not write it, and with O_RDWR the
-    * open failed there, which made a card that had just been opened "no card") */
-   const int fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
+   arcxe_learn_by_number(conn);
+
+   /* (the descriptor is a number to find the connection by and nothing is ever read from or written to it) */
+   const int fd = arcxe_descriptor();
    if (fd < 0 || fd >= ARCXE_MAX_FD) {
       if (fd >= 0)
          close(fd);
@@ -344,7 +414,11 @@ arcxe_call(io_connect_t conn, unsigned long request, void *arg)
    uint32_t nerr = 1;
    size_t out = size;
 
-   const kern_return_t kr = IOConnectCallMethod(conn, ARCXE_NR(request), NULL, 0, arg, size, &err, &nerr, arg, &out);
+   const uint64_t nr = ARCXE_NR(request);
+   const kern_return_t kr =
+      atomic_load_explicit(&arcxe_by_number, memory_order_acquire) > 0
+         ? IOConnectCallMethod(conn, ARCXE_SEL_BY_NUMBER, &nr, 1, arg, size, &err, &nerr, arg, &out)
+         : IOConnectCallMethod(conn, (uint32_t)nr, NULL, 0, arg, size, &err, &nerr, arg, &out);
    if (kr != KERN_SUCCESS) {
       /* the connection is gone (the driver was stopped, or the service terminated) or the call never arrived */
       errno = (kr == MACH_SEND_INVALID_DEST || kr == kIOReturnNotOpen || kr == kIOReturnNoDevice) ? ENODEV : EIO;

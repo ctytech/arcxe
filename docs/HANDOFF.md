@@ -1,4 +1,56 @@
-# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, released); 2026-12-02, evening: HDMI and a third monitor (0.23.0, released as part of 0.24.0); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, late night: WebKit's GPU process on the card (0.25.0, on branch `apps-on-card`, not released); 2026-12-02, night: system sleep and wake (0.24.0, released); 2026-12-02, evening: HDMI and a third monitor (0.23.0, released as part of 0.24.0); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0m. 2026-12-02, late night: WebKit's GPU process on the card (ArcXe 0.25.0 and a new Metal bundle; branch `apps-on-card`, not pushed, not released)
+
+The owner asked: "Continue on the development of the WebKit acceleration for this project under the apps-on-card
+branch (this branch has some commits behind main, so make sure it is up to date), the physical PC is on the latest
+build and it is ready for development&testing". `apps-on-card` was fast-forwarded to `main` (`8d8179f`); it is
+12 commits ahead of `origin/apps-on-card`. Everything below is one commit on top of that, made at the owner's word
+"Commit the working tree changes with a sensible message"; not pushed. The design and what was found are in [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "WebKit's GPU process" (section 8).
+
+- **Result.** WebKit's own GPU process (`com.apple.WebKit.GPU`, the process Safari's and every web view's
+  drawing happens in) gets a Metal device of this driver's and draws a 2D canvas, WebGL 1 and 2 and WebGPU (a
+  triangle and a kernel) on the A750: `tools/arcxe-webkit.m` through `tests/webkit/webkit.sh`, **19 checks, 0
+  failed** (with release 0.24.0: 7 checks, 2 failed, no WebGL context, no WebGPU adapter). The sandbox's log for
+  that process is down to four Apple-side lines per start (HOW-IT-WORKS lists them).
+- **What exists** (that commit): the installer's `--webkit` (`package/install_metal.sh`: the bundle into
+  `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ArcXe`, a firmlinked folder of the data volume
+  that WebKit's sandbox may map code from, and a link to it in `/Library/GPUBundles`; `install.sh --desktop --apps
+  --webkit` passes it on and adds `com.apple.WebKit.GPU` to the list; `--remove` and `uninstall.sh` take the folder
+  away too); ArcXe 0.25.0 (`ArcXe.cpp`, `arcxe_uapi.h`: selector 256 carries a call by its number, interface
+  version 3; `tools/arcxe-client.c` checks it); Mesa's layer (`intel_arcxe.c`: calls by number when the kext has
+  them, a descriptor that does without `/dev/null`) and `anv-macos.patch` (page size, memory, random seed,
+  `issetugid`); the Metal driver (`axm_store.m`: the store asks the sandbox about the folder, not the new path,
+  and in a sandbox writes through a mapping and deletes nothing; `axm_pipe.c`: the pipe's registry state only in
+  WindowServer and as root; `AXMResources.m`: `setOwnerWithIdentity:`); the test tools (`arcxe-metal --sandbox`,
+  `tests/webkit/gpu-sandbox.sh`, `tools/arcxe-webkit.m` built by `build/build_metal_tests.sh`,
+  `tests/webkit/webkit.sh`). `out/readings/webkit-2026-12-02/` (untracked) has the profile as read from the PC.
+- **Checks.** `tests/run.sh`: 104,174 checks, 0 failed (as at 0l; the core did not change). On the PC with the
+  last bundle: `arcxe-metal --all` 2,915 checks, 0 failed (with `ARCXE_METAL_LENIENT=0`, below), and 2,907, 0
+  failed, inside WebKit's GPU profile (`gpu-sandbox.sh`); `arcxe-client` 59 checks, 0 failed, on ArcXe 0.25.0.
+- **Found on the way, not this work's:** with `*` on the PC's list every program is "listed", the test program
+  too, so it gets the driver's lenient pipeline states, and `family`'s tessellation check fails ("it was made").
+  Run the test program with `ARCXE_METAL_LENIENT=0` (or `ARCXE_METAL=1`) on a machine with `--all`. That has been
+  so since 0.21.0's `--all` on the PC.
+- **What the PC is left as** (the owner said "Yes, as needed" to test builds of the bundle for this work, and
+  "Yes, install and restart" to the kext): ArcXe 0.25.0 (binary sha256 `fa1a3631...`) and ArcXeFB 0.10.0 (the
+  same bytes as 0.24.0's, `da9905ca...`), from `~/arcxe-dev/webkit/kexts` there, installed at 22:59 with `sudo
+  ~/arcxe-dev/webkit/package/install.sh --with-fb --kexts ~/arcxe-dev/webkit/kexts --no-firmware` (WakeDiag 0.4.0
+  kept in the collection), restarted at 23:00: `BootSet=M`. The Metal bundle is the last build (`w5` in
+  `~/arcxe-dev/webkit`; `ArcXeMTLDriver` `4485adcc...`, `libarcxe_metal.dylib` `ee0dae91...`,
+  `libvulkan_intel.dylib` `a322ab61...`, the translator release 0.22.0's `d4aa1277...`), installed with
+  `--webkit`: `/Library/GPUBundles/ArcXeMTLDriver.bundle` is a link into CoreTypes' folder. The list and
+  `/Library/ArcXe/config` are unchanged. Backup of the kexts it replaced: `/Library/ArcXe/backup/20261202-225955`.
+  `~/arcxe-dev/webkit` there holds the scripts, the test programs (`arcxe-metal`, `arcxe-webkit`, `arcxe-client`,
+  the page scripts), the bundles `w1` to `w5`, the kexts and `package/`. **The way back** to release 0.24.0:
+  `sudo ~/arcxe-dev/webkit/package/install_metal.sh --bundle ~/ArcXe-0.24.0/out/metal/ArcXeMTLDriver.bundle` (this
+  installer, without `--webkit`: it puts a real bundle in `/Library/GPUBundles` and removes CoreTypes' folder),
+  `sudo ~/ArcXe-0.24.0/package/install.sh --with-fb --no-firmware`, a restart. Either half alone works: the new
+  bundle calls an older kext by the old numbers, and the new kext still answers them.
+- **Open.** Safari itself, Mail, pages from the web and the windows (nobody has looked: the test's window is off
+  the screen); long sessions; the four Apple-side log lines; whether a macOS update empties CoreTypes' folder (it
+  would leave `/Library/GPUBundles` with a link to nothing, and programs without a device until the installer runs
+  again); a release (0.25.0).
 
 ## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; developed on branch `mode-setting`, merged into `main` and released as v0.24.0)
 

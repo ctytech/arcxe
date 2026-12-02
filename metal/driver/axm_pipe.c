@@ -32,8 +32,19 @@ void axm_pipe_setup(void)
     io_service_t service;
     CFTypeRef state;
     bool allowed = false, flips = false;
+    uint32_t type = AXM_ARCXE_USER_CLIENT_TYPE;
+    const char *process = getprogname();
+    const bool compositor = process && !strcmp(process, "WindowServer");
 
     if (atomic_load(&pipe_marks.on) || (off && off[0] == '0' && !off[1]))
+        return;
+    /* The pipe copies what its own client presents: WindowServer's frames, or a test program's that plays its
+     * part as root. No surface of an ordinary user's program goes to the pipe (WindowServer composites those
+     * into its frames), so such a program sends no marks: each would be a call into the kernel for nothing, and
+     * in a sandbox the connection for them is refused in the first place. Nor does it read the pipe's state:
+     * WebKit's GPU process may read only the registry properties its profile names, and every read of another is
+     * a refusal in the system log. */
+    if (!compositor && geteuid() != 0)
         return;
     service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXe"));
     if (!service)
@@ -48,15 +59,6 @@ void axm_pipe_setup(void)
     }
     if (state)
         CFRelease(state);
-    uint32_t type = AXM_ARCXE_USER_CLIENT_TYPE;
-    const char *process = getprogname();
-    const bool compositor = process && !strcmp(process, "WindowServer");
-    /* The pipe copies what its own client presents: WindowServer's frames, or a test program's that plays its
-     * part as root. No surface of an ordinary user's program goes to the pipe (WindowServer composites those
-     * into its frames), so such a program sends no marks: each would be a call into the kernel for nothing, and
-     * in a sandbox the connection for them is refused in the first place. */
-    if (!compositor && geteuid() != 0)
-        allowed = false;
     if (allowed && compositor) {
         /* WindowServer's sandbox refuses a client of the bare ArcXe service, after the kernel has made it (0.13.1:
          * "deny(1) iokit-open-user-client ArcXeUserClient"). Open the same client on the accelerator child, as the

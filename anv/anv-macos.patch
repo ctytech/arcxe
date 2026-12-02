@@ -719,6 +719,33 @@ diff -ruN -x build -x arcxe a/src/util/libdrm.h b/src/util/libdrm.h
  #include <xf86drm.h>
  #else
  
+diff -ruN -x build -x arcxe a/src/util/os_misc.c b/src/util/os_misc.c
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -367,7 +367,8 @@
+ bool
+ os_get_total_physical_memory(uint64_t *size)
+ {
+-#if HAVE_SYSCONF && HAVE_SC_PHYS_PAGES
++   /* not sysconf on macOS, which needs the page size from sysctl (see os_get_page_size) */
++#if HAVE_SYSCONF && HAVE_SC_PHYS_PAGES && !DETECT_OS_APPLE
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+@@ -495,7 +496,12 @@
+ bool
+ os_get_page_size(uint64_t *size)
+ {
+-#if HAVE_SYSCONF
++#if DETECT_OS_APPLE
++   /* the page size libSystem keeps in memory. sysconf asks sysctl for it, which a sandbox may refuse
++    * (WebKit's GPU process does): the answer was then no page size at all. */
++   *size = (uint64_t)vm_page_size;
++   return true;
++#elif HAVE_SYSCONF
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+    if (page_size <= 0)
 diff -ruN -x build -x arcxe a/src/util/perf/u_trace.c b/src/util/perf/u_trace.c
 --- a/src/util/perf/u_trace.c
 +++ b/src/util/perf/u_trace.c
@@ -742,6 +769,43 @@ diff -ruN -x build -x arcxe a/src/util/perf/u_trace.c b/src/util/perf/u_trace.c
     flush->flush_data = flush_data;
     flush->free_flush_data = free_data;
     flush->frame_nr = frame_nr;
+diff -ruN -x build -x arcxe a/src/util/rand_xor.c b/src/util/rand_xor.c
+--- a/src/util/rand_xor.c
++++ b/src/util/rand_xor.c
+@@ -25,7 +25,7 @@
+ #include "detect_os.h"
+ 
+ #if !DETECT_OS_WINDOWS
+-#if defined(HAVE_GETRANDOM)
++#if defined(HAVE_GETRANDOM) || DETECT_OS_APPLE
+ #include <sys/random.h>
+ #endif
+ #include <unistd.h>
+@@ -72,6 +72,10 @@
+    ssize_t ret = getrandom(seed, seed_size, GRND_NONBLOCK);
+    if (ret == seed_size)
+       return;
++#elif DETECT_OS_APPLE
++   /* the kernel's entropy, without a file (a sandbox may refuse /dev/urandom; WebKit's GPU process does) */
++   if (getentropy(seed, seed_size) == 0)
++      return;
+ #endif
+ 
+    int fd = open("/dev/urandom", O_RDONLY);
+diff -ruN -x build -x arcxe a/src/util/u_debug.h b/src/util/u_debug.h
+--- a/src/util/u_debug.h
++++ b/src/util/u_debug.h
+@@ -420,6 +420,10 @@
+ {
+ #if defined(_WIN32)
+    return true;
++#elif defined(__APPLE__)
++   /* what the kernel says of set-user-ID and set-group-ID. getegid is a system call a sandbox may refuse
++    * (WebKit's GPU process does), and a refusal made the process look set-group-ID: no environment, no cache. */
++   return !issetugid();
+ #else
+    return geteuid() == getuid() && getegid() == getgid();
+ #endif
 diff -ruN -x build -x arcxe a/src/util/u_sync_provider.h b/src/util/u_sync_provider.h
 --- a/src/util/u_sync_provider.h
 +++ b/src/util/u_sync_provider.h

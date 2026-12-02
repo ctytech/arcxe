@@ -19,6 +19,7 @@
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <stdatomic.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -56,21 +57,87 @@ static struct {
 } store;
 
 /* a directory that may hold the store, made if it is not there; false if it may not */
+static bool sandbox_refuses_create_in(const char *dir);
+static bool in_sandbox(void);
+
 static bool own_dir(const char *path)
 {
     struct stat st;
 
-    if (mkdir(path, 0700) && errno != EEXIST)
-        return false;
-    return !lstat(path, &st) && axm_store_dir_ok(S_ISDIR(st.st_mode), st.st_uid, st.st_mode & 07777, geteuid());
+    /* (made only where it is not there yet, and not tried where a sandbox would refuse it: see below) */
+    if (lstat(path, &st)) {
+        char parent[PATH_MAX];
+        const char *slash = strrchr(path, '/');
+
+        if (errno != ENOENT || !slash || slash == path || (size_t)(slash - path) >= sizeof(parent))
+            return false;
+        memcpy(parent, path, (size_t)(slash - path));
+        parent[slash - path] = 0;
+        if (sandbox_refuses_create_in(parent) || (mkdir(path, 0700) && errno != EEXIST) || lstat(path, &st))
+            return false;
+    }
+    return axm_store_dir_ok(S_ISDIR(st.st_mode), st.st_uid, st.st_mode & 07777, geteuid());
 }
 
-/* Can a file be made in this folder? (Its mode says yes to its owner; a sandbox may say no all the same.) */
+/*
+ * Does the process's sandbox, if it has one, refuse to make files and folders in this folder? Asked without a
+ * report: an open or a mkdir that is refused is a line in the system log, at every start of every sandboxed
+ * program (WebKit's GPU process, a video decoder), for a probe whose answer is no. sandbox_check and
+ * SANDBOX_CHECK_NO_REPORT are libsystem_sandbox's (WebKit asks them the same way); without them the attempt alone
+ * answers, as before. The sandbox answers for a path that is there: of a path that is not there yet it says
+ * "refused" whatever its rules (macOS 26.7: a folder that mkdir then made, in WebKit's GPU process), so it is asked
+ * of the folder something would be made in. A rule that lets a folder be written lets what is under it be (the
+ * profiles name subpaths); a profile that lets single names be made in a folder it refuses has no store here.
+ */
+typedef int (*sandbox_check_fn)(pid_t pid, const char *operation, int type, ...);
+static struct {
+    sandbox_check_fn check;
+    const int *no_report;
+    bool in;
+} sandbox;
+
+static void sandbox_once(void)
+{
+    static dispatch_once_t once;
+
+    dispatch_once(&once, ^{
+        sandbox.check = (sandbox_check_fn)dlsym(RTLD_DEFAULT, "sandbox_check");
+        sandbox.no_report = (const int *)dlsym(RTLD_DEFAULT, "SANDBOX_CHECK_NO_REPORT");
+        /* (no operation: is the process in a sandbox at all) */
+        sandbox.in = sandbox.check && sandbox.check(getpid(), NULL, 0) == 1;
+    });
+}
+
+static bool sandbox_refuses_create_in(const char *dir)
+{
+    sandbox_once();
+    /* (1: SANDBOX_FILTER_PATH; the answer is 1 for a refusal, 0 for none and for a process without a sandbox) */
+    return sandbox.check && sandbox.no_report && sandbox.check(getpid(), "file-write-create", 1 | *sandbox.no_report, dir) == 1;
+}
+
+/*
+ * Is this process in a sandbox? Then the store deletes nothing, sets no times and keeps no cache of Mesa's: a
+ * sandbox may refuse the system calls for that whatever the paths. WebKit's GPU process may not call unlink,
+ * rmdir, utimes, write or pwrite at all (its profile lists the calls it may make), and every refused call is a
+ * line in the system log. What the store writes it writes through a mapping (axm_store_put), which needs none of
+ * them. In a sandboxed process a bad entry stays until a good one is put in its place, and the stores of old
+ * builds stay until an unsandboxed process of the same user sweeps the folder (one that uses the same folder).
+ */
+static bool in_sandbox(void)
+{
+    sandbox_once();
+    return sandbox.in;
+}
+
+/* Can a file be made in this folder? (Its mode says yes to its owner; a sandbox may say no all the same: then it is
+ * asked, not tried, since a file made to find out could not be taken away again there.) */
 static bool can_write_in(const char *dir)
 {
     char probe[PATH_MAX];
     int fd;
 
+    if (in_sandbox())
+        return !sandbox_refuses_create_in(dir);
     if (snprintf(probe, sizeof(probe), "%s/.probe-%d", dir, (int)getpid()) >= (int)sizeof(probe))
         return false;
     if ((fd = open(probe, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)) < 0)
@@ -258,8 +325,10 @@ static void store_once(void)
     if (!own_dir(store.dir))
         return;
     /* (in use today: a folder that is only read would otherwise look two weeks old to the sweep of another build) */
-    utimes(store.dir, NULL);
-    sweep(base, name, false);
+    if (!in_sandbox()) {
+        utimes(store.dir, NULL);
+        sweep(base, name, false);
+    }
     /* the translator reads switches from the environment (this driver sets three of them itself): they are part
      * of what a translation depends on */
     const char *vars[64];
@@ -350,8 +419,9 @@ bool axm_store_get(const uint8_t key[AXM_STORE_KEY], uint32_t kind, NSData **a, 
     close(fd);
     if (bad) {
         /* what is there is no entry: it goes, and the function is translated as if there had been none */
-        axm_log("shader store: %s is %s: taken away", name, bad);
-        unlink(path);
+        axm_log("shader store: %s is %s: %s", name, bad, in_sandbox() ? "left for a good one to replace" : "taken away");
+        if (!in_sandbox())
+            unlink(path);
         axm_stat(AXM_STAT_STORE_BAD, 1);
         return false;
     }
@@ -376,15 +446,24 @@ void axm_store_put(const uint8_t key[AXM_STORE_KEY], uint32_t kind, const void *
     axm_store_name(key, name);
     snprintf(path, sizeof(path), "%s/%s", store.dir, name);
     snprintf(temp, sizeof(temp), "%s/.%d.%u.tmp", store.dir, getpid(), atomic_fetch_add(&serial, 1));
-    /* written beside its place and moved there when it is whole */
-    const int fd = open(temp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    /* written beside its place and moved there when it is whole; through a mapping, not write(2), which a sandbox
+     * may refuse (WebKit's GPU process: see in_sandbox) */
+    const int fd = open(temp, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0)
         return;
-    const bool whole = write(fd, file.bytes, size) == (ssize_t)size;
+    bool whole = false;
+    if (!ftruncate(fd, (off_t)size)) {
+        void *at = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+
+        if (at != MAP_FAILED) {
+            memcpy(at, file.bytes, size);
+            whole = !munmap(at, size);
+        }
+    }
     close(fd);
     if (whole && !rename(temp, path))
         axm_stat(AXM_STAT_STORE_WRITTEN, 1);
-    else
+    else if (!in_sandbox())
         unlink(temp);
 }
 
@@ -406,7 +485,8 @@ static void mesa_once(const char *driver_path)
 
     setenv("MESA_SHADER_CACHE_DISABLE", "true", 1);
     unsetenv("MESA_SHADER_CACHE_DIR");
-    if (off && off[0] == '0' && !off[1])
+    /* (none in a sandbox: Mesa writes its files with write(2) and takes old ones away, see in_sandbox) */
+    if ((off && off[0] == '0' && !off[1]) || in_sandbox())
         return;
     /* which Mesa: the library as it is loaded (the device loads the same file again right after this) */
     void *lib = dlopen(driver_path, RTLD_NOW | RTLD_LOCAL);

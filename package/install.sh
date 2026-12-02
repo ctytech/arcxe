@@ -2,7 +2,7 @@
 # Installs ArcXe.kext and ArcXeFB.kext into /Library/Extensions, the GuC firmware into /Library/ArcXe/firmware, and
 # rebuilds the Auxiliary Kernel Collection. It does not touch OpenCore: see README.md for the settings it needs.
 #
-# Usage: sudo package/install.sh [--desktop [--apps [--all]] [--allow <process name>]... [--deny <process name>]...]
+# Usage: sudo package/install.sh [--desktop [--apps [--all] [--webkit]] [--allow <process name>]... [--deny <process name>]...]
 #                                [--kexts <dir>] [--with-fb]
 #                                [--firmware <dg2_guc_70.bin>] [--no-firmware] [--bundle <ArcXeMTLDriver.bundle>] [--dry]
 #   --desktop          everything for a desktop composited on the card: both kexts (as --with-fb), the Metal driver
@@ -23,6 +23,9 @@
 #                      card", says what was tried so and what a program still finds missing).
 #   --deny <name>      with --desktop --apps: not this process, whatever else the list says (a star at the end as
 #                      for --allow). For a program that does not get on with the driver while every other has it.
+#   --webkit           with --desktop --apps: WebKit's GPU process too (Safari, Mail, every program's web views):
+#                      com.apple.WebKit.GPU on the list, and the bundle where that process's sandbox lets it be
+#                      loaded from, with a link to it in /Library/GPUBundles (package/install_metal.sh --webkit).
 #   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
 #   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
 #   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
@@ -39,7 +42,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SRC="$ROOT/out/kexts"; FW=""; NOFW=0; DRY=0; KEXTS="ArcXe"; DESKTOP=0; BUNDLE="$ROOT/out/metal/ArcXeMTLDriver.bundle"
-APPS=0; ALLOW=(); ALL=0
+APPS=0; ALLOW=(); ALL=0; WEBKIT=()
 # what --all takes off the list again: a fault of the driver inside one of these ends the login session, or stands
 # between the user and a password dialog
 ALL_DENY=( loginwindow SecurityAgent )
@@ -56,6 +59,7 @@ while [ $# -gt 0 ]; do
         --allow) ALLOW+=(--allow "${2:?}"); shift 2 ;;
         --deny) ALLOW+=(--deny "${2:?}"); shift 2 ;;
         --all) ALL=1; shift ;;
+        --webkit) WEBKIT=(--webkit); shift ;;
         --bundle) BUNDLE=${2:?}; shift 2 ;;
         --dry) DRY=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -64,8 +68,10 @@ done
 [ $APPS -eq 0 ] || [ $DESKTOP -eq 1 ] || { echo "--apps goes with --desktop" >&2; exit 2; }
 [ ${#ALLOW[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--allow and --deny go with --desktop --apps" >&2; exit 2; }
 [ $ALL -eq 0 ] || [ $APPS -eq 1 ] || { echo "--all goes with --desktop --apps" >&2; exit 2; }
+[ ${#WEBKIT[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--webkit goes with --desktop --apps" >&2; exit 2; }
 if [ $APPS -eq 1 ]; then for n in "${APPS_DEFAULT[@]}"; do ALLOW+=(--allow "$n"); done; fi
 if [ $ALL -eq 1 ]; then ALLOW+=(--allow '*'); for n in "${ALL_DENY[@]}"; do ALLOW+=(--deny "$n"); done; fi
+[ ${#WEBKIT[@]} -eq 0 ] || ALLOW+=(--allow com.apple.WebKit.GPU)
 EXT=/Library/Extensions
 KC=/Library/KernelCollections/AuxiliaryKernelExtensions.kc
 KB=/System/Library/KernelCollections/BootKernelExtensions.kc
@@ -124,7 +130,7 @@ fi
 
 if [ $DESKTOP -eq 1 ]; then
     [ $NOFW -eq 0 ] || [ -f "$STATE/firmware/i915/dg2_guc_70.bin" ] || die "--desktop needs the GuC firmware: there is none installed, so leave --no-firmware out"
-    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} --dry > "$T/metal.log" 2>&1 \
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} ${WEBKIT[@]+"${WEBKIT[@]}"} --dry > "$T/metal.log" 2>&1 \
         || { cat "$T/metal.log"; die "the Metal driver bundle cannot be installed (above); nothing was changed"; }
 fi
 
@@ -183,7 +189,7 @@ fi
 rm -f "$STATE/desktop-guard"
 
 if [ $DESKTOP -eq 1 ]; then
-    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
+    "$HERE/install_metal.sh" --bundle "$BUNDLE" ${ALLOW[@]+"${ALLOW[@]}"} ${WEBKIT[@]+"${WEBKIT[@]}"} || echo "install: THE METAL DRIVER BUNDLE WAS NOT INSTALLED (above); without it WindowServer gets no device and composites in software" >&2
     [ -f "$STATE/config" ] && cp -p "$STATE/config" "$BK/config"
     # With every program on the card the programs' buffers in system memory, which are wired, need more than the
     # 1024 MiB all clients share by default: a quarter of the machine's memory, between 1 and 16 GiB.

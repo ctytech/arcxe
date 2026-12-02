@@ -12,6 +12,17 @@
  * The structure goes in and comes back; the one scalar that comes back is 0 or a Darwin errno value, which is
  * what ioctl would have left in errno. EAGAIN means "call again", as it does to libdrm's drmIoctl.
  *
+ * Or the same call with the selector ARCXE_SEL_BY_NUMBER and the number as the one scalar that goes in (interface
+ * version 3, ArcXe 0.25.0):
+ *
+ *     uint64_t nr = ARCXE_NR(request);
+ *     IOConnectCallMethod(connect, ARCXE_SEL_BY_NUMBER, &nr, 1, &arg, sizeof(arg), &err, &one, &arg, &size)
+ *
+ * It is for processes whose sandbox lists the method numbers they may use on a graphics card's connection: WebKit's
+ * GPU process (Safari, every web view) lets through the numbers of Apple's own accelerators without a word, and
+ * reports every other call, with telemetry, a log line a call. 256 is on the list Apple's profile has for every CPU,
+ * and can never be the number of a Linux call (one byte). A driver before version 3 answers it ENOTTY.
+ *
  * Three things have no Linux counterpart and are ArcXe's own calls, below:
  *   - a process cannot mmap() a connection, so a buffer is mapped with DRM_IOCTL_ARCXE_GEM_MMAP (by handle, or by
  *     the offset DRM_IOCTL_XE_GEM_MMAP_OFFSET returned) and unmapped with DRM_IOCTL_ARCXE_GEM_MUNMAP;
@@ -33,12 +44,15 @@
 #endif
 #include "xe_drm.h"
 
-#define ARCXE_UAPI_VERSION      2               /* 2: timelines, bind queues, user pointers, engine cycles (0.8.0) */
+#define ARCXE_UAPI_VERSION      3               /* 2: timelines, bind queues, user pointers, engine cycles (0.8.0);
+                                                 * 3: calls by number, ARCXE_SEL_BY_NUMBER (0.25.0) */
 #define ARCXE_CLOCK_ID          8               /* CLOCK_UPTIME_RAW, as <time.h> on macOS numbers it */
 #define ARCXE_USER_CLIENT_TYPE  0x41584531u     /* "AXE1" */
 
 /* The selector of a call: the number of Linux's ioctl. */
 #define ARCXE_NR(request)       ((unsigned int)((request) & 0xff))
+/* ... or this one, with that number as the one scalar input (above) */
+#define ARCXE_SEL_BY_NUMBER     256u
 
 #define DRM_ARCXE_INFO          0x50
 #define DRM_ARCXE_GEM_MMAP      0x51

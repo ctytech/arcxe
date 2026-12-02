@@ -43,7 +43,8 @@ else
     rm -f "$KC"
 fi
 [ $KEEPFW -eq 1 ] || rm -rf /Library/ArcXe/firmware
-# the Metal driver bundle and the list of processes that may use it (package/install_metal.sh)
-rm -rf /Library/GPUBundles/ArcXeMTLDriver.bundle
+# the Metal driver bundle and the list of processes that may use it (package/install_metal.sh); with --webkit the
+# bundle is in CoreTypes' folder and /Library/GPUBundles has a link to it (removed as a link, not followed)
+rm -rf /Library/GPUBundles/ArcXeMTLDriver.bundle /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ArcXe
 rm -f /Library/ArcXe/trace.log /Library/ArcXe/config /Library/ArcXe/metal-allow /Library/ArcXe/desktop-guard /Library/GPUBundles/ArcXeMTLDriver.allow
 echo "uninstall: done. Remove arcxefb= (and gfxrst=4, if you added it for this) from OpenCore's boot-args, then restart."

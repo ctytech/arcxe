@@ -149,6 +149,10 @@ void axm_uploads_reap(bool all)
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
 - (NSUInteger)allocatedSize { return (NSUInteger)(_b.host ? _b.size : _b.alloc); }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+/* MTLResource (macOS 14.4): the task the memory is to be counted against. WebKit's GPU process names the web page's
+ * process so for every buffer and texture it makes. The driver's memory is the kernel extension's, which keeps no
+ * count by task to move it to: there is nothing to hand over. */
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { (void)task_id_token; return KERN_SUCCESS; }
 - (id<MTLHeap>)heap { return _heap; }
 - (NSUInteger)heapOffset { return (NSUInteger)_heapOffset; }
 /* (its range may be given to another resource of the heap while it lives: what it holds is then anyone's) */
@@ -322,6 +326,10 @@ void axm_uploads_reap(bool all)
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeUntracked; }
 - (NSUInteger)allocatedSize { return (NSUInteger)_width * _f->bytes; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+/* MTLResource (macOS 14.4): the task the memory is to be counted against. WebKit's GPU process names the web page's
+ * process so for every buffer and texture it makes. The driver's memory is the kernel extension's, which keeps no
+ * count by task to move it to: there is nothing to hand over. */
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { (void)task_id_token; return KERN_SUCCESS; }
 - (id<MTLTexture>)parentTexture { return nil; }
 - (NSUInteger)parentRelativeLevel { return 0; }
 - (NSUInteger)parentRelativeSlice { return 0; }
@@ -687,6 +695,10 @@ static bool axm_seeds_trusted(void)
     return (NSUInteger)(root->_linear ? root->_linear->_b.size : root->_i.alloc);
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+/* MTLResource (macOS 14.4): the task the memory is to be counted against. WebKit's GPU process names the web page's
+ * process so for every buffer and texture it makes. The driver's memory is the kernel extension's, which keeps no
+ * count by task to move it to: there is nothing to hand over. */
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { (void)task_id_token; return KERN_SUCCESS; }
 - (id<MTLTexture>)parentTexture { return _parent; }
 - (NSUInteger)parentRelativeLevel { return _parent ? _baseLevel - _parent->_baseLevel : 0; }
 - (NSUInteger)parentRelativeSlice { return _parent ? _baseLayer - _parent->_baseLayer : 0; }
@@ -1412,6 +1424,10 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
     }
 }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { return MTLPurgeableStateNonVolatile; }
+/* MTLResource (macOS 14.4): the task the memory is to be counted against. WebKit's GPU process names the web page's
+ * process so for every buffer and texture it makes. The driver's memory is the kernel extension's, which keeps no
+ * count by task to move it to: there is nothing to hand over. */
+- (kern_return_t)setOwnerWithIdentity:(task_id_token_t)task_id_token { (void)task_id_token; return KERN_SUCCESS; }
 
 - (void)axmGiveBack:(uint64_t)offset bytes:(uint64_t)bytes
 {

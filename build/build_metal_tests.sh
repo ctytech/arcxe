@@ -4,7 +4,8 @@
 #   out/metal/arcxe-metal-ref   this Mac's own architecture, to run the same checks on this Mac's own Metal device
 #                               (out/metal/arcxe-metal-ref --ref --all): a check that fails there is a wrong check
 # and out/metal/arcxe-gate-probe with libarcxe-gate-probe.dylib (x86_64): the bundle's gate asked from a process
-# that is to be refused, without the service (tools/arcxe-gate-probe.m).
+# that is to be refused, without the service (tools/arcxe-gate-probe.m); and out/metal/arcxe-webkit (x86_64): the
+# checks of tests/browser/ in a WKWebView, which WebKit's own GPU process draws (tools/arcxe-webkit.m).
 # The Command Line Tools are enough. Usage: build/build_metal_tests.sh [outdir]
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -41,4 +42,13 @@ grep "warning:" "$OUT/tests-probe.log" | head
 # validation maps no file without a code hash, whatever the machine's AMFI boot arguments say.
 codesign -f -s - "$OUT/libarcxe-gate-probe.dylib" "$OUT/arcxe-gate-probe" 2>> "$OUT/tests-probe.log" || { echo "FAILED: signing the gate probe"; fail=1; }
 [ $fail -eq 0 ] && echo "arcxe-gate-probe, libarcxe-gate-probe.dylib: x86_64"
+
+# The WebKit check (tools/arcxe-webkit.m): a web view's canvases, WebGL and WebGPU, drawn by WebKit's GPU process.
+if xcrun clang "${PROBE[@]}" "$ROOT/tools/arcxe-webkit.m" -framework AppKit -framework WebKit -framework Foundation \
+        -o "$OUT/arcxe-webkit" 2> "$OUT/tests-webkit.log"; then
+    grep -A3 "warning:" "$OUT/tests-webkit.log" | head -20
+    codesign -f -s - "$OUT/arcxe-webkit" 2>> "$OUT/tests-webkit.log" && echo "arcxe-webkit: x86_64"
+else
+    echo "FAILED: arcxe-webkit"; grep -E "error|Undefined|ld:" "$OUT/tests-webkit.log" | head; fail=1
+fi
 exit $fail

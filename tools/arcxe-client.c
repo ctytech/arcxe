@@ -495,6 +495,34 @@ static void refusals(struct client *k)
     out = sizeof(junk);
     CHECK(IOConnectCallMethod(k->c, ARCXE_NR(DRM_IOCTL_XE_EXEC), NULL, 0, junk, 24, &err, &nerr, junk, &out) ==
           KERN_SUCCESS && err == EINVAL, "a structure of the wrong size: errno %llu", (unsigned long long)err);
+    /* calls by number (ARCXE_SEL_BY_NUMBER, interface version 3): one that is there, one that is not, and a
+     * number that cannot be one, or none */
+    {
+        struct drm_arcxe_info info = { 0 };
+        uint64_t nr = ARCXE_NR(DRM_IOCTL_ARCXE_INFO);
+        size_t n = sizeof(info);
+
+        nerr = 1;
+        CHECK(IOConnectCallMethod(k->c, ARCXE_SEL_BY_NUMBER, &nr, 1, &info, sizeof(info), &err, &nerr, &info, &n) ==
+              KERN_SUCCESS && nerr == 1 && !err && info.uapi_version == ARCXE_UAPI_VERSION,
+              "a call by number: errno %llu, interface %u", (unsigned long long)err, info.uapi_version);
+        nr = 0x7f;
+        nerr = 1;
+        out = sizeof(junk);
+        CHECK(IOConnectCallMethod(k->c, ARCXE_SEL_BY_NUMBER, &nr, 1, junk, sizeof(junk), &err, &nerr, junk, &out) ==
+              KERN_SUCCESS && err == ENOTTY, "an unknown call number, by number: errno %llu", (unsigned long long)err);
+        nr = 0x100 | ARCXE_NR(DRM_IOCTL_ARCXE_INFO);
+        nerr = 1;
+        n = sizeof(info);
+        const kern_return_t wide = IOConnectCallMethod(k->c, ARCXE_SEL_BY_NUMBER, &nr, 1, &info, sizeof(info), &err,
+                                                       &nerr, &info, &n);
+        nerr = 1;
+        n = sizeof(info);
+        const kern_return_t none = IOConnectCallMethod(k->c, ARCXE_SEL_BY_NUMBER, NULL, 0, &info, sizeof(info), &err,
+                                                       &nerr, &info, &n);
+        CHECK(wide == kIOReturnBadArgument && none == kIOReturnBadArgument,
+              "by number, a number wider than a byte or none at all: refused (%#x, %#x)", wide, none);
+    }
     /* a list at an address this process does not have */
     {
         struct drm_xe_exec bad = { .exec_queue_id = k->q, .address = BATCH_ADDR, .num_batch_buffer = 1,

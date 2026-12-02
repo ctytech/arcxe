@@ -7,12 +7,14 @@
  * On Linux these drivers hold a DRM file descriptor and say everything through it: ioctl(fd), mmap(fd), libdrm.
  * ArcXe takes the same calls with the same structures and numbers (Linux's xe interface), but a process reaches
  * it through a connection to an IOUserClient, which is not a file. This layer keeps Mesa's side as it is: Mesa
- * goes on holding an `int fd`. The descriptor is a real one (on /dev/null), so that closing or duplicating it by
- * mistake is harmless, and a table says which connection belongs to it.
+ * goes on holding an `int fd`. The descriptor is a real one (on /dev/null, or on this library's own file where a
+ * sandbox refuses /dev/null), so that closing or duplicating it by mistake is harmless, and a table says which
+ * connection belongs to it.
  *
  *   intel_arcxe_open()      IOServiceOpen on the ArcXe service a node name stands for
- *   intel_arcxe_ioctl()     IOConnectCallMethod: the selector is the number of the Linux ioctl, the structure
- *                           goes in and comes back, the one scalar that comes back is the errno
+ *   intel_arcxe_ioctl()     IOConnectCallMethod: the selector is the number of the Linux ioctl (or, to a driver
+ *                           that has it, ARCXE_SEL_BY_NUMBER with that number as a scalar), the structure goes in
+ *                           and comes back, the one scalar that comes back is the errno
  *   intel_arcxe_bo_mmap()   DRM_IOCTL_ARCXE_GEM_MMAP in place of DRM_IOCTL_XE_GEM_MMAP_OFFSET and mmap()
  *   intel_arcxe_bo_munmap() DRM_IOCTL_ARCXE_GEM_MUNMAP in place of munmap()
  *
