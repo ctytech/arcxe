@@ -134,7 +134,14 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.9.0"
+#define ARCXEFB_VERSION "0.10.0"
+
+// Two of IOGraphics' own values, from its published source (IOGraphicsTypesPrivate.h), not in the SDK's headers:
+// the attribute IOFramebuffer sets on its power thread when the "low power" aggressiveness changes, and that
+// aggressiveness. powerStateChange says why they are used here.
+static const IOSelect kArcXeFBSpeedAttribute = ' dgs';                         // kIOFBSpeedAttribute
+static const unsigned long kArcXeFBLowPowerAggressiveness =
+    (unsigned long)(uint32_t)iokit_family_err(sub_iokit_graphics, 1);           // kIOFBLowPowerAggressiveness
 // Every line goes to the kernel log and, durably, to ArcXe's trace (/Library/ArcXe/trace.log, as "  fb: ..."): a
 // boot that dies loses what the unified log held of its last 10-20 seconds, and on the A750 the card could drop off
 // the bus within ArcXeFB's first seconds. Each line is forced to disk as ArcXe's are. At ArcXeFB's start the volume
@@ -339,6 +346,21 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     bool fEngineConfirmed = false;      // ArcXe's display read agreed (a confirmation, not a prerequisite)
     IOPCIDevice *fConsoleAdapter = nullptr;     // the other adapter the console is on (arcxefb=2), retained
     bool fPowerRegistered = false;      // the power driver is registered (enableController)
+    // System sleep and wake (0.10.0; see powerStateChange). fPowerSeen: the last power state IOFramebuffer set on
+    // IOGraphics' power thread (-1: none yet). fWakeOwed: woken from sleep, IOGraphics not yet told (it is told on
+    // that thread only, once ArcXe has the card back); fWakeCall looks for ArcXe from a thread of its own.
+    int fPowerSeen = -1;
+    volatile bool fWakeOwed = false;
+    thread_call_t fWakeCall = nullptr;
+    uint64_t fWakeOwedAt = 0;               // (mach_absolute_time)
+    uint32_t fWakeLooks = 0, fWakeKicks = 0;
+    uint32_t fSleepsSeen = 0, fWakesSeen = 0, fWakesLate = 0;
+    void powerStateChange(uint32_t to);
+    void wakeTell(const char *how);
+    bool arcxeAwake();
+    void wakeArm(uint32_t ms);
+    void powerPublish();
+    static void wakeWork(thread_call_param_t p0, thread_call_param_t p1);
 
     // The pointer (arcxe_cursor.h): this framebuffer says it has a hardware cursor and composites the pointer onto
     // the screen's memory itself. fCursor is NULL when it does not (boot-arg arcxefbcursor=0, or no memory).
@@ -696,7 +718,8 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     setProperty(ARCXEFB_PROP_ROWBYTES, (unsigned long long)fGeom.rowBytes, 32);
     fModeLock = IOLockAlloc();
     fJoinCall = thread_call_allocate(&ArcXeIntelFramebuffer::joinWork, this);
-    if (!fModeLock || !fJoinCall) return false;
+    fWakeCall = thread_call_allocate(&ArcXeIntelFramebuffer::wakeWork, this);
+    if (!fModeLock || !fJoinCall || !fWakeCall) return false;
     // (before IOFramebuffer's start: its open() asks kIOHardwareCursorAttribute once, and may do so at once)
     const bool pointer = cursorSetUp();
     if (!IOFramebuffer::start(provider)) {
@@ -891,6 +914,15 @@ void ArcXeIntelFramebuffer::stop(IOService *provider)
         }
         fJoinCall = nullptr;
     }
+    if (fWakeCall) {
+        fWakeOwed = false;
+        thread_call_cancel(fWakeCall);
+        while (!thread_call_free(fWakeCall)) {
+            thread_call_cancel(fWakeCall);
+            IOSleep(5);
+        }
+        fWakeCall = nullptr;
+    }
     IOFramebuffer::stop(provider);
     gFbState = kFbDeclined;
     OSSafeReleaseNULL(fConsoleAdapter);
@@ -979,6 +1011,11 @@ void ArcXeIntelFramebuffer::free()
         thread_call_cancel(fJoinCall);
         thread_call_free(fJoinCall);
         fJoinCall = nullptr;
+    }
+    if (fWakeCall) {
+        thread_call_cancel(fWakeCall);
+        thread_call_free(fWakeCall);
+        fWakeCall = nullptr;
     }
     if (fDisp) { IOFree(fDisp, sizeof(ArcXeFBDisplay)); fDisp = nullptr; }
     if (fNext) { IOFree(fNext, sizeof(ArcXeFBDisplay)); fNext = nullptr; }
@@ -1973,14 +2010,154 @@ IOReturn ArcXeIntelFramebuffer::setAttribute(IOSelect attribute, uintptr_t value
         if (value) handleEvent(kIOFBNotifyDidPowerOn);
         return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
     }
-    if (attribute == kIODriverPowerAttribute || attribute == kIOPowerStateAttribute) {
-        // IOFramebuffer's controller carrying a power state change to the driver (IONDRVFramebuffer switches its NDRV
-        // here): nothing to switch, the display engine is the firmware's.
-        FBLOG("%s %lu", attribute == kIODriverPowerAttribute ? "driver power" : "power state attribute",
-              (unsigned long)value);
+    if (attribute == kIOPowerStateAttribute) {
+        // IOFramebuffer's power change, on IOGraphics' power thread (IONDRVFramebuffer switches its NDRV here).
+        // Nothing to switch: ArcXe powers the card. What IOGraphics needs to hear of a system sleep and wake is
+        // said here (powerStateChange).
+        powerStateChange((uint32_t)value);
         return kIOReturnSuccess;
     }
+    if (attribute == kIODriverPowerAttribute) {
+        // (a muxed controller's power change: not this card's)
+        FBLOG("%sdriver power %lu", tag(), (unsigned long)value);
+        return kIOReturnSuccess;
+    }
+    if (attribute == kArcXeFBSpeedAttribute && fWakeOwed) {
+        // On IOGraphics' power thread, asked for by wakeWork: the wake is told here.
+        fWakeOwed = false;
+        fWakesLate++;
+        wakeTell("once ArcXe had the card back");
+    }
     return IOFramebuffer::setAttribute(attribute, value);
+}
+
+// --- System sleep and wake (0.10.0) -------------------------------------------------------------------------------
+//
+// At a system sleep IOFramebuffer clears "pagingState" on every framebuffer (IOFramebuffer::systemPowerChange, in
+// its published source), and from then on every call WindowServer makes waits in IOFramebuffer::_extEntry until the
+// driver says the framebuffer is awake again: handleEvent(kIOFBNotifyDidWake), which only counts on IOGraphics'
+// power thread. IONDRVFramebuffer says it in its power change, when it leaves its sleep state. 0.9.0 said nothing,
+// and after the first wake WindowServer's main thread waited there until the watchdog restarted the Mac.
+//
+// The wake may not be told before ArcXe has the card back: IOFramebuffer then clears the screen through the CPU
+// and lets WindowServer draw, into memory that ArcXe is still putting back. ArcXe and the framebuffers are power
+// children of the same PCI device and are woken one at a time, in the order they joined: the first framebuffer
+// before ArcXe, the others after it. So this power change cannot wait for ArcXe (ArcXe's wake waits behind it).
+// A framebuffer woken before ArcXe instead owes the wake: wakeWork looks for ArcXe from a thread of its own, and
+// once ArcXe is awake, has IOGraphics call this driver again on its power thread. The only such call a driver can
+// cause is the "low power" speed: setAggressiveness(kIOFBLowPowerAggressiveness, the level it has) makes
+// IOFramebuffer set kIOFBSpeedAttribute from there (IOFramebuffer::checkPowerWork), and setAttribute tells the
+// wake then.
+void ArcXeIntelFramebuffer::powerStateChange(uint32_t to)
+{
+    const int from = fPowerSeen;
+    fPowerSeen = (int)to;
+    FBLOG("%spower state attribute %u (was %d)", tag(), to, from);
+    if (from < 0 || (uint32_t)from == to) return;  // (the first: open() has set pagingState already)
+    if (to == kPowerOff) {
+        // System sleep: IOFramebuffer has written down what it keeps and cleared pagingState. Said as
+        // IONDRVFramebuffer says it (it resets what the wake restores); a wake still owed is dropped.
+        fSleepsSeen++;
+        fWakeOwed = false;
+        if (fWakeCall) thread_call_cancel(fWakeCall);
+        handleEvent(kIOFBNotifyWillSleep, (void *)true);
+        powerPublish();
+        return;
+    }
+    if (from != kPowerOff) return;                  // (the monitor's sleep and wake: nothing more to say)
+    fWakesSeen++;
+    if (arcxeAwake()) {
+        wakeTell("at once: ArcXe has the card back");
+        return;
+    }
+    fWakeOwed = true;
+    fWakeOwedAt = mach_absolute_time();
+    fWakeLooks = 0;
+    fWakeKicks = 0;
+    FBLOG("%swoken before ArcXe: the wake is told once ArcXe has the card back", tag());
+    wakeArm(10);
+}
+
+void ArcXeIntelFramebuffer::wakeTell(const char *how)
+{
+    FBLOG("%swake told to IOGraphics (%s)", tag(), how);
+    handleEvent(kIOFBNotifyDidWake, (void *)true);
+    powerPublish();
+}
+
+// What the sleeps and wakes came to, for whoever reads the registry (ArcXeFBPower).
+void ArcXeIntelFramebuffer::powerPublish()
+{
+    OSDictionary *d = OSDictionary::withCapacity(6);
+    if (!d) return;
+    auto num = [d](const char *key, unsigned long long v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 32)) { d->setObject(key, n); n->release(); }
+    };
+    num("Sleeps", fSleepsSeen);
+    num("Wakes", fWakesSeen);
+    num("WakesToldLate", fWakesLate);
+    num("LastWakeLooks", fWakeLooks);
+    num("LastWakeKicks", fWakeKicks);
+    d->setObject("WakeOwed", fWakeOwed ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("ArcXeFBPower", d);
+    d->release();
+}
+
+// Whether ArcXe is not asleep (arcxe_bridge.h, ARCXE_FN_AWAKE). No ArcXe, or one that does not answer: nothing to
+// wait for.
+bool ArcXeIntelFramebuffer::arcxeAwake()
+{
+    IOService *arcxe = copyArcXe();
+    const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_AWAKE);
+    bool awake = true;
+    if (arcxe && fn) {
+        ArcXeAwake q;
+        bzero(&q, sizeof(q));
+        q.version = ARCXE_AWAKE_VERSION;
+        if (arcxe->callPlatformFunction(fn, false, &q, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+            awake = q.awake != 0;
+    }
+    OSSafeReleaseNULL(fn);
+    OSSafeReleaseNULL(arcxe);
+    return awake;
+}
+
+void ArcXeIntelFramebuffer::wakeArm(uint32_t ms)
+{
+    if (!fWakeCall || fStopping) return;
+    AbsoluteTime deadline;
+    clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+    thread_call_enter_delayed(fWakeCall, deadline);
+}
+
+void ArcXeIntelFramebuffer::wakeWork(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXeIntelFramebuffer *me = (ArcXeIntelFramebuffer *)p0;
+    if (me->fStopping || !me->fWakeOwed) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - me->fWakeOwedAt, &ns);
+    const uint32_t ms = (uint32_t)(ns / 1000000ull);
+    if (!me->fWakeKicks) {
+        // ArcXe's wake takes a few hundred milliseconds when the card kept its power, longer when it put the video
+        // memory back. After 30 seconds the wake is told anyway: WindowServer must not wait for ever.
+        if (!me->arcxeAwake() && ms < 30000) {
+            me->fWakeLooks++;
+            me->wakeArm(10);
+            return;
+        }
+        FBLOG("%sArcXe %s after %u ms (%u looks): IOGraphics' power thread is asked to call", me->tag(),
+              ms < 30000 ? "is awake" : "is STILL asleep", ms, me->fWakeLooks);
+    } else {
+        FBLOG("%sthe wake is still owed %u ms after it came: asking IOGraphics' power thread again (%u)", me->tag(),
+              ms, me->fWakeKicks);
+    }
+    // (the level it has: only the call matters)
+    unsigned long level = 0;
+    if (me->getAggressiveness(kArcXeFBLowPowerAggressiveness, &level) != kIOReturnSuccess) level = 0;
+    me->fWakeKicks++;
+    me->setAggressiveness(kArcXeFBLowPowerAggressiveness, level);
+    // (told at once, normally; looked at again in a second, for a few times)
+    if (me->fWakeKicks < 10) me->wakeArm(1000);
 }
 
 IOReturn ArcXeIntelFramebuffer::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)

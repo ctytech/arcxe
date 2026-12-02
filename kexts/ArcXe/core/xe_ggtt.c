@@ -61,6 +61,12 @@ static void ggtt_set_pte(struct xe_device *xe, u64 addr, u64 pte)
     xe->ggtt.writes++;
 }
 
+/* An entry as it was read before a sleep (xe_pm.c), written back as it was. */
+void xe_ggtt_write_pte(struct xe_device *xe, u64 addr, u64 pte)
+{
+    ggtt_set_pte(xe, addr, pte);
+}
+
 int xe_ggtt_reserve(struct xe_device *xe, u64 start, u64 size)
 {
     struct xe_ggtt *g = &xe->ggtt;

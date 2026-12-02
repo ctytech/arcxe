@@ -6,7 +6,7 @@
 #include "arcxe_metal.h"
 #include "arcxe_pipe.h"
 
-#define MOCK_MAX_PAGES      16384
+#define MOCK_MAX_PAGES      65536
 #define MOCK_MAX_WRITE_LOG  4096
 #define MOCK_FB_GGTT        0x00800000u
 #define MOCK_MAX_VRAM_MAPS  64
@@ -543,6 +543,7 @@ struct xe_os {
     const char *guc_fail_reason;
     int  guc_boots, guc_resets, guc_requests, tlb_invalidations;
     int  asleep_accesses, bad_writes, errors_logged, checkpoints, device_lost;
+    int  power_cycles;
     void (*checkpoint_hook)(struct xe_os *os, const char *what);    /* the test's, at each checkpoint */
     u32  pte_writes;
     u32  nwrites;
@@ -567,6 +568,8 @@ void  mock_display_plug_hdmi(struct xe_os *os, unsigned int sink, int ddi, int d
  * timings say, through a port at its level, with the board's lanes? */
 bool  mock_display_hdmi_signal(struct xe_os *os, unsigned int sink);
 void  mock_destroy(struct xe_os *os);
+void  mock_power_cycle(struct xe_os *os);               /* a system sleep: the card loses its power, and has it again */
+void  mock_display_power_cycle(struct xe_os *os);       /* ... the display engine's part */
 bool  mock_user_view_live(const struct xe_os *os, const void *task, u64 addr);
 void  mock_set_firmware(struct xe_os *os, const void *data, size_t size);
 void *mock_make_firmware(u32 ucode_bytes, u32 key_bytes, u16 major, u16 minor, u16 patch, size_t *size);

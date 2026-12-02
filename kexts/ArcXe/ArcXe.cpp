@@ -188,7 +188,8 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.23.0"
+#define ARCXE_VERSION "0.24.0"
+#define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
 extern "C" kern_return_t _stop(kmod_info_t *ki, void *d);
@@ -735,6 +736,29 @@ private:
     void coreLeave();
     bool coreIdleSleep(uint32_t usec);
 
+    // Sleep and wake (0.24.0; core/xe_pm.c). Two power states, off and on, under the PCI device: the system's sleep
+    // takes the card's power, and setPowerState(0) comes before it goes, setPowerState(1) after it is back with its
+    // configuration space restored. fAsleep: from the beginning of the sleep's change to the end of the wake's. The
+    // framebuffer driver's calls are refused at once meanwhile (it may call with IOGraphics' gate held, and nothing
+    // that holds that gate may wait for a wake: the sleep would never finish), and the driver's own work (the pipe's
+    // copies, hot-plug looks, the mirror, mode setting by hand) waits. A client's call waits at coreEnter. Nothing is
+    // written to the trace file from inside a change (the disk may be asleep): its lines are held and written by
+    // fWakeCall after the wake.
+    volatile bool fAsleep = false;
+    bool fPMRegistered = false;
+    uint32_t fSleeps = 0, fWakes = 0;
+    int fSleepError = 0, fWakeError = 0;
+    uint32_t fSleepMs = 0, fWakeMs = 0;             // how long the last two changes took
+    uint64_t fWokeUs = 0;                           // when the last wake ended (hot-plug looks wait a while after it)
+    thread_call_t fWakeCall = nullptr;              // after a wake: the trace's held lines, the report
+    static void wakeEntry(thread_call_param_t p0, thread_call_param_t p1);
+    void pmSleep();
+    void pmWake();
+    void pmReport();
+public:
+    IOReturn setPowerState(unsigned long ordinal, IOService *device) override;
+private:
+
 public:
     // What the boot session's WindowServer did with the device (diagnostics only, for the trace line written when it
     // has gone): its connections, its calls, the failed ones, the last call and the last failure. Racy by design.
@@ -901,7 +925,8 @@ SYSCTL_PROC(_debug, OID_AUTO, arcxe_display, CTLTYPE_STRING | CTLFLAG_RW | CTLFL
 void ArcXe::coreEnter()
 {
     IOLockLock(fOS.coreLock);
-    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    // (and not from a sleep's suspend to the end of the wake's resume: the card may have no power)
+    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
     fOS.coreBusy = true;
 }
 
@@ -922,13 +947,154 @@ bool ArcXe::coreIdleSleep(uint32_t usec)
     fOS.coreBusy = false;
     IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
     const int how = IOLockSleepDeadline(fOS.coreLock, &fOS.irqEvent, deadline, THREAD_UNINT);
-    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
     fOS.coreBusy = true;
     return how == THREAD_AWAKENED;
 }
 
+// --- sleep and wake (0.24.0) -----------------------------------------------------------------------------------------
+
+namespace {
+IOPMPowerState sPowerStates[2] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMPowerOn | kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+};
+}
+
+// Synchronous: the card's state is kept (or put back) before this returns. Never longer than the clients' jobs take
+// to finish (two seconds at most) and the copies (about 1.6 GB/s each way).
+IOReturn ArcXe::setPowerState(unsigned long ordinal, IOService *)
+{
+    if (fOS.stopping || !fOS.coreLock) return kIOPMAckImplied;
+    if (ordinal == 0) pmSleep();
+    else pmWake();
+    return kIOPMAckImplied;
+}
+
+// The system goes to sleep: the card loses its power when this returns. Whoever is in the core finishes first;
+// from then on the core is this thread's, and nobody else gets in until the wake has put the card back.
+void ArcXe::pmSleep()
+{
+    if (fAsleep) return;
+    const uint64_t t0 = xe_os_time_us();
+    fOS.pmHold = true;                  // (before anything can log: the trace's lines wait for the wake)
+    fAsleep = true;
+    IOLockLock(fOS.coreLock);
+    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    fOS.coreBusy = true;
+    const bool used = fCoreUsed && fCore;
+    const int err = used ? arcxe_core_suspend(fCore) : 0;      // (lets go of the lock while clients' jobs finish)
+    fOS.suspended = true;
+    fOS.cardOff = true;
+    fOS.coreBusy = false;
+    IOLockUnlock(fOS.coreLock);
+    fSleeps++;
+    fSleepError = err;
+    fSleepMs = (uint32_t)((xe_os_time_us() - t0) / 1000);
+    ArcXePmState st = {};
+    if (used) arcxe_core_pm_state(fCore, &st);
+    IOLog("ArcXe: sleep %u: %s in %u ms (%llu MiB of video memory kept, %u client context(s) taken away; error %d)\n",
+          fSleeps, !used ? "nothing to keep" : st.how == 1 ? "the card's state kept" : "the card's state NOT kept",
+          fSleepMs, (unsigned long long)(st.keptBytes >> 20), st.quiesceBans, err);
+    arcxe_trace_write(&fOS, "== power: sleep %u: %s in %u ms (%llu MiB kept in %u piece(s), %u GTT entries, %u client "
+                      "context(s) taken away; error %d)", fSleeps, !used ? "nothing to keep" : st.how == 1 ?
+                      "the card's state kept" : "the card's state NOT kept: the wake will find the device wedged",
+                      fSleepMs, (unsigned long long)(st.keptBytes >> 20), st.keptPieces, st.ggttEntries,
+                      st.quiesceBans, err);
+}
+
+// The system is back, and so is the card's configuration space: the card is put back as it was, and the core is
+// let go of. What needs the disk or other locks is done a little later, on fWakeCall.
+void ArcXe::pmWake()
+{
+    if (!fAsleep) return;               // (the call at the registration, and any while awake)
+    const uint64_t t0 = xe_os_time_us();
+    IOLockLock(fOS.coreLock);
+    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    fOS.coreBusy = true;
+    fOS.cardOff = false;
+    const bool used = fCoreUsed && fCore;
+    const int err = used ? arcxe_core_resume(fCore) : 0;
+    fOS.suspended = false;
+    fOS.coreBusy = false;
+    IOLockWakeup(fOS.coreLock, &fOS.busyEvent, false);     // (everyone who waited at coreEnter)
+    IOLockUnlock(fOS.coreLock);
+    fWakes++;
+    fWakeError = err;
+    fWakeMs = (uint32_t)((xe_os_time_us() - t0) / 1000);
+    fWokeUs = xe_os_time_us();
+    fAsleep = false;
+    ArcXePmState st = {};
+    if (used) arcxe_core_pm_state(fCore, &st);
+    IOLog("ArcXe: wake %u: %s in %u ms (heads lit %#x; error %d%s%s)\n", fWakes, !used ? "nothing to put back" :
+          err ? "the card did NOT come back: the device is wedged" : "the card is back", fWakeMs, st.headsLit, err,
+          st.failedAt[0] ? "; failed at: " : "", st.failedAt);
+    arcxe_trace_write(&fOS, "== power: wake %u: %s in %u ms (%llu MiB put back, %llu KiB of it by the CPU; heads lit %#x; "
+                      "copies %u ms, display %u ms; interrupts %u and timer calls %u while the card was off; error %d%s%s)",
+                      fWakes, !used ? "nothing to put back" : err ? "the card did NOT come back: the device is wedged" :
+                      "the card is back", fWakeMs, (unsigned long long)(st.keptBytes >> 20),
+                      (unsigned long long)(st.cpuBytes >> 10), st.headsLit, st.restoreUs / 1000, st.displayUs / 1000,
+                      fOS.irqWhileOff, fOS.timerWhileOff, err, st.failedAt[0] ? "; failed at: " : "", st.failedAt);
+    pipeKick(0);                        // (the pipe's work stopped while asleep)
+    if (fWakeCall) {
+        AbsoluteTime deadline;
+        clock_interval_to_deadline(3, kSecondScale, &deadline);
+        thread_call_enter_delayed(fWakeCall, deadline);
+    }
+}
+
+// A few seconds after a wake, on a thread of its own: the lines held since the sleep go to the trace file, and the
+// report is brought up to date.
+void ArcXe::wakeEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    if (me->fOS.stopping) return;
+    if (me->fAsleep) return;            // (asleep again already: the next wake calls this again)
+    arcxe_trace_release(&me->fOS);
+    me->pmReport();
+}
+
+void ArcXe::pmReport()
+{
+    ArcXePmState st = {};
+    coreEnter();
+    if (fCoreUsed && fCore) arcxe_core_pm_state(fCore, &st);
+    coreLeave();
+    OSDictionary *d = OSDictionary::withCapacity(16);
+    if (!d) return;
+    auto num = [d](const char *key, unsigned long long v, unsigned bits) {
+        if (OSNumber *n = OSNumber::withNumber(v, bits)) { d->setObject(key, n); n->release(); }
+    };
+    num("Sleeps", fSleeps, 32);
+    num("Wakes", fWakes, 32);
+    num("SleepError", (uint32_t)fSleepError, 32);
+    num("WakeError", (uint32_t)fWakeError, 32);
+    num("SleepMs", fSleepMs, 32);
+    num("WakeMs", fWakeMs, 32);
+    num("Kept", st.how, 32);
+    num("KeptBytes", st.keptBytes, 64);
+    num("KeptPieces", st.keptPieces, 32);
+    num("CpuBytes", st.cpuBytes, 64);
+    num("GttEntries", st.ggttEntries, 32);
+    num("ContextsTakenAway", st.quiesceBans, 32);
+    num("SaveMs", st.saveUs / 1000, 32);
+    num("RestoreMs", st.restoreUs / 1000, 32);
+    num("DisplayMs", st.displayUs / 1000, 32);
+    num("HeadsLit", st.headsLit, 32);
+    num("Failures", st.failures, 32);
+    num("Wedged", st.wedged, 32);
+    num("InterruptsWhileOff", fOS.irqWhileOff, 32);
+    num("TimerCallsWhileOff", fOS.timerWhileOff, 32);
+    if (st.failedAt[0]) {
+        if (OSString *str = OSString::withCString(st.failedAt)) { d->setObject("FailedAt", str); str->release(); }
+    }
+    setProperty("ArcXePower", d);
+    d->release();
+}
+
 bool ArcXe::requestRun()
 {
+    if (fAsleep) return false;
     const UInt32 state = fThread;
     if (state == 1 || !OSCompareAndSwap(state, 1, &fThread)) return false;     // a run is in progress
     fManual = true;
@@ -1026,6 +1192,19 @@ bool ArcXe::start(IOService *provider)
     fAgdcSysctl = true;
     sysctl_register_oid(&sysctl__debug_arcxe_display);
     fDisplaySysctl = true;
+
+    // Power (0.24.0): off and on, in the power plane under the PCI device. The first setPowerState(1) comes at the
+    // registration and finds nothing asleep; the driver asks to stay on, and only a system sleep takes it to off.
+    fWakeCall = thread_call_allocate(&ArcXe::wakeEntry, (thread_call_param_t)this);
+    if (fWakeCall) {
+        PMinit();
+        fPCI->joinPMtree(this);
+        const IOReturn pm = registerPowerDriver(this, sPowerStates, 2);
+        fPMRegistered = true;
+        if (pm == kIOReturnSuccess) changePowerStateTo(1);
+        else IOLog("ArcXe: the power driver was not registered (%#x): a system sleep takes the card's power unseen\n", pm);
+        setProperty("ArcXePowerDriver", pm == kIOReturnSuccess ? kOSBooleanTrue : kOSBooleanFalse);
+    }
     registerService();
 
     // start() itself touches neither the card nor anything persistent: all of that is the thread's, after the trace
@@ -1732,6 +1911,15 @@ void ArcXe::mirrorTick()
     if (fOS.stopping || !fDisplayLock) return;
     IOLockLock(fDisplayLock);
     if (!fMirrorOn || !fMirrorSrcMap || !fDisplayMap) { IOLockUnlock(fDisplayLock); return; }
+    if (fAsleep) {                                  // (nothing copied to a card without power; looked at again later)
+        if (fMirrorCall && !fOS.stopping) {
+            AbsoluteTime deadline;
+            clock_interval_to_deadline(100, kMillisecondScale, &deadline);
+            thread_call_enter_delayed(fMirrorCall, deadline);
+        }
+        IOLockUnlock(fDisplayLock);
+        return;
+    }
     uint64_t passes = 0, paints = 0;
     int64_t curY0 = 0, curY1 = 0;
     bool pipeWrites = false;
@@ -2578,7 +2766,7 @@ void ArcXe::joinEntry(thread_call_param_t p0, thread_call_param_t)
 IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
 {
     if (!io || io->version != ARCXE_DISPLAY_LINK_VERSION || io->head >= ARCXE_DISPLAY_HEADS) return kIOReturnBadArgument;
-    if (!fDisplayLock || fOS.stopping) return kIOReturnNotReady;
+    if (!fDisplayLock || fOS.stopping || fAsleep) return kIOReturnNotReady;   // (asleep: never wait, see fAsleep)
     // (Not refused while a bring-up runs: at boot the framebuffer is given its modes from inside the bring-up, and
     // WindowServer may set one before its last lines are written. The core is whole whenever the framebuffer has
     // the modes: a later bring-up is refused while the desktop is on this picture.)
@@ -2799,6 +2987,9 @@ void ArcXe::hotplugStart(const char *who)
 void ArcXe::hotplugLook(bool byHand)
 {
     if (!fDisplayLock || fOS.stopping || fThread == 1) return;
+    // Not while asleep, and not in the first seconds after a wake: the monitors wake at their own pace, and a pin
+    // that is down meanwhile is a monitor coming back, not one unplugged.
+    if (fAsleep || (!byHand && fWokeUs && xe_os_time_us() - fWokeUs < ARCXE_WAKE_QUIET_MS * 1000ull)) return;
     arcxe_hotplug_head heads[ARCXE_HOTPLUG_HEADS] = {};
     arcxe_hotplug_step step = {};
     ArcXeHotplugPins pins = {};
@@ -3475,6 +3666,7 @@ static bool arcxe_parse_size(const char *s, uint32_t *w, uint32_t *h, uint32_t *
 int ArcXe::displayRequest(const char *text)
 {
     if (!fDisplayLock || fOS.stopping) return ENXIO;
+    if (fAsleep) return EBUSY;                                  // a sleep or a wake is in progress
     if (fThread == 1) return EBUSY;                             // a bring-up is running
     ArcXeDisplayRequest req = {};
     req.port = -1;
@@ -5196,6 +5388,8 @@ void ArcXe::pipeWorkEntry(thread_call_param_t p0, thread_call_param_t)
     ArcXe *me = (ArcXe *)p0;
     uint32_t again = 0;
     bool joinSoon = false;
+    // (asleep: the screens are the card's memory, which has no power; the wake kicks the work again)
+    if (me->fAsleep) return;
     IOLockLock(me->fPipeLock);
     for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
         ArcXePipeClient *c = me->fPipeClients[i];
@@ -5480,6 +5674,10 @@ IOReturn ArcXe::cursorForFb(ArcXeCursor *io)
     if (!fFlipCfg || !fDisplayLock || fOS.stopping) {
         fCursorOnPlane[io->head] = false;
         return kIOReturnUnsupported;
+    }
+    if (fAsleep) {                                  // (never wait for a wake: see fAsleep)
+        fCursorOnPlane[io->head] = false;
+        return kIOReturnNotReady;
     }
     if (io->image && (!io->width || !io->height || io->width > 256 || io->height > 256)) return kIOReturnBadArgument;
     OSIncrementAtomic(&fCursorPlaneCalls);
@@ -6413,6 +6611,15 @@ IOReturn ArcXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, vo
     }
     if (fn && fn->isEqualTo(ARCXE_FN_DISPLAY_SET_MODE)) return displaySetModeForFb((ArcXeDisplaySetMode *)p1);
     if (fn && fn->isEqualTo(ARCXE_FN_CURSOR)) return cursorForFb((ArcXeCursor *)p1);
+    if (fn && fn->isEqualTo(ARCXE_FN_AWAKE)) {
+        ArcXeAwake *req = (ArcXeAwake *)p1;
+        if (!req || req->version != ARCXE_AWAKE_VERSION) return kIOReturnBadArgument;
+        req->awake = fAsleep ? 0 : 1;
+        req->sleeps = fSleeps;
+        req->wakes = fWakes;
+        req->wakeError = fWakeError;
+        return kIOReturnSuccess;
+    }
     return IOService::callPlatformFunction(fn, wait, p1, p2, p3, p4);
 }
 
@@ -6429,6 +6636,20 @@ void ArcXe::stop(IOService *provider)
     if (fAgdcSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_agdc); fAgdcSysctl = false; }
     if (fDisplaySysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_display); fDisplaySysctl = false; }
     if (gArcXe == this) gArcXe = nullptr;
+    // (no power change after this: one that is in progress ends first)
+    if (fPMRegistered) {
+        PMstop();
+        fPMRegistered = false;
+    }
+    if (fWakeCall) {
+        thread_call_t call = fWakeCall;
+        fWakeCall = nullptr;
+        thread_call_cancel(call);
+        for (int tries = 0; tries < 1000 && !thread_call_free(call); tries++) {
+            thread_call_cancel(call);
+            IOSleep(1);
+        }
+    }
     while (fThread == 1) IOSleep(50);
     // A request for a mode that is in progress ends first; what is lit goes dark with the core, below.
     if (fDisplayLock) {

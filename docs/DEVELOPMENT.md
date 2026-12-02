@@ -1425,8 +1425,12 @@ In the order they depend on each other:
    release 0.22.0**, ArcXe 0.22.0 and ArcXeFB 0.8.0 with `display-flip=1`, run on one PC:
    [HANDOFF.md](HANDOFF.md), section 0j; what that leaves is an image the plane reads that is tiled, not linear,
    the formats beyond four bytes a pixel, and a number for what it buys); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
-   colour from macOS; (g) sleep and wake, and holding the card's power state, which nothing does
-   yet. **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
+   colour from macOS; (g) sleep and wake (**there on branch `mode-setting`**, ArcXe 0.24.0 and ArcXeFB 0.10.0,
+   in no release: the card's state kept across a system sleep and the desktop back after it, run on one PC where
+   the card kept its power; [HANDOFF.md](HANDOFF.md), section 0l, and [HOW-IT-WORKS.md](HOW-IT-WORKS.md),
+   "System sleep and wake"; what is left is a sleep in which the card really loses its power, run on a card, the
+   mappings processes hold kept away during the sleep, a sleep during the bring-up, the monitors switched off at
+   display sleep, and hibernation). **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
    framebuffer, a second screen of the display pipe; [HANDOFF.md](HANDOFF.md), section 0f, for what ran): two
    DisplayPort monitors that are both plugged in at boot, or (0.20.0, `display-hotplug=1`) plugged in later. What
    that leaves: a third (**there on branch `mode-setting`**, `display-heads=3`, pipe D; section 0k), a mode larger than the 32 MiB kept for the second screen, `system_profiler` naming both

@@ -3963,6 +3963,54 @@ void *mock_make_firmware(u32 ucode_bytes, u32 key_bytes, u16 major, u16 minor, u
     return css;
 }
 
+/* The registers as the card has them when it comes out of reset, with its power: before anybody's firmware ran. */
+static void mock_cold_regs(struct xe_os *os)
+{
+    u32 i;
+
+    wr(os, GU_CNTL.addr, LMEM_INIT);
+    /* these two sit in the GT well: readable only while force wake is held */
+    wr(os, XEHP_TILE_ADDR_RANGE(0).__reg.addr, (u32)(os->vram_size / SZ_1G) << 8);
+    wr(os, XEHP_FLAT_CCS_BASE_ADDR.__reg.addr, (u32)(os->vram_usable / SZ_64K) << 8);
+    wr(os, DSMBASE.addr, (u32)(os->vram_size - 64 * (u64)SZ_1M));
+    wr(os, DSMBASE.addr + 4, (u32)((os->vram_size - 64 * (u64)SZ_1M) >> 32));
+    wr(os, MIRROR_FUSE3.addr, 0x1);
+    wr(os, 0x145998, (16u << 16) | 48u);                /* RP_STATE_CAP: RPn 800 MHz, RP0 2400 MHz */
+    wr(os, 0x145ef0, 24u << 8);                         /* FREQ_INFO_REC: the efficient frequency, 1200 MHz */
+    /* what level 6 reads for user space: 16 EUs per DSS, a 38.4 MHz crystal whose timestamps count every other cycle */
+    wr(os, 0x9134, 0xff);
+    wr(os, 0xa26c, 0);
+    wr(os, 0xd00, (2u << 3) | (2u << 1));
+    wr(os, GUC_STATUS.addr, GS_MIA_IN_RESET);
+    /* interrupts as a reset leaves them: nothing enabled, everything masked, stale bits in the graphics master */
+    wr(os, RCS0_RSVD_INTR_MASK.addr, ~0u);
+    wr(os, BCS_RSVD_INTR_MASK.addr, ~0u);
+    wr(os, GUC_SG_INTR_MASK.addr, ~0u);
+    os->irq_gfx = MOCK_IRQ_STALE_MASTER;
+    /* GU misc and the PCU as a firmware may leave them: unmasked, enabled, something latched */
+    wr(os, GU_MISC_IRQ_OFFSET + 8, 0x1);
+    wr(os, GU_MISC_IRQ_OFFSET + 12, GU_MISC_GSE);
+    wr(os, PCU_IRQ_OFFSET + 8, 0x2);
+    wr(os, PCU_IRQ_OFFSET + 12, 0x3);
+
+    /*
+     * What level 3 reads. An A750-like card: 28 of 32 DSS (the first four are fused off, so nothing replicated per
+     * DSS can be read with the steering left at its default), two video decoders (0 and 2), two enhancers.
+     */
+    wr(os, 0x913c, 0xfffffff0);                         /* geometry DSS */
+    wr(os, 0x9144, 0xfffffff0);                         /* compute DSS */
+    wr(os, 0x9140, 0x00030005);                         /* media engines present */
+    wr(os, 0xfdc, 1u << 31);                            /* steering: multicast, group 0, instance 0 */
+    wr(os, 0xe7c8, 0x00000100);                         /* replicated registers with bits of their own to keep */
+    wr(os, 0xe7cc, 0x00000001);
+    /* the engines as a reset leaves them: legacy mode, ring stopped and idle, no status page */
+    for (i = 0; i < MOCK_ENGINES; i++) {
+        wr(os, os->eng[i].base + ENG_MODE, 0);
+        wr(os, os->eng[i].base + ENG_MI_MODE, STOP_RING | (1u << 9));
+        wr(os, os->eng[i].base + ENG_HWS_PGA, 0);
+    }
+}
+
 struct xe_os *mock_create(void)
 {
     struct xe_os *os = calloc(1, sizeof(*os));
@@ -4008,47 +4056,7 @@ struct xe_os *mock_create(void)
     os->fb_end = ((u64)fb_stride * fb_h + 0xfff) & ~0xfffull;
     g_tick_os = os;
 
-    wr(os, GU_CNTL.addr, LMEM_INIT);
-    /* these two sit in the GT well: readable only while force wake is held */
-    wr(os, XEHP_TILE_ADDR_RANGE(0).__reg.addr, (u32)(vram / SZ_1G) << 8);
-    wr(os, XEHP_FLAT_CCS_BASE_ADDR.__reg.addr, (u32)((vram - 96 * (u64)SZ_1M) / SZ_64K) << 8);
-    wr(os, DSMBASE.addr, (u32)(vram - 64 * (u64)SZ_1M));
-    wr(os, DSMBASE.addr + 4, (u32)((vram - 64 * (u64)SZ_1M) >> 32));
-    wr(os, MIRROR_FUSE3.addr, 0x1);
-    wr(os, 0x145998, (16u << 16) | 48u);                /* RP_STATE_CAP: RPn 800 MHz, RP0 2400 MHz */
-    wr(os, 0x145ef0, 24u << 8);                         /* FREQ_INFO_REC: the efficient frequency, 1200 MHz */
-    /* what level 6 reads for user space: 16 EUs per DSS, a 38.4 MHz crystal whose timestamps count every other cycle */
-    wr(os, 0x9134, 0xff);
-    wr(os, 0xa26c, 0);
-    wr(os, 0xd00, (2u << 3) | (2u << 1));
-    wr(os, GUC_STATUS.addr, GS_MIA_IN_RESET);
-    /* interrupts as a reset leaves them: nothing enabled, everything masked, stale bits in the graphics master */
-    wr(os, RCS0_RSVD_INTR_MASK.addr, ~0u);
-    wr(os, BCS_RSVD_INTR_MASK.addr, ~0u);
-    wr(os, GUC_SG_INTR_MASK.addr, ~0u);
-    os->irq_gfx = MOCK_IRQ_STALE_MASTER;
-    /* GU misc and the PCU as a firmware may leave them: unmasked, enabled, something latched */
-    wr(os, GU_MISC_IRQ_OFFSET + 8, 0x1);
-    wr(os, GU_MISC_IRQ_OFFSET + 12, GU_MISC_GSE);
-    wr(os, PCU_IRQ_OFFSET + 8, 0x2);
-    wr(os, PCU_IRQ_OFFSET + 12, 0x3);
-
-    /*
-     * What level 3 reads. An A750-like card: 28 of 32 DSS (the first four are fused off, so nothing replicated per
-     * DSS can be read with the steering left at its default), two video decoders (0 and 2), two enhancers.
-     */
-    wr(os, 0x913c, 0xfffffff0);                         /* geometry DSS */
-    wr(os, 0x9144, 0xfffffff0);                         /* compute DSS */
-    wr(os, 0x9140, 0x00030005);                         /* media engines present */
-    wr(os, 0xfdc, 1u << 31);                            /* steering: multicast, group 0, instance 0 */
-    wr(os, 0xe7c8, 0x00000100);                         /* replicated registers with bits of their own to keep */
-    wr(os, 0xe7cc, 0x00000001);
-    /* the engines as a reset leaves them: legacy mode, ring stopped and idle, no status page */
-    for (i = 0; i < MOCK_ENGINES; i++) {
-        wr(os, os->eng[i].base + ENG_MODE, 0);
-        wr(os, os->eng[i].base + ENG_MI_MODE, STOP_RING | (1u << 9));
-        wr(os, os->eng[i].base + ENG_HWS_PGA, 0);
-    }
+    mock_cold_regs(os);
 
     /* the firmware's display: pipe A, 1920x1080, linear XRGB8888, plane at GTT 0x00800000 from video memory 0 */
     wr(os, 0x70008, 1u << 31);
@@ -4066,6 +4074,55 @@ struct xe_os *mock_create(void)
     os->hwconfig[0] = 1;  os->hwconfig[1] = 1; os->hwconfig[2] = 1;        /* max slices = 1 */
     os->hwconfig[3] = 70; os->hwconfig[4] = 1; os->hwconfig[5] = 32;       /* max subslices = 32 */
     return os;
+}
+
+/*
+ * A system sleep: the card lost its power and has it again, and the OS has put its configuration space back. What
+ * was on the card is gone: every register is as a reset leaves it (no firmware's picture this time: the firmware
+ * does not run at a wake), the GuC is in reset and knows no context, the engines run nothing and have cached
+ * nothing, no interrupt is pending, video memory and its compression metadata hold junk and so do the global GTT's
+ * entries (they are in video memory). Host memory, the OS's own state and the monitors are as they were.
+ */
+void mock_power_cycle(struct xe_os *os)
+{
+    u64 page;
+    unsigned int k;
+
+    os->power_cycles++;
+    for (page = 0; page < os->vram_size >> 12; page++)
+        if (os->vram_touched[page >> 3] & (1u << (page & 7)))
+            memset(os->vram_base + (page << 12), MOCK_VRAM_FILL ^ 0x5a, 0x1000);
+    os->fb_start = os->fb_end = 0;          /* no firmware framebuffer to keep out of */
+    memset(os->bar0, 0, SZ_16M);
+    memset(os->bar0 + GSM_OFFSET, MOCK_VRAM_FILL ^ 0x5a, SZ_16M - GSM_OFFSET);
+    mock_cold_regs(os);
+
+    guc_forget(os);
+    os->ct_fail_reason = NULL;
+    memset(os->regset_n, 0, sizeof(os->regset_n));
+    os->svg_n = 0;
+    tlb_flush_all(os);
+    for (k = 0; k < MOCK_ENGINES; k++) {
+        os->eng[k].run.active = false;
+        os->eng[k].loaded = false;
+        os->eng[k].restored = false;
+        os->eng[k].loaded_lrca = 0;
+    }
+    os->ccs_pending = false;
+
+    os->irq_msg_pending = false;
+    os->irq_master = os->irq_line = false;
+    os->irq_tile = 0;
+    os->irq_gfx = MOCK_IRQ_STALE_MASTER;
+    memset(os->irq_dw, 0, sizeof(os->irq_dw));
+    memset(os->irq_dw_queued, 0, sizeof(os->irq_dw_queued));
+    memset(os->irq_dw_serviced, 0, sizeof(os->irq_dw_serviced));
+    memset(os->irq_dw_locked, 0, sizeof(os->irq_dw_locked));
+    memset(os->irq_ident, 0, sizeof(os->irq_ident));
+    memset(os->irq_ident_wait, 0, sizeof(os->irq_ident_wait));
+    memset(os->irq_iir, 0, sizeof(os->irq_iir));
+
+    mock_display_power_cycle(os);
 }
 
 void mock_set_hwconfig(struct xe_os *os, const u32 *table, u32 dwords)

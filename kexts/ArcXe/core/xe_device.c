@@ -351,6 +351,8 @@ fail:
 
 void xe_device_remove(struct xe_device *xe)
 {
+    /* (what a sleep kept, if the wake never came: system memory, nothing of the card's) */
+    xe_pm_release(xe);
     if (xe->reached < XE_STAGE_GGTT)
         return;
     /*

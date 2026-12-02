@@ -134,6 +134,32 @@ void xe_guc_submit_reset(struct xe_device *xe)
     }
 }
 
+/*
+ * After a sleep, before a context is registered with the new GuC (xe_pm.c): each context's ring is taken as executed
+ * up to where it was written. The image in memory holds the head of the last time the context was switched out,
+ * which may be before jobs that finished since; left so, the context would run them again when it is next
+ * registered. Linux: guc_exec_queue_start, xe_lrc_set_ring_head(lrc, lrc->ring.tail).
+ */
+void xe_guc_submit_resume_rings(struct xe_device *xe)
+{
+    struct xe_guc_submission_state *st = &xe->guc.submission_state;
+    unsigned int leaf, slot;
+
+    for (leaf = 0; leaf < XE_GUC_LOOKUP_LEAVES; leaf++) {
+        if (!st->lookup[leaf])
+            continue;
+        for (slot = 0; slot < XE_GUC_LOOKUP_LEAF; slot++) {
+            struct xe_exec_queue *q = st->lookup[leaf][slot];
+
+            if (!q || !q->lrc.bo.cpu)
+                continue;
+            xe_lrc_write_ctx_reg(&q->lrc, CTX_RING_HEAD, q->lrc.ring.tail);
+            xe_lrc_set_ring_tail(&q->lrc, q->lrc.ring.tail);
+            q->state &= ~EXEC_QUEUE_STATE_SUBMITTED;
+        }
+    }
+}
+
 /* --- scheduling policy: a list of key/length/value entries -------------------------------------------------- */
 
 struct exec_queue_policy {

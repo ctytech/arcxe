@@ -315,6 +315,35 @@ int  arcxe_core_display_monitor(const void *core, uint32_t port, struct ArcXeDis
 int  arcxe_core_display_link_check(void *core, uint32_t head);
 /* A bit per head that is lit. */
 uint32_t arcxe_core_display_heads_lit(const void *core);
+
+/*
+ * Sleep and wake (ArcXe 0.24.0; core/xe_pm.c). In a system sleep the card loses its power and everything on it. The
+ * OS layer is in the core for both calls and lets nobody else in from the suspend to the end of the resume, and
+ * nothing touches the card in between (its interrupt and timer least of all).
+ *   arcxe_core_suspend: the clients' jobs are let finish (one that does not within two seconds loses its context),
+ *     what is lit is written down, video memory and the global GTT's entries are kept in system memory, and the
+ *     card stops: interrupt off, timer cancelled, GuC reset. 0: the card may lose its power. An error: what it held
+ *     could not be kept; it is stopped all the same, and the resume wedges the device.
+ *   arcxe_core_resume: after the OS has put the card's configuration space back. The card is brought back to where
+ *     the bring-up had left it, its memory as it was, its heads lit again; the clients carry on. 0, or an error
+ *     after which the device is wedged (clients' calls fail rather than hang).
+ */
+int  arcxe_core_suspend(void *core);
+int  arcxe_core_resume(void *core);
+struct ArcXePmState {
+    uint32_t suspended;             /* between the two calls */
+    uint32_t how;                   /* of the last suspend: 0 nothing to keep (the bring-up had not got far), 1 kept,
+                                       2 lost (not kept: the resume wedges the device) */
+    uint32_t suspends, resumes, failures, quiesceBans;
+    uint64_t keptBytes, cpuBytes;   /* video memory kept at the last suspend; put back by the CPU at the last resume */
+    uint32_t keptPieces, ggttEntries;
+    uint32_t suspendUs, saveUs, resumeUs, restoreUs, displayUs;
+    uint32_t headsLit;              /* a bit per head lit again at the last resume */
+    int32_t  lastError;
+    uint32_t wedged;
+    char     failedAt[64];          /* the step the last resume failed at, or "" */
+};
+void arcxe_core_pm_state(const void *core, struct ArcXePmState *out);
 /* A port's hot-plug pin taken as up whatever it says (on), or as it says again (off): for a monitor whose pin stays
  * down, by hand (Linux's connector forced "on"). The ports forced now, a bit per port. */
 uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on);
@@ -560,6 +589,28 @@ struct ArcXeCursor {
     uint32_t imageChanged;          /* in: the picture below is another than at the last call that succeeded */
     uint32_t width, height;         /* in: the picture, at most 256 x 256; 0: none */
     const uint32_t *image;          /* in: 0xAARRGGBB, colours not multiplied by alpha, rows of `width`; NULL: none */
+};
+
+/*
+ * Is the card back from a system sleep (ArcXe 0.24.0, ArcXeFB 0.10.0)?
+ *
+ * ArcXe and the framebuffers are power children of the same PCI device, woken one after another in an order
+ * nobody picks: the first framebuffer is woken before ArcXe. A framebuffer must not tell IOGraphics it is awake
+ * (IOFramebuffer::handleEvent(kIOFBNotifyDidWake): IOFramebuffer then clears the screen through the CPU and lets
+ * WindowServer back in) while the card's memory is still being put back, and it cannot wait for ArcXe inside its
+ * own power change, which ArcXe's waits behind. So it asks, from a thread of its own:
+ * callPlatformFunction(ARCXE_FN_AWAKE, false, &ArcXeAwake, 0, 0, 0) on the ArcXe service. kIOReturnSuccess with
+ * awake 1: ArcXe is not asleep (it has finished its wake, well or not, or never slept). Anything else: an older
+ * ArcXe, which does not sleep the card: do not wait.
+ */
+#define ARCXE_FN_AWAKE                  "ArcXeAwake"
+#define ARCXE_AWAKE_VERSION             1u
+struct ArcXeAwake {
+    uint32_t version;               /* in: ARCXE_AWAKE_VERSION */
+    uint32_t awake;                 /* out: 1 unless ArcXe has put the card to sleep and not yet woken it */
+    uint32_t sleeps, wakes;         /* out: how many of each so far */
+    int32_t  wakeError;             /* out: the last wake's result (0: the card is back; else wedged) */
+    uint32_t reserved;
 };
 
 #ifdef __cplusplus

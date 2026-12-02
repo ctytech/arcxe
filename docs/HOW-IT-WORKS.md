@@ -889,6 +889,55 @@ test machine also lost the card at boot with this driver idle), so the driver si
 - `callPlatformFunction("ArcXeBootDisplay", …)`: the firmware display readout, for `ArcXeFB`. Kexts do not link
   against each other; this named call and a versioned struct (`arcxe_bridge.h`) are the whole interface.
 
+### System sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0)
+
+In a system sleep (S3) the card loses its power: configuration space, every register, the GuC, the display engine
+and all of its video memory, with the global GTT's entries (they live in video memory) and the compression
+metadata. System memory is kept, and with it the contexts' images and rings, the status pages, the GuC's buffers
+and the default context images. The aim is that the clients (WindowServer, Metal programs) carry on as if nothing
+had happened: their buffers hold what they held, at the same places, mapped at the same addresses.
+
+**The core** (`core/xe_pm.c`, after Linux v6.12 `xe_pm.c` and what it calls). `xe_pm_suspend`: no client may come
+in; the clients' jobs are let finish (one that does not, in time, loses its context, as a hung job does); the lit
+heads are written down; every range of video memory the manager has handed out or keeps (the firmware's
+framebuffer, the heads' places) is copied to system memory as it is, by the copy engine, with its compression
+metadata (`XY_CTRL_SURF_COPY_BLT`, as Linux keeps a buffer's CCS pages); the global GTT's entries are read; then
+the GT is stopped as Linux's `xe_gt_suspend` stops it. Linux evicts buffer by buffer through TTM and rebuilds its
+GTT from its buffer objects; there is no TTM here, so the ranges and the entries are kept as they are.
+`xe_pm_resume`, in Linux's order: the power controller and local memory are waited for; force wake is taken again;
+the GTT's entries go back; the copy engine's page tables (and every other address space's, which share their chunks)
+are written back by the CPU, as Linux's `xe_bo_restore_kernel` does; the GT restarts (`do_gt_restart`: rings,
+GuC firmware, interrupts, the whitelists, MOCS, power management); the copy engine puts the video memory back;
+the heads are lit again as they were. The clients' contexts are registered with the new GuC when they next submit.
+A wake that fails leaves the device wedged (the clients' calls fail; nothing is retried), with `failed_at` saying
+where. If the card was still being brought up at the sleep, nothing is kept (`LOST`), and the wake wedges it.
+
+**The kext.** `ArcXe` registers two power states (off, on) under its PCI device. `setPowerState(0)` keeps the
+card's state (above) and marks it off: the interrupt handler and the timer leave it alone, calls into the core wait,
+the display requests and ArcXeFB's calls are refused, hot-plug looks stop. Trace lines are held in memory from the
+start of the sleep (the disk may sleep first, and a synchronous write could hold the sleep up) and written three
+seconds after the wake. `setPowerState(1)` puts it back. Both are synchronous; a sleep takes about 0.7 s for
+700 MiB of video memory in use, a wake about 0.26 s when the card kept its power. Hot-plug looks stay off for 10 s
+after a wake. The registry's `ArcXePower` says what the last sleep and wake came to.
+
+**The framebuffers.** At a system sleep IOFramebuffer clears `pagingState` on every framebuffer, and every call
+WindowServer makes then waits in `IOFramebuffer::_extEntry` until the driver says the framebuffer is awake:
+`handleEvent(kIOFBNotifyDidWake)`, which counts only on IOGraphics' power thread (IONDRVFramebuffer says it in its
+power change). ArcXeFB 0.9.0 said nothing: after the first wake on the PC, WindowServer's main thread waited there
+(`extGetCurrentDisplayMode` → `_extEntry` → `sleepGate`, read from the IOGraphics-600 sources against the PC's
+kernel collection) until the userspace watchdog restarted the Mac. 0.10.0 says it in `setAttribute
+(kIOPowerStateAttribute)`, when the framebuffer leaves state 0, and says `kIOFBNotifyWillSleep` when it enters it.
+The order matters: IOFramebuffer clears the screen through the CPU on that event and lets WindowServer draw, so it
+must not come before ArcXe has put the video memory back. ArcXe and the three framebuffers are power children of
+the same PCI device and are taken one at a time, in the order they joined: the first framebuffer, ArcXe, the
+second and third. The second and third find ArcXe awake and say it at once. The first cannot wait for ArcXe inside
+its power change, since ArcXe's change waits behind it; so it owes the wake, and a thread call asks ArcXe
+(`ARCXE_FN_AWAKE`) every 10 ms. Once ArcXe is awake (or after 30 s regardless), it calls
+`setAggressiveness(kIOFBLowPowerAggressiveness, <the level it has>)`, the one thing a driver can do that makes
+IOFramebuffer call it again on its power thread (`checkPowerWork` sets `kIOFBSpeedAttribute`), and
+`setAttribute` says the wake there. The registry's `ArcXeFBPower` counts sleeps, wakes and the wakes told late.
+Display sleep (states 2 and 1) is not touched: the monitors keep their signal, IOGraphics stops drawing.
+
 ## 3. ArcXeFB.kext (class `ArcXeIntelFramebuffer`, 0.2.0 to 0.3.0)
 
 (Written before its first run. It has since run on the A750: section 9, "ArcXeFB on the card".) `install.sh`

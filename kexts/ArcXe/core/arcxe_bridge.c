@@ -1042,3 +1042,45 @@ int arcxe_core_display_link_check(void *core, uint32_t head)
         return -XE_ENODEV;
     return xe_display_link_check(xe, head);
 }
+
+int arcxe_core_suspend(void *core)
+{
+    return xe_pm_suspend(core);
+}
+
+int arcxe_core_resume(void *core)
+{
+    return xe_pm_resume(core);
+}
+
+void arcxe_core_pm_state(const void *core, struct ArcXePmState *out)
+{
+    const struct xe_device *xe = core;
+    const struct xe_pm *pm = &xe->pm;
+
+    memset(out, 0, sizeof(*out));
+    out->suspended = pm->suspended;
+    out->how = pm->how == XE_PM_KEPT ? 1 : pm->how == XE_PM_LOST ? 2 : 0;
+    out->suspends = pm->suspends;
+    out->resumes = pm->resumes;
+    out->failures = pm->failures;
+    out->quiesceBans = pm->quiesce_bans;
+    out->keptBytes = pm->kept_bytes;
+    out->cpuBytes = pm->cpu_bytes;
+    out->keptPieces = pm->kept_pieces;
+    out->ggttEntries = pm->ggtt_entries;
+    out->suspendUs = pm->suspend_us;
+    out->saveUs = pm->save_us;
+    out->resumeUs = pm->resume_us;
+    out->restoreUs = pm->restore_us;
+    out->displayUs = pm->display_us;
+    out->headsLit = pm->heads_lit;
+    out->lastError = pm->last_error;
+    out->wedged = xe->wedged;
+    if (pm->failed_at) {
+        size_t i;
+
+        for (i = 0; i + 1 < sizeof(out->failedAt) && pm->failed_at[i]; i++)
+            out->failedAt[i] = pm->failed_at[i];
+    }
+}

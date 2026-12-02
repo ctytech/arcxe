@@ -86,6 +86,25 @@ struct xe_os {
     void *timerArg;
     uint32_t timerArms, timerFires, timerIgnored;
 
+    /*
+     * Sleep and wake (ArcXe 0.24.0; ArcXe::setPowerState).
+     *   suspended (under coreLock): the core is the power-management thread's from the suspend to the end of the
+     *     resume. ArcXe::coreEnter waits while it is set; the power thread itself does not ask.
+     *   cardOff: from the end of the suspend to the beginning of the resume the card has no power. The interrupt's
+     *     action and the timer's function touch nothing then (an interrupt may be delivered at the wake before the
+     *     card's configuration space is back).
+     *   pmHold: a power change is in progress, or has just ended. What would be written to the trace file is held in
+     *     traceHold and written out after the wake (arcxe_trace_release): the disk may already be asleep, and a
+     *     synchronous write would hold up the system's sleep. Lines logged meanwhile do not count against a serving
+     *     device's budget (they are not a client's doing).
+     */
+    bool suspended;
+    volatile bool cardOff;
+    volatile bool pmHold;
+    char traceHold[16384];
+    uint32_t traceHoldUsed, traceHoldDropped;
+    uint32_t irqWhileOff, timerWhileOff;
+
     uint32_t deviceLost;        /* times the core reported the register BAR reading all ones */
     bool     traceOn;           /* the trace file took its first line: steps are being recorded durably */
     uint32_t traceErrors;
@@ -140,6 +159,8 @@ void xe_os_timer_cancel(struct xe_os *os);
 
 /* os-xnu.cpp: the bring-up trace and the small state files in /Library/ArcXe (see arcxe_guard.h). */
 int  arcxe_trace_write(struct xe_os *os, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+/* The lines held while os->pmHold was set, to the trace file, and the hold ends. Not from a power change itself. */
+void arcxe_trace_release(struct xe_os *os);
 int  arcxe_read_small(const char *path, char *buf, size_t cap, size_t *len, bool tail);
 int  arcxe_replace_small(const char *path, const char *buf, size_t len);
 void arcxe_pci_snapshot(struct xe_os *os, const char *when);

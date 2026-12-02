@@ -1,4 +1,65 @@
-# ArcXe development handoff — 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+# ArcXe development handoff — 2026-12-02, night: system sleep and wake (0.24.0, on branch `mode-setting`, uncommitted); 2026-12-02, evening: HDMI and a third monitor (0.23.0, on branch `mode-setting`, in no release); 2026-12-02: frames shown where they are drawn, and the cursor plane (0.22.0, released); 2026-11-30: a game through Vulkan on the card (0.21.1, released: a new Metal bundle with the kexts of 0.21.0); every program on the card (0.21.0, released); hot-plug (0.20.0, released); a second monitor, and a browser on the card (0.19.0, released); mode setting under the desktop (0.18.0, released)
+
+## 0l. 2026-12-02, night: system sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0; branch `mode-setting`, uncommitted)
+
+The owner asked: "Continue on the development of the sleep and wake support for this project under the
+mode-setting branch, the physical PC is currently running the latest build under this branch and it is ready for
+development&testing, the app "KeepingYouAwake" is currently running and enabled and it will start on login, if it
+affects the development, you can adjust the setting or turn it of as needed". KeepingYouAwake was left alone: it
+holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is in
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md), "System sleep and wake".
+
+- **What exists** (uncommitted on `mode-setting`, on top of `6015b4d`): the core's sleep and wake
+  (`kexts/ArcXe/core/xe_pm.c`, new, after Linux v6.12 `xe_pm.c`, with what it needs in `xe_exec.c` (clients'
+  jobs let finish), `xe_migrate.c` (copies of video memory and its compression metadata to and from system
+  memory), `xe_display.c` (the lit heads written down and lit again), `xe_ggtt.c`, `xe_force_wake.c`,
+  `xe_guc_submit.c`, `xe_hw_engine.c`, `xe_irq.c`); the kext's power driver (`ArcXe.cpp`: two power states under
+  the PCI device, `pmSleep` / `pmWake`, the card marked off for the interrupt handler and the timer, trace lines
+  held in memory during the sleep (`os-xnu.cpp`), the registry's `ArcXePower`, `ARCXE_FN_AWAKE` for ArcXeFB);
+  ArcXeFB 0.10.0's wake (below). Tests: `tests/host/test_pm.h` (new) with a power cycle in the mock
+  (`mock_power_cycle`: video memory, registers, the GuC, the display and the interrupt state lost): two sleeps and
+  wakes with three heads lit, a flipped frame, a client's buffer and its compression metadata kept and its next job
+  run; a wake that fails (the power controller does not answer: wedged; a sleep during the bring-up: `LOST`,
+  wedged); a client whose job hangs at the sleep (it loses its context, the other carries on). `tests/run.sh`:
+  **104,174 checks, 0 failed** (103,873 at 0k).
+- **What the first test on the PC found, and the fix.** With ArcXe 0.24.0 and ArcXeFB 0.9.0 (19:57) the card
+  slept and woke well ("the card is back in 257 ms ... heads lit 0x7; error 0"), but WindowServer's main thread
+  then waited in IOGraphics for good and the userspace watchdog restarted the PC at 20:03:55
+  (its `userspace_watchdog_timeout.spin` report of 20:00:57 there). Symbolicated against the
+  PC's own kernel collection and Apple's IOGraphics-600 sources (the same version): `extGetCurrentDisplayMode` →
+  `IOFramebuffer::_extEntry` → `sleepGate`, waiting for `pagingState`, which IOFramebuffer clears at a system sleep
+  and which only the driver's `handleEvent(kIOFBNotifyDidWake)` on IOGraphics' power thread sets again. ArcXeFB
+  never said it. 0.10.0 does, after ArcXe has the card back; the log showed why that needs care: the PCI
+  device's children are taken one at a time (first framebuffer, ArcXe, second, third), so the first framebuffer
+  cannot wait for ArcXe in its own power change. It owes the wake and has IOGraphics call it back on its power
+  thread once ArcXe is awake (`setAggressiveness(kIOFBLowPowerAggressiveness)`; HOW-IT-WORKS.md says why).
+- **On the PC, as it went** (restart at 20:18 into ArcXe 0.24.0, binary sha256 `887c4fe1...`, and ArcXeFB 0.10.0,
+  `da9905ca...`; `Granted=Yes`, `BootSet=M`). Sleep 1 at 20:26:27 (`pmset relative wake 120`, then `pmset
+  sleepnow`): 674 MiB kept in 654 ms; woken at 20:26:33 by USB ("due to GP17 XHC0 XHC1"); the card back in 255 ms,
+  heads lit 0x7, error 0; the first framebuffer told after 18 looks, the other two at once; WindowServer kept its
+  pid, answered (`~/arcxe-modes`, `~/arcxe-displays`: three displays, active, none asleep), no watchdog. Display
+  sleep (`pmset displaysleepnow`, woken by `caffeinate -u`): the three displays asleep, then back. Sleep 2 at
+  20:30: 734 MiB kept in 706 ms, back in 275 ms, the same. Both times "WOPCM already locked": **the card kept its
+  power**; USB wakes this PC seconds after it sleeps, so a sleep in which the card loses its power has not run on
+  a card (only on the model). The display pipe's 130 failed transactions are all `UnknownSet` (colour tables
+  and matrices WindowServer sends at boot and at every display wake), not of the sleep.
+- **What the PC is left as.** ArcXe 0.24.0 and ArcXeFB 0.10.0 (`~/arcxe-dev/pm2/kexts` there, installed with
+  `sudo ~/arcxe-dev/pm2/package/install.sh --with-fb --kexts ~/arcxe-dev/pm2/kexts --no-firmware`); the Metal
+  bundle and `/Library/ArcXe/config` as at 0k. Backups: `/Library/ArcXe/backup/20261202-195638` (0.23.0 and
+  0.9.0), `20261202-201815` (the first 0.24.0 and 0.9.0). **The way back**: `sudo
+  ~/arcxe-dev/pm2/package/install.sh --with-fb --kexts ~/arcxe-dev/hdmi/kexts-final2 --no-firmware` and a
+  restart (0.23.0, which has no power driver: the card is left to the PCI device at a sleep, and WindowServer
+  would hang at the wake as above). OpenCore, the boot arguments and KeepingYouAwake: untouched.
+- **Open.** A sleep in which the card loses its power, on a card: it needs this PC to stay asleep (the USB
+  controllers' wake through GP17 is the usual AMD one; stopping it is an OpenCore ACPI change, the owner's to
+  decide). The mappings of video memory processes hold are not taken away during the sleep (what a process writes
+  there between the copy and the wake is lost; WindowServer draws nothing then). A sleep during the bring-up
+  leaves the card wedged at the wake (`LOST`). The monitors keep their signal at display sleep. Hibernation
+  (`hibernatemode` is 0 there). Sleeps with a Metal program or a game running.
+- **The checks to repeat after any change here:** `tests/run.sh`; on the PC `sudo pmset relative wake 120; sudo
+  pmset sleepnow`, then the trace's `== power:` lines, the `fb:` lines (the wake told), `ArcXePower` and
+  `ArcXeFBPower` in the registry, `~/arcxe-displays` (three, awake), `tools/arcxe-report.sh` (`Granted=Yes`,
+  `BootSet=M`, flips going on), and no new `WindowServer_*` report in `/Library/Logs/DiagnosticReports`.
 
 ## 0k. 2026-12-02, evening: HDMI and a third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0 and a fix in the Metal bundle's gate; branch `mode-setting`, committed and pushed, in no release)
 

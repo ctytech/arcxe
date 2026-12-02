@@ -460,6 +460,33 @@ void xe_irq_suspend(struct xe_device *xe)
     xe_irq_reset(xe);
 }
 
+/*
+ * xe_irq_resume: after a sleep, the card's sources are as a power cycle leaves them. Everything masked and cleared,
+ * the event source and the master enabled again, and what had been unmasked before the sleep unmasked again: the
+ * GuC's message, the engines' user interrupt. Not after a storm took the interrupt away: that stays as it was.
+ */
+void xe_irq_resume(struct xe_device *xe, bool guc, bool hwe)
+{
+    struct xe_irq *irq = &xe->irq;
+
+    if (!irq->installed || irq->storm)
+        return;
+    xe_irq_reset(xe);
+    irq->enabled = true;
+    xe_os_irq_enable(xe->os);
+    xe_irq_postinstall(xe);
+    if (guc) {
+        if (!xe->opt.irq_no_guc)
+            xe_guc_enable_irq(xe);
+        irq->guc_enabled = true;
+    }
+    if (hwe) {
+        if (!xe->opt.irq_no_engine)
+            xe_irq_enable_hwe(xe);
+        irq->hwe_enabled = true;
+    }
+}
+
 /* --- waiting ------------------------------------------------------------------------------------------------ */
 
 /*

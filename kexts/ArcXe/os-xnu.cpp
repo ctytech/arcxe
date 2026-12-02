@@ -105,7 +105,7 @@ void xe_os_log(struct xe_os *os, const char *fmt, ...)
     va_end(ap);
     // While processes are served a line is something a client caused (a context taken away, a wedged device). A
     // client must not be able to fill the kernel log or the disk: after a fixed number the rest are only counted.
-    if (os->serving && os->servingLogLines++ >= ARCXE_SERVING_LOG_LINES) {
+    if (os->serving && !os->pmHold && os->servingLogLines++ >= ARCXE_SERVING_LOG_LINES) {
         os->logDropped++;
         return;
     }
@@ -162,9 +162,43 @@ int arcxe_trace_write(struct xe_os *os, const char *fmt, ...)
     va_end(ap);
     size_t n = strlen(line);
     line[n++] = '\n';
+    if (os->pmHold && os->logLock) {
+        // (re-checked under the lock: arcxe_trace_release ends the hold under it)
+        IOLockLock(os->logLock);
+        if (os->pmHold) {
+            if (os->traceHoldUsed + n <= sizeof(os->traceHold)) {
+                memcpy(os->traceHold + os->traceHoldUsed, line, n);
+                os->traceHoldUsed += (uint32_t)n;
+            } else {
+                os->traceHoldDropped++;
+            }
+            IOLockUnlock(os->logLock);
+            return 0;
+        }
+        IOLockUnlock(os->logLock);
+    }
     const int err = traceAppend(line, n);
     if (err) os->traceErrors++;
     return err;
+}
+
+void arcxe_trace_release(struct xe_os *os)
+{
+    if (!os->logLock) {
+        os->pmHold = false;
+        return;
+    }
+    char *text = (char *)IOMalloc(sizeof(os->traceHold));
+    IOLockLock(os->logLock);
+    const uint32_t used = text ? os->traceHoldUsed : 0, dropped = os->traceHoldDropped;
+    if (text && used) memcpy(text, os->traceHold, used);
+    os->traceHoldUsed = 0;
+    os->traceHoldDropped = 0;
+    os->pmHold = false;
+    IOLockUnlock(os->logLock);
+    if (used && traceAppend(text, used)) os->traceErrors++;
+    if (text) IOFree(text, sizeof(os->traceHold));
+    if (dropped) arcxe_trace_write(os, "  (%u line(s) of the power change did not fit the buffer they were held in)", dropped);
 }
 
 void xe_os_checkpoint(struct xe_os *os, const char *what)
@@ -837,6 +871,12 @@ static void arcxeIrqAction(OSObject *owner, IOInterruptEventSource *source, int 
     struct xe_os *os = sIrqOS;
     if (!os || !os->coreLock) return;
     IOLockLock(os->coreLock);
+    if (os->cardOff) {
+        // (asleep, or waking before the card's configuration space is back: nothing of the card is touched)
+        os->irqWhileOff++;
+        IOLockUnlock(os->coreLock);
+        return;
+    }
     os->irqActions++;
     if (os->irqHandler) os->irqHandler(os->irqArg);
     else os->irqIgnored++;
@@ -968,7 +1008,9 @@ static void arcxeTimerCall(thread_call_param_t param0, thread_call_param_t param
     struct xe_os *os = (struct xe_os *)param0;
     if (!os || !os->coreLock) return;
     IOLockLock(os->coreLock);
-    if (os->timerFn) {
+    if (os->cardOff) {
+        os->timerWhileOff++;
+    } else if (os->timerFn) {
         os->timerFires++;
         os->timerFn(os->timerArg);
     } else {

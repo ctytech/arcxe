@@ -1154,3 +1154,41 @@ void mock_display_pulse(struct xe_os *os, unsigned int sink, bool long_pulse)
     if (!long_pulse)
         k->dpcd[0x201] |= 0x04;             /* (CP_IRQ stands in for any reason) */
 }
+
+/*
+ * The card lost its power and has it again (a system sleep): no pipe, plane or cursor runs and nothing is latched or
+ * in flight on the DDC pins (their registers are zero again with the rest of BAR 0). The monitors stay plugged in;
+ * having seen the signal go, they know nothing of a link, and an HDMI one is no longer told to scramble.
+ */
+void mock_display_power_cycle(struct xe_os *os)
+{
+    struct mock_display *d = D(os);
+    unsigned int p, s;
+
+    for (p = 0; p < MOCK_PIPES; p++) {
+        struct mock_pipe *mp = &d->pipe[p];
+
+        mp->plane_on = false;
+        mp->pipe_start_us = 0;
+        mp->scan_vram = 0;
+        mp->pipe_status = 0;
+        mp->surf_live = mp->surf_pending = mp->surf_pending_frame = 0;
+        mp->surf_is_pending = false;
+        mp->cursor_on = false;
+        mp->cursor_mode = mp->cursor_base = mp->cursor_pos = 0;
+    }
+    for (s = 0; s < MOCK_SINKS; s++) {
+        struct mock_sink *k = &d->sink[s];
+
+        k->trained = false;
+        k->lose_link = false;
+        k->cr_reached = 0;
+        k->edid_segment = k->edid_offset = 0;
+        k->scdc_tmds_config = 0;
+        memset(k->dpcd + 0x100, 0, sizeof(k->dpcd) - 0x100);
+    }
+    d->hpd_latch_ddi = d->hpd_latch_tc = 0;
+    d->gmbus.active = d->gmbus.nak = d->gmbus.wait_phase = false;
+    d->gmbus.remaining = 0;
+    d->cdclk_changes_live = 0;
+}

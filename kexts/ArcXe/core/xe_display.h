@@ -623,6 +623,15 @@ struct xe_display_request {
     bool hdmi_dvi;
 };
 
+/* what a head showed when the card went to sleep, to be lit the same way at wake (xe_display_suspend) */
+struct xe_display_resume {
+    bool lit;
+    bool fb_owned;              /* its framebuffer was allocated by the mode set, not a place it was given */
+    bool flipped;               /* it showed a client's buffer, in this slot */
+    u8   flip_slot;
+    struct xe_display_request req;
+};
+
 /* xe_display.c */
 int  xe_display_init(struct xe_device *xe);
 int  xe_display_detect(struct xe_device *xe);
@@ -665,6 +674,9 @@ u32  xe_display_cursor_pos(s32 x, s32 y);
 bool xe_display_cursor_on_screen(s32 x, s32 y, u32 side, u32 fb_width, u32 fb_height);
 int  xe_display_cursor_image(struct xe_device *xe, unsigned int head, const u32 *image, u32 w, u32 h);
 int  xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 y, bool visible);
+/* sleep and wake (xe_pm.c) */
+void xe_display_suspend(struct xe_device *xe, struct xe_display_resume *heads);
+int  xe_display_resume(struct xe_device *xe, const struct xe_display_resume *heads, u32 *lit);
 
 /* xe_display_hw.c: power, clocks, data buffer, hot-plug, the configuration table */
 int  xe_display_hw_init(struct xe_device *xe);

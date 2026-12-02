@@ -4090,6 +4090,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_display.h"
 #include "test_flip.h"
 #include "test_hdmi.h"
+#include "test_pm.h"
 
 #define RUN(t)                                              \
     do {                                                    \
@@ -4262,6 +4263,9 @@ int main(int argc, char **argv)
     RUN(test_display_hdmi_alone());
     RUN(test_hotplug_decide());
     RUN(test_pipe_clients());
+    RUN(test_pm_sleep_wake());
+    RUN(test_pm_wake_fails());
+    RUN(test_pm_straggler());
     RUN(test_boot_session());
     RUN(test_real_firmware(real_fw));
     RUN(test_real_firmware_level3(real_fw));

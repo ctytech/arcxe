@@ -933,6 +933,54 @@ struct xe_job_timer {
     u32 retries;                /* runs that found a context it could not take yet (its enabling not confirmed) */
 };
 
+/* --- sleep and wake (xe_pm.c) --------------------------------------------------------------------------------- */
+#define XE_PM_PIECE_MAX         SZ_256M     /* the most one buffer of system memory holds (xe_os_dma_alloc) */
+#define XE_PM_QUIESCE_MS        2000u       /* how long the clients' jobs on the card are given to finish */
+
+/* A range of video memory that was in use when the card went to sleep. */
+struct xe_pm_piece {
+    u64 vram_offset, size;
+    struct xe_bo *data;         /* what was in it (system memory) */
+    struct xe_bo *ccs;          /* its compression metadata, size / 256 bytes; NULL without */
+    volatile u64 *cpu;          /* put back by the CPU, through this window, before the copy engine runs: its tables */
+    bool skip;                  /* not kept: the copy engine's batches, written anew for each job */
+};
+
+/* Entries of the global GTT that were in use. */
+struct xe_pm_ggtt {
+    u64 start, end;
+    u64 *ptes;
+};
+
+enum xe_pm_how {
+    XE_PM_NOTHING = 0,          /* the bring-up had not got to the global GTT: there is nothing to keep */
+    XE_PM_KEPT,                 /* everything was kept: wake puts it back */
+    XE_PM_LOST,                 /* the bring-up had got somewhere, but not far enough for its state to be kept */
+};
+
+struct xe_pm {
+    bool suspended;             /* between xe_pm_suspend and xe_pm_resume: nothing may touch the card */
+    u8   how;                   /* enum xe_pm_how: what the last suspend did */
+    /* what was on, to be on again */
+    u32  fw_refs[XE_FW_DOMAIN_COUNT];
+    bool irq_on, irq_guc, irq_hwe, pc_started;
+    struct xe_display_resume heads[XE_DISPLAY_HEADS];
+    /* what was kept */
+    struct xe_pm_piece *pieces;
+    u32  npieces, pieces_cap;
+    struct xe_pm_ggtt ggtt[1 + XE_GGTT_MAX_RESERVED];
+    u32  nggtt;
+    /* for the report: the last suspend and resume, and how many there were */
+    u32  suspends, resumes, failures;
+    u32  quiesce_bans;          /* clients' contexts taken away because their jobs did not finish in time */
+    u64  kept_bytes, cpu_bytes; /* video memory kept; of it, put back by the CPU */
+    u32  kept_pieces, ggtt_entries;
+    u32  suspend_us, save_us, resume_us, restore_us, display_us;
+    u32  heads_lit;             /* a bit per head lit again */
+    int  last_error;
+    const char *failed_at;      /* the step the last resume failed at, NULL if none */
+};
+
 /* --- level 8's self-test (xe_state_test.c) -------------------------------------------------------------------- */
 #define XE_STATETEST_LRC_REGS   XE_REG_SR_MAX
 
@@ -1097,6 +1145,7 @@ struct xe_device {
     struct xe_irqtest irqtest;
     struct xe_job_timer job_timer;
     struct xe_statetest statetest;
+    struct xe_pm pm;                /* sleep and wake (xe_pm.c) */
 
     /* clients (level 6) */
     struct xe_file *files;
@@ -1124,6 +1173,11 @@ struct xe_device {
     enum xe_stage failed;           /* stage that failed, XE_STAGE_NONE if none */
     int error;
 };
+
+/* xe_pm.c */
+int  xe_pm_suspend(struct xe_device *xe);
+int  xe_pm_resume(struct xe_device *xe);
+void xe_pm_release(struct xe_device *xe);
 
 /* xe_device.c */
 int  xe_device_identify(u16 devid, enum xe_subplatform *sub, const char **name);
@@ -1161,6 +1215,7 @@ void xe_force_wake_init(struct xe_device *xe);
 void xe_force_wake_init_engines(struct xe_device *xe);
 int  xe_force_wake_get_all(struct xe_device *xe, u32 *media_wells);
 void xe_force_wake_put_all(struct xe_device *xe);
+int  xe_force_wake_restore(struct xe_device *xe);
 int  xe_force_wake_get(struct xe_device *xe, enum xe_fw_domain_id id);
 int  xe_force_wake_put(struct xe_device *xe, enum xe_fw_domain_id id);
 static inline bool xe_force_wake_held(const struct xe_device *xe, enum xe_fw_domain_id id)
@@ -1207,6 +1262,7 @@ static inline bool xe_bo_cpu_visible(const struct xe_device *xe, const struct xe
 #define XE_GGTT_PTE_ADDR_MASK   GENMASK_ULL(45, 12)
 int  xe_ggtt_init_early(struct xe_device *xe);
 u64  xe_ggtt_read_pte(struct xe_device *xe, u64 addr);
+void xe_ggtt_write_pte(struct xe_device *xe, u64 addr, u64 pte);
 int  xe_ggtt_reserve(struct xe_device *xe, u64 start, u64 size);
 int  xe_ggtt_insert_dma(struct xe_device *xe, const struct xe_dma *dma, u32 *ggtt_addr);
 void xe_ggtt_remove(struct xe_device *xe, u32 ggtt_addr, u32 npages);
@@ -1314,6 +1370,7 @@ void xe_guc_id_mgr_release(struct xe_guc_id_mgr *idm, unsigned int id, unsigned 
 int  xe_guc_submit_init(struct xe_device *xe);
 void xe_guc_submit_fini(struct xe_device *xe);
 void xe_guc_submit_reset(struct xe_device *xe);
+void xe_guc_submit_resume_rings(struct xe_device *xe);
 int  xe_guc_exec_queue_init(struct xe_device *xe, struct xe_exec_queue *q);
 void xe_guc_exec_queue_fini(struct xe_device *xe, struct xe_exec_queue *q);
 struct xe_exec_queue *xe_guc_exec_queue_lookup(const struct xe_device *xe, u32 guc_id);
@@ -1417,6 +1474,7 @@ u32  xe_guc_pc_global_state(const struct xe_device *xe);
 int  xe_hw_engines_init_early(struct xe_device *xe);
 int  xe_hw_engine_init(struct xe_device *xe, struct xe_hw_engine *hwe);
 void xe_hw_engine_fini(struct xe_device *xe, struct xe_hw_engine *hwe);
+int  xe_hw_engine_resume(struct xe_device *xe, struct xe_hw_engine *hwe);
 u32  xe_hw_engine_mask_per_class(const struct xe_device *xe, enum xe_engine_class class);
 struct xe_hw_engine *xe_gt_any_hw_engine_by_reset_domain(struct xe_device *xe, enum xe_engine_class class);
 bool xe_gt_ccs_mode_enabled(const struct xe_device *xe);
@@ -1540,6 +1598,8 @@ void xe_migrate_fini(struct xe_device *xe);
 int  xe_migrate_clear(struct xe_device *xe, struct xe_bo *bo, u32 clear_flags);
 int  xe_migrate_copy(struct xe_device *xe, struct xe_bo *src_bo, struct xe_bo *dst_bo);
 int  xe_migrate_probe(struct xe_device *xe, struct xe_bo *page, u32 value);
+int  xe_migrate_vram_transfer(struct xe_device *xe, u64 vram_offset, u64 size, struct xe_bo *sys, u64 sys_offset,
+                             struct xe_bo *ccs, u64 ccs_offset, bool restore);
 u32  xe_device_ccs_bytes(const struct xe_device *xe, u64 size);
 static inline bool xe_migrate_ready(const struct xe_device *xe)
 {
@@ -1612,6 +1672,7 @@ int  xe_exec_queue_destroy_ioctl(struct xe_device *xe, struct xe_file *xef, void
 int  xe_exec_queue_get_property_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 int  xe_exec_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 void xe_exec_queue_poll(struct xe_device *xe, struct xe_exec_queue *q);
+u32  xe_exec_quiesce(struct xe_device *xe, u32 timeout_ms);
 void xe_exec_queue_user_destroy(struct xe_device *xe, struct xe_exec_queue *q);
 void xe_exec_queue_ban(struct xe_device *xe, struct xe_exec_queue *q, int error, const char *why);
 u32  xe_hw_fence_irq_run(struct xe_device *xe, struct xe_hw_engine *hwe);
@@ -1626,6 +1687,7 @@ struct xe_hw_engine *xe_user_engine(struct xe_device *xe, const struct drm_xe_en
 int  xe_irq_install(struct xe_device *xe);
 void xe_irq_uninstall(struct xe_device *xe);
 void xe_irq_suspend(struct xe_device *xe);
+void xe_irq_resume(struct xe_device *xe, bool guc, bool hwe);
 void xe_irq_enable_hwe(struct xe_device *xe);
 void xe_irq_handler(void *arg);
 void xe_irq_wake(struct xe_device *xe);

@@ -142,3 +142,27 @@ void xe_force_wake_put_all(struct xe_device *xe)
         if (xe->fw[id].reg_ctl && xe->fw[id].ref)
             xe_force_wake_put(xe, (enum xe_fw_domain_id)id);
 }
+
+/*
+ * After a sleep the card has come back with every well asleep and nobody asking for it; the counts are what the
+ * driver still holds. Each well somebody holds is asked for again, with nothing counted twice. (Linux has nothing of
+ * the kind: its references are all let go of before it suspends.)
+ */
+int xe_force_wake_restore(struct xe_device *xe)
+{
+    unsigned int id;
+    int ret = 0;
+
+    for (id = 0; id < XE_FW_DOMAIN_COUNT; id++) {
+        struct xe_fw_domain *d = &xe->fw[id];
+        int err;
+
+        if (!d->reg_ctl || !d->ref)
+            continue;
+        domain_ctl(xe, d, true);
+        err = domain_wait(xe, d, (enum xe_fw_domain_id)id, true);
+        if (err && !ret)
+            ret = err;
+    }
+    return ret;
+}

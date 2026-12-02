@@ -855,6 +855,138 @@ int xe_migrate_copy(struct xe_device *xe, struct xe_bo *src_bo, struct xe_bo *ds
     return 0;
 }
 
+/* --- video memory kept over a sleep ------------------------------------------------------------------------- */
+
+static void cur_at(struct mig_cursor *cur, const struct xe_bo *bo, u64 offset, u64 size)
+{
+    cur->bo = bo;
+    cur->offset = offset;
+    cur->remaining = size;
+}
+
+/*
+ * size bytes of video memory at vram_offset, to system memory (save) or back from it (restore): the contents to or
+ * from sys at sys_offset, the compression metadata (flat CCS: size / 256 bytes) to or from ccs at ccs_offset. NULL
+ * ccs, or a card without the metadata: the contents alone, and a restore leaves the metadata as it finds it.
+ *
+ * Linux: xe_migrate_copy with copy_system_ccs, which is how a buffer in video memory is evicted to system memory and
+ * brought back on a card with flat CCS: the contents are blitted as they are (compressed data stays compressed), and
+ * XY_CTRL_SURF_COPY_BLT takes the metadata from the memory it belongs to ("indirect") to plain memory ("direct"),
+ * or back. Video memory is reached through the identity map, system memory through the slots: the contents through
+ * the source's or destination's, the metadata through the third set (Linux's ccs_it at 2 * avail_pts).
+ *
+ * vram_offset and size are whole 64 KiB; sys_offset and ccs_offset whole pages. Every pass but the last is a
+ * multiple of min_chunk_size, so that the metadata of each pass starts on a page.
+ */
+int xe_migrate_vram_transfer(struct xe_device *xe, u64 vram_offset, u64 size, struct xe_bo *sys, u64 sys_offset,
+                             struct xe_bo *ccs, u64 ccs_offset, bool restore)
+{
+    struct xe_migrate *m = xe->migrate;
+    const u32 avail_pts = MAX_PREEMPTDISABLE_TRANSFER / LEVEL0_PAGE_TABLE_ENCODE_SIZE;
+    const bool with_ccs = ccs && xe_migrate_needs_ccs_emit(xe);
+    struct xe_bo vram;
+    struct mig_cursor vram_it, sys_it, ccs_it;
+    u32 pass = 0;
+    int ret;
+
+    if (!m)
+        return -XE_ENODEV;
+    if (m->failed)
+        return -XE_ECANCELED;
+    if (!size || !sys || xe_bo_is_vram(sys) || (ccs && xe_bo_is_vram(ccs)) ||
+        !IS_ALIGNED(vram_offset | size, (u64)SZ_64K) || !IS_ALIGNED(sys_offset | ccs_offset, (u64)XE_PAGE_SIZE) ||
+        sys_offset > sys->size || size > sys->size - sys_offset ||
+        (with_ccs && (ccs_offset > ccs->size || xe_device_ccs_bytes(xe, size) > ccs->size - ccs_offset)) ||
+        vram_offset + size > xe->vram.usable_size)
+        return -XE_EINVAL;
+
+    /* (a stand-in for the range: what the cursors and the identity map need of a buffer in video memory) */
+    memset(&vram, 0, sizeof(vram));
+    vram.size = size;
+    vram.flags = XE_BO_FLAG_VRAM;
+    vram.vram_offset = vram_offset;
+    vram.refs = 1;
+
+    ret = xe_gt_fw_get(xe);
+    if (ret)
+        return ret;
+
+    cur_first(&vram_it, &vram);
+    cur_at(&sys_it, sys, sys_offset, size);
+    if (with_ccs)
+        cur_at(&ccs_it, ccs, ccs_offset, xe_device_ccs_bytes(xe, size));
+
+    while (size) {
+        u64 L0, sys_L0, vram_L0_ofs, sys_L0_ofs, ccs_size = 0, ccs_L0_ofs = 0;
+        u32 vram_L0_pt, sys_L0_pt, ccs_L0_pt = 0, batch_size = 2, update_idx, flush_flags = 0;
+        bool vram_identity;
+        struct xe_bb bb;
+
+        L0 = xe_migrate_res_sizes(m, &vram_it);
+        sys_L0 = xe_migrate_res_sizes(m, &sys_it);
+        if (sys_L0 < L0)
+            L0 = sys_L0;
+
+        batch_size += pte_update_size(xe, &vram_it, &L0, &vram_L0_ofs, &vram_L0_pt, 0, 0, avail_pts);
+        batch_size += pte_update_size(xe, &sys_it, &L0, &sys_L0_ofs, &sys_L0_pt, 0, avail_pts, avail_pts);
+        if (with_ccs) {
+            ccs_size = xe_device_ccs_bytes(xe, L0);
+            batch_size += pte_update_size(xe, &ccs_it, &ccs_size, &ccs_L0_ofs, &ccs_L0_pt, 0, 2 * avail_pts,
+                                          avail_pts);
+            batch_size += EMIT_COPY_CCS_DW;
+        }
+        batch_size += EMIT_COPY_DW;
+
+        if (!L0 || L0 > size || (with_ccs && ccs_size != xe_device_ccs_bytes(xe, L0))) {
+            ret = -XE_EINVAL;
+            break;
+        }
+        ret = bb_new(m, batch_size, &bb);
+        if (ret)
+            break;
+
+        vram_identity = xe_migrate_allow_identity(xe, L0, &vram_it);
+        if (vram_identity)
+            cur_next(&vram_it, L0);
+        else
+            emit_pte(xe, m, &bb, vram_L0_pt, &vram_it, L0);
+        emit_pte(xe, m, &bb, sys_L0_pt, &sys_it, L0);
+        if (with_ccs)
+            emit_pte(xe, m, &bb, ccs_L0_pt, &ccs_it, ccs_size);
+
+        bb_emit(&bb, MI_BATCH_BUFFER_END);
+        update_idx = bb.len;
+
+        if (restore) {
+            emit_copy(&bb, sys_L0_ofs, vram_L0_ofs, L0, XE_PAGE_SIZE);
+            if (with_ccs) {
+                emit_copy_ccs(xe, m, &bb, vram_L0_ofs, true, ccs_L0_ofs, false, L0);
+                flush_flags = MI_FLUSH_DW_CCS;
+            }
+        } else {
+            emit_copy(&bb, vram_L0_ofs, sys_L0_ofs, L0, XE_PAGE_SIZE);
+            if (with_ccs)
+                emit_copy_ccs(xe, m, &bb, ccs_L0_ofs, false, vram_L0_ofs, true, L0);
+        }
+
+        ret = migrate_job(xe, m, &bb, update_idx, flush_flags,
+                          pass_checkpointed(pass) ? (restore ? "migrate: video memory back after a sleep, a pass" :
+                                                               "migrate: video memory saved for a sleep, a pass") :
+                                                    NULL);
+        if (ret)
+            break;
+        m->bytes_copied += L0;
+        size -= L0;
+        pass++;
+    }
+
+    xe_gt_fw_put(xe);
+    if (ret)
+        return ret;
+    m->copies++;
+    return 0;
+}
+
 /* --- the first job on a card -------------------------------------------------------------------------------- */
 
 /*

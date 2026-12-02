@@ -2050,6 +2050,129 @@ int xe_display_boot_port(const struct xe_device *xe)
     return -1;
 }
 
+/* --- sleep and wake ------------------------------------------------------------------------------------------- */
+/*
+ * Before a sleep: what each head shows, as a request that lights it the same way again (its port, its mode by its
+ * number in the monitor's list, its framebuffer where it is, the HDMI row and mode it had), and the client's buffer
+ * it showed instead, if any. Nothing is switched off: the card loses its power, and what the monitors show until
+ * then is the picture as it was. Linux: intel_display_driver_suspend, which keeps the atomic state to restore.
+ */
+void xe_display_suspend(struct xe_device *xe, struct xe_display_resume *heads)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int i, k;
+
+    memset(heads, 0, sizeof(*heads) * XE_DISPLAY_HEADS);
+    if (!d->hw_ready)
+        return;
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        const struct xe_display_head *h = &d->head[i];
+        struct xe_display_resume *r = &heads[i];
+        const struct xe_display_port *port;
+
+        if (!h->active || !h->fb.bytes || h->port >= XE_PORT_COUNT)
+            continue;
+        port = &d->ports[h->port];
+        r->lit = true;
+        r->fb_owned = !h->fb.fixed;
+        r->flipped = h->flipped;
+        r->flip_slot = h->flip_slot;
+        r->req.port = h->port;
+        for (k = 0; k < port->info.nmodes; k++)
+            if (!memcmp(&port->info.modes[k], &h->mode, sizeof(h->mode)))
+                break;
+        if (k < port->info.nmodes) {
+            r->req.mode_index = k + 1;
+        } else {
+            r->req.width = h->mode.hdisplay;
+            r->req.height = h->mode.vdisplay;
+            r->req.refresh_hz = (xe_mode_refresh_mhz(&h->mode) + 500) / 1000;
+        }
+        r->req.fb_width = h->fb.width;
+        r->req.fb_height = h->fb.height;
+        r->req.bpc = h->bpc;
+        r->req.fb_fixed = true;
+        r->req.fb_vram_offset = h->fb.vram_offset;
+        r->req.fb_capacity = h->fb.bytes;
+        if (h->hdmi) {
+            r->req.hdmi_level_plus1 = (u8)(h->hdmi_level + 1);
+            r->req.hdmi_dvi = !h->hdmi_mode;
+        }
+    }
+}
+
+/*
+ * After a sleep, with the video memory back: the display engine is brought up again (power wells, core clock, data
+ * buffer, PHYs, hot-plug), and each head that was lit is lit as it was, in the heads' order, its framebuffer where it
+ * was and with what was in it. A head that showed a client's buffer shows it again. *lit: a bit per head that is.
+ * Returns the first error; the heads after a failed one are still tried.
+ *
+ * Linux: intel_display_driver_resume (the atomic state committed again). The monitors' lists of modes and their
+ * receivers' capabilities are the ones read before the sleep; hot-plug looks at the pins again from here on.
+ */
+int xe_display_resume(struct xe_device *xe, const struct xe_display_resume *heads, u32 *lit)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int i;
+    int ret, first = 0;
+
+    *lit = 0;
+    if (!d->supported)
+        return 0;
+    /*
+     * What the power cycle took: nothing is lit, the core clock's PLL is off, every register is as reset. What this
+     * driver keeps (the framebuffers and their places in the global GTT, the pointers' pictures, the clients' buffers
+     * pinned for the planes) is still its own; a framebuffer the mode set allocated is held as a place it was given
+     * until the head is lit, so that the mode set's switching everything off first does not give its memory away.
+     */
+    d->hw_ready = false;
+    d->cdclk = 0;
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        struct xe_display_head *h = &d->head[i];
+
+        h->active = false;
+        h->flipped = false;
+        h->cursor.on = false;
+        memset(&h->link, 0, sizeof(h->link));
+        if (heads[i].lit && heads[i].fb_owned)
+            h->fb.fixed = true;
+    }
+    ret = xe_display_hw_init(xe);
+    if (ret) {
+        d->last_error = ret;
+        xe_err(xe, "display: the engine did not come up again after the sleep (error %d)", -ret);
+        return ret;
+    }
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        const struct xe_display_resume *r = &heads[i];
+        struct xe_display_head *h = &d->head[i];
+
+        if (!r->lit)
+            continue;
+        ret = xe_display_modeset(xe, i, &r->req);
+        if (ret)
+            ret = xe_display_modeset(xe, i, &r->req);
+        if (r->fb_owned) {
+            /* the framebuffer is the head's own again; one a failed mode set let go of goes back to the allocator */
+            if (h->fb.bytes && h->fb.vram_offset == r->req.fb_vram_offset)
+                h->fb.fixed = false;
+            else if (!h->fb.bytes)
+                xe_ttm_vram_mgr_free(xe, r->req.fb_vram_offset, r->req.fb_capacity);
+        }
+        if (ret) {
+            xe_err(xe, "display: head %u was not lit again after the sleep (error %d)", i, -ret);
+            if (!first)
+                first = ret;
+            continue;
+        }
+        *lit |= 1u << i;
+        if (r->flipped && xe_display_flip(xe, i, r->flip_slot))
+            xe_info(xe, "display: head %u shows its own framebuffer after the sleep: the client's buffer it showed "
+                    "is gone", i);
+    }
+    return first;
+}
+
 /* --- up and down --------------------------------------------------------------------------------------------------- */
 int xe_display_init(struct xe_device *xe)
 {

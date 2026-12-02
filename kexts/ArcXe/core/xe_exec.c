@@ -334,6 +334,60 @@ void xe_job_timer_uninstall(struct xe_device *xe)
     t->armed = false;
 }
 
+/*
+ * Before a sleep (xe_pm.c): the jobs of clients' contexts that are on the card are let finish, for up to timeout_ms.
+ * A context that still has one then is taken away, as the timer takes one whose job runs too long: it gets no more
+ * jobs and its unfinished ones fail. Returns how many were. The caller is in the core and no client can submit.
+ * (Linux: xe_pm_suspend evicts and suspends with the schedulers stopped; a job that is running is waited for.)
+ */
+u32 xe_exec_quiesce(struct xe_device *xe, u32 timeout_ms)
+{
+    static const enum xe_hw_engine_id ids[] = { XE_HW_ENGINE_RCS0, XE_HW_ENGINE_BCS0 };
+    const u64 deadline = xe_os_time_us() + (u64)timeout_ms * 1000;
+    u32 banned = 0, rounds = 0;
+    unsigned int i;
+
+    for (;;) {
+        struct xe_exec_queue *busy = NULL;
+
+        for (i = 0; i < ARRAY_SIZE(ids) && !busy; i++) {
+            struct xe_exec_queue *q, *next;
+            u32 walked = 0;
+
+            for (q = xe->gt.hw_engines[ids[i]].irq_queues; q; q = next) {
+                if (walked++ > xe->user_queues)
+                    break;
+                next = q->irq_next;         /* q leaves the list when it has no job left */
+                queue_complete(xe, q);
+                if (q->pending) {
+                    busy = q;
+                    break;
+                }
+            }
+        }
+        if (!busy)
+            break;
+        if (xe->wedged || (busy->state & EXEC_QUEUE_STATE_BANNED)) {
+            queue_fail_pending(xe, busy, -XE_ECANCELED);
+            continue;
+        }
+        if (xe_os_time_us() >= deadline) {
+            /* one at a time: taking one away waits for the GuC, and the lists may change meanwhile */
+            if (rounds++ > 2 * XE_FILE_MAX_QUEUES * 8u) {
+                queue_fail_pending(xe, busy, -XE_ECANCELED);
+                continue;
+            }
+            xe_exec_queue_ban(xe, busy, -XE_ECANCELED, "the system went to sleep before its job finished");
+            if (busy->pending)
+                queue_fail_pending(xe, busy, -XE_ECANCELED);
+            banned++;
+            continue;
+        }
+        (void)xe_irq_wait(xe, 1000);
+    }
+    return banned;
+}
+
 /* Looks at what the queue's context has got done, without waiting. */
 void xe_exec_queue_poll(struct xe_device *xe, struct xe_exec_queue *q)
 {

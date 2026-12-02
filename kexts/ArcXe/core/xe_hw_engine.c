@@ -313,6 +313,31 @@ int xe_hw_engine_init(struct xe_device *xe, struct xe_hw_engine *hwe)
     return 0;
 }
 
+/*
+ * After a sleep: the engine was set up before (xe_hw_engine_init) and has come back from a power cycle with none of
+ * it. Its register list again, and its ring pointed at the status page it already has (Linux: do_gt_restart,
+ * xe_hw_engine_enable_ring for each engine). The caller holds the engine's force wake domain and the GT's.
+ */
+int xe_hw_engine_resume(struct xe_device *xe, struct xe_hw_engine *hwe)
+{
+    if (!hwe->name || !hwe->ring_enabled)
+        return 0;
+    if (!xe_force_wake_held(xe, hwe->domain) || !xe_force_wake_held(xe, XE_FW_GT))
+        return -XE_EINVAL;
+    if (!xe->opt.skip_reg_sr)
+        xe_reg_sr_apply_mmio(xe, &hwe->reg_sr);
+    xe_hw_engine_enable_ring(xe, hwe);
+    if (!(xe_hw_engine_mmio_read32(xe, hwe, RING_MODE(0)) & GFX_DISABLE_LEGACY_MODE) ||
+        xe_hw_engine_mmio_read32(xe, hwe, RING_HWS_PGA(0)) != hwe->hwsp_ggtt ||
+        (xe_hw_engine_mmio_read32(xe, hwe, RING_MI_MODE(0)) & STOP_RING)) {
+        xe_err(xe, "%s did not take its set-up after the sleep", hwe->name);
+        xe_hw_engine_log_state(xe, hwe, "after the sleep");
+        if (!xe->opt.no_engine_check)
+            return -XE_EIO;
+    }
+    return 0;
+}
+
 /* xe_gt_hw_engine: the engine of a class with this (physical) instance number, as an interrupt's identity names it. */
 struct xe_hw_engine *xe_gt_hw_engine(struct xe_device *xe, enum xe_engine_class class, u16 instance)
 {
