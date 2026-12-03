@@ -889,8 +889,9 @@ void ArcXeIntelFramebuffer::stop(IOService *provider)
     fStopping = true;
     FBLOG("stop");
     if (fVblCall) {
-        // The handler re-arms itself; fStopping ends that. Then cancel until the call is neither queued nor running,
-        // which is when thread_call_free accepts it. (thread_call_cancel_wait is not exported to kexts on macOS 26.)
+        // The handler re-arms itself; fStopping ends that. Then cancel until the call is no longer queued, which is
+        // when thread_call_free accepts it: it frees a call that is running too, and does not wait for it
+        // (kern/thread_call.h). (thread_call_cancel_wait is not exported to kexts on macOS 26.)
         thread_call_cancel(fVblCall);
         while (!thread_call_free(fVblCall)) {
             thread_call_cancel(fVblCall);
