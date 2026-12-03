@@ -10,12 +10,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* kexts/ArcXe/arcxe_uapi.h, arcxe_metal.h and arcxe_pipe.h: the driver's user client (on the ArcXe service, and
- * the same client on its accelerator), and the selector of its door for marks */
+#include "arcxe_metal.h"                /* ARCXE_ACCEL_CLIENT_TYPE: the driver's user client on the accelerator */
+#include "arcxe_pipe.h"                 /* ARCXE_DOOR_MARK, ARCXE_DOOR_SCANOUT, and ARCXE_PIPE_MARK_*: a mark's answer */
+
+/* kexts/ArcXe/arcxe_uapi.h's ARCXE_USER_CLIENT_TYPE: the same client on the ArcXe service. (That header pulls in
+ * Linux's xe_drm.h, which this driver is not built with.) */
 #define AXM_ARCXE_USER_CLIENT_TYPE  0x41584531u
-#define AXM_ARCXE_ACCEL_CLIENT_TYPE 0x41584532u
-#define AXM_ARCXE_DOOR_MARK         0x41580011u
-#define AXM_ARCXE_DOOR_SCANOUT      0x41580013u
 
 static struct {
     io_service_t service;           /* the ArcXe service, or in WindowServer its accelerator */
@@ -76,7 +76,7 @@ void axm_pipe_setup(void)
         if (same) {
             IOObjectRelease(service);
             service = accel;
-            type = AXM_ARCXE_ACCEL_CLIENT_TYPE;
+            type = ARCXE_ACCEL_CLIENT_TYPE;
         } else {
             if (accel)
                 IOObjectRelease(accel);
@@ -123,7 +123,7 @@ void axm_pipe_mark(uint32_t surface_id, bool busy)
     connect = pipe_marks.connect;
     os_unfair_lock_unlock(&pipe_marks.lock);
     if (kr == KERN_SUCCESS)
-        kr = IOConnectCallScalarMethod(connect, AXM_ARCXE_DOOR_MARK, in, 2, &err, &outs);
+        kr = IOConnectCallScalarMethod(connect, ARCXE_DOOR_MARK, in, 2, &err, &outs);
     /* a kext that does not take marks (the pipe went with a new bring-up, an older kext): no more of them */
     if (kr != KERN_SUCCESS)
         atomic_store(&pipe_marks.on, false);
@@ -162,7 +162,7 @@ int axm_pipe_mark_ask(uint32_t surface_id)
     }
     kr = pipe_connect(&connect);
     if (kr == KERN_SUCCESS)
-        kr = IOConnectCallScalarMethod(connect, AXM_ARCXE_DOOR_MARK, in, 2, out, &outs);
+        kr = IOConnectCallScalarMethod(connect, ARCXE_DOOR_MARK, in, 2, out, &outs);
     if (kr != KERN_SUCCESS) {
         extern void axm_error(const char *, ...);
 
@@ -174,7 +174,8 @@ int axm_pipe_mark_ask(uint32_t surface_id)
     /* (a kext that answers with one number knows nothing of flips) */
     if (outs < 2 || out[0])
         return AXM_PIPE_COPY;
-    return out[1] == AXM_PIPE_FLIP ? AXM_PIPE_FLIP : out[1] == AXM_PIPE_WANTED ? AXM_PIPE_WANTED : AXM_PIPE_COPY;
+    return out[1] == ARCXE_PIPE_MARK_FLIP ? AXM_PIPE_FLIP :
+           out[1] == ARCXE_PIPE_MARK_WANTED ? AXM_PIPE_WANTED : AXM_PIPE_COPY;
 }
 
 int axm_pipe_scanout(uint32_t surface_id, uint64_t address, uint32_t width, uint32_t height, uint32_t row_bytes)
@@ -188,7 +189,7 @@ int axm_pipe_scanout(uint32_t surface_id, uint64_t address, uint32_t width, uint
         return 19;                                              /* ENODEV */
     kr = pipe_connect(&connect);
     if (kr == KERN_SUCCESS)
-        kr = IOConnectCallScalarMethod(connect, AXM_ARCXE_DOOR_SCANOUT, in, 5, &err, &outs);
+        kr = IOConnectCallScalarMethod(connect, ARCXE_DOOR_SCANOUT, in, 5, &err, &outs);
     if (kr != KERN_SUCCESS) {
         extern void axm_error(const char *, ...);
 

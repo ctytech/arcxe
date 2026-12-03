@@ -54,7 +54,7 @@ run gate "the bundle's binary" xcrun clang "${COMMON[@]}" -bundle -I"$ROOT/metal
 # 2. The driver. The Metal protocols have many more methods than this stage implements: the two warnings about
 #    that are off, and a method that is not there says so when it is called (AXMObject). Every other warning is on.
 run driver "the driver" xcrun clang "${COMMON[@]}" -dynamiclib -Wno-protocol -Wno-objc-protocol-property-synthesis \
-    -I"$ROOT/metal" -I"$ROOT/metal/driver" -I"$MESA/include" \
+    -I"$ROOT/metal" -I"$ROOT/metal/driver" -I"$MESA/include" -I"$ROOT/kexts/ArcXe" \
     "$ROOT/metal/driver/AXMDevice.m" "$ROOT/metal/driver/AXMResources.m" "$ROOT/metal/driver/AXMLibrary.m" \
     "$ROOT/metal/driver/AXMCommands.m" "$ROOT/metal/driver/AXMArgument.m" "$ROOT/metal/driver/AXMIndirect.m" \
     "$ROOT/metal/driver/axm_translate.m" \
