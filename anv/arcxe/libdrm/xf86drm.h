@@ -27,8 +27,8 @@
  * the kernel driver is ArcXe.kext. The device types are the ones Mesa's own src/util/libdrm.h declares for
  * systems without libdrm (which is where the first copyright line comes from); the functions have libdrm's names,
  * arguments and return values and are implemented in src/intel/dev/arcxe/intel_arcxe_drm.c on top of
- * intel_arcxe_ioctl(). So util/u_sync_provider.c, vulkan/runtime/vk_drm_syncobj.c and the device enumeration in
- * vulkan/runtime/vk_instance.c are compiled as they are.
+ * intel_arcxe_ioctl(). So util/u_sync_provider.c (through which vk_drm_syncobj.c reaches them) and vk_instance.c
+ * call them as they are; anv-macos.patch leaves the four fd functions out of vk_drm_syncobj.c's sync type.
  *
  * A "device node" here is not a path in /dev but the name of an ArcXe service ("arcxe:<registry entry ID>"),
  * which intel_arcxe_open() takes in place of open().
