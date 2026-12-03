@@ -6693,9 +6693,10 @@ void ArcXe::stop(IOService *provider)
     // A boot session ends; the AGDC object and the service Metal looks for go before anything they stand for
     // does, and their timers with them.
     bootWithdraw("the driver stops");
-    // The three calls go now (none starts again: they check fOS.stopping). Only when every one is freed is nothing
-    // left that could take the locks, which are then freed; a call that could not be freed keeps them all, and they
-    // are lost with the driver.
+    // The four calls go now (none starts again: they check fOS.stopping), and the locks once every call is freed.
+    // thread_call_free frees a call that is no longer queued, a running one too, without waiting for it; unlike the
+    // hot-plug looks above, nothing counts these calls, so one that is running then may still take a lock after it
+    // is freed. A call that could not be freed keeps them all, and they are lost with the driver.
     {
         bool freed = true;
         thread_call_t calls[4] = { fMetalCall, fAgdcCall, fPipeCall, fBeatCall };
