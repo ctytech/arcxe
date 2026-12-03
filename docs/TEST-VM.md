@@ -1,5 +1,14 @@
 # The test machine: a Proxmox VM with the A750 passed through (since 2026-11-28)
 
+> [!NOTE]
+> **Who this is for:** maintainers who work on the project's own test machine. For anyone else it is a worked
+> example of an Arc card passed through to a macOS guest on Proxmox: the size of BAR 2 set on the host, what the card
+> and its display are in the guest, and how such a VM is started, reset and watched.
+
+**Contents:** [Access](#access) · [The two VMs](#the-two-vms) · [On the host](#on-the-host) ·
+[Starting, stopping, looking](#starting-stopping-looking) ·
+[What the card and the display are in the guest](#what-the-card-and-the-display-are-in-the-guest)
+
 The physical test PC had boots that died unpredictably (the card dropping off the PCI bus early in a boot).
 Its owner moved the same system disk and the same Arc A750 into a virtual
 machine on a Proxmox VE host: resets are repeatable, the kernel's serial output is kept, and the screen can be

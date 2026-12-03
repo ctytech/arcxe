@@ -1,5 +1,24 @@
 # How ArcXe works
 
+> [!NOTE]
+> **Who this is for:** developers of similar projects (a GPU driver for macOS, a port of a Linux DRM driver, Metal on
+> top of Vulkan) and ArcXe's maintainers. It is the design, and what was read in macOS to get there, written as the
+> work went: later sections build on earlier ones, and a section's account is as of the release it names. For what
+> works today, see the [README](../README.md#what-works); to build, install from a checkout or change a setting, see
+> [DEVELOPMENT.md](DEVELOPMENT.md); what was measured at each step is in [RECORD.md](RECORD.md).
+
+This page covers what exists today: the two kexts, the core they are built around (up to the GPU executing a
+batch, the management of video memory, the copy engine clearing and copying buffers, processes running jobs, the
+card's interrupt, the register state a 3D job relies on, and the calls Mesa's Vulkan driver makes), how the core
+is tested without a card, what running it on an Arc A750 showed, Mesa's Vulkan driver built for macOS on top
+of it (section 6), what Khronos's conformance tests make of the two together (section 7), and the first piece of
+Metal: the service Metal looks for and a Metal driver bundle that draws offscreen and into a window (section 8),
+and what it would take for WindowServer itself to composite on the card, with what has been read, built and run
+toward it (section 9). The stages that are not written yet are listed in [DEVELOPMENT.md](DEVELOPMENT.md), "What is left".
+
+<details>
+<summary>Dated notes of 2026-11-28 and 2026-11-18</summary>
+
 > **2026-11-28:** the test machine is now a virtual machine with the card passed through
 > ([TEST-VM.md](TEST-VM.md)), and there WindowServer composited on the card for the first time, with the display
 > pipe carrying its frames to the screen (one boot, the login window). What changed for it (ArcXe 0.15.0, ArcXeFB
@@ -13,14 +32,36 @@
 > device are superseded by the handoff. (Corrected 2026-12-04: the handoff, HANDOFF.md, is no longer in this
 > repository; it is kept on the development machine.)
 
-This page covers what exists today: the two kexts, the core they are built around (up to the GPU executing a
-batch, the management of video memory, the copy engine clearing and copying buffers, processes running jobs, the
-card's interrupt, the register state a 3D job relies on, and the calls Mesa's Vulkan driver makes), how the core
-is tested without a card, what running it on an Arc A750 showed, Mesa's Vulkan driver built for macOS on top
-of it (section 6), what Khronos's conformance tests make of the two together (section 7), and the first piece of
-Metal: the service Metal looks for and a Metal driver bundle that draws offscreen and into a window (section 8),
-and what it would take for WindowServer itself to composite on the card, with what has been read, built and run
-toward it (section 9). The stages that are not written yet are listed in [DEVELOPMENT.md](DEVELOPMENT.md), "What is left".
+</details>
+
+## Contents
+
+| § | Section | What is in it |
+|---|---|---|
+| 1 | [The same approach as the NVIDIA driver, and where it differs](#1-the-same-approach-as-the-nvidia-driver-and-where-it-differs) | What ArcXe takes from nullmoth's NVIDIA driver for macOS (the vendor's driver logic over a replaced OS layer, a framebuffer of its own, Metal through a driver bundle) and where it goes another way |
+| 2 | [ArcXe.kext](#2-arcxekext) | The kernel extension: its files, [the bring-up sequence](#the-sequence-xe_device_probe), levels 3 to 9 (GuC submission, memory, the copy engine, clients, interrupts, the register state of a 3D job, the calls Mesa makes), the firmware's picture, the trace, [sleep and wake](#system-sleep-and-wake-arcxe-0240-arcxefb-0100) |
+| 3 | [ArcXeFB.kext](#3-arcxefbkext-class-arcxeintelframebuffer-020-to-030) | The IOFramebuffer on a picture the firmware, or an emulated adapter, lit |
+| 3a | [Mode setting](#3a-mode-setting-arcxe-0170-0180-the-cards-own-output-lit-by-the-driver) | The card's own outputs lit by the driver: DisplayPort, the firmware's picture taken over, modes for macOS, more heads, HDMI, hot-plug |
+| 4 | [Testing without a card](#4-testing-without-a-card) | The register-level model of a DG2 (`tests/host/`) that the kext's core runs on, and what it holds the core to |
+| 5 | [Building and installing](#5-building-and-installing) | How the kexts are compiled and linked, and how they are installed |
+| 6 | [Mesa's Vulkan driver on ArcXe](#6-mesas-vulkan-driver-on-arcxe) | Mesa's Intel Vulkan driver (ANV) built for macOS: what is built, what is changed in Mesa, the test program, the card |
+| 7 | [Khronos's conformance tests on the card](#7-khronoss-conformance-tests-on-the-card) | dEQP-VK without a Vulkan loader: how a run is made, what is run, [the result](#the-result), and what did not pass and whose it is |
+| 8 | [Metal: the accelerator service and the driver bundle](#8-metal-the-accelerator-service-and-the-driver-bundle) | [How Metal finds and loads a driver](#how-metal-finds-and-loads-a-driver), the service, the bundle, shaders and the translator, what the device says of itself, drawables and a window, and programs on the card: Chrome, every program, a game through Vulkan, WebKit |
+| 9 | [WindowServer on the card](#9-windowserver-on-the-card-what-it-would-take) | Where WindowServer decides how to composite, what it and Core Animation ask of a device, the cost of a frame, the route to the screen, frames shown where they were drawn, [the security question](#the-security-question), and the dated record of the first composited frames |
+
+### Reading paths
+
+| To find out | Read |
+|---|---|
+| How a Linux DRM driver's logic runs inside an IOKit kext | §1, then §2: [the sequence](#the-sequence-xe_device_probe) and the levels after it |
+| How to test a kernel driver without the hardware | §4 |
+| How the display engine is driven: mode setting, HDMI, hot-plug, sleep | §3, §3a, §2 [System sleep and wake](#system-sleep-and-wake-arcxe-0240-arcxefb-0100) |
+| How Mesa's Vulkan driver runs on macOS without DRM, and how far | §6, §7 |
+| How Metal.framework finds a third-party driver, and loads it | §8 [How Metal finds and loads a driver](#how-metal-finds-and-loads-a-driver), [Who else is told](#who-else-is-told) |
+| What a Metal driver on top of Vulkan has to do | §8 [Shaders](#shaders), [A function's arguments](#a-functions-arguments), [What the device says of itself](#what-the-device-says-of-itself), [Argument buffers](#argument-buffers) |
+| What other people's programs ask of a new Metal device | §8 [A browser's GPU process on the card](#a-browsers-gpu-process-on-the-card), [Every program on the card](#every-program-on-the-card), [A game through Vulkan](#a-game-through-vulkan), [WebKit's GPU process](#webkits-gpu-process) |
+| How WindowServer comes to composite on a third-party GPU | §9 [Where it is decided](#where-it-is-decided-and-what-would-have-to-be-true), [What WindowServer and Core Animation ask of a device](#what-windowserver-and-core-animation-ask-of-a-device), [The route to the screen](#the-route-to-the-screen), [Frames shown where they were drawn](#frames-shown-where-they-were-drawn) |
+| What it costs in security | §9 [The security question](#the-security-question) |
 
 ## 1. The same approach as the NVIDIA driver, and where it differs
 
