@@ -724,6 +724,9 @@ mod table_ubo;
 mod g2_inline;
 mod linearize;
 mod uniform_cbuf;
+// ArcXe (2026-12-03): new tests of the C interface that call its exported functions go in a file of their own.
+#[cfg(test)]
+mod ffi_tests;
 
 // Pipeline-local GL optimization. The caller identifies the Metal slot from AIR;
 // failure leaves its already compiled physical-address pipeline available.

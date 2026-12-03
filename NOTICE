@@ -212,6 +212,10 @@ Shader translator: translator/ (LGPL-3.0-or-later)
       callee each with a sampler came out as two constants of one name and one declaration, and a module with
       a sampler its reflection did not name. SwiftUI's custom effects are drawn so (RenderBox:
       custom_effect_fragment calls custom_fn). tools/metal/amt_apps.m has it on the card (apps.linked).
+  - Changed by this project, 2026-12-03 (a file for the C interface's tests), under the same licence
+    (LGPL-3.0-or-later), marked "ArcXe (2026-12-03)": translator/wrapper/src/ffi_tests.rs (new), declared in
+    translator/wrapper/src/lib.rs for tests only, is where new tests that call the C interface's exported functions
+    go; those already in lib.rs stay there, under their names. No code of the library changes.
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 
