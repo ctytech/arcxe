@@ -35,7 +35,11 @@
 
 extern char **environ;
 
-/* kexts/ArcXe/arcxe_pipe.h and arcxe_uapi.h, as far as a client needs them */
+/* the project's own: its two selectors on the pipe client, the door, why a transaction failed, the state's struct */
+#include "../../kexts/ArcXe/arcxe_pipe.h"
+
+/* Apple's pipe client, the numbers IOPresentment calls it with: written out, as that code has them, rather than taken
+ * from the kext's header (arcxe_pipe.h has them too) */
 #define PIPE_TYPE           4u
 #define SEL_INDEX           0u
 #define SEL_CAPS            2u
@@ -43,29 +47,10 @@ extern char **environ;
 #define SEL_BEGIN           4u
 #define SEL_END             8u
 #define SEL_WAIT            9u
-#define SEL_DESTINATION     0x41580001u
-#define SEL_STATE           0x41580002u
-#define DOOR_AGDC           0x41580010u
-#define DOOR_MARK           0x41580011u
-#define DOOR_DIRECT         0x80000000u
-#define ARCXE_CLIENT_TYPE   0x41584531u
 #define BLOCK_BYTES         0x118u
-#define WHY_NO_DESTINATION  1u
-#define WHY_NO_SURFACE      2u
-#define WHY_RECT            4u
-#define WHY_SCALE           5u
-#define WHY_PLANE           6u
-#define WHY_UNKNOWN_SET     7u
 
-struct pipe_state {     /* struct arcxe_pipe_state */
-    uint32_t begun, ended, completed, failed, messages, waits, waited_busy, gave_up_busy, refused, dropped;
-    uint32_t last_id, last_done_id, last_why, queued;
-    uint64_t pixels;
-};
-
-struct door_head {
-    uint32_t attribute, in_bytes, out_bytes, result;
-};
+/* kexts/ArcXe/arcxe_uapi.h's ARCXE_USER_CLIENT_TYPE (that header pulls in Linux's xe_drm.h) */
+#define ARCXE_CLIENT_TYPE   0x41584531u
 
 /* one message of the pipe, as it arrived */
 struct pipe_msg {
@@ -159,10 +144,10 @@ static uint64_t node_key(io_registry_entry_t service, char *name, size_t len)
 static kern_return_t door(io_connect_t arcxe, uint32_t attr, const void *in, uint32_t in_bytes, void *out, uint32_t out_bytes,
                           uint32_t *result, uint32_t *got)
 {
-    const size_t in_total = sizeof(struct door_head) + in_bytes;
-    size_t out_total = sizeof(struct door_head) + out_bytes;
+    const size_t in_total = sizeof(struct arcxe_door_agdc) + in_bytes;
+    size_t out_total = sizeof(struct arcxe_door_agdc) + out_bytes;
     NSMutableData *req = [NSMutableData dataWithLength:in_total], *ans = [NSMutableData dataWithLength:out_total];
-    struct door_head *h = req.mutableBytes;
+    struct arcxe_door_agdc *h = req.mutableBytes;
     kern_return_t kr;
 
     h->attribute = attr;
@@ -170,7 +155,7 @@ static kern_return_t door(io_connect_t arcxe, uint32_t attr, const void *in, uin
     h->out_bytes = out_bytes;
     if (in_bytes)
         memcpy(h + 1, in, in_bytes);
-    kr = IOConnectCallStructMethod(arcxe, DOOR_AGDC, req.bytes, in_total, ans.mutableBytes, &out_total);
+    kr = IOConnectCallStructMethod(arcxe, ARCXE_DOOR_AGDC, req.bytes, in_total, ans.mutableBytes, &out_total);
     h = ans.mutableBytes;
     *result = kr == KERN_SUCCESS ? h->result : 0xffffffffu;
     if (got)
@@ -243,15 +228,15 @@ static kern_return_t pipe_destination(AMTPipe *p, IOSurfaceRef surface)
 {
     uint64_t id = surface ? IOSurfaceGetID(surface) : 0;
 
-    return IOConnectCallScalarMethod(p->conn, SEL_DESTINATION, &id, 1, NULL, NULL);
+    return IOConnectCallScalarMethod(p->conn, ARCXE_PIPE_SEL_DESTINATION, &id, 1, NULL, NULL);
 }
 
-static bool pipe_state(AMTPipe *p, struct pipe_state *s)
+static bool pipe_state(AMTPipe *p, struct arcxe_pipe_state *s)
 {
     size_t size = sizeof(*s);
 
     memset(s, 0, sizeof(*s));
-    return IOConnectCallStructMethod(p->conn, SEL_STATE, NULL, 0, s, &size) == KERN_SUCCESS && size == sizeof(*s);
+    return IOConnectCallStructMethod(p->conn, ARCXE_PIPE_SEL_STATE, NULL, 0, s, &size) == KERN_SUCCESS && size == sizeof(*s);
 }
 
 /* selector 4, then the block as the framework fills it for a frame, then selector 8. Returns the ID, or 0. */
@@ -573,7 +558,7 @@ static bool test_map(io_connect_t arcxe, io_service_t accel, io_service_t agdc)
             memset(caps_out, 0xa5, sizeof(caps_out));
             if (door(arcxe, 0x711, caps_in, sizeof(caps_in), caps_out, sizeof(caps_out), &r, &got) != KERN_SUCCESS)
                 r = 0xffffffff;
-            if (door(arcxe, 0x711 | DOOR_DIRECT, caps_in, sizeof(caps_in), caps_in, sizeof(caps_in), &direct, NULL) != KERN_SUCCESS)
+            if (door(arcxe, 0x711 | ARCXE_DOOR_AGDC_DIRECT, caps_in, sizeof(caps_in), caps_in, sizeof(caps_in), &direct, NULL) != KERN_SUCCESS)
                 direct = 0xfffffffe;
             if (kind != 0x10) {
                 refused += r == 0xe00002c7 && direct == r;
@@ -603,12 +588,12 @@ static bool test_map(io_connect_t arcxe, io_service_t accel, io_service_t agdc)
 
         for (unsigned i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
             memset(buf, 0, sizeof(buf));
-            if (door(arcxe, others[i] | DOOR_DIRECT, buf, 4, buf, 4, &r, NULL) == KERN_SUCCESS && r == 0xe00002c7)
+            if (door(arcxe, others[i] | ARCXE_DOOR_AGDC_DIRECT, buf, 4, buf, 4, &r, NULL) == KERN_SUCCESS && r == 0xe00002c7)
                 no++;
         }
         CHECK(no == sizeof(others) / sizeof(others[0]), "pipe.map: attribute 3 and the seven others asked are refused (%u of 8)", no);
         /* a wrong size is not answered */
-        CHECK(door(arcxe, 1 | DOOR_DIRECT, NULL, 0, buf, 0x28, &r, NULL) == KERN_SUCCESS && r != 0, "pipe.map: attribute 1 with a wrong size is not answered");
+        CHECK(door(arcxe, 1 | ARCXE_DOOR_AGDC_DIRECT, NULL, 0, buf, 0x28, &r, NULL) == KERN_SUCCESS && r != 0, "pipe.map: attribute 1 with a wrong size is not answered");
     }
     /* 8. the accelerator's client, as IOPresentment makes it: opened, asked, closed, and opened again */
     {
@@ -681,7 +666,7 @@ static bool test_frame(struct amt *t, io_service_t accel, size_t w, size_t h)
 {
     IOSurfaceRef src = surface_new(w, h), dst = surface_new(w, h);
     struct pipe_draw d = { nil, nil };
-    struct pipe_state s0, s1;
+    struct arcxe_pipe_state s0, s1;
     struct pipe_msg m;
     kern_return_t why = 0;
     AMTPipe *p = pipe_open(accel, true, &why);
@@ -810,17 +795,17 @@ static bool test_rects(io_service_t accel)
         const float whole[4] = { 0, 0, (float)w, (float)h }, half[4] = { 0, 0, 320, 240 }, over[4] = { 600, 0, 100, 100 },
                     there[4] = { 0, 0, 100, 100 }, frac[4] = { 0.5f, 0, 100, 100 };
         const struct { const char *what; uint64_t set; uint32_t kind, surface; const float *s, *d; uint32_t why; } no[] = {
-            { "a pipe scaler", 1 | (1ull << 4), 1, IOSurfaceGetID(src), whole, whole, WHY_UNKNOWN_SET },
-            { "a colour matrix", 1 | (1ull << 6), 1, IOSurfaceGetID(src), whole, whole, WHY_UNKNOWN_SET },
-            { "rotation", 1 | (1ull << 11), 1, IOSurfaceGetID(src), whole, whole, WHY_UNKNOWN_SET },
-            { "blanking extensions", 1 | (1ull << 16), 1, IOSurfaceGetID(src), whole, whole, WHY_UNKNOWN_SET },
-            { "a surface of the older kind", 1, 2, IOSurfaceGetID(src), whole, whole, WHY_PLANE },
-            { "surface 0", 1, 1, 0, whole, whole, WHY_NO_SURFACE },
-            { "a surface that is not there", 1, 1, 0x7fff1234, whole, whole, WHY_NO_SURFACE },
-            { "scaling", 1, 1, IOSurfaceGetID(src), half, whole, WHY_SCALE },
-            { "a smaller surface, whole to whole", 0x101, 1, IOSurfaceGetID(small), NULL, NULL, WHY_SCALE },
-            { "a rectangle over the surface's edge", 1, 1, IOSurfaceGetID(src), over, there, WHY_RECT },
-            { "half a pixel", 1, 1, IOSurfaceGetID(src), frac, there, WHY_RECT },
+            { "a pipe scaler", 1 | (1ull << 4), 1, IOSurfaceGetID(src), whole, whole, ARCXE_PIPE_WHY_UNKNOWN_SET },
+            { "a colour matrix", 1 | (1ull << 6), 1, IOSurfaceGetID(src), whole, whole, ARCXE_PIPE_WHY_UNKNOWN_SET },
+            { "rotation", 1 | (1ull << 11), 1, IOSurfaceGetID(src), whole, whole, ARCXE_PIPE_WHY_UNKNOWN_SET },
+            { "blanking extensions", 1 | (1ull << 16), 1, IOSurfaceGetID(src), whole, whole, ARCXE_PIPE_WHY_UNKNOWN_SET },
+            { "a surface of the older kind", 1, 2, IOSurfaceGetID(src), whole, whole, ARCXE_PIPE_WHY_PLANE },
+            { "surface 0", 1, 1, 0, whole, whole, ARCXE_PIPE_WHY_NO_SURFACE },
+            { "a surface that is not there", 1, 1, 0x7fff1234, whole, whole, ARCXE_PIPE_WHY_NO_SURFACE },
+            { "scaling", 1, 1, IOSurfaceGetID(src), half, whole, ARCXE_PIPE_WHY_SCALE },
+            { "a smaller surface, whole to whole", 0x101, 1, IOSurfaceGetID(small), NULL, NULL, ARCXE_PIPE_WHY_SCALE },
+            { "a rectangle over the surface's edge", 1, 1, IOSurfaceGetID(src), over, there, ARCXE_PIPE_WHY_RECT },
+            { "half a pixel", 1, 1, IOSurfaceGetID(src), frac, there, ARCXE_PIPE_WHY_RECT },
         };
         unsigned right = 0;
 
@@ -853,7 +838,7 @@ static bool test_rects(io_service_t accel)
             wr32(blk, 0x58 + 8, IOSurfaceGetID(small));
             wr64(blk, 0x100, 0xb0ff);
             CHECK(IOConnectCallStructMethod(p->conn, SEL_END, blk, sizeof(blk), NULL, NULL) == KERN_SUCCESS && pipe_next(p, &m, 2000) &&
-                  msg_is(&m, 0xb0ff, (uint32_t)tid, 8, WHY_PLANE), "pipe.rects: a second plane is refused the same way");
+                  msg_is(&m, 0xb0ff, (uint32_t)tid, 8, ARCXE_PIPE_WHY_PLANE), "pipe.rects: a second plane is refused the same way");
         }
     }
     /* calls that are no transactions at all are refused at the call */
@@ -876,7 +861,7 @@ static bool test_rects(io_service_t accel)
     /* no destination: the transaction says so */
     CHECK(pipe_destination(p, NULL) == KERN_SUCCESS, "pipe.rects: the destination is taken away");
     id = pipe_frame(p, src, 0xa0ff);
-    CHECK(id && pipe_next(p, &m, 2000) && msg_is(&m, 0xa0ff, id, 8, WHY_NO_DESTINATION), "pipe.rects: without a destination a transaction fails and says why");
+    CHECK(id && pipe_next(p, &m, 2000) && msg_is(&m, 0xa0ff, id, 8, ARCXE_PIPE_WHY_NO_DESTINATION), "pipe.rects: without a destination a transaction fails and says why");
     pipe_close(p);
     CFRelease(src);
     CFRelease(dst);
@@ -901,7 +886,7 @@ static bool test_wait(io_connect_t arcxe, io_service_t accel)
     /* a transaction that waits (its surface is marked as the driver marks one the card still writes) */
     in[0] = IOSurfaceGetID(src);
     in[1] = 1;
-    CHECK(IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 0, "pipe.wait: the surface is marked (%llu)", err);
+    CHECK(IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 0, "pipe.wait: the surface is marked (%llu)", err);
     const uint32_t id = pipe_frame(p, src, 0xc001);
     NEED(id, "pipe.wait: a transaction");
     CHECK(pipe_wait(p, id, 1 | 4, 0) == kIOReturnTimeout, "pipe.wait: polled, it is not active yet");
@@ -916,7 +901,7 @@ static bool test_wait(io_connect_t arcxe, io_service_t accel)
     }
     CHECK(!pipe_next(p, &m, 50), "pipe.wait: no message while it waits");
     in[1] = 0;
-    CHECK(IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 0, "pipe.wait: the mark is taken off");
+    CHECK(IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 0, "pipe.wait: the mark is taken off");
     CHECK(pipe_wait(p, id, 1, 1000) == KERN_SUCCESS, "pipe.wait: and the wait for \"active\" comes back at once");
     CHECK(pipe_next(p, &m, 1000) && msg_is(&m, 0xc001, id, 1, 0), "pipe.wait: with its message");
     CHECK(pipe_wait(p, id, 8, 0) == (kern_return_t)0xe0078009, "pipe.wait: a query calls it the live one");
@@ -925,7 +910,7 @@ static bool test_wait(io_connect_t arcxe, io_service_t accel)
     CHECK(id2 && pipe_next(p, &m, 1000) && pipe_wait(p, id, 2, 500) == KERN_SUCCESS && pipe_wait(p, id, 8, 0) == (kern_return_t)0xe007800a,
           "pipe.wait: after the next frame it is complete, and a query calls it retired");
     /* taking off a mark that is not there */
-    CHECK(IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 2, "pipe.wait: a mark that is not there cannot be taken off (%llu)", err);
+    CHECK(IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs) == KERN_SUCCESS && err == 2, "pipe.wait: a mark that is not there cannot be taken off (%llu)", err);
     pipe_close(p);
     CFRelease(src);
     CFRelease(dst);
@@ -938,7 +923,7 @@ static bool test_busy(struct amt *t, io_service_t accel, size_t w, size_t h)
 {
     IOSurfaceRef src = surface_new(w, h), dst = surface_new(w, h);
     struct pipe_draw d = { nil, nil };
-    struct pipe_state s0, s1;
+    struct arcxe_pipe_state s0, s1;
     struct pipe_msg m;
     kern_return_t why = 0;
     AMTPipe *p = pipe_open(accel, true, &why);
@@ -999,7 +984,7 @@ static bool test_many(struct amt *t, io_service_t accel, size_t w, size_t h)
     kern_return_t why = 0;
     AMTPipe *p = pipe_open(accel, true, &why);
     struct pipe_msg m;
-    struct pipe_state s;
+    struct arcxe_pipe_state s;
     const char *n_env = getenv("AMT_PIPE_FRAMES");
     const int n = n_env ? atoi(n_env) : 300;
     int bad_msgs = 0, bad_pixels = 0, lost = 0;
@@ -1151,7 +1136,7 @@ static bool test_child(io_connect_t arcxe, io_service_t accel)
         uint32_t outs = 1;
         int queued = 0;
 
-        IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs);
+        IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs);
         for (int i = 0; i < 8; i++)
             queued += pipe_frame(p, src, 0x30000 + (uint64_t)i) != 0;
         /* one more, begun and never ended */
@@ -1305,19 +1290,19 @@ static bool test_freed(io_connect_t arcxe, io_service_t accel)
         const uint32_t id = pipe_submit(p, 0x101, 1, sid, whole, whole, NULL, 0x80000 + (uint64_t)i, NULL, NULL);
         const bool got = id && pipe_next(p, &m, 3000);
 
-        if (!got || !msg_is(&m, 0x80000 + (uint64_t)i, id, 8, WHY_NO_SURFACE))
+        if (!got || !msg_is(&m, 0x80000 + (uint64_t)i, id, 8, ARCXE_PIPE_WHY_NO_SURFACE))
             amt_check(0, "pipe.freed: a transaction of a freed surface fails with \"no surface\" (type %llu, why %u)", m.words[8], (uint32_t)m.words[1]);
         /* freed between the end and the pipe's work: the transaction waits for a mark, the surface goes, the mark goes */
         gone = surface_new(256, 256);
         in[0] = IOSurfaceGetID(gone);
         in[1] = 1;
-        IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs);
+        IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs);
         const uint32_t id2 = pipe_submit(p, 0x101, 1, IOSurfaceGetID(gone), whole, whole, NULL, 0x81000 + (uint64_t)i, NULL, NULL);
         CFRelease(gone);
         in[1] = 0;
-        IOConnectCallScalarMethod(arcxe, DOOR_MARK, in, 2, &err, &outs);
+        IOConnectCallScalarMethod(arcxe, ARCXE_DOOR_MARK, in, 2, &err, &outs);
         const bool got2 = id2 && pipe_next(p, &m, 3000);
-        if (!got2 || !msg_is(&m, 0x81000 + (uint64_t)i, id2, 8, WHY_NO_SURFACE))
+        if (!got2 || !msg_is(&m, 0x81000 + (uint64_t)i, id2, 8, ARCXE_PIPE_WHY_NO_SURFACE))
             amt_check(0, "pipe.freed: one freed while its transaction waited fails the same way (type %llu, why %u)", m.words[8], (uint32_t)m.words[1]);
     }
     CHECK(true, "pipe.freed: 40 transactions whose surface was freed before they ended, or while they waited: each answered, type 8, \"no surface\"");
@@ -1334,7 +1319,7 @@ static bool test_freed(io_connect_t arcxe, io_service_t accel)
         (void)dsid;
         CFRelease(dst);
         const uint32_t id = pipe_frame(p, keep, 0x82000);
-        CHECK(id && pipe_next(p, &m, 3000) && msg_is(&m, 0x82000, id, 8, WHY_NO_DESTINATION), "pipe.freed: with the destination freed a transaction fails and says why");
+        CHECK(id && pipe_next(p, &m, 3000) && msg_is(&m, 0x82000, id, 8, ARCXE_PIPE_WHY_NO_DESTINATION), "pipe.freed: with the destination freed a transaction fails and says why");
         dst = surface_new(256, 256);
         CHECK(pipe_destination(p, dst) == KERN_SUCCESS, "pipe.freed: a new destination is named");
         const uint32_t id2 = pipe_frame(p, keep, 0x82001);
