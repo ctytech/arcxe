@@ -5628,7 +5628,7 @@ not memory. On the path this machine takes it is not asked.
 not headless, its log read, the screen looked at. The reading says what would be seen (Metal mode, this display
 in software, the same picture), and the watching costs a login session, because WindowServer starts only at boot
 or after it has ended, and its end is the end of every program in the session. It is in
-[the plan](#the-plan-from-here) for what it would show besides.
+[the plan](#the-original-plan-at-0100) for what it would show besides.
 
 ### The kernel side
 
