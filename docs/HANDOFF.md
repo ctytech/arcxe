@@ -186,8 +186,10 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
   lasted 1 to 3 s and the card never lost its power, so the board most likely never cut the power at all: a
   wake event already pending when macOS asks for S3 sends the firmware straight to its resume path.
 - **What wakes it, read by WakeDiag** (the owner: "Write a diagnostic kext"). WakeDiag lives in
-  [tools/wakediag](../tools/wakediag/README.md) and is not part of the driver. It was installed on the PC next to
-  the driver and loaded at 21:33. It reads the chipset's wake registers at four points:
+  `tools/wakediag` and is not part of the driver. (Corrected 2026-12-04: `tools/wakediag` is no longer in the
+  repository; it is kept on the development Mac only, and git ignores it. The history has it, last changed in
+  `2cb1860`.) It was installed on the PC next to the driver and loaded at 21:33. It reads the chipset's wake
+  registers at four points:
   - the last sleep action;
   - the quiesce action, immediately before the S3 write;
   - the first action after the resume, with interrupts off;
@@ -283,8 +285,8 @@ holds off idle sleep only, and `pmset sleepnow` sleeps regardless. The design is
     - what is known (mappings during a sleep, a sleep during bring-up, display sleep, a link that came back at 2
       lanes, a machine that wakes at once).
 
-  0.23.0 never had a release of its own. WakeDiag is in the repository, not in the archive. Releases 0.16.0 to
-  0.22.0 are as they were.
+  0.23.0 never had a release of its own. WakeDiag is in the repository, not in the archive. (Corrected
+  2026-12-04: WakeDiag is no longer in the repository either.) Releases 0.16.0 to 0.22.0 are as they were.
 - **Open.**
   - **The instant wake is only held off by WakeDiag**, a diagnostic. A lasting fix belongs in OpenCore or the
     firmware: a `_PRW` that names a GPE nothing is routed to, so macOS arms that one instead of 0x19, or the radio's

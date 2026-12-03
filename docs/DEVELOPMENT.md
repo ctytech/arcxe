@@ -1460,10 +1460,10 @@ In the order they depend on each other:
    colour from macOS; (g) sleep and wake (**there since release 0.24.0**, ArcXe 0.24.0 and ArcXeFB 0.10.0:
    the card's state kept across a system sleep and the desktop back after it, run on one PC,
    including three 3-minute sleeps in which the card lost its power. That PC needed a diagnostic kext,
-   `tools/wakediag`, to keep its CPU's USB controllers from waking it within seconds; see [HANDOFF.md](HANDOFF.md),
-   section 0l, and [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "System sleep and wake". What is left: a lasting fix for
-   that PC's instant wake, longer and repeated sleeps, the mappings processes hold kept away during the sleep, a
-   sleep during the bring-up, the monitors switched off at display sleep, and hibernation). **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
+   WakeDiag (not in the repository since 2026-12-04), to keep its CPU's USB controllers from waking it within
+   seconds; see [HANDOFF.md](HANDOFF.md), section 0l, and [HOW-IT-WORKS.md](HOW-IT-WORKS.md), "System sleep and
+   wake". What is left: a lasting fix for that PC's instant wake, longer and repeated sleeps, the mappings
+   processes hold kept away during the sleep, a sleep during the bring-up, the monitors switched off at display sleep, and hibernation). **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
    framebuffer, a second screen of the display pipe; [HANDOFF.md](HANDOFF.md), section 0f, for what ran): two
    DisplayPort monitors that are both plugged in at boot, or (0.20.0, `display-hotplug=1`) plugged in later. What
    that leaves: a third (**there since release 0.24.0**, `display-heads=3`, pipe D; section 0k), a mode larger than the 32 MiB kept for the second screen, `system_profiler` naming both

@@ -59,8 +59,8 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   programs carry on with their buffers as they were. Run on one PC with three monitors: sleeps of a few seconds,
   in which the card kept its power, and three 3-minute sleeps in which it lost its power. The card was back about
   0.4 s into the wake, with some 650 MiB of video memory put back and all three monitors lit, and the desktop
-  carried on. That PC woke within seconds of every sleep until a diagnostic kext (`tools/wakediag`) stopped its
-  CPU's USB controllers from waking it ("Sleep is new", below).
+  carried on. That PC woke within seconds of every sleep until a diagnostic kext, kept outside this repository,
+  stopped its CPU's USB controllers from waking it ("Sleep is new", below).
 - **Frames shown where they are drawn** (since release 0.22.0: ArcXe 0.22.0 with ArcXeFB 0.8.0 and that release's
   Metal bundle; the three go together). Until then every frame of the desktop was copied twice: by the
   card out of the image it was drawn into, into the memory of the surface macOS presents, and by the kernel from
