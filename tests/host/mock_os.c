@@ -3727,7 +3727,7 @@ int xe_os_copy_to_user(struct xe_os *os, void *task, u64 uaddr, const void *src,
  *   - without kIOMapUnique a task that already has a mapping of the same memory with the same options is handed
  *     that mapping again (one more reference to the same object, at the same address);
  *   - IOMemoryMap::unmap() takes the mapping out of the task for everybody who holds the object.
- * The last two together are what an A750 showed with ArcXe 0.8.0: two views of one buffer, and the first unmap
+ * The last two together are what an A750 showed without kIOMapUnique: two views of one buffer, and the first unmap
  * took both. In the model a view's address is the memory itself, so two mappings of one buffer are at the same
  * address here even when they are mappings of their own; mock_user_view_live() says whether an address is still
  * mapped for a task.
@@ -4289,7 +4289,7 @@ void mock_destroy(struct xe_os *os)
 }
 
 /*
- * The pipe stage (ArcXe 0.10.0). What kexts/ArcXe/arcxe_pipe.h's callers do with IOKit and IOSurface, the model
+ * The pipe stage. What kexts/ArcXe/arcxe_pipe.h's callers do with IOKit and IOSurface, the model
  * does with tables of its own, as read from macOS 26.6.1 on an A750 machine (docs/HOW-IT-WORKS.md, section 9).
  *
  * Apple's base class of the AGDC object (AppleGraphicsDeviceControl::start): it asks the object attribute 1 with

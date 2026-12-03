@@ -471,7 +471,7 @@ struct xe_os {
     int  slpc_resets, slpc_queries, slpc_params, gucrc_requests;
 
     /*
-     * The Metal stage (ArcXe 0.9.0). The I/O registry as far as one service of the driver's goes, a timer of the
+     * The Metal stage. The I/O registry as far as one service of the driver's goes, a timer of the
      * driver's own beside the core's, and what Metal's loader makes of that registry (mock_metal_devices). The
      * driver puts the service in and takes it out through mock_metal_ops, as ArcXe.cpp does through IOKit.
      */
@@ -492,7 +492,7 @@ struct xe_os {
     int  metal_terminations;                /* ... and that it went */
 
     /*
-     * The pipe stage (ArcXe 0.10.0; kexts/ArcXe/arcxe_pipe.h). What the driver's pipe touches outside itself:
+     * The pipe stage (kexts/ArcXe/arcxe_pipe.h). What the driver's pipe touches outside itself:
      *   - the I/O registry as far as the AGDC object goes, with what Apple's base class of it does when an object
      *     of the class is started and stopped (mock_agdc_ops), and the base class's user client;
      *   - IOSurface: surfaces with an ID, an owning task and memory that stays while anybody holds it;
