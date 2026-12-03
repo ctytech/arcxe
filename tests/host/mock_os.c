@@ -4296,8 +4296,10 @@ void mock_destroy(struct xe_os *os)
  * 0x2c bytes for the answer and, if the answer says class 1 or 2, attribute 0x980 with 0xdc; it keeps both in a
  * table of sixteen (an object that finds no free place is started all the same, without one); it registers the
  * service. Its stop takes the object out of the table. Its user client lets a task in that holds one of two
- * entitlements, unless the object's own newUserClient decides otherwise, which this driver's does: it lets
- * nobody in (agdc_lets_tasks_in is the model of a later stage).
+ * entitlements, unless the object's own newUserClient decides otherwise, which this driver's does: it lets in no
+ * process but the one of the boot session (arcxe_boot.h; ArcXe.cpp, ArcXeGraphicsDeviceControl::newUserClient),
+ * and none when there is no session. agdc_lets_tasks_in stands for that admission: off, as it starts, the object
+ * lets nobody in.
  */
 #define MOCK_AGDC_TABLE 16
 

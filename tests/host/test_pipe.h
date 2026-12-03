@@ -439,8 +439,8 @@ static void test_pipe_presentment(void)
         os->agdc = &a;
     }
 
-    /* a later stage's model: the object lets an entitled task in. Then the class's user client gives the same
-     * answers the door gives, with registry IDs; a task without the entitlement stays out */
+    /* the object lets the task in, as it does the boot session's process (arcxe_boot.h). Then the class's user
+     * client gives the same answers the door gives, with registry IDs; a task without the entitlement stays out */
     os->agdc_lets_tasks_in = true;
     CHECK(mock_presentment(os, os->pipe_fb_id, false, true, true) == MOCK_PRESENTMENT_PIPE);
     CHECK(mock_presentment(os, os->pipe_fb_id, false, false, true) == MOCK_PRESENTMENT_AGDC_CLOSED);
@@ -455,7 +455,7 @@ static void test_pipe_presentment(void)
     }
     os->agdc_lets_tasks_in = false;
 
-    /* the object goes: back to today */
+    /* the object goes */
     arcxe_metal_reset(&m, &mock_agdc_ops, os);
     CHECK(mock_presentment(os, os->pipe_fb_id, true, false, true) == MOCK_PRESENTMENT_NO_AGDC);
 
