@@ -1266,9 +1266,13 @@ static inline void arcxe_pipe_close(struct arcxe_pipe_client *c)
 }
 
 /* ---------------------------------------------------------------------------------------------------------------
- * The door: the test program's way to the AGDC object's attributes and to the marks, through the driver's own
- * user client (ArcXeUserClient), for root, while the pipe is allowed. The AGDC class's own user client lets in
- * only a task that holds an entitlement of Apple's, and this object lets in nobody at all in this stage.
+ * The door: selectors of the driver's own user client (ArcXeUserClient) for the display pipe. Through
+ * ARCXE_DOOR_AGDC the test program asks the AGDC object's attributes, as root, while the test's pipe is allowed
+ * (pipe=1): the AGDC class's own user client lets in only a task that holds an entitlement of Apple's, and this
+ * object lets in no process but the one of the session of arcxe_boot.h (ArcXe.cpp,
+ * ArcXeGraphicsDeviceControl::newUserClient). Through ARCXE_DOOR_MARK any process that may open the device marks
+ * its own surfaces, while the test's pipe is allowed or the session has the pipe (at boot, WindowServer's Metal
+ * driver marks what the card still writes). ARCXE_DOOR_SCANOUT: below.
  * ------------------------------------------------------------------------------------------------------------- */
 
 #define ARCXE_DOOR_AGDC             0x41580010u /* struct in: arcxe_door_agdc + bytes; struct out: the same + answer */
