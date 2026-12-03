@@ -2259,8 +2259,8 @@ above Vulkan yet. A test program loads the driver by itself, without a Vulkan lo
 | | |
 |---|---|
 | `anv/MESA_BASE` | Mesa commit `90a959eb`, the `mesa-26.3.0-rc3` tag, the one the reference builds NVK from. The tree is exported from a clone with `git archive`, so there is no `.git` in it |
-| `anv/anv-macos.patch` | this project's changes to 21 of Mesa's files (206 added lines, 27 removed) |
-| `anv/arcxe/` | four files Mesa does not have, copied to `src/intel/dev/arcxe/`: `intel_arcxe.[ch]` (the connection to ArcXe), `intel_arcxe_drm.c` and `libdrm/xf86drm.h` (the libdrm functions ANV uses, on top of it); and with them `kexts/ArcXe/arcxe_uapi.h` |
+| `anv/anv-macos.patch` | this project's changes to 27 of Mesa's files (312 added lines, 37 removed) |
+| `anv/arcxe/` | four files Mesa does not have, copied to `src/intel/dev/arcxe/`: `intel_arcxe.[ch]` (the connection to ArcXe), `intel_arcxe_drm.c` and `libdrm/xf86drm.h` (the libdrm functions ANV uses, on top of it); and with them `kexts/ArcXe/arcxe_uapi.h` and `kexts/ArcXe/arcxe_metal.h` (the accelerator's client type) |
 
 The driver is cross-compiled, as the reference's NVK is: the build machine may be an arm64 Mac, the compiler is
 Apple's with `-arch x86_64 -mmacosx-version-min=15.0`. ANV keeps a few internal shaders in OpenCL C
