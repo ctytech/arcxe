@@ -489,7 +489,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
  VkResult anv_device_map_bo(struct anv_device *device,
                             struct anv_bo *bo,
                             uint64_t offset,
-diff -ruN -x build -x arcxe a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_mi_builder.h b/src/intel/vulkan/genX_mi_builder.h
 --- a/src/intel/vulkan/genX_mi_builder.h
 +++ b/src/intel/vulkan/genX_mi_builder.h
 @@ -18,7 +18,24 @@
@@ -518,6 +518,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/meson.build b/src/intel/vulkan/me
  #define __gen_address_offset anv_address_add
  #define __gen_get_batch_address(b, a) anv_batch_address(b, a)
  #define __gen_get_write_fencing_status(b) (&(b)->write_fence_status)
+diff -ruN -x build -x arcxe a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
 --- a/src/intel/vulkan/meson.build
 +++ b/src/intel/vulkan/meson.build
 @@ -305,6 +305,15 @@
