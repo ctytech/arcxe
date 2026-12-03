@@ -156,12 +156,16 @@ put_kext() {    # <name> <source bundle, or empty to only remove>
     rm -rf "/Library/Extensions/$1.kext"
     [ -n "$2" ] || return 0
     ditto "$2" "/Library/Extensions/$1.kext" || return 1
+    diff -rq "$2" "/Library/Extensions/$1.kext" >&2 || return 1     # ditto can exit 0 with a file left out (a full disk)
     chown -R root:wheel "/Library/Extensions/$1.kext"; chmod -R 755 "/Library/Extensions/$1.kext"
 }
 restore() {
+    local bad=""
     for k in ArcXe ArcXeFB; do
-        if [ -d "$BK/$k.kext" ]; then put_kext "$k" "$BK/$k.kext"; else put_kext "$k" ""; fi
+        if [ -d "$BK/$k.kext" ]; then put_kext "$k" "$BK/$k.kext" || bad="$bad $k.kext"; else put_kext "$k" ""; fi
     done
+    # (every call comes before the live kernel collection is replaced)
+    [ -z "$bad" ] || { echo "install: $1; could not put back$bad from $BK: /Library/Extensions is NOT as it was (the live kernel collection is unchanged)" >&2; exit 1; }
     echo "install: $1; the previous state of /Library/Extensions was put back (backup: $BK)" >&2; exit 1
 }
 for k in ArcXe ArcXeFB; do
