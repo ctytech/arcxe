@@ -48,8 +48,12 @@ for b in $BEFORE; do printf '%s\n' "$INS" | grep -q "${b//./[.]}\b" || die "$b w
 cp -p "$KC" "$KC.pre-wakediag" || die "could not keep a copy of the live collection; nothing was changed"
 if [ $REMOVE -eq 1 ]; then rm -rf "$EXT/WakeDiag.kext"
 else
-    rm -rf "$EXT/WakeDiag.kext"; ditto "$SRC" "$EXT/WakeDiag.kext" || die "could not copy the kext"
-    chown -R root:wheel "$EXT/WakeDiag.kext"; chmod -R 755 "$EXT/WakeDiag.kext"
+    # The new kext is copied and checked in $T before it replaces the installed one, so that a copy cut short (ditto can
+    # exit 0 with a file left out: a full disk) leaves the installed WakeDiag.kext as it was.
+    ditto "$SRC" "$T/WakeDiag.kext" || die "could not copy the kext; /Library/Extensions and the live collection are unchanged"
+    diff -rq "$SRC" "$T/WakeDiag.kext" >&2 || die "the copy of the kext is not whole; /Library/Extensions and the live collection are unchanged"
+    chown -R root:wheel "$T/WakeDiag.kext"; chmod -R 755 "$T/WakeDiag.kext"
+    rm -rf "$EXT/WakeDiag.kext"; mv "$T/WakeDiag.kext" "$EXT/WakeDiag.kext" || die "could not move the kext into $EXT"
 fi
 NEWKC="$KC.wakediag-new"; rm -f "$NEWKC"
 kmutil create -n aux --volume-root / "${KARG[@]}" -B "$KB" -S "$KS" --repository "$EXT" -A "$NEWKC" -z > "$T/kmutil2.log" 2>&1 \
