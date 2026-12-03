@@ -770,7 +770,10 @@ build/build_kexts.sh
 
 The first runs the core on the simulated card (99,564 checks; 99,800 when a real `dg2_guc_70.bin` is given as an
 argument or is at `tests/host/fw/`). The second writes `out/kexts/ArcXe.kext` and `out/kexts/ArcXeFB.kext`, and next
-to each a list of the kernel symbols it imports.
+to each a list of the kernel symbols it imports. (Corrected 2026-12-04: at commit `6dbec70` the first makes 104,282
+checks, none failed, from the repository alone; a checkout that also has the card's VBT reading at
+`out/readings/modeset-2026-11-29/a750-vbt.bin`, which is not in the repository, makes 104,286, and with the firmware
+file six more tests run on Intel's image, whose checks were not counted.)
 
 ### Mesa's Vulkan driver
 
