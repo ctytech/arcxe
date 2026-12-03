@@ -17,21 +17,27 @@
  *                     with a source, a destination and a dirty rectangle, a time and a token), 9 (wait for a
  *                     transaction), and for every transaction that carried a token one message back.
  *
- * What this pipe does with a transaction: it copies the named surface into memory. In this stage that memory is
- * a second surface the client names (ARCXE_PIPE_SEL_DESTINATION, a selector of the project's own); the firmware
- * framebuffer comes later, and nothing here knows of it.
+ * What this pipe does with a transaction: it copies the named surface into memory. For the client of the
+ * session of arcxe_boot.h (below) that memory is the screen, the memory the client's head shows, which ArcXe.cpp
+ * maps (ARCXE_PIPE_DESTINATION_FB, that client's destination from its open on). Any other client names a second
+ * surface (ARCXE_PIPE_SEL_DESTINATION, a selector of the project's own).
  *
  * Since ArcXe 0.22.0 a transaction whose destination is the screen need not be copied at all (config
  * display-flip=1): where the Metal driver has told the kext which of the card's buffers holds a surface's frame
  * ("scanouts", below), the pipe has the display engine show that buffer itself and answers the transaction when
  * the vertical blank has taken it.
  *
- * Everything is behind one key of /Library/ArcXe/config, pipe=1, which is off unless asked for:
- *   - the AGDC object exists only on request, for a time (sysctl debug.arcxe_agdc=<seconds>), after a bring-up
- *     asked for by hand whose config said pipe=1 and that ended serving, and it goes with the next bring-up. The
- *     rule is the accelerator service's (arcxe_metal.h), kept in a second struct arcxe_metal;
- *   - the accelerator answers type 4 only while that same permission holds, and only to root;
- *   - never at boot.
+ * Who gets a pipe. Each way is off unless /Library/ArcXe/config asks for it:
+ *   - the process the session of arcxe_boot.h belongs to: at boot, WindowServer (pipe-at-boot=1 with
+ *     metal-at-boot=1 and windowserver-at-boot=1, for one boot, or desktop=1, for every boot); or, in the session's
+ *     rehearsal after a bring-up by hand with metal=1, pipe=1 and boot-rehearsal=1, the test program
+ *     arcxe-rehearse. The session makes the AGDC object, and the accelerator answers type 4 only to that process
+ *     (ArcXe.cpp, pipeMayOpen);
+ *   - otherwise, with pipe=1, a test program: the AGDC object exists only on request, for a time (sysctl
+ *     debug.arcxe_agdc=<seconds>), after a bring-up asked for by hand whose config said pipe=1 and that ended
+ *     serving, and it goes with the next bring-up. The rule is the accelerator service's (arcxe_metal.h), kept in
+ *     a second struct arcxe_metal. The accelerator answers type 4 only while that permission holds, and only to
+ *     root (arcxe_pipe_may_open).
  */
 #ifndef ARCXE_PIPE_H
 #define ARCXE_PIPE_H
