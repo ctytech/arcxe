@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * The display pipe ("the middle route", docs/HOW-IT-WORKS.md section 9), ArcXe 0.10.0. Plain C, no kernel
- * headers: ArcXe.cpp does with IOKit what this file decides, and the host model (tests/host/mock_os.c) does the
- * same with a registry, surfaces and a message port of its own.
+ * The display pipe ("the middle route", docs/HOW-IT-WORKS.md section 9). Plain C, no kernel headers: ArcXe.cpp
+ * does with IOKit what this file decides, and the host model (tests/host/mock_os.c) does the same with a registry,
+ * surfaces and a message port of its own.
  *
  * What a display pipe is to macOS 26.6.1's presentation code (IOPresentment and CoreDisplay inside WindowServer;
  * read from that system's binaries, nothing of them is here):
@@ -22,10 +22,9 @@
  * maps (ARCXE_PIPE_DESTINATION_FB, that client's destination from its open on). Any other client names a second
  * surface (ARCXE_PIPE_SEL_DESTINATION, a selector of the project's own).
  *
- * Since ArcXe 0.22.0 a transaction whose destination is the screen need not be copied at all (config
- * display-flip=1): where the Metal driver has told the kext which of the card's buffers holds a surface's frame
- * ("scanouts", below), the pipe has the display engine show that buffer itself and answers the transaction when
- * the vertical blank has taken it.
+ * With config display-flip=1 a transaction whose destination is the screen need not be copied at all: where the
+ * Metal driver has told the kext which of the card's buffers holds a surface's frame ("scanouts", below), the pipe
+ * has the display engine show that buffer itself and answers the transaction when the vertical blank has taken it.
  *
  * Who gets a pipe. Each way is off unless /Library/ArcXe/config asks for it:
  *   - the process the session of arcxe_boot.h belongs to: at boot, WindowServer (pipe-at-boot=1 with
@@ -513,12 +512,12 @@ static inline void arcxe_pipe_marks_drop(struct arcxe_pipe_marks *t, uint64_t ow
 }
 
 /* ---------------------------------------------------------------------------------------------------------------
- * Scanouts: surfaces whose frames the display engine can show where the card drew them (ArcXe 0.22.0).
+ * Scanouts: surfaces whose frames the display engine can show where the card drew them.
  *
- * A texture on a surface has an image of its own on the card, and until now a frame went from that image into the
- * surface's memory (the card copies) and from there onto the screen (the pipe copies). The Metal driver in the
- * compositor now makes such an image the way a plane reads one and names it to the kext: "surface S is the buffer
- * at this address of mine, so wide, so high, rows so long". The kext holds that buffer mapped for the display
+ * A texture on a surface has an image of its own on the card, and a frame goes from that image into the surface's
+ * memory (the card copies) and from there onto the screen (the pipe copies). With display-flip=1 the Metal driver
+ * in the compositor makes such an image the way a plane reads one and names it to the kext: "surface S is the
+ * buffer at this address of mine, so wide, so high, rows so long". The kext holds that buffer mapped for the display
  * engine (a slot of the core's, xe_display_scanout_pin) and keeps the pair here. A transaction that puts all of S
  * on all of a screen of S's size is then a flip: the plane is pointed at the buffer.
  *
@@ -1273,8 +1272,8 @@ static inline void arcxe_pipe_close(struct arcxe_pipe_client *c)
 #define ARCXE_DOOR_AGDC             0x41580010u /* struct in: arcxe_door_agdc + bytes; struct out: the same + answer */
 #define ARCXE_DOOR_AGDC_DIRECT      0x80000000u /* in the attribute: ask the object's own method, not through Apple's base class */
 #define ARCXE_DOOR_MARK             0x41580011u /* scalars in: surface ID, 1 or 0 (mark, unmark); out: an errno value,
-                                                 * and, where a second is asked for with a mark (0.22.0), what
-                                                 * the pipe will do with the surface: ARCXE_PIPE_MARK_* */
+                                                 * and, where a second is asked for with a mark, what the pipe
+                                                 * will do with the surface: ARCXE_PIPE_MARK_* */
 /* Scalars in: surface ID, the card's address of the buffer that holds its frame in the caller's address space
  * (0: the surface has no such buffer any more), width, height, bytes a row. Out: an errno value. Only the display
  * pipe's own process is listened to, and only with display-flip=1; anybody else is "unsupported". */
