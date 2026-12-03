@@ -38,8 +38,10 @@
 #include <string.h>
 #include <unistd.h>
 
-#define ACCEL_CLIENT_TYPE   0x41584532u     /* arcxe_metal.h: ARCXE_ACCEL_CLIENT_TYPE */
-#define DOOR_WS_ONCE        0x41580012u     /* arcxe_metal.h: ARCXE_DOOR_WS_ONCE */
+#include "../kexts/ArcXe/arcxe_metal.h"  /* ARCXE_ACCEL_CLIENT_TYPE, ARCXE_DOOR_WS_ONCE: the project's own */
+
+/* Apple's pipe client, the numbers IOPresentment calls it with: written out, as that code has them, rather than taken
+ * from the kext's header (arcxe_pipe.h has them too) */
 #define PIPE_TYPE           4u
 #define SEL_INDEX           0u
 #define SEL_CAPS            2u
@@ -77,7 +79,7 @@ static int ask_grant(io_connect_t c, const char *what)
 {
     uint64_t answer = 0;
     uint32_t count = 1;
-    const kern_return_t kr = IOConnectCallScalarMethod(c, DOOR_WS_ONCE, NULL, 0, &answer, &count);
+    const kern_return_t kr = IOConnectCallScalarMethod(c, ARCXE_DOOR_WS_ONCE, NULL, 0, &answer, &count);
 
     printf("%s: call %#x, answer %llu (0: granted; 1 EPERM another process; 2 ENOENT over or given; 6 ENXIO no boot "
            "service; 35 EAGAIN pipe not ready)\n", what, kr, (unsigned long long)answer);
@@ -90,7 +92,7 @@ static int step(int argc, char **argv, int *i)
 
     if (!strcmp(s, "grant")) {
         io_service_t a = service("ArcXeAccelerator");
-        kern_return_t kr = a ? IOServiceOpen(a, mach_task_self(), ACCEL_CLIENT_TYPE, &g_grant) : kIOReturnNotFound;
+        kern_return_t kr = a ? IOServiceOpen(a, mach_task_self(), ARCXE_ACCEL_CLIENT_TYPE, &g_grant) : kIOReturnNotFound;
 
         if (a)
             IOObjectRelease(a);
@@ -102,7 +104,7 @@ static int step(int argc, char **argv, int *i)
     if (!strcmp(s, "device")) {
         io_service_t a = service("ArcXeAccelerator");
         io_connect_t c = IO_OBJECT_NULL;
-        kern_return_t kr = a ? IOServiceOpen(a, mach_task_self(), ACCEL_CLIENT_TYPE, &c) : kIOReturnNotFound;
+        kern_return_t kr = a ? IOServiceOpen(a, mach_task_self(), ARCXE_ACCEL_CLIENT_TYPE, &c) : kIOReturnNotFound;
 
         if (a)
             IOObjectRelease(a);
@@ -174,7 +176,7 @@ static int step(int argc, char **argv, int *i)
         while (g_grant && mach_absolute_time() < end) {
             uint64_t answer = 0;
             uint32_t count = 1;
-            const kern_return_t kr = IOConnectCallScalarMethod(g_grant, DOOR_WS_ONCE, NULL, 0, &answer, &count);
+            const kern_return_t kr = IOConnectCallScalarMethod(g_grant, ARCXE_DOOR_WS_ONCE, NULL, 0, &answer, &count);
 
             calls++;
             if (kr != KERN_SUCCESS) {
@@ -200,7 +202,7 @@ static int step(int argc, char **argv, int *i)
             wr32(in, 8, 1000);
             last = IOConnectCallStructMethod(g_pipe, 9, in, sizeof(in), NULL, NULL);
             calls++;
-            if (last != KERN_SUCCESS && last != (kern_return_t)0xe00002d6)
+            if (last != KERN_SUCCESS && last != kIOReturnTimeout)
                 break;                          /* anything but "not yet": the pipe has gone */
         }
         printf("waitloop: %llu calls, last %#x\n", (unsigned long long)calls, last);
