@@ -64,7 +64,7 @@ int intel_arcxe_enumerate(struct intel_arcxe_device_desc *out, int max);
 bool intel_arcxe_describe_fd(int fd, struct intel_arcxe_device_desc *out);
 
 /* Returns a descriptor, or -1 with errno set: ENOENT (no such service), EACCES (the driver serves administrators
- * only and this process is not one), ENXIO (the driver is not serving processes), EMFILE. */
+ * only and this process is not one), ENXIO (the driver is not serving processes), ENOMEM (no memory), EMFILE. */
 int intel_arcxe_open(const char *node);
 
 /* Closes the connection (the driver then takes back everything the client held) and the descriptor. A descriptor
