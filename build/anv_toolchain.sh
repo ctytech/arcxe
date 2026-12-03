@@ -65,6 +65,12 @@ check_sums() {
   return $bad
 }
 
+# The steps of `build` send their output only to $T/logs/<step>.log. When one fails, set -e ends the script; this
+# says first which step it was and shows the end of its log.
+step=
+failed() { [ -z "$step" ] || { echo "STOP: $step failed; the end of $T/logs/$step.log:"; tail -20 "$T/logs/$step.log" || true; }; }
+trap failed ERR
+
 case $WHAT in
 fetch)
   while IFS='|' read -r name file url sum; do
@@ -103,6 +109,7 @@ build)
   done
 
   if [ ! -x "$P/bin/pkg-config" ]; then
+    step=pkgconf
     # pkgconf leaves out -I and -L of what it takes for the system's directories, by default those of its own
     # prefix: exactly where SPIRV-Tools and the translator are. The system's are named instead.
     meson setup "$T/build/pkgconf" "$T/src/pkgconf" --prefix="$P" --buildtype=release --default-library=static \
@@ -112,22 +119,26 @@ build)
   fi
   CM="-G Ninja -DCMAKE_MAKE_PROGRAM=$T/ninja/ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=$P -DBUILD_SHARED_LIBS=OFF"
   if [ ! -f "$P/include/spirv/unified1/spirv.h" ]; then
+    step=spirv-headers
     "$CMAKE" -S "$T/src/spirv-headers" -B "$T/build/spirv-headers" $CM > "$T/logs/spirv-headers.log" 2>&1
     "$CMAKE" --install "$T/build/spirv-headers" >> "$T/logs/spirv-headers.log" 2>&1
   fi
   if [ ! -f "$P/lib/pkgconfig/SPIRV-Tools.pc" ]; then
+    step=spirv-tools
     "$CMAKE" -S "$T/src/spirv-tools" -B "$T/build/spirv-tools" $CM "-DSPIRV-Headers_SOURCE_DIR=$T/src/spirv-headers" \
       -DSPIRV_SKIP_TESTS=ON -DSPIRV_WERROR=OFF > "$T/logs/spirv-tools.log" 2>&1
     "$CMAKE" --build "$T/build/spirv-tools" -j "$JOBS" >> "$T/logs/spirv-tools.log" 2>&1
     "$CMAKE" --install "$T/build/spirv-tools" >> "$T/logs/spirv-tools.log" 2>&1
   fi
   if [ ! -x "$P/bin/glslangValidator" ]; then
+    step=glslang
     "$CMAKE" -S "$T/src/glslang" -B "$T/build/glslang" $CM -DENABLE_OPT=OFF -DGLSLANG_TESTS=OFF -DBUILD_EXTERNAL=OFF > "$T/logs/glslang.log" 2>&1
     "$CMAKE" --build "$T/build/glslang" -j "$JOBS" >> "$T/logs/glslang.log" 2>&1
     "$CMAKE" --install "$T/build/glslang" >> "$T/logs/glslang.log" 2>&1
     [ -x "$P/bin/glslangValidator" ] || ln -sf glslang "$P/bin/glslangValidator"
   fi
   if [ ! -f "$P/lib/pkgconfig/LLVMSPIRVLib.pc" ]; then
+    step=spirv-llvm-translator
     [ "$(tr -d '[:space:]' < "$T/src/spirv-llvm-translator/spirv-headers-tag.conf")" = "$TRANSLATOR_HEADERS" ] ||
       { echo "STOP: this SPIRV-LLVM-Translator wants another SPIRV-Headers revision than $TRANSLATOR_HEADERS"; exit 2; }
     # LLVM's release is built with LTO: its static libraries hold LLVM 22 bitcode, which Apple's linker cannot
