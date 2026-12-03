@@ -225,7 +225,7 @@ static int can_read(const volatile void *p)
 /*
  * Two views of one buffer are two mappings: each has an address of its own, both show the same memory, and giving
  * one back leaves the other. Without kIOMapUnique IOKit hands the process the mapping it already has, at the same
- * address, and the first unmap takes both views (docs/DEVELOPMENT.md has what the card showed).
+ * address, and the first unmap takes both views (docs/RECORD.md has what the card showed).
  */
 static void two_views(io_connect_t c, int vram)
 {
