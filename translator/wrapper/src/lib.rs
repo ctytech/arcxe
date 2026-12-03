@@ -206,8 +206,42 @@ fn translate_one_as_written(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     metal2vulkan::translate_native_no_retry_constructed_with_options(ll, st, apply_tg(metal2vulkan::passes::TransformOptions::default()))
 }
 
+// ArcXe (2026-12-03): a panic that reaches an extern "C" function ends the process that called it (Rust 1.81 and
+// later), which is the app whose pipeline was being made. An export that runs its body through ffi_guard returns -1
+// instead, with "translator panicked: <message>" in its error buffer. A panic can leave on the two thread-local
+// switches that metal2vulkan::with_argument_buffer_samplers turns off only when its closure returns (this file's
+// retry enters it), so after one they are turned off here, and the thread's next translation starts as any other.
+fn ffi_guard(err: *mut c_char, err_len: usize, body: impl FnOnce() -> i32) -> i32 {
+    let payload = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        Ok(rc) => return rc,
+        Err(payload) => payload,
+    };
+    metal2vulkan::with_argument_buffer_samplers(|| ());
+    let what = payload.downcast_ref::<&str>().map(|s| s.to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_string());
+    let msg = format!("translator panicked: {what}");
+    if !err.is_null() && err_len > 0 {
+        let b = msg.as_bytes();
+        let n = b.len().min(err_len - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
+            *err.add(n) = 0;
+        }
+    }
+    -1
+}
+
 #[no_mangle]
 pub extern "C" fn nvmtl_translate(
+    ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
+    err: *mut c_char, err_len: usize,
+) -> i32 {
+    // ArcXe (2026-12-03): a panic comes back as -1 (ffi_guard)
+    ffi_guard(err, err_len, || nvmtl_translate_unguarded(ll, stage, out, out_len, err, err_len))
+}
+
+fn nvmtl_translate_unguarded(
     ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
@@ -561,6 +595,17 @@ pub extern "C" fn nvmtl_spec_apply(
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
+    // ArcXe (2026-12-03): a panic comes back as -1 (ffi_guard)
+    ffi_guard(err, err_len, || nvmtl_spec_apply_unguarded(spv, spv_len, table, table_len, indices, sizes, payloads, n,
+                                                          out, out_len, err, err_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn nvmtl_spec_apply_unguarded(
+    spv: *const u8, spv_len: usize, table: *const u8, table_len: usize,
+    indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
+    out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
+) -> i32 {
     let set_err = |msg: &str| unsafe {
         if !err.is_null() && err_len > 0 {
             let b = msg.as_bytes();
@@ -643,6 +688,15 @@ pub extern "C" fn nvmtl_translate_spec(
 
 #[no_mangle]
 pub extern "C" fn nvmtl_reflect(
+    ll: *const c_char, stage: *const c_char,
+    out: *mut *mut u8, out_len: *mut usize,
+    err: *mut c_char, err_len: usize,
+) -> i32 {
+    // ArcXe (2026-12-03): a panic comes back as -1 (ffi_guard)
+    ffi_guard(err, err_len, || nvmtl_reflect_unguarded(ll, stage, out, out_len, err, err_len))
+}
+
+fn nvmtl_reflect_unguarded(
     ll: *const c_char, stage: *const c_char,
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
@@ -877,6 +931,14 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
 }
 #[no_mangle]
 pub unsafe extern "C" fn nvmtl_translate_samplers(
+    ll:*const c_char, stage:*const c_char, json:*const c_char,
+    out:*mut *mut u8, out_len:*mut usize, err:*mut c_char, err_len:usize,
+)->i32 {
+    // ArcXe (2026-12-03): a panic comes back as -1 (ffi_guard)
+    ffi_guard(err, err_len, || nvmtl_translate_samplers_unguarded(ll, stage, json, out, out_len, err, err_len))
+}
+
+unsafe fn nvmtl_translate_samplers_unguarded(
     ll:*const c_char, stage:*const c_char, json:*const c_char,
     out:*mut *mut u8, out_len:*mut usize, err:*mut c_char, err_len:usize,
 )->i32 {
