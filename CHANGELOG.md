@@ -1,0 +1,169 @@
+# Changelog
+
+Every release is a pre-release: an experimental development build for x86_64 macOS 26, with both kexts, the Metal
+driver bundle and the install scripts in one archive. Each release's notes on
+[GitHub](https://github.com/ctytech/arcxe/releases) say what was checked for it and what was not; this page is the
+short version. A release is numbered after its kext (ArcXe), except 0.21.1, whose kexts are 0.21.0's. ArcXe 0.17.0
+and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
+
+| Release | Date | ArcXe | ArcXeFB | Metal bundle | What is new |
+|---|---|---|---|---|---|
+| [0.25.0](#0250) | 2026-12-02 | 0.25.0 | 0.10.0 (0.24.0's) | new, with a new Mesa build | WebKit's GPU process on the card (`--webkit`) |
+| [0.24.0](#0240) | 2026-12-02 | 0.24.0 | 0.10.0 | new (a fix) | HDMI, a third monitor, system sleep and wake |
+| [0.22.0](#0220) | 2026-12-02 | 0.22.0 | 0.8.0 | new | Frames shown where they are drawn (`display-flip=1`), the cursor plane |
+| [0.21.1](#0211) | 2026-11-30 | 0.21.0 (0.21.0's) | 0.7.0 | new | Programs that draw with Vulkan, through MoltenVK |
+| [0.21.0](#0210) | 2026-11-30 | 0.21.0 | 0.7.0 | new | Every program on the card (`--all`) |
+| [0.20.0](#0200) | 2026-11-29 | 0.20.0 | 0.7.0 | 0.19.0's | Hot-plug (`display-hotplug=1`) |
+| [0.19.0](#0190) | 2026-11-29 | 0.19.0 | 0.6.0 | new | A second monitor (`display-heads=2`); programs on the card (`--apps`) |
+| [0.18.0](#0180) | 2026-11-29 | 0.18.0 | 0.5.0 | 0.16.0's | Mode setting: one DisplayPort monitor, the firmware's picture taken over |
+| [0.16.3](#0163) | 2026-11-28 | 0.16.3 | 0.4.1 | 0.16.0's | The desktop on a physical PC |
+| [0.16.0](#0160) | 2026-11-28 | 0.16.0 | 0.3.0 | first | First public build. Superseded by 0.16.3 |
+
+"Off unless asked for" below means: installed as before, the release does what the one before it did.
+
+## Not released yet
+
+On `main` since 0.25.0, with no version changed:
+
+- `package/install.sh` stops before it changes `/Library/Extensions` when a kext's backup is not whole, and its
+  restore says when a kext could not be put back; `package/fw_fetch.sh` stops when it cannot write the firmware
+  file.
+- The shader translator's C interface returns an error when the translator panics, instead of ending the program.
+- Fixes to the test scripts (`tests/cts/run_cts.py`, `tests/cts/run_subset.sh`, the `tests/metal` scripts).
+- Comments and documents brought in line with the code; the documentation reorganized: this page,
+  [CONTRIBUTING.md](CONTRIBUTING.md), [docs/README.md](docs/README.md), and the development record split from the
+  maintainer's guide ([docs/RECORD.md](docs/RECORD.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
+
+## 0.25.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.25.0), 2026-12-02. ArcXe 0.25.0, ArcXeFB 0.10.0 (as in
+0.24.0), a new Metal bundle.
+
+- **WebKit's GPU process on the card**, off unless asked for. With `--webkit` the installer puts the bundle where the
+  sandbox of `com.apple.WebKit.GPU` may load it (CoreTypes' firmlinked folder, with a link in `/Library/GPUBundles`)
+  and puts that process on the list. Safari, Mail's messages and every web view draw through it. An update of macOS
+  may empty that folder: install again then.
+- **Calls by number**: WebKit's sandbox lets through only the call numbers of Apple's own GPUs without a line in the
+  log, so ArcXe 0.25.0 takes every call as call 256 too (interface version 3). With an older kext the bundle works
+  and every call is logged.
+- The Metal bundle does without what that sandbox does not allow: Mesa's layer without `/dev/null` and
+  `/dev/urandom`, and inside a sandbox the shader store writes through a mapping and deletes nothing. It has
+  `setOwnerWithIdentity:`, which WebKit calls.
+- Checked: host tests 104,174 checks, none failed; a test program's web view on one PC: a 2D canvas, WebGL 1 and 2
+  and WebGPU drawn by the A750, 19 checks. Not tried: Safari itself, Mail, pages from the web.
+
+## 0.24.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.24.0), 2026-12-02. ArcXe 0.24.0, ArcXeFB 0.10.0, a new
+Metal bundle.
+
+- **HDMI** (from ArcXe 0.23.0), with the display settings of a take-over: EDID over DDC, the clock from Linux's 44
+  HDMI settings for the A750's PHY, TMDS up to 340 MHz (no 4K at 60 Hz), HDMI mode with an AVI infoframe or DVI mode;
+  no audio, no deep colour. `display-force-port=<n>` for a connector whose hot-plug pin never comes up.
+- **A third monitor**: `display-heads=3`, DisplayPort monitors taken before HDMI ones. Both off unless asked for.
+- **System sleep and wake**, always on: the video memory in use is copied to system memory before a sleep and put
+  back at the same places after the wake, the GuC loaded again and the same monitors lit; WindowServer and the
+  programs carry on.
+- Fixed in the Metal bundle: its gate reads `ArcXeBringUpEnded` before `ArcXeServing`, so a bring-up that ends
+  between the two reads no longer refuses WindowServer its device.
+- Checked: host tests 104,174 checks, none failed, two sleeps and wakes among them; one PC with two DisplayPort
+  monitors and an HDMI one, and sleeps in which the card lost its power.
+
+## 0.22.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.22.0), 2026-12-02. ArcXe 0.22.0, ArcXeFB 0.8.0, a new
+Metal bundle. The three go together.
+
+- **Frames shown where they are drawn**, off unless asked for: with `display-flip=1` neither of the two copies of a
+  frame is made. The Metal driver in WindowServer draws a display's frame into an image the display engine can read,
+  the display pipe points the monitor's plane at it, and the pointer is on the card's cursor plane. A frame that
+  cannot be shown so is copied as before.
+- `tools/arcxe-report.sh` says how many frames were shown so and how many were copied.
+- Checked: host tests 103,544 checks, none failed; on one PC with two monitors, 1,828 of 1,839 frames in seven minutes
+  of use shown from the buffer they were drawn into.
+
+## 0.21.1
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.21.1), 2026-11-30. The kexts of 0.21.0 (the same bytes),
+a new Metal bundle: on a machine with 0.21.0, only the bundle needs installing, with no restart.
+
+- **Programs that draw with Vulkan**, through MoltenVK: texture buffers (Vulkan's texel buffers), what a fragment
+  function takes joined to what the vertex function hands on by name instead of by order, and
+  `maxThreadgroupMemoryLength`.
+- Checked: host tests 103,174 checks, none failed; Minecraft 26.3 with its graphics set to prefer Vulkan, in one world
+  for some minutes, found right by the PC's owner.
+
+## 0.21.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.21.0), 2026-11-30. ArcXe 0.21.0, ArcXeFB 0.7.0, a new
+Metal bundle.
+
+- **Every program on the card**, off unless asked for: `--apps --all` writes a star alone on the list, with
+  `loginwindow` and `SecurityAgent` taken off again; a line `!<name>` (`--deny`) takes any program off; the config
+  gets `client-sysmem-mb=` for the programs' memory.
+- What it took: functions that walk a buffer with a pointer (SwiftUI's shapes and gradients) and linked functions
+  (its effects) in the translator and the driver; 512 connections instead of 64; half of the video memory the
+  processor reaches kept for page tables; a program told "no device" instead of ended when the card had no memory
+  for it; a texture the Memoji picker asks for.
+- Checked: host tests 103,133 checks, none failed; the translator's suite, 2,290 pass; on one PC, a desktop session
+  and 38 of macOS's own applications, minutes each.
+
+## 0.20.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.20.0), 2026-11-29. ArcXe 0.20.0, ArcXeFB 0.7.0, the Metal
+bundle of 0.19.0 (the same bytes). The two kexts go together.
+
+- **Hot-plug**, off unless asked for: with `display-hotplug=1` a DisplayPort monitor may be unplugged and plugged in
+  while macOS runs, and a second monitor may come after a boot with one. The last display macOS has is never taken
+  away. The driver looks at the hot-plug pins four times a second.
+- Checked: host tests 102,840 checks, none failed; on one PC with two monitors, over three boots, cables pulled one at
+  a time and both at once.
+
+## 0.19.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.19.0), 2026-11-29. ArcXe 0.19.0, ArcXeFB 0.6.0, a new
+Metal bundle. Both new things are off unless asked for.
+
+- **A second monitor**: with `display-heads=2`, a second DisplayPort monitor plugged in at boot becomes a second
+  display in macOS, on a second pipe.
+- **Programs on the card**: `--apps` gives the processes on a list a Metal device too, and sets `client-any-user=1`.
+  The list names the one program tried: Google Chrome, whose GPU process then draws pages, WebGL, WebGL 2 and WebGPU
+  on the card.
+- Checked: host tests 102,486 checks, none failed; on one PC with two 2560 x 1440 monitors, two boots with two
+  displays; Chrome 158 fully accelerated, with WebGL's conformance pages run.
+
+## 0.18.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.18.0), 2026-11-29. ArcXe 0.18.0, ArcXeFB 0.5.0, the Metal
+bundle of 0.16.0.
+
+- **Mode setting**, off unless asked for: the driver can drive the card's display engine for one DisplayPort monitor
+  (ArcXe 0.17.0, `display=1`); on a PC whose firmware lit the card it takes that picture over
+  (`display-takeover=1`) and lets macOS set the monitor's modes (`display-modes=1`). In a virtual machine,
+  `display-mirror=1` copies the emulated screen to the card's output.
+- If the driver's first mode set of a take-over fails twice, the screen stays dark until a restart.
+- Checked: host tests 102,302 checks, none failed; one PC with one 2560 x 1440 monitor, eleven modes from 60 to
+  250 Hz set through WindowServer; nine modes in a virtual machine.
+
+## 0.16.3
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.16.3), 2026-11-28. ArcXe 0.16.3, ArcXeFB 0.4.1, the Metal
+bundle of 0.16.0.
+
+- **The accelerated desktop on a physical PC** (Ryzen 5 4500, Arc A750, macOS 26.7.3), on the card's firmware-lit
+  display at 2560 x 1440. It took four fixes: the installer sets the bundle's file modes itself (an archive unpacked
+  on FAT or exFAT left it unreadable); ArcXeFB draws the pointer itself (`arcxefbcursor=0` switches that off); a
+  one-byte variant of AMD's "Fix PAT" patch (README, "Requirements"); and `boot-args` listed under OpenCore's
+  `NVRAM > Delete`.
+- `tools/arcxe-report.sh` opens with "desktop acceleration": whatever still keeps the desktop off the card.
+- Checked: host tests 101,672 checks, none failed; on that PC, the desktop judged right by eye, pointer included.
+
+## 0.16.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.16.0), 2026-11-28. ArcXe 0.16.0, ArcXeFB 0.3.0 and the
+Metal bundle: the first public build. **Superseded by 0.16.3**, which fixes the faults found since.
+
+- `install.sh --desktop` and `desktop=1`: the driver brings the card up at every boot and offers WindowServer a Metal
+  device and the display pipe.
+- Checked: host tests 101,655 checks, none failed; the accelerated desktop in a virtual machine with an Arc A750
+  passed through, on two boots in a row.

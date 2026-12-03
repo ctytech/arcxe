@@ -1,0 +1,94 @@
+name: Test report
+description: What ArcXe did on your machine, whether it worked or not.
+title: "Test report: <card>, macOS <version>, <what you tried>"
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for trying ArcXe. A result that went well tells as much as one that did not.
+        CONTRIBUTING.md, "Reporting a test result", says what to collect.
+
+        **Read what you paste before you post it.** `tools/arcxe-report.sh` prints your boot arguments, the kernel's
+        log lines of this boot and the names of the processes that opened the card.
+  - type: dropdown
+    id: card
+    attributes:
+      label: Card
+      options:
+        - Arc A750
+        - Arc A770
+        - Arc A580
+        - Arc A380
+        - Arc A310
+        - A mobile Arc A-series part
+        - Another card
+    validations:
+      required: true
+  - type: input
+    id: release
+    attributes:
+      label: ArcXe release or commit
+      placeholder: "0.25.0"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version and build
+      description: "`sw_vers`"
+      placeholder: "26.7.3 (25G342)"
+    validations:
+      required: true
+  - type: input
+    id: machine
+    attributes:
+      label: Machine
+      description: A PC or a virtual machine; the board or model, the processor, the memory.
+      placeholder: "PC, Ryzen 5 4500, 64 GiB"
+    validations:
+      required: true
+  - type: input
+    id: opencore
+    attributes:
+      label: OpenCore version
+      placeholder: "1.0.7"
+  - type: input
+    id: bootargs
+    attributes:
+      label: Boot arguments
+      description: "`nvram boot-args`"
+  - type: textarea
+    id: install
+    attributes:
+      label: What you installed
+      description: The installer command, and `cat /Library/ArcXe/config`.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: monitors
+    attributes:
+      label: Monitors
+      description: How many, on which connectors (DisplayPort, HDMI), at which resolution and refresh rate.
+  - type: textarea
+    id: result
+    attributes:
+      label: What you did and what you saw
+      description: >-
+        What you tried, what happened, for how long, and how you know: whether WindowServer composited on the card
+        (`BootSet=M`), whether you looked at the screen and worked in it.
+    validations:
+      required: true
+  - type: textarea
+    id: report
+    attributes:
+      label: tools/arcxe-report.sh
+      description: Its whole output, read through first.
+      render: text
+  - type: checkboxes
+    id: checked
+    attributes:
+      label: Before posting
+      options:
+        - label: I read what I pasted and took out anything I do not want to be public.
+          required: true
