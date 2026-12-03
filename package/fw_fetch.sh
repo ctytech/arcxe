@@ -50,7 +50,8 @@ PIN=$(grep -E "^[0-9a-f]{64}  $NAME\$" "$HERE/fw_pins.txt" 2>/dev/null | cut -d'
 if [ -n "$PIN" ] && [ "$PIN" != "$SUM" ]; then die "SHA-256 $SUM does not match the pin in fw_pins.txt"; fi
 
 mkdir -p "$DEST/i915"
-cp "$F" "$DEST/$NAME.new" && mv "$DEST/$NAME.new" "$DEST/$NAME"
+cp "$F" "$DEST/$NAME.new" || { rm -f "$DEST/$NAME.new" || true; die "could not write $DEST/$NAME.new; $DEST/$NAME is unchanged"; }
+mv "$DEST/$NAME.new" "$DEST/$NAME" || { rm -f "$DEST/$NAME.new" || true; die "could not put $DEST/$NAME in place"; }
 # the kext refuses a firmware file that is not root's or that others may write
 if [ "$(id -u)" -eq 0 ]; then chown -R root:wheel "$DEST"; fi
 chmod -R go-w,a+rX "$DEST"
