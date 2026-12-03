@@ -159,7 +159,8 @@ pack)
   python3 "$HERE/tests/cts/make_lists.py" "$HERE/tests/cts/subset.txt" "$S/external/vulkancts/mustpass/main" "$P/lists" > "$P/lists.log" ||
     { echo "STOP: tests/cts/subset.txt does not fit this release's case lists"; grep 'selects nothing' "$P/lists.log"; exit 5; }
   clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -Wextra -dynamiclib "$HERE/tools/arcxe-vk-icd-shim.c" -o "$P/libarcxe_vk_shim.dylib"
-  cp "$HERE"/tests/cts/* "$P/cts/"
+  # tests/cts/'s files: a folder beside them (a __pycache__/) is left out, as cp would refuse it and end the pack
+  for f in "$HERE"/tests/cts/*; do [ ! -f "$f" ] || cp "$f" "$P/cts/"; done
   cp "$OUT/BUILD.txt" "$P/"
   echo "packed into $P: $(du -sh "$P" | cut -f1) (deqp-vk $(du -sh "$P/deqp-vk" | cut -f1), data $(du -sh "$P/vulkan" | cut -f1), case lists $(du -sh "$P/lists" | cut -f1): $(tail -1 "$P/lists.log"))"
   echo "the driver (libvulkan_intel.dylib) goes beside libarcxe_vk_shim.dylib on the machine with the card"
