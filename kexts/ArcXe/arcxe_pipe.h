@@ -857,10 +857,12 @@ struct arcxe_pipe_ops {
 
 #define ARCXE_PIPE_MAX_CLIENTS      8u
 
-/* May this task open a pipe client (IOServiceOpen type 4 on the accelerator)? allowed: the config of the last
- * bring-up said pipe=1, that bring-up was asked for by hand and ended serving. In this stage only root's
- * processes are let in: WindowServer, the one program on the system that opens such a client by itself, is not
- * root's, and it is not to meet this pipe yet. */
+/* May this task open a pipe client (IOServiceOpen type 4 on the accelerator) by the test program's rule? allowed:
+ * the config of the last bring-up said pipe=1, that bring-up was asked for by hand and ended serving. Only root's
+ * processes are let in, so not WindowServer, the one program on the system that opens such a client by itself.
+ * When the session of arcxe_boot.h has the pipe (pipe-at-boot=1, desktop=1 or a rehearsal), ArcXe.cpp's
+ * pipeMayOpen does not ask this: it lets in that session's own process (WindowServer at boot, arcxe-rehearse in a
+ * rehearsal) and no other. */
 static inline uint32_t arcxe_pipe_may_open(int allowed, int is_root, uint32_t type, uint32_t open_now)
 {
     if (type != ARCXE_PIPE_CLIENT_TYPE)
