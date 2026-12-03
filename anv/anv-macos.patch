@@ -76,7 +76,7 @@ diff -ruN -x build -x arcxe a/src/intel/dev/meson.build b/src/intel/dev/meson.bu
  
 +dep_intel_arcxe = null_dep
 +if with_intel_arcxe
-+  # arcxe/ is not in Mesa: build/build_anv.sh of the ArcXe project puts it there (anv/arcxe, and arcxe_uapi.h)
++  # arcxe/ is not in Mesa: build/build_anv.sh of the ArcXe project puts it there (anv/arcxe, arcxe_uapi.h and arcxe_metal.h)
 +  files_libintel_dev += files(
 +    'arcxe/intel_arcxe.c',
 +    'arcxe/intel_arcxe.h',
