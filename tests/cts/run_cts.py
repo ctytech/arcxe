@@ -14,7 +14,8 @@ usage: run_cts.py --deqp <deqp-vk> --lib <Vulkan library> --cases <case list> --
   --chunk <n>            cases per process (default 500)
   --jobs <n>             processes at once (default 1)
   --case-timeout <s>     a case that has been open this long is killed with its process (default 120)
-  --start-timeout <s>    a process that has not opened its first case after this long is killed (default 120)
+  --start-timeout <s>    a process that has had no case open this long, before its first case or since a case
+                         ended, is killed (default 120)
   --event-cmd <command>  run through sh after every crash, timeout or lost device; its output goes into
                          events.log (for example: the tail of the driver's trace)
   --resume               keep what results.csv already has and run only the cases that are not in it
@@ -66,6 +67,7 @@ class LogReader:
         self.open_since = None
         self.block = []
         self.finished = []
+        self.last_end = None              # when the last finished case ended
 
     def poll(self):
         try:
@@ -97,6 +99,7 @@ class LogReader:
                 else:
                     status, detail = "InternalError", "no result in the log"
                 self.finished.append((self.open_case, status, now - self.open_since, detail))
+                self.last_end = now
                 self.open_case = None
                 self.block = []
             elif self.open_case is not None:
@@ -203,6 +206,9 @@ class Runner:
                 killed = "case open for %.0f s" % (now - log.open_since)
             elif log.open_case is None and not log.finished and now - started > a.start_timeout:
                 killed = "no case opened after %.0f s" % (now - started)
+            elif log.open_case is None and log.finished and now - log.last_end > a.start_timeout:
+                # (after a case: the suite's teardown of its device, or of a lost one, can wait for good)
+                killed = "no case open for %.0f s after %s" % (now - log.last_end, log.finished[-1][0])
             if killed:
                 try:
                     os.killpg(p.pid, signal.SIGKILL)
@@ -222,7 +228,8 @@ class Runner:
         ran_set = set(ran)
         left = [c for c in chunk if c not in ran_set]
         if not left:
-            # deqp-vk ends with status 1 when a case of its list failed; only a death after the last case is an event
+            # deqp-vk ends with status 1 when a case of its list failed; only a death or a kill after the last case is
+            # an event
             if rc < 0 or killed:
                 self.event("process %d: every case has a result, then: %s" % (proc_no, killed or describe_rc(rc)))
             with self.lock:
