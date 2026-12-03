@@ -34,7 +34,8 @@
 #                                                 because a sandboxed process (a browser's GPU process) may
 #                                                 read /Library/GPUBundles and nothing of /Library/ArcXe; the lines
 #                                                 of a list at the old place, /Library/ArcXe/metal-allow, are moved over
-# Metal loads the bundle only while ArcXe's accelerator service is in the registry (README.md, "Metal"): installing
+# Metal loads the bundle only while ArcXe's accelerator service is in the registry (docs/HOW-IT-WORKS.md, section 8,
+# "How Metal finds and loads a driver"): installing
 # it changes nothing by itself.
 #
 # A bundle that is installed may be mapped into running processes. It is therefore never written over: the new one
