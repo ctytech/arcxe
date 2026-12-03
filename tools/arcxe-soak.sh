@@ -1,5 +1,5 @@
 #!/bin/bash
-# Watches a WindowServer that composites on the card (the boot session, docs/HANDOFF.md) and writes one line a
+# Watches a WindowServer that composites on the card (the boot session) and writes one line a
 # minute: its process, age, CPU and memory, who is at the console, and the display pipe's counts. It only reads
 # (a read of sysctl debug.arcxe_agdc makes the kext write its report anew; ioreg; ps): nothing of the session is
 # touched, no bring-up is asked for, no device is opened. It ends when that WindowServer is gone (and then says

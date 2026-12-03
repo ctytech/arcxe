@@ -5,8 +5,10 @@ tests/host/fw/
 # this development machine's own addresses and names
 docs/LOCAL.md
 tools/vm.local
-# WakeDiag, a diagnostic kext for one test PC (docs/HANDOFF.md, section 0l), kept on the development machine only
+# WakeDiag, a diagnostic kext for one test PC, kept on the development machine only
 tools/wakediag/
+# the working log, kept on the development machine only
+docs/HANDOFF.md
 # macOS
 .DS_Store
 ._*

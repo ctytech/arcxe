@@ -1,7 +1,7 @@
 # The test machine: a Proxmox VM with the A750 passed through (since 2026-11-28)
 
-The physical test PC had boots that died unpredictably (the card dropping off the PCI bus early in a boot,
-[HANDOFF.md](HANDOFF.md) section 0b). Its owner moved the same system disk and the same Arc A750 into a virtual
+The physical test PC had boots that died unpredictably (the card dropping off the PCI bus early in a boot).
+Its owner moved the same system disk and the same Arc A750 into a virtual
 machine on a Proxmox VE host: resets are repeatable, the kernel's serial output is kept, and the screen can be
 captured from the host. macOS was not reinstalled. This page is what a session needs to work there. The owner's
 migration notes are its source for everything this project did not find out itself; what the project found and
@@ -131,15 +131,16 @@ time limit. `df` and `ioreg` work. KDP is configured (`kdp=1`) and has not been 
   card ("GFX0: Not usable"). With `arcxefb=2` and ArcXeFB installed (now), `ArcXeIntelFramebuffer` on the card
   publishes that raster and `ArcXeConsoleHolder` holds the adapter; the login window then appears about 75 s after
   a start, because WindowServer waits 60 s for the GPU wrangler to publish the emulated adapter, which it never
-  does (HANDOFF.md, section 0).
+  does.
 - **A monitor is on the card's DisplayPort B** *(project, 2026-11-29)*: a 2560 x 1440 panel, up to 250 Hz,
   DisplayPort 1.4, on the board's second port (Linux's `DP-2`). The board's configuration table has every
-  port's lanes reversed. Since ArcXe 0.17.0 the driver lights it itself ([HANDOFF.md](HANDOFF.md), section 0c):
+  port's lanes reversed. Since ArcXe 0.17.0 the driver lights it itself:
   the guest's `/Library/ArcXe/config` has `display=1` and `display-mirror=1`, so from 17 s into a boot the
   monitor shows the emulated adapter's screen (the configuration before is `config.pre-display-20261129`
   beside it). Nobody has yet said what that monitor shows; the driver's own check says the stream arrives.
   **The host reset itself twice that morning** (11:00 with that running, 11:04 with both VMs stopped; no cause
   in any log; the owner puts it down to heat in a cramped case, since opened up), and afterwards did not see
-  the guest's SSD on its SATA port: HANDOFF.md, section 0c.
+  the guest's SSD on its SATA port.
 
-What ran there on 2026-11-28 is in [HANDOFF.md](HANDOFF.md), section 0.
+What ran there on 2026-11-28 is in
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#in-the-virtual-machine-the-first-composited-frames-2026-11-28).

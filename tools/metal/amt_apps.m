@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /*
  * The part "apps" of tools/arcxe-metal: what programs nobody here wrote asked of the driver once every program
- * was given a device (2026-11-30: some thirty of macOS's own programs started on the card, docs/HANDOFF.md).
+ * was given a device (2026-11-30: some thirty of macOS's own programs started on the card).
  * Each case is what one of them did, written against the public interface, so that the same program runs on a
  * device of Apple's (arcxe-metal --ref) and on the card.
  *

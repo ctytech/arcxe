@@ -21,8 +21,7 @@ also under macOS 26.7.3 (25G342):
 | Programs | **Google Chrome draws on the card** (since release 0.19.0; 0.18.0 does not have it): its sandboxed GPU process gets a Metal device, `chrome://gpu` lists compositing, rasterization, WebGL, WebGL2 and WebGPU as hardware accelerated, and pages, WebGL and WebGPU content are drawn by the A750. Which programs get a device is a list. **The list may say "every program"** (since release 0.21.0: its kext and its Metal bundle): on one PC a desktop session and 38 of macOS's own applications ran so, each with a Metal device, for minutes ("Programs on the card" below says what that showed and what is still missing). **WebKit's GPU process** (Safari, every web view) draws WebGL and WebGPU on the card too when the bundle is installed with `--webkit` (since release 0.25.0: its kext and its Metal bundle; tried with one program's web view) |
 | The desktop | **WindowServer composites on the card**, and a display pipe of the project's own brings each frame to the screen: by copying it, as installed, or, since release 0.22.0 and with one setting, by showing it where it was drawn. Seen in two setups: a virtual machine with the card passed through (logged in, used, and left running for about an hour), and one physical PC whose firmware lights the card's own display at 2560 x 1440 (copied: 5 ms a frame, the pointer drawn by the driver; first minutes only, so far). **With `display-flip=1` no frame is copied** (off unless asked for: the display's plane is pointed at the image the frame was drawn into, and the pointer is on the card's cursor plane; that PC, two monitors, minutes) |
 
-How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md); the latest
-state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
+How each of these was checked, with the numbers, is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
 ## What does not
 
@@ -95,7 +94,7 @@ state of the work is the top of [docs/HANDOFF.md](docs/HANDOFF.md).
   processes hold (what a process writes there between the copy and the wake is lost; WindowServer draws nothing
   then); a sleep while the driver is still bringing the card up (the card is left wedged at the wake). Display
   sleep does not switch the monitors off. A machine that wakes again at once is the firmware's doing, not the
-  driver's: [docs/HANDOFF.md](docs/HANDOFF.md), section 0l, says how that PC's wake source was found.
+  driver's.
 - **GPU family Mac2 and no more.** Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a
   "no", and of what Mac2 names, tessellation is not there, nor an indirect command buffer that a shader fills
   on the card: a program that uses them is told so at the call. A shader the translator cannot translate gives
@@ -285,7 +284,7 @@ function linked into another (the driver now links them); the kext served 64 con
 two (512 now); the part of video memory the CPU reaches, 192 MiB on this card, was used up by twenty programs'
 mapped buffers and left the next one no page tables (half of it is kept for them now); and Mesa wrote through
 a null pointer when a batch could not grow, which ended whatever program was asking for its device (it fails
-now, and the program runs without one). [docs/HANDOFF.md](docs/HANDOFF.md), section 0h, has the account.
+now, and the program runs without one).
 
 **A program that draws with Vulkan.** (Since release 0.21.1: it needs that release's Metal bundle. Its kexts
 are 0.21.0's, unchanged: on a machine that has 0.21.0, `sudo package/install_metal.sh --bundle
@@ -298,7 +297,6 @@ particles only. What it took: texture buffers (Vulkan's texel buffers, which the
 drawn with), and joining what a fragment function takes to what a vertex function hands on by name instead of
 by order (the game builds its texture atlas with a pair that needs it). With both, the PC's owner looked at
 the world and found it right. No other Vulkan program was started, and nothing was measured.
-[docs/HANDOFF.md](docs/HANDOFF.md), section 0i.
 
 **WebKit: Safari, Mail and every web view.** (Since release 0.25.0: ArcXe 0.25.0 and its Metal bundle.) WebKit
 draws in a process of its own, `com.apple.WebKit.GPU`, whose sandbox maps code only
@@ -403,7 +401,7 @@ ArcXeFB.kext -> the IOFramebuffer on the picture somebody else lit (class ArcXeI
 | `tests/host/` | A register-level model of a DG2 card and the tests that run the kext's core on it, with no card: `tests/run.sh` |
 | `tests/metal/`, `tests/cts/`, `tests/browser/`, `tools/` | The test programs and scripts for the card itself; `tests/browser/` drives a Chrome on the machine with the card from another Mac |
 | `package/`, `build/` | Install, uninstall, firmware fetch; the builds |
-| `docs/` | [HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md): the design, and what was read in macOS to get here. [DEVELOPMENT.md](docs/DEVELOPMENT.md): status, results, every setting, building, what is left. [HANDOFF.md](docs/HANDOFF.md): the working log, newest first. [TEST-VM.md](docs/TEST-VM.md): the virtual machine it is developed in |
+| `docs/` | [HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md): the design, and what was read in macOS to get here. [DEVELOPMENT.md](docs/DEVELOPMENT.md): status, results, every setting, building, what is left. [TEST-VM.md](docs/TEST-VM.md): the virtual machine it is developed in |
 
 ## Build and test
 

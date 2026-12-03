@@ -4,7 +4,7 @@
 // read in macOS 26.6.1): for each Metal device, MTLCopyDeviceForRegistryID(the device's registry ID), and for each
 // IOAccelerator service in the registry, MTLCopyDeviceForRegistryID(the service's registry ID). In WindowServer a
 // display with a display pipe whose accelerator gets no device this way is an assertion ("Failed to create
-// MetalDevice"), which is how the first boot-pipe experiment in the VM ended (docs/HANDOFF.md, 2026-11-28).
+// MetalDevice"), which is how the first boot-pipe experiment in the VM ended (2026-11-28).
 //
 //   clang -fobjc-arc -O1 -Wall tools/arcxe-regid.m -framework Metal -framework IOKit -framework Foundation -o out/arcxe-regid
 //   ARCXE_METAL=1 out/arcxe-regid          (with the accelerator service published: sudo sysctl debug.arcxe_metal=60)

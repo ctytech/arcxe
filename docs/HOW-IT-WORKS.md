@@ -4,13 +4,14 @@
 > ([TEST-VM.md](TEST-VM.md)), and there WindowServer composited on the card for the first time, with the display
 > pipe carrying its frames to the screen (one boot, the login window). What changed for it (ArcXe 0.15.0, ArcXeFB
 > 0.3.0, two methods in the Metal driver) is in section 3 and in section 9, "In the virtual machine: the first
-> composited frames"; the run itself in [HANDOFF.md](HANDOFF.md), section 0.
+> composited frames".
 >
-> **Current development state, 2026-11-18:** read [HANDOFF.md](HANDOFF.md) first. The 0.13.1 code has proven a
+> **Current development state, 2026-11-18:** read HANDOFF.md first. The 0.13.1 code has proven a
 > one-shot WindowServer Metal device and has an unfinished boot-time framebuffer pipe; the desktop is not yet
 > accelerated. IOPresentment acquisition and service withdrawal currently fail in ways recorded there. This page
 > remains the detailed historical record through 0.10.0; its older statements that WindowServer has never had a
-> device are superseded by the handoff.
+> device are superseded by the handoff. (Corrected 2026-12-04: the handoff, HANDOFF.md, is no longer in this
+> repository; it is kept on the development machine.)
 
 This page covers what exists today: the two kexts, the core they are built around (up to the GPU executing a
 batch, the management of video memory, the copy engine clearing and copying buffers, processes running jobs, the
@@ -894,7 +895,7 @@ test machine also lost the card at boot with this driver idle), so the driver si
 
 ### System sleep and wake (ArcXe 0.24.0, ArcXeFB 0.10.0)
 
-*(On `main` and in release 0.24.0; run on one PC, [HANDOFF.md](HANDOFF.md), section 0l.)*
+*(On `main` and in release 0.24.0; run on one PC.)*
 
 In a system sleep (S3) the card loses its power: configuration space, every register, the GuC, the display engine
 and all of its video memory, with the global GTT's entries (they live in video memory) and the compression
@@ -6037,7 +6038,7 @@ have to keep its mappings.
 
 ArcXe 0.22.0 (with ArcXeFB 0.8.0 and the Metal bundle of the same source), behind one key of
 `/Library/ArcXe/config`, `display-flip=1`, which is off unless asked for. *(On `main` and in release 0.22.0; run on
-one PC, [HANDOFF.md](HANDOFF.md), section 0j.)*
+one PC.)*
 
 **What a frame cost.** The pipe above copies. And before the pipe's copy there is another: a texture on an
 IOSurface has an image of its own on the card, and a command buffer that wrote it ends with the card's copy of
@@ -6123,8 +6124,8 @@ buffers pinned; the cursor's pictures, places and registers over mode sets; a cl
 address and held past its connection's end. Eighteen bugs put into the code one at a time: seventeen failed
 checks and one did not compile; the first run had left one (a row length that is no multiple of 64 bytes).
 
-**On the card** *(run; A750, macOS 26.7.3, two monitors of 2560 x 1440, 2026-12-02; [HANDOFF.md](HANDOFF.md),
-section 0j, has every number)*. With the key off the new kexts and bundle do what 0.21.1 does. With it: of
+**On the card** *(run; A750, macOS 26.7.3, two monitors of 2560 x 1440, 2026-12-02)*.
+With the key off the new kexts and bundle do what 0.21.1 does. With it: of
 1,839 frames in seven minutes of the owner's use 1,828 were flipped, none late, two missed (the two mode changes
 that were made on purpose); the pass of the pipe's worker that answers a frame took 6 to 16 us where the copying pass had taken 4.4 to 5 ms; the
 second monitor through a mode change and back, and through an unplug and a replug by the driver's own word;
@@ -6299,8 +6300,7 @@ the machine's other programs want it is its owner's matter, and nothing is recom
 
 ### ArcXe 0.14.0: the boot session, and CoreDisplay's vendor test (2026-11-18)
 
-This supersedes the plan below where they differ; the details, commands and results are in
-[HANDOFF.md](HANDOFF.md), sections 4 and 5.
+This supersedes the plan below where they differ.
 
 **The session.** What the one-shot marks allow is one session in kernel memory (`kexts/ArcXe/arcxe_boot.h`),
 bound to the first process named WindowServer that reaches the AGDC object's client, the pipe's client or the
@@ -6331,8 +6331,6 @@ does not give).
 
 ### ArcXeFB on the card, and the boots that followed (2026-11-18)
 
-Details in [HANDOFF.md](HANDOFF.md), sections 0, 4c, 5.8 and 6.
-
 **It owns the display** *(run, ArcXeFB 0.2.0)*. At ArcXeFB's early probe the boot console still gives a physical
 address (`0x2000000001`: BAR 2 + 0 with XNU's bit-0 flag), so ArcXeFB takes it from there and does not wait for
 ArcXe (a wait in its `start()` holds up ArcXe's `start()` on the same PCI device: the first build's 45 s wait
@@ -6359,7 +6357,7 @@ root port's link status in the trace, forced to disk) is there to tell the next 
 
 ### In the virtual machine: the first composited frames (2026-11-28)
 
-Details, numbers and artifacts in [HANDOFF.md](HANDOFF.md), section 0; the machine in [TEST-VM.md](TEST-VM.md).
+[TEST-VM.md](TEST-VM.md) describes the machine.
 
 **The screen is not the card's there.** Passed through to a VM without its option ROM, the card is lit by no
 firmware; the console and the desktop are on QEMU's emulated adapter. ArcXeFB 0.3.0 (`arcxefb=2`, section 3) puts
@@ -6454,8 +6452,7 @@ The older plan below is retained as the record of what was known at 0.10.0. Thes
    The boot service and AGDC currently have a one-hour timer. No persistent desktop service, mode setting,
    hot-plug, sleep/wake or IOAcceleratorFamily2 accelerator has been completed.
 
-The next boot should happen only after these lifecycle and early-IOPresentment defects are fixed. Full logs,
-artifacts, commands, source locations and recovery instructions are in [HANDOFF.md](HANDOFF.md).
+The next boot should happen only after these lifecycle and early-IOPresentment defects are fixed.
 
 ### The original plan at 0.10.0
 

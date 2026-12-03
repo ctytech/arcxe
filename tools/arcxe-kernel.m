@@ -3,7 +3,7 @@
 // arcxe-kernel: builds compute pipelines from the kernels of a compiled Metal library on the ArcXe device, the ways
 // Core Animation does, and says what Metal answered. Written for `compute_average_luma` of QuartzCore's library:
 // inside WindowServer its pipeline did not build ("Metal failed to build compute pipeline"), which Core Animation
-// answers with abort_with_payload: the end of the first logged-in session on the card (docs/HANDOFF.md, 2026-11-28).
+// answers with abort_with_payload: the end of the first logged-in session on the card (2026-11-28).
 //
 //   clang -fobjc-arc -O1 -Wall tools/arcxe-kernel.m -framework Metal -framework Foundation -o out/arcxe-kernel
 //   ARCXE_METAL=1 out/arcxe-kernel [library.metallib] [function ...]      (the accelerator service published)

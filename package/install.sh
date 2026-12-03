@@ -46,7 +46,7 @@ APPS=0; ALLOW=(); ALL=0; WEBKIT=()
 # what --all takes off the list again: a fault of the driver inside one of these ends the login session, or stands
 # between the user and a password dialog
 ALL_DENY=( loginwindow SecurityAgent )
-# what --apps puts on the list by itself: what was tried (docs/HANDOFF.md). A browser's helpers are several programs.
+# what --apps puts on the list by itself: what was tried. A browser's helpers are several programs.
 APPS_DEFAULT=( 'Google Chrome Helper*' )
 while [ $# -gt 0 ]; do
     case "$1" in
