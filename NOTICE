@@ -224,6 +224,12 @@ Shader translator: translator/ (LGPL-3.0-or-later)
     extern "C" functions ended the calling process (Rust 1.81 and later). The other exports, nvmtl_visible_refs and
     nvmtl_link_visible among them, are unchanged. translator/wrapper/src/ffi_tests.rs makes each of the four panic,
     each in a child process of the test binary.
+  - Changed by this project, 2026-12-03 (the C interface's repeated code written once), under the same licence
+    (LGPL-3.0-or-later), marked "ArcXe (2026-12-03)": translator/wrapper/src/lib.rs: the copy of a message into the
+    caller's error buffer (written out in 20 places), the hand-out of a result as the boxed slice that
+    nvmtl_translate_free takes back (20 places) and the reading of the stage name (8 places) are three functions,
+    write_err, hand_out and parse_stage, which the exports call. Each export checks, answers and fails as before,
+    with the same messages.
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

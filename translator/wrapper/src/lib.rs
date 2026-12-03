@@ -206,6 +206,37 @@ fn translate_one_as_written(ll: &str, st: Stage) -> Result<Vec<u8>, String> {
     metal2vulkan::translate_native_no_retry_constructed_with_options(ll, st, apply_tg(metal2vulkan::passes::TransformOptions::default()))
 }
 
+// ArcXe (2026-12-03): three things the exports do with what a C caller passed, each written once here.
+// write_err copies msg into the caller's error buffer, cut to err_len - 1 bytes, then a 0; a null buffer or err_len 0
+// gets nothing. err must point at err_len writable bytes, as the C interface asks of its callers.
+fn write_err(err: *mut c_char, err_len: usize, msg: &str) {
+    if !err.is_null() && err_len > 0 {
+        let b = msg.as_bytes();
+        let n = b.len().min(err_len - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
+            *err.add(n) = 0;
+        }
+    }
+}
+
+// hand_out gives v to the caller as the pointer and length of a boxed slice, which is what nvmtl_translate_free takes
+// back. out and out_len must be writable; each export that calls it has checked they are not null.
+fn hand_out(v: Vec<u8>, out: *mut *mut u8, out_len: *mut usize) {
+    let mut b = v.into_boxed_slice();
+    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
+    std::mem::forget(b);
+}
+
+// parse_stage reads the stage a caller names, "vertex", "fragment" or "kernel"; anything else, or text that is not
+// UTF-8, is None. stage must not be null; each export that calls it has checked that first.
+fn parse_stage(stage: *const c_char) -> Option<Stage> {
+    match unsafe { CStr::from_ptr(stage) }.to_str() {
+        Ok("vertex") => Some(Stage::Vertex), Ok("fragment") => Some(Stage::Fragment), Ok("kernel") => Some(Stage::Kernel),
+        _ => None,
+    }
+}
+
 // ArcXe (2026-12-03): a panic that reaches an extern "C" function ends the process that called it (Rust 1.81 and
 // later), which is the app whose pipeline was being made. An export that runs its body through ffi_guard returns -1
 // instead, with "translator panicked: <message>" in its error buffer. A panic can leave on the two thread-local
@@ -220,15 +251,7 @@ fn ffi_guard(err: *mut c_char, err_len: usize, body: impl FnOnce() -> i32) -> i3
     let what = payload.downcast_ref::<&str>().map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "no message".to_string());
-    let msg = format!("translator panicked: {what}");
-    if !err.is_null() && err_len > 0 {
-        let b = msg.as_bytes();
-        let n = b.len().min(err_len - 1);
-        unsafe {
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
-            *err.add(n) = 0;
-        }
-    }
+    write_err(err, err_len, &format!("translator panicked: {what}"));
     -1
 }
 
@@ -245,27 +268,12 @@ fn nvmtl_translate_unguarded(
     ll: *const c_char, stage: *const c_char, out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let n = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, n);
-            *err.add(n) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     match translate_one(ll, st) {
-        Ok(spv) => {
-            let mut b = spv.into_boxed_slice();
-            unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-            std::mem::forget(b);
-            0
-        }
+        Ok(spv) => { hand_out(spv, out, out_len); 0 }
         Err(e) => { dump_failed(ll, st, &e); set_err(&e); -1 }
     }
 }
@@ -292,23 +300,14 @@ pub extern "C" fn nvmtl_translate_free(p: *mut u8, len: usize) {
 pub extern "C" fn nvmtl_visible_refs(
     ll: *const c_char, out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let syms = match metal2vulkan::linked_functions::visible_function_reference_symbols(ll) {
         Ok(v) => v, Err(e) => { set_err(&e); return -1; }
     };
     let json = match serde_json::to_vec(&syms) { Ok(v) => v, Err(e) => { set_err(&e.to_string()); return -1; } };
-    let mut b = json.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(json, out, out_len);
     0
 }
 
@@ -318,21 +317,11 @@ pub extern "C" fn nvmtl_link_visible(
     syms: *const *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (syms.is_null() || mods.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     let mut linkage = metal2vulkan::linked_functions::LinkedFunctionLinkage::default();
     for i in 0..n {
         let (sp, mp) = unsafe { (*syms.add(i), *mods.add(i)) };
@@ -345,9 +334,7 @@ pub extern "C" fn nvmtl_link_visible(
         Ok(v) => v, Err(e) => { set_err(&format!("link: {e}")); return -1; }
     };
     let mut v = linked.into_bytes(); v.push(0);
-    let mut b = v.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(v, out, out_len);
     0
 }
 
@@ -356,14 +343,7 @@ pub extern "C" fn nvmtl_link_externs(
     ll: *const c_char, mods: *const *const c_char, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || out.is_null() || out_len.is_null() || (n > 0 && mods.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let mut modules = Vec::with_capacity(n);
@@ -376,9 +356,7 @@ pub extern "C" fn nvmtl_link_externs(
         Ok(v) => v, Err(e) => { set_err(&format!("extern link: {e}")); return -1; }
     };
     let mut v = linked.into_bytes(); v.push(0);
-    let mut b = v.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(v, out, out_len);
     0
 }
 
@@ -388,23 +366,14 @@ pub extern "C" fn nvmtl_lower_mesh(
     out_k: *mut *mut u8, out_k_len: *mut usize, out_v: *mut *mut u8, out_v_len: *mut usize,
     layout: *mut u32, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || entry.is_null() || out_k.is_null() || out_k_len.is_null() || out_v.is_null() || out_v_len.is_null() || layout.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
     let entry = match unsafe { CStr::from_ptr(entry) }.to_str() { Ok(s) => s, Err(_) => { set_err("entry is not utf-8"); return -1; } };
     let m = match metal2vulkan::mesh_lower::lower_mesh(ll, entry) { Ok(m) => m, Err(e) => { set_err(&e); return -1; } };
     let give = |text: String, o: *mut *mut u8, ol: *mut usize| {
         let mut v = text.into_bytes(); v.push(0);
-        let mut b = v.into_boxed_slice();
-        unsafe { *o = b.as_mut_ptr(); *ol = b.len(); }
-        std::mem::forget(b);
+        hand_out(v, o, ol);
     };
     let l = &m.layout;
     for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
@@ -422,14 +391,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     layout: *mut u32, err: *mut c_char, err_len: usize,
 ) -> i32 {
     use metal2vulkan::mesh_lower::*;
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || entry.is_null() || out_k.is_null() || out_k_len.is_null() || out_v.is_null() || out_v_len.is_null() || layout.is_null() { return -1; }
     let text = |p: *const c_char, what: &str| -> Result<String, String> {
         if p.is_null() { return Err(format!("{what} is null")); }
@@ -464,9 +426,7 @@ pub extern "C" fn nvmtl_lower_mesh2(
     };
     let give = |text: String, o: *mut *mut u8, ol: *mut usize| {
         let mut v = text.into_bytes(); v.push(0);
-        let mut b = v.into_boxed_slice();
-        unsafe { *o = b.as_mut_ptr(); *ol = b.len(); }
-        std::mem::forget(b);
+        hand_out(v, o, ol);
     };
     let l = &m.layout;
     for (i, x) in [l.nv, l.np, l.k, l.vs, l.ps, l.idx_off, l.block, m.tr, rs].into_iter().enumerate() { unsafe { *layout.add(i) = x; } }
@@ -483,21 +443,11 @@ pub extern "C" fn nvmtl_link_runtime(
     cands: *const *const c_char, cand_mods: *const *const c_char, ncand: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if (nref > 0 && (refs.is_null() || ref_mods.is_null())) || (ncand > 0 && (cands.is_null() || cand_mods.is_null())) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     let pair = |a: *const *const c_char, b: *const *const c_char, i: usize| -> Result<(String, String), String> {
         let (sp, mp) = unsafe { (*a.add(i), *b.add(i)) };
         if sp.is_null() || mp.is_null() { return Err("null symbol or module".into()); }
@@ -520,9 +470,7 @@ pub extern "C" fn nvmtl_link_runtime(
         Ok(v) => v, Err(e) => { set_err(&format!("runtime-table link: {e}")); return -1; }
     };
     let mut v = linked.into_bytes(); v.push(0);
-    let mut b = v.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(v, out, out_len);
     0
 }
 
@@ -533,21 +481,11 @@ pub extern "C" fn nvmtl_translate_fc(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     let mut values: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n);
     for i in 0..n {
         let idx = unsafe { *indices.add(i) };
@@ -576,12 +514,7 @@ pub extern "C" fn nvmtl_translate_fc(
         Err(e) => { set_err(&format!("visible function reference: {e}")); return -1; }
     };
     match translate_one(specialized.as_str(), st) {
-        Ok(spv) => {
-            let mut b = spv.into_boxed_slice();
-            unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-            std::mem::forget(b);
-            0
-        }
+        Ok(spv) => { hand_out(spv, out, out_len); 0 }
         Err(e) => { set_err(&e); -1 }
     }
 }
@@ -606,14 +539,7 @@ fn nvmtl_spec_apply_unguarded(
     indices: *const u32, sizes: *const u32, payloads: *const *const u8, n: usize,
     out: *mut *mut u8, out_len: *mut usize, err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if spv.is_null() || table.is_null() || out.is_null() || out_len.is_null() || table_len % 20 != 0 { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let tb = unsafe { std::slice::from_raw_parts(table, table_len) };
@@ -627,12 +553,7 @@ fn nvmtl_spec_apply_unguarded(
         values.push((idx, unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec()));
     }
     match metal2vulkan::apply_function_constant_values(unsafe { std::slice::from_raw_parts(spv, spv_len) }, &entries, &values) {
-        Ok(v) => {
-            let mut b = v.into_boxed_slice();
-            unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-            std::mem::forget(b);
-            0
-        }
+        Ok(v) => { hand_out(v, out, out_len); 0 }
         Err(e) => { set_err(&e); -1 }
     }
 }
@@ -648,20 +569,10 @@ pub extern "C" fn nvmtl_translate_spec(
     out: *mut *mut u8, out_len: *mut usize, table: *mut *mut u8, table_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() || table.is_null() || table_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     // the same visible-function closure as nvmtl_translate_fc: an unsupplied stub must not stay a live reference
     let closed = match metal2vulkan::linked_functions::specialize_visible_function_references(
         ll, &metal2vulkan::linked_functions::LinkedFunctionLinkage::default(),
@@ -678,11 +589,8 @@ pub extern "C" fn nvmtl_translate_spec(
     for e in &entries {
         for w in [e.fc_index, e.lane, e.spec_id, e.size, e.byte_offset] { tb.extend_from_slice(&w.to_le_bytes()); }
     }
-    let mut b = spv.into_boxed_slice();
-    let mut t = tb.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); *table = t.as_mut_ptr(); *table_len = t.len(); }
-    std::mem::forget(b);
-    std::mem::forget(t);
+    hand_out(spv, out, out_len);
+    hand_out(tb, table, table_len);
     0
 }
 
@@ -701,28 +609,16 @@ fn nvmtl_reflect_unguarded(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     let refl = match metal2vulkan::reflect_sanitized(ll, st, metal2vulkan::passes::TransformOptions::default()) {
         Ok(r) => r,
         Err(e) => { set_err(&e); return -1; }
     };
     let json = match serde_json::to_vec(&refl) { Ok(v) => v, Err(e) => { set_err(&e.to_string()); return -1; } };
-    let mut b = json.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(json, out, out_len);
     0
 }
 
@@ -733,21 +629,11 @@ pub extern "C" fn nvmtl_reflect_fc(
     out: *mut *mut u8, out_len: *mut usize,
     err: *mut c_char, err_len: usize,
 ) -> i32 {
-    let set_err = |msg: &str| unsafe {
-        if !err.is_null() && err_len > 0 {
-            let b = msg.as_bytes();
-            let k = b.len().min(err_len - 1);
-            std::ptr::copy_nonoverlapping(b.as_ptr(), err as *mut u8, k);
-            *err.add(k) = 0;
-        }
-    };
+    let set_err = |msg: &str| write_err(err, err_len, msg);
     if ll.is_null() || stage.is_null() || out.is_null() || out_len.is_null() { return -1; }
     if n > 0 && (indices.is_null() || sizes.is_null() || payloads.is_null()) { return -1; }
     let ll = match unsafe { CStr::from_ptr(ll) }.to_str() { Ok(s) => s, Err(_) => { set_err("ll is not utf-8"); return -1; } };
-    let st = match unsafe { CStr::from_ptr(stage) }.to_str() {
-        Ok("vertex") => Stage::Vertex, Ok("fragment") => Stage::Fragment, Ok("kernel") => Stage::Kernel,
-        _ => { set_err("stage must be vertex|fragment|kernel"); return -1; }
-    };
+    let Some(st) = parse_stage(stage) else { set_err("stage must be vertex|fragment|kernel"); return -1; };
     let mut values: Vec<(u32, Vec<u8>)> = Vec::with_capacity(n);
     for i in 0..n {
         let idx = unsafe { *indices.add(i) };
@@ -765,9 +651,7 @@ pub extern "C" fn nvmtl_reflect_fc(
         Err(e) => { set_err(&e); return -1; }
     };
     let json = match serde_json::to_vec(&refl) { Ok(v) => v, Err(e) => { set_err(&e.to_string()); return -1; } };
-    let mut b = json.into_boxed_slice();
-    unsafe { *out = b.as_mut_ptr(); *out_len = b.len(); }
-    std::mem::forget(b);
+    hand_out(json, out, out_len);
     0
 }
 
@@ -794,15 +678,11 @@ pub unsafe extern "C" fn nvmtl_promote_gl_uniform(
     *out = std::ptr::null_mut(); *out_len = 0; *extent = 0;
     match uniform_cbuf::promote(std::slice::from_raw_parts(data, len), binding, limit) {
         Ok((v, size)) => {
-            let mut b = v.into_boxed_slice();
-            *out = b.as_mut_ptr(); *out_len = b.len(); *extent = size;
-            std::mem::forget(b); 0
+            hand_out(v, out, out_len); *extent = size;
+            0
         }
         Err(e) => {
-            if !err.is_null() && err_len > 0 {
-                let n = e.len().min(err_len - 1);
-                std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n); *err.add(n) = 0;
-            }
+            write_err(err, err_len, &e);
             -1
         }
     }
@@ -878,8 +758,8 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses(
 ) -> i32 {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match buffer_addresses::lower(std::slice::from_raw_parts(data,len)) {
-        Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Ok(v) => { hand_out(v, out, out_len); 0 }
+        Err(e) => { write_err(err, err_len, &e); -1 }
     }
 }
 #[no_mangle]
@@ -889,8 +769,8 @@ pub unsafe extern "C" fn nvmtl_table_to_uniform(
 ) -> i32 {
     if data.is_null() || out.is_null() || out_len.is_null() { return -1; }
     match table_ubo::convert(std::slice::from_raw_parts(data,len)) {
-        Ok(v) => { let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Ok(v) => { hand_out(v, out, out_len); 0 }
+        Err(e) => { write_err(err, err_len, &e); -1 }
     }
 }
 #[no_mangle]
@@ -905,9 +785,9 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_ex(
     match r {
         Ok((v, rep)) => {
             if !info.is_null() { *info = rep.mask; *info.add(1) = rep.req; *info.add(2) = rep.untraceable as u32; *info.add(3) = rep.accesses; }
-            let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0
+            hand_out(v, out, out_len); 0
         }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err(err, err_len, &e); -1 }
     }
 }
 #[no_mangle]
@@ -924,9 +804,9 @@ pub unsafe extern "C" fn nvmtl_lower_buffer_addresses_g2(
     match r {
         Ok((v, rep)) => {
             if !info.is_null() { *info = rep.mask; *info.add(1) = rep.req; *info.add(2) = rep.untraceable as u32; *info.add(3) = rep.accesses; *info.add(4) = eligible; }
-            let mut b=v.into_boxed_slice(); *out=b.as_mut_ptr(); *out_len=b.len(); std::mem::forget(b); 0
+            hand_out(v, out, out_len); 0
         }
-        Err(e) => { if !err.is_null() && err_len>0 { let n=e.len().min(err_len-1); std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n); *err.add(n)=0; } -1 }
+        Err(e) => { write_err(err, err_len, &e); -1 }
     }
 }
 #[no_mangle]
@@ -945,7 +825,7 @@ unsafe fn nvmtl_translate_samplers_unguarded(
     let result=(|| -> Result<Vec<u8>,String> {
         if ll.is_null()||stage.is_null()||json.is_null()||out.is_null()||out_len.is_null(){return Err("null sampler argument".into())}
         let ll=CStr::from_ptr(ll).to_str().map_err(|e|e.to_string())?;
-        let st=match CStr::from_ptr(stage).to_bytes(){b"vertex"=>Stage::Vertex,b"fragment"=>Stage::Fragment,b"kernel"=>Stage::Kernel,_=>return Err("bad stage".into())};
+        let Some(st)=parse_stage(stage) else {return Err("bad stage".into())};
         let j:serde_json::Value=serde_json::from_str(CStr::from_ptr(json).to_str().map_err(|e|e.to_string())?).map_err(|e|e.to_string())?;
         let constants:std::collections::BTreeMap<u32,Vec<u8>>=serde_json::from_value(j["constants"].clone()).map_err(|e|e.to_string())?;
         let values:Vec<_>=constants.into_iter().collect();
@@ -973,8 +853,8 @@ unsafe fn nvmtl_translate_samplers_unguarded(
         })
     })();
     match result {
-        Ok(bytes)=>{let mut b=bytes.into_boxed_slice();*out=b.as_mut_ptr();*out_len=b.len();std::mem::forget(b);0}
-        Err(e)=>{if !err.is_null()&&err_len>0{let n=e.len().min(err_len-1);std::ptr::copy_nonoverlapping(e.as_ptr(),err.cast(),n);*err.add(n)=0;}-1}
+        Ok(bytes)=>{hand_out(bytes,out,out_len);0}
+        Err(e)=>{write_err(err,err_len,&e);-1}
     }
 }
 #[cfg(test)]
@@ -1227,8 +1107,8 @@ pub unsafe extern "C" fn nvmtl_tile_rewrite(
         metal2vulkan::rewrite_tile_kernel(ll, [tile_w, tile_h], samples)
     })();
     match result {
-        Ok(text) => { let mut b = text.into_bytes().into_boxed_slice(); *out = b.as_mut_ptr(); *out_len = b.len(); std::mem::forget(b); 0 }
-        Err(e) => { if !err.is_null() && err_len > 0 { let n = e.len().min(err_len - 1); std::ptr::copy_nonoverlapping(e.as_ptr(), err.cast(), n); *err.add(n) = 0; } -1 }
+        Ok(text) => { hand_out(text.into_bytes(), out, out_len); 0 }
+        Err(e) => { write_err(err, err_len, &e); -1 }
     }
 }
 
