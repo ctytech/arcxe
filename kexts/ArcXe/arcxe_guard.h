@@ -131,8 +131,8 @@ static inline size_t arcxe_config_without(char *text, size_t len, const char *ke
 }
 
 /*
- * desktop=1 (0.16.0): the session for WindowServer (arcxe_boot.h) at every boot, where metal-at-boot=1 and its
- * two companions give it to one boot and are taken out of the config. A setting that stays needs a brake of its
+ * desktop=1: the session for WindowServer (arcxe_boot.h) at every boot, where metal-at-boot=1 and its two
+ * companions give it to one boot and are taken out of the config. A setting that stays needs a brake of its
  * own: a WindowServer that ends within ARCXE_DESKTOP_EARLY_MS of taking the device has ended on the driver
  * (CoreDisplay's and Core Animation's refusals are an abort at once), and although the WindowServer after it gets
  * nothing and composites in software, the same would happen at the next boot. The kext counts such ends in a file
