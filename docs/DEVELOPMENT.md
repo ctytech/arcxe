@@ -716,6 +716,12 @@ the card's interrupt (MSI) -> a thread of the kext -> the same core: Linux xe's 
 a timer of the kext -> the same core: a job that never ends loses its context                       (level 8)
 ```
 
+(Corrected 2026-12-04: `ArcXeFB.kext` runs, as the status table above says (0.2.0 on the firmware-lit display, 0.3.0
+in the virtual machine), and with `desktop=1` WindowServer composites on the card: it has a Metal device of the
+bundle, and IOPresentment hands each frame to the kext's display pipe, which copies it to the screen's memory or,
+with `display-flip=1`, points the display's plane at the image it was drawn into. [README.md](../README.md),
+"How it is put together", has the diagram as it is now.)
+
 | Path | What |
 |---|---|
 | `kexts/ArcXe/core/` | The bring-up, ported from Linux `xe` (v6.12, MIT) to plain C. One file per `xe` file it follows. |
