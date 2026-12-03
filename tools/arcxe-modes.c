@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: MIT
 //
 // arcxe-modes: what display modes macOS has for each display, and setting one, from a shell. For testing mode
-// setting through the framebuffer (ArcXeFB 0.5.0) without System Settings: it asks WindowServer, as System
-// Settings does, so a mode set here goes WindowServer -> IOFramebuffer -> ArcXeFB -> ArcXe.
+// setting through the framebuffer without System Settings: it asks WindowServer, as System Settings does, so a
+// mode set here goes WindowServer -> IOFramebuffer -> ArcXeFB -> ArcXe.
 //
 //   arcxe-modes                      list the displays and their modes (the current one marked)
 //   arcxe-modes set <w> <h> [<hz>]   set the first display's mode of that size (and refresh rate), for this

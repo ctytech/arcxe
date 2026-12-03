@@ -9,6 +9,8 @@
  * What it does, each step checked:
  *   open, the driver's information call, every device query
  *   an address space, buffers in video memory and system memory, views of them in this process
+ *   a buffer in system memory and one in video memory each viewed twice: two mappings, and giving one view back
+ *   leaves the other
  *   mappings (three in one call), a context on the render engine, a batch written here and run there
  *   many jobs one after the other; a job on the copy engine
  *   a second connection: its own address space and context; it must see neither the first one's memory nor the
@@ -36,9 +38,7 @@
  *   --anv          instead of the tests above: the calls Mesa's Vulkan driver makes, in its order and with its
  *                  arguments, from finding out what the device is to a destroyed VkDevice (tools/arcxe-anv.h says
  *                  which): timelines, bind queues, the null heap and mappings over it, sparse binds, a host
- *                  pointer, payload copies, timestamps. Needs ArcXe 0.8.0
- * The plain run also maps a buffer twice and gives one view back, which ArcXe 0.8.0 fails (two checks per buffer;
- * fixed in 0.8.1).
+ *                  pointer, payload copies, timestamps
  *   --anv-frames <n>   how many submits its frame loop makes (default 200)
  *   --anv-loop <n>     the whole sequence n times, each on a connection of its own
  *   --anv-shared       other processes use the device at the same time: how much memory the device says is in use,
@@ -224,8 +224,8 @@ static int can_read(const volatile void *p)
 
 /*
  * Two views of one buffer are two mappings: each has an address of its own, both show the same memory, and giving
- * one back leaves the other. ArcXe 0.8.0 failed this on an A750: IOKit handed the process the mapping it already
- * had, at the same address, and the first unmap took both views (fixed in 0.8.1, kIOMapUnique).
+ * one back leaves the other. Without kIOMapUnique IOKit hands the process the mapping it already has, at the same
+ * address, and the first unmap takes both views (docs/DEVELOPMENT.md has what the card showed).
  */
 static void two_views(io_connect_t c, int vram)
 {
@@ -246,7 +246,7 @@ static void two_views(io_connect_t c, int vram)
           "gone: the first unmap took it too" : "could not be probed");
     if (still == 1)
         CHECK(v2[5] == 0x600df00d, "and still shows the buffer (%#x)", v2[5]);
-    /* with 0.8.0 the second view's record is still there although its mapping is gone: this takes it away */
+    /* given back even when the first unmap took its mapping too: the driver's record of the view is still there */
     CHECK(gem_unmap(c, v2) == 0, "the second view given back");
     CHECK(gem_unmap(c, v2) == -1 && errno == ENOENT, "and not a third time (errno %d)", errno);
     CHECK(XE_IOCTL(c, DRM_IOCTL_GEM_CLOSE, cl) == 0, "the buffer closed");
