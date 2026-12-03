@@ -139,8 +139,15 @@ if [ $DRY -eq 1 ]; then say "dry run: every check passed, nothing was changed"; 
 # --- back up, install -------------------------------------------------------------------------------------------
 BK="$STATE/backup/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BK" || die "cannot create $BK"
-[ -d /Library/Extensions/ArcXe.kext ] && ditto /Library/Extensions/ArcXe.kext "$BK/ArcXe.kext"
-[ -d /Library/Extensions/ArcXeFB.kext ] && ditto /Library/Extensions/ArcXeFB.kext "$BK/ArcXeFB.kext"
+# restore() below takes $BK as the previous state, so a kext whose backup is not whole ends the install here, before
+# anything in /Library/Extensions is changed. The copy is compared with the kext: ditto exits 0 when it could not
+# write a file (a full disk). A kext that is not installed has nothing to back up.
+back_up() {
+    [ -d "$EXT/$1.kext" ] || return 0
+    ditto "$EXT/$1.kext" "$BK/$1.kext" && diff -rq "$EXT/$1.kext" "$BK/$1.kext" >&2 && return 0
+    die "could not back up $1.kext into $BK; nothing in /Library/Extensions was changed"
+}
+back_up ArcXe; back_up ArcXeFB
 [ -f "$KC" ] && cp -p "$KC" "$BK/"
 
 # Only ever these two literal paths are removed or replaced.
