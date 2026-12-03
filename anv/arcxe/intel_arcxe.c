@@ -29,7 +29,7 @@
 
 /* --- descriptors and their connections ---------------------------------------------------------------------- */
 
-/* Descriptors are small numbers: macOS gives a process 256 by default and 10240 at most (OPEN_MAX). */
+/* Descriptors are small numbers, 256 by default, more if raised; intel_arcxe_open refuses 10240 (OPEN_MAX) and up. */
 #define ARCXE_MAX_FD 10240
 
 static _Atomic uint32_t arcxe_conn[ARCXE_MAX_FD];       /* the io_connect_t behind a descriptor, or 0 */
