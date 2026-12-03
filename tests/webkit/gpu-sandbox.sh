@@ -33,7 +33,7 @@ while [ $# -gt 0 ]; do
     *) break ;;
     esac
 done
-[ $# -ge 1 ] || { sed -n '2,22p' "$0"; exit 2; }
+[ $# -ge 1 ] || { sed -n '2,26p' "$0"; exit 2; }
 PROG=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); shift
 WORK=$(cd "$(dirname "$0")" && pwd)
 WEBKIT=/System/Volumes/Preboot/Cryptexes/OS/System/Library/Frameworks/WebKit.framework
