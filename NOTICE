@@ -188,6 +188,8 @@ Shader translator: translator/ (LGPL-3.0-or-later)
       without framebuffer fetch: found by Khronos's WebGL 2 conformance tests in a browser
       (conformance2/extensions/webgl-shader-pixel-local-storage); tools/metal/amt_family.m has it on the card
       (family.raster_order, the rounds with barriers).
+  - Changed by this project, 2026-11-30 (every program on the card), under the same licence (LGPL-3.0-or-later).
+    Each change is marked "ArcXe (2026-11-30)" in the source. The files, under translator/translator/src/:
     - native/buffer_cursor.rs (new), native/mod.rs, native/vec_scalar_merge.rs: a fifth rewrite of the assembly,
       for a vertex or a fragment function only, with tests in the new file. A pointer into a buffer argument
       that is a phi or a select of such pointers (one a loop moves, one that is one of two places) has no form
