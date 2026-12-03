@@ -36,7 +36,10 @@ while [ "$(date +%s)" -lt "$END" ]; do
         } >> "$LOG"
         exit 0
     fi
-    echo "$(date '+%H:%M:%S') ws=$WS age=$(ps -o etime= -p "$WS" | tr -d ' ') cpu=$(ps -o pcpu= -p "$WS" | tr -d ' ') rss=$(( $(ps -o rss= -p "$WS") / 1024 ))M console=$(stat -f %Su /dev/console) load=$(sysctl -n vm.loadavg | awk '{print $2}') reports=$(reports) $(pipe)" >> "$LOG"
+    # (no rss: WindowServer ended after pgrep above; round again, where pgrep finds it gone)
+    rss=$(ps -o rss= -p "$WS" | tr -d ' ')
+    [ -n "$rss" ] || { sleep 1; continue; }
+    echo "$(date '+%H:%M:%S') ws=$WS age=$(ps -o etime= -p "$WS" | tr -d ' ') cpu=$(ps -o pcpu= -p "$WS" | tr -d ' ') rss=$(( rss / 1024 ))M console=$(stat -f %Su /dev/console) load=$(sysctl -n vm.loadavg | awk '{print $2}') reports=$(reports) $(pipe)" >> "$LOG"
     sleep "$STEP"
 done
 echo "== $(date '+%H:%M:%S') the $HOURS h are over; WindowServer $WS still there. pipe: $(pipe)" >> "$LOG"
