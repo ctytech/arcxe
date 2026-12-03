@@ -1,7 +1,7 @@
 #!/bin/bash
 # One bring-up asked for by hand, on the machine with the card: writes the settings into /Library/ArcXe/config,
 # asks for the run, waits for its end, and prints how it ended and what the driver says of it. What the test scripts
-# do inside themselves (tests/metal/run_parts.sh: bring_up), as a tool of its own.
+# do with bring_up (tests/metal/bring_up.sh), as a tool of its own.
 # Usage: tools/arcxe-bringup.sh [-q] level=8 auto=0 [key=value ...]      (needs sudo without a password)
 #   -q   only the line the run ended with
 set -u

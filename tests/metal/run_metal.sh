@@ -17,16 +17,8 @@ say() { printf '%s\n' "$*"; }
 bad() { say "  FAIL $*"; fails=$((fails + 1)); }
 good() { say "  ok   $*"; }
 
-bring_up() {
-    printf '%s\n' "$@" | sudo tee /Library/ArcXe/config > /dev/null
-    local n0; n0=$(grep -c '== end\|== off' /Library/ArcXe/trace.log)
-    sudo sysctl debug.arcxe_run=1 > /dev/null
-    for _ in $(seq 1 600); do
-        [ "$(grep -c '== end\|== off' /Library/ArcXe/trace.log)" != "$n0" ] && break
-        perl -e 'select(undef,undef,undef,0.25)'
-    done
-    grep '== end\|== off' /Library/ArcXe/trace.log | tail -1 | sed 's/^\[ *[0-9]* ms\] //'
-}
+# shellcheck source=tests/metal/bring_up.sh
+. "$(dirname "$0")/bring_up.sh" || exit 1
 in_use() { sudo "$C" 2>&1 | sed -n 's/.*in use at open: //p' | head -1; }
 pids() { for p in WindowServer Dock Finder loginwindow SystemUIServer ControlCenter; do printf '%s=%s ' "$p" "$(pgrep -x "$p" | head -1)"; done; }
 reports() { ls /Library/Logs/DiagnosticReports ~/Library/Logs/DiagnosticReports 2>/dev/null | grep -E '\.(ips|crash|panic|diag|hang)$' | sort; }
