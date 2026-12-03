@@ -115,8 +115,6 @@ static bool has_extension(const VkExtensionProperties *list, uint32_t n, const c
  * build of Mesa says nothing by itself) goes to the driver's log. For finding out why a device could not be made
  * in a process that is not ours: a result code alone does not say which of some twenty steps it was.
  */
-extern void axm_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
 static VkBool32 VKAPI_CALL vk_said(VkDebugUtilsMessageSeverityFlagBitsEXT severity, VkDebugUtilsMessageTypeFlagsEXT types,
                                    const VkDebugUtilsMessengerCallbackDataEXT *data, void *user)
 {
@@ -505,7 +503,6 @@ int axm_buffer_wrap(struct axm_buffer *b, void *pointer, uint64_t size)
     {
         const VkResult r = note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf));
         if (r != VK_SUCCESS) {
-            extern void axm_error(const char *, ...);
             axm_error("no-copy buffer: vkCreateBuffer: %s", axm_vk_result(r));
             return -1;
         }
@@ -520,14 +517,12 @@ int axm_buffer_wrap(struct axm_buffer *b, void *pointer, uint64_t size)
             break;
         }
     if (mai.memoryTypeIndex == UINT32_MAX || req.size > size) {
-        extern void axm_error(const char *, ...);
         axm_error("no-copy buffer: no host memory type, or %llu bytes required for %llu", (unsigned long long)req.size,
                   (unsigned long long)size);
         axm_buffer_destroy(b);
         return -1;
     }
     {
-        extern void axm_error(const char *, ...);
         const VkResult r = note(vk.vkAllocateMemory(vk.dev, &mai, NULL, &b->mem));
         if (r != VK_SUCCESS) {
             axm_error("no-copy buffer: vkAllocateMemory of %llu bytes: %s", (unsigned long long)size, axm_vk_result(r));
@@ -539,7 +534,6 @@ int axm_buffer_wrap(struct axm_buffer *b, void *pointer, uint64_t size)
     b->size = size;
     b->map = pointer;
     {
-        extern void axm_error(const char *, ...);
         const VkResult r = note(vk.vkBindBufferMemory(vk.dev, b->buf, b->mem, 0));
         if (r != VK_SUCCESS) {
             axm_error("no-copy buffer: vkBindBufferMemory: %s", axm_vk_result(r));

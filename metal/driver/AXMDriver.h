@@ -48,7 +48,7 @@
 void axm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));       /* when ARCXE_METAL_LOG=1 */
 bool axm_tracing(void);                                                         /* ARCXE_METAL_TRACE=1 */
 void axm_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     /* a line per pass, draw, dispatch, copy */
-void axm_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     /* always: to the system log */
+/* axm_error, always to the system log: in axm_vk.h, which the C files include too */
 /*
  * Is a pipeline state whose function this driver could not translate or compile answered with a state that draws
  * nothing, instead of with nil and an error? Yes in a program that is on the list (the gate says so in the

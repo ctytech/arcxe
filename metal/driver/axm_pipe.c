@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "axm_vk.h"                     /* axm_error */
 #include "arcxe_metal.h"                /* ARCXE_ACCEL_CLIENT_TYPE: the driver's user client on the accelerator */
 #include "arcxe_pipe.h"                 /* ARCXE_DOOR_MARK, ARCXE_DOOR_SCANOUT, and ARCXE_PIPE_MARK_*: a mark's answer */
 
@@ -164,8 +165,6 @@ int axm_pipe_mark_ask(uint32_t surface_id)
     if (kr == KERN_SUCCESS)
         kr = IOConnectCallScalarMethod(connect, ARCXE_DOOR_MARK, in, 2, out, &outs);
     if (kr != KERN_SUCCESS) {
-        extern void axm_error(const char *, ...);
-
         axm_error("the display pipe took no mark that asks what it will do with a surface (%#x): no more marks", kr);
         atomic_store(&pipe_marks.on, false);
         atomic_store(&pipe_marks.flips, false);
@@ -191,8 +190,6 @@ int axm_pipe_scanout(uint32_t surface_id, uint64_t address, uint32_t width, uint
     if (kr == KERN_SUCCESS)
         kr = IOConnectCallScalarMethod(connect, ARCXE_DOOR_SCANOUT, in, 5, &err, &outs);
     if (kr != KERN_SUCCESS) {
-        extern void axm_error(const char *, ...);
-
         /* a kext that has no such call (an older one), or the pipe went: no flips from here on */
         axm_error("the display pipe was not to be told where surface %#x's frame is (%#x): frames are copied from here on",
                   surface_id, kr);

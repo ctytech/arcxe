@@ -54,6 +54,10 @@ const struct axm_vk_info *axm_vk_info(void);
 uint64_t axm_vk_allocated(void);    /* bytes of device memory this process holds */
 const char *axm_vk_result(VkResult r);
 
+/* The driver's error log (AXMDevice.m), always to the system log. Declared here and not in AXMDriver.h with its kin,
+ * so that the driver's C files (axm_vk.c, axm_pipe.c) have this one declaration too and their formats are checked. */
+void axm_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
 /* What the card can do with a format, and whether an image of this kind can be made at all. */
 void axm_vk_format(VkFormat format, VkFormatProperties *p);
 bool axm_vk_image_ok(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags, uint32_t samples,
