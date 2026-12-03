@@ -26,7 +26,7 @@ bool axm_pipe_on(void);                             /* marks are made */
 void axm_pipe_mark(uint32_t surface_id, bool busy); /* busy: the card is to write it; else: its memory holds the frame */
 
 /*
- * Frames shown where they were drawn (ArcXe 0.22.0, config display-flip=1; kexts/ArcXe/arcxe_pipe.h, "scanouts").
+ * Frames shown where they were drawn (config display-flip=1; kexts/ArcXe/arcxe_pipe.h, "scanouts").
  *
  * The frame of a display's surface went from the texture's image into the surface's memory (the card's copy at the
  * end of every command buffer that wrote it) and from there onto the screen (the pipe's copy). With the image made

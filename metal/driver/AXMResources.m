@@ -1121,7 +1121,7 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
         return "the card cannot draw into this pixel format";
     /* (a usage of "shader write" for a format with depth or stencil is taken and means nothing: no function can
      * write such a texture, and programs name the usage all the same; Apple's device makes the texture too) */
-    /* (nor is an sRGB format refused for it, since 2026-11-30: no Mac's card that is not Apple's writes one from a
+    /* (nor is an sRGB format refused for it: no Mac's card that is not Apple's writes one from a
      * function, and programs name all three usages all the same. AvatarKit, the Memoji pictures of Contacts and
      * Messages, makes its snapshot's RGBA8Unorm_sRGB target so and divides by the nil texture's width. A function
      * that does write such a texture is told at the draw or dispatch, as for every texture not made for it.) */

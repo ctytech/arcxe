@@ -52,16 +52,16 @@ void axm_pipe_setup(void)
         return;
     state = IORegistryEntryCreateCFProperty(service, CFSTR("ArcXePipe"), kCFAllocatorDefault, 0);
     if (state && CFGetTypeID(state) == CFDictionaryGetTypeID()) {
-        /* MarksAllowed: the test's pipe or the boot session's (0.14.0); ClientsAllowed alone from older kexts */
+        /* MarksAllowed: the test's pipe or the boot session's; ClientsAllowed alone from older kexts */
         CFTypeRef marks = CFDictionaryGetValue(state, CFSTR("MarksAllowed"));
         allowed = marks ? marks == kCFBooleanTrue : CFDictionaryGetValue(state, CFSTR("ClientsAllowed")) == kCFBooleanTrue;
-        /* (0.22.0: config display-flip=1) */
+        /* (config display-flip=1) */
         flips = CFDictionaryGetValue(state, CFSTR("FlipConfigured")) == kCFBooleanTrue;
     }
     if (state)
         CFRelease(state);
     if (allowed && compositor) {
-        /* WindowServer's sandbox refuses a client of the bare ArcXe service, after the kernel has made it (0.13.1:
+        /* WindowServer's sandbox refuses a client of the bare ArcXe service, after the kernel has made it (the system log:
          * "deny(1) iokit-open-user-client ArcXeUserClient"). Open the same client on the accelerator child, as the
          * ANV layer does (anv/arcxe/intel_arcxe.c). */
         io_service_t accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ArcXeAccelerator"));

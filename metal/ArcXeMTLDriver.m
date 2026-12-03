@@ -86,8 +86,8 @@ static bool gate_wait_for_card(mach_port_t port, const char **why)
         CFRelease(expected);
     *why = "the card was not ready in time";
     for (unsigned int i = 0; i < 4000 && !ready && !hopeless; i++) {
-        /* ArcXeBringUpEnded before ArcXeServing: the kernel sets ArcXeServing first and ArcXeBringUpEnded last
-         * (kernel 0.14.0), so an end read here makes the ArcXeServing read after it final. Read the other way round,
+        /* ArcXeBringUpEnded before ArcXeServing: the kernel sets ArcXeServing first and ArcXeBringUpEnded last,
+         * so an end read here makes the ArcXeServing read after it final. Read the other way round,
          * a bring-up that ended between the two reads looked like one that ended without serving: WindowServer was
          * refused its device the moment the card came (a boot of 2026-12-02), and CoreDisplay then aborted on the
          * AGDC object it had already opened. */
