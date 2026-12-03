@@ -41,7 +41,8 @@ INS=$(kmutil inspect -a x86_64 -A "$T/aux.kc" 2>/dev/null) || die "cannot inspec
 if [ $REMOVE -eq 0 ]; then
     printf '%s\n' "$INS" | grep -q "$ID" || { tail -25 "$T/kmutil.log"; die "kmutil left WakeDiag.kext out (log above); nothing was changed"; }
 fi
-for b in $BEFORE; do printf '%s\n' "$INS" | grep -q "$b" || die "$b would drop out of the collection; nothing was changed"; done
+# (each id whole: com.arcxe.driver.ArcXe is also the start of com.arcxe.driver.ArcXeFB)
+for b in $BEFORE; do printf '%s\n' "$INS" | grep -q "${b//./[.]}\b" || die "$b would drop out of the collection; nothing was changed"; done
 
 # The real one: the kext into place, the collection built beside the live one, then swapped.
 cp -p "$KC" "$KC.pre-wakediag" || die "could not keep a copy of the live collection; nothing was changed"
@@ -57,7 +58,7 @@ INS=$(kmutil inspect -a x86_64 -A "$NEWKC" 2>/dev/null) || { rm -f "$NEWKC"; die
 if [ $REMOVE -eq 0 ]; then printf '%s\n' "$INS" | grep -q "$ID" || { rm -f "$NEWKC"; die "WakeDiag.kext is not in the new collection; the live one is unchanged"; }
 else printf '%s\n' "$INS" | grep -q "$ID" && { rm -f "$NEWKC"; die "WakeDiag.kext is still in the new collection; the live one is unchanged"; }
 fi
-for b in $BEFORE; do printf '%s\n' "$INS" | grep -q "$b" || { rm -f "$NEWKC"; die "$b dropped out of the new collection; the live one is unchanged"; }; done
+for b in $BEFORE; do printf '%s\n' "$INS" | grep -q "${b//./[.]}\b" || { rm -f "$NEWKC"; die "$b dropped out of the new collection; the live one is unchanged"; }; done
 mv "$NEWKC" "$KC" || { rm -f "$NEWKC"; die "could not replace the collection"; }
 if [ $REMOVE -eq 1 ]; then echo "wakediag: removed; restart to unload it (previous collection: $KC.pre-wakediag)"
 else echo "wakediag: installed $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$EXT/WakeDiag.kext/Contents/Info.plist"); restart to load it (previous collection: $KC.pre-wakediag)"
