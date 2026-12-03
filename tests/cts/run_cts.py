@@ -46,6 +46,7 @@ import time
 BEGIN = "#beginTestCaseResult "
 END = "#endTestCaseResult"
 TERMINATE = "#terminateTestCaseResult"
+SESSION_END = "#endSession"               # written when deqp-vk closes its log, after it has printed its totals
 RESULT_RE = re.compile(r'<Result\s+StatusCode="([^"]+)"\s*>(.*?)</Result>', re.S)
 RUNNER_STATUSES = ("Crash", "Timeout", "NoStart", "Missing")
 
@@ -68,6 +69,7 @@ class LogReader:
         self.block = []
         self.finished = []
         self.last_end = None              # when the last finished case ended
+        self.session_ended = False        # the log's #endSession has been read
 
     def poll(self):
         try:
@@ -102,6 +104,8 @@ class LogReader:
                 self.last_end = now
                 self.open_case = None
                 self.block = []
+            elif line.startswith(SESSION_END):
+                self.session_ended = True
             elif self.open_case is not None:
                 self.block.append(line)
 
@@ -250,11 +254,14 @@ class Runner:
                 self.no_start = 0
             return [c for c in left if c != victim]
 
-        if ran and rc == 0:
-            # deqp-vk ended in good order and did not run everything it was given: names it does not know
+        if (ran and rc == 0) or (log.session_ended and said_done(base + ".out")):
+            # deqp-vk ended in good order and did not run everything it was given: names it does not know. Good order
+            # is exit status 0 after a case, or the end of its log's session after it printed that it was done and
+            # not aborted: it exits with 1 when a case of the list failed, and runs nothing from a list of names it
+            # does not know.
             for c in left:
                 self.record(c, "Missing", 0.0, proc_no, "deqp-vk ended without running it (not in this build's case tree?)")
-            self.event("process %d: %d case(s) not run by deqp-vk, first %s" % (proc_no, len(left), left[0]))
+            self.event("process %d: %d case(s) not run by deqp-vk, first %s (%s)" % (proc_no, len(left), left[0], killed or describe_rc(rc)))
             return []
         if ran:
             # died between two cases (for example while ending one after a lost device): nobody to blame
@@ -304,6 +311,17 @@ def last_lines(path, n):
             return [l for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()][-n:]
     except OSError:
         return []
+
+
+def said_done(path):
+    """True when deqp-vk printed "DONE!" and not "Test run was ABORTED!": it went through its whole list. (A run it
+    ended early, after a lost device or a ResourceError, prints both; a platform failure prints "ABORTED!".)"""
+    try:
+        with open(path, "rb") as f:
+            lines = set(l.strip() for l in f)
+    except OSError:
+        return False
+    return b"DONE!" in lines and b"Test run was ABORTED!" not in lines
 
 
 def indent(lines):
