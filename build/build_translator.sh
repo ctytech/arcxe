@@ -1,7 +1,8 @@
 #!/bin/bash
 # Builds the shader translator (translator/, LGPL-3.0-or-later: metal2vulkan with NullMoth's changes and their C
-# interface, copied unchanged from nullmoth/nvidia-macos-driver) as libnvmtl_translate.dylib for x86_64 macOS. It is a
-# library of its own, loaded by the Metal driver at run time; nothing of it is compiled into the driver.
+# interface, copied from nullmoth/nvidia-macos-driver, with this project's changes, which NOTICE lists) as
+# libnvmtl_translate.dylib for x86_64 macOS. It is a library of its own, loaded by the Metal driver at run time;
+# nothing of it is compiled into the driver.
 #
 # Usage: build/build_translator.sh <rust dir> [outdir] [fetch]
 #   <rust dir>   where the Rust parts are (out/rust): the standard library for x86_64-apple-darwin and the crates
