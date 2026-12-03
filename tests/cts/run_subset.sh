@@ -9,8 +9,8 @@
 #
 # Before each group the driver is brought up again (CTS_CONFIG, default "level=8 auto=0 client-any-user=1"), so
 # a group starts from a device nothing has used, and the driver's limit on log lines per bring-up starts anew.
-# When the script ends, the settings that were in /Library/ArcXe/config before are put back and the driver is
-# brought up with them once more.
+# When the script ends, the settings that were in /Library/ArcXe/config before are put back (the file is removed
+# again if there was none) and the driver is brought up with them once more.
 # After each group the old test client runs: its first line says how much memory the driver has in use, and its
 # checks say whether the device still serves. deqp-vk runs as the user who calls this script; nothing here runs
 # it as root.
@@ -58,13 +58,26 @@ client() {      # how much the driver has in use, and whether the old client's c
     sudo "$CLIENT" 2>&1 | grep -E 'in use at open|checks' | sed 's/^ *//' | tr '\n' ';'
 }
 
-# The machine is left as it was found: the settings that were there are put back when this script ends, however
-# it ends, and the driver is brought up with them, so that it no longer serves processes if it did not before.
-OLD_CONFIG=$(cat /Library/ArcXe/config 2>/dev/null)
+# The settings are left as they were found: when this script ends, however it ends, /Library/ArcXe/config holds the
+# same settings again, or is removed again if there was none, and the driver is brought up once more with those
+# settings (with none, every setting is at its default). With CTS_NO_BRINGUP=1 the script does not touch the file.
+HAD_CONFIG=; OLD_CONFIG=
+if [ -z "${CTS_NO_BRINGUP:-}" ] && [ -e /Library/ArcXe/config ]; then
+    HAD_CONFIG=1
+    OLD_CONFIG=$(sudo cat /Library/ArcXe/config) || { say "cannot read /Library/ArcXe/config"; exit 2; }
+fi
 restore() {
-    [ -n "$OLD_CONFIG" ] || return
-    if [ -z "${CTS_NO_BRINGUP:-}" ]; then
+    [ -z "${CTS_NO_BRINGUP:-}" ] || return
+    if [ -n "$HAD_CONFIG" ]; then
         say "   settings put back ($(echo $OLD_CONFIG)): $(bring_up "$OLD_CONFIG")"
+    else
+        local end
+        end=$(bring_up "")
+        if sudo rm -f /Library/ArcXe/config; then
+            say "   no settings before: brought up with the defaults, settings file removed: $end"
+        else
+            say "   no settings before: brought up with the defaults ($end), but /Library/ArcXe/config was not removed"
+        fi
     fi
 }
 trap restore EXIT
