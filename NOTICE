@@ -47,7 +47,7 @@ Direct Rendering Manager headers (MIT-style permission notice in each file)
 Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
   Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
   commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
-  - anv/anv-macos.patch holds this project's changes to 24 of Mesa's files (the build files, src/util,
+  - anv/anv-macos.patch holds this project's changes to 27 of Mesa's files (the build files, src/util,
     src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build,
     src/intel/vulkan, and two fixes that are not specific to macOS: one line of
     src/compiler/spirv/vtn_structured_cfg.c, and in src/intel/vulkan/genX_mi_builder.h a place for the command
