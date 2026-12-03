@@ -23,8 +23,8 @@
  *
  * The caller (the OS layer) is in the core, and no client may come in from xe_pm_suspend to the end of xe_pm_resume:
  * the card may be off in between. Video memory processes have mapped should not be written meanwhile: what a process
- * writes there after the copy is lost at the wake. (ArcXe 0.24.0 does not yet take those mappings away; the clients'
- * own work is stopped at the core, and WindowServer draws nothing while the displays are asleep.)
+ * writes there after the copy is lost at the wake. (Those mappings are not taken away; the clients' own work is
+ * stopped at the core, and WindowServer draws nothing while the displays are asleep.)
  */
 #include <string.h>
 
