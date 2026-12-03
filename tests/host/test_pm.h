@@ -280,3 +280,101 @@ static void test_pm_straggler(void)
     xe_file_close(xe, c2.xef);
     pm_down(xe, os);
 }
+
+/* The list of pieces grows at piece 0, 64, 128, 256, ...: the first time it does at a piece of the kind asked for. */
+static int pm_growth_at(const struct xe_pm *pm, bool special)
+{
+    u32 g, at;
+
+    for (g = 0, at = 0; at < pm->npieces; g++, at = at ? 2 * at : 64)
+        if ((pm->pieces[at].cpu || pm->pieces[at].skip) == special)
+            return (int)g;
+    return -1;
+}
+
+static int g_pm_fail_growth = -1;
+
+/* After "video memory to system memory" pm_plan allocates its special ranges, then the list of pieces as it grows */
+static void hook_pm_checkpoint(struct xe_os *os, const char *what)
+{
+    if (g_pm_fail_growth >= 0 && strstr(what, "video memory to system memory"))
+        os->heap_fail_after = os->heap_allocs + 1 + g_pm_fail_growth;
+}
+
+/* A sleep at which the list of pieces cannot grow the g-th time: nothing is kept, and nothing is left behind. */
+static void pm_plan_fails(struct xe_device *xe, struct xe_os *os, int g)
+{
+    const int live0 = os->heap_live;
+
+    g_pm_fail_growth = g;
+    os->checkpoint_hook = hook_pm_checkpoint;
+    CHECK(xe_pm_suspend(xe) == -XE_ENOMEM && xe->pm.how == XE_PM_LOST);
+    os->checkpoint_hook = NULL;
+    os->heap_fail_after = -1;
+    g_pm_fail_growth = -1;
+    CHECK(os->heap_live == live0);
+    mock_power_cycle(os);
+    CHECK(xe_pm_resume(xe) == -XE_ENODEV && xe->wedged);
+    mock_poke_pte(os, GUC_GGTT_TOP - 0x1000, 0);
+}
+
+/*
+ * Many chunks of page tables (an address space with tens of thousands of tables): at the wake the CPU puts every one
+ * back, the oldest too, which holds the copy engine's own root table, before the copy engine's first job. A sleep at
+ * which the list of pieces cannot grow, at a chunk or at an ordinary piece, leaves nothing behind.
+ */
+static void test_pm_many_chunks(void)
+{
+    struct xe_device xe_, *xe = &xe_;
+    u8 vbt[DISP_VBT_MAX], hedid[256];
+    struct xe_os *os = pm_up(xe, vbt, hedid);
+    const u32 want = 64, cap = (want + 1) * XE_PT_CHUNK_PAGES;
+    const struct xe_pt_chunk *c, *oldest = NULL;
+    struct xe_vm *vm = NULL;
+    struct xe_pt **pts;
+    u32 n = 0, i;
+    int special, ordinary;
+    u64 root0;
+
+    if (!os)
+        return;
+    CHECK(xe_vm_create(xe, 0, &vm) == 0);
+    pts = calloc(cap, sizeof(*pts));
+    CHECK(vm && pts);
+    if (!vm || !pts)
+        return;
+    while (xe->pt_pool.nchunks < want && n < cap && xe_pt_create(xe, vm, 0, &pts[n]) == 0)
+        n++;
+    for (c = xe->pt_pool.chunks; c; c = c->next)
+        oldest = c;
+    CHECK(xe->pt_pool.nchunks == want && oldest && xe->migrate->vm->root->chunk == oldest);
+    root0 = xe->migrate->vm->root->cpu[0];
+    CHECK(root0 != 0);
+    CHECK(xe_pm_suspend(xe) == 0 && xe->pm.how == XE_PM_KEPT);
+    special = pm_growth_at(&xe->pm, true);
+    mock_power_cycle(os);
+    CHECK(xe_pm_resume(xe) == 0 && !xe->wedged);
+    CHECK(xe->pm.cpu_bytes >= (u64)want * XE_PT_CHUNK_SIZE);
+    CHECK(xe->migrate->vm->root->cpu[0] == root0);
+    CHECK(special >= 0);
+    if (special >= 0)
+        pm_plan_fails(xe, os, special);
+    for (i = 0; i < n; i++)
+        xe_pt_destroy(xe, vm, pts[i]);
+    free(pts);
+    xe_vm_destroy(xe, vm);
+    pm_down(xe, os);
+
+    /* a device without them: its list of pieces grows at an ordinary piece */
+    os = pm_up(xe, vbt, hedid);
+    if (!os)
+        return;
+    CHECK(xe_pm_suspend(xe) == 0 && xe->pm.how == XE_PM_KEPT);
+    ordinary = pm_growth_at(&xe->pm, false);
+    mock_power_cycle(os);
+    CHECK(xe_pm_resume(xe) == 0 && !xe->wedged);
+    CHECK(ordinary >= 0);
+    if (ordinary >= 0)
+        pm_plan_fails(xe, os, ordinary);
+    pm_down(xe, os);
+}

@@ -9,7 +9,7 @@
 #define MOCK_MAX_PAGES      65536
 #define MOCK_MAX_WRITE_LOG  4096
 #define MOCK_FB_GGTT        0x00800000u
-#define MOCK_MAX_VRAM_MAPS  64
+#define MOCK_MAX_VRAM_MAPS  128         /* BAR 2 windows, as the kext's ARCXE_MAX_VRAM_MAPS */
 #define MOCK_MAX_CTX        1024        /* context IDs the model's GuC keeps; the real one takes any below GUC_ID_MAX */
 #define MOCK_TLB_ENTRIES    16384       /* per engine */
 #define MOCK_ENGINES        2

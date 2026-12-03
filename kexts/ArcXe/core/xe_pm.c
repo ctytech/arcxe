@@ -89,9 +89,8 @@ struct pm_special {
     volatile u64 *cpu;          /* the window the CPU writes it back through; NULL: not kept */
 };
 
-#define PM_MAX_SPECIAL  64
-
-static u32 pm_specials(struct xe_device *xe, struct pm_special *sp)
+/* sp has room for cap ranges: every chunk of page tables (xe->pt_pool.nchunks), the copy engine's tables and batches */
+static u32 pm_specials(struct xe_device *xe, struct pm_special *sp, u32 cap)
 {
     const struct xe_migrate *m = xe->migrate;
     const struct xe_pt_chunk *c;
@@ -101,7 +100,7 @@ static u32 pm_specials(struct xe_device *xe, struct pm_special *sp)
      * Every chunk of page tables: the copy engine's root is in one, and its walk must find it before the first
      * job. The other address spaces' tables come along: one way back is as good as the other for them.
      */
-    for (c = xe->pt_pool.chunks; c && n < PM_MAX_SPECIAL - 2; c = c->next) {
+    for (c = xe->pt_pool.chunks; c && n < cap - 2; c = c->next) {
         sp[n].start = c->offset;
         sp[n].end = c->offset + XE_PT_CHUNK_SIZE;
         sp[n].cpu = (volatile u64 *)c->cpu;
@@ -130,12 +129,17 @@ static u32 pm_specials(struct xe_device *xe, struct pm_special *sp)
 static int pm_plan(struct xe_device *xe, struct xe_pm *pm)
 {
     const struct xe_vram_mgr *mgr = &xe->vram_mgr;
-    struct pm_special sp[PM_MAX_SPECIAL];
-    const u32 nsp = pm_specials(xe, sp);
+    const u32 cap = xe->pt_pool.nchunks + 2;
+    struct pm_special *sp = xe_os_alloc(xe->os, sizeof(*sp) * cap);
     u64 at = 0;
-    u32 i;
-    int ret;
+    u32 i, nsp;
+    int ret = 0;
 
+    if (!sp) {
+        xe->heap_fail++;
+        return -XE_ENOMEM;
+    }
+    nsp = pm_specials(xe, sp, cap);
     for (i = 0; i <= mgr->nfree; i++) {
         const u64 end = ALIGN(i < mgr->nfree ? mgr->free[i].start : mgr->size, (u64)SZ_64K);
         u64 p = ALIGN_DOWN(at, (u64)SZ_64K);
@@ -156,7 +160,7 @@ static int pm_plan(struct xe_device *xe, struct xe_pm *pm)
                     cpu = sp[k].cpu ? sp[k].cpu + (p - sp[k].start) / sizeof(u64) : NULL;
                     ret = piece_add(xe, pm, p, piece_end - p, cpu, !sp[k].cpu);
                     if (ret)
-                        return ret;
+                        goto out;
                     break;
                 }
                 if (sp[k].start > p && sp[k].start < piece_end)
@@ -167,12 +171,14 @@ static int pm_plan(struct xe_device *xe, struct xe_pm *pm)
                     piece_end = p + XE_PM_PIECE_MAX;
                 ret = piece_add(xe, pm, p, piece_end - p, NULL, false);
                 if (ret)
-                    return ret;
+                    goto out;
             }
             p = piece_end;
         }
     }
-    return 0;
+out:
+    xe_os_free(xe->os, sp, sizeof(*sp) * cap);
+    return ret;
 }
 
 /* --- the global GTT ----------------------------------------------------------------------------------------------- */

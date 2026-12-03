@@ -4266,6 +4266,7 @@ int main(int argc, char **argv)
     RUN(test_pm_sleep_wake());
     RUN(test_pm_wake_fails());
     RUN(test_pm_straggler());
+    RUN(test_pm_many_chunks());
     RUN(test_boot_session());
     RUN(test_real_firmware(real_fw));
     RUN(test_real_firmware_level3(real_fw));
