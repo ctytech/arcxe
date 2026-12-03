@@ -64,7 +64,7 @@ desktop() {
         [ -n "$why" ] && no "the display pipe was not made: $why"
         v=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(Begun|Completed|Failed|Pixels|CopyPasses|CopyMicroseconds|CopyLastMicroseconds|CopyMaxMicroseconds|ScreenMiBReadMicroseconds|ScreenMiBWriteMicroseconds|ScreenMiBWordWriteMicroseconds|SourceMiBReadMicroseconds)"=' | tr '\n' ' ')
         [ -n "$v" ] && echo "  display pipe, frames so far: $v"
-        # (ArcXe 0.22.0, display-flip=1: frames shown where they were drawn instead of copied)
+        # (display-flip=1: frames shown where they were drawn instead of copied)
         f=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXePipe" = ' | tr ',{}' '\n\n\n' | grep -E '^"(FlipConfigured|Flips|FlipsMissed|FlipsLate|FlipsUndoneByACopy|FlipsRefusedByTheCore|ScanoutsNow|ScanoutPins|ScanoutUnpins|ScanoutCallsFailed|ScanoutCallsNotListenedTo|MarksAnsweredFlip|MarksAnsweredCopy|CursorPlaneCalls|CursorPlaneTaken)"=' | tr '\n' ' ')
         case "$f" in *'"FlipConfigured"=Yes'*)
             echo "  frames shown where they were drawn (display-flip=1): $f"
@@ -110,7 +110,7 @@ programs() {
     fi
     holders=$(ioreg -r -c ArcXe -l -w0 2>/dev/null | sed -n 's/.*"IOUserClientCreator" = "pid \([0-9]*\), \(.*\)"$/\2 (\1)/p' | sort | uniq -c | awk '{ n = $1; $1 = ""; sub(/^ /, ""); printf "%s x%d; ", $0, n }')
     echo "  connections open now: ${holders:-none}"
-    # (ArcXe 0.21.0: the kext's own account, brought up to date by the read of debug.arcxe_agdc above)
+    # (the kext's own account, brought up to date by the read of debug.arcxe_agdc above)
     now=$(ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | sed -n 's/.*"ArcXeClientsNow" = {\(.*\)}.*/\1/p')
     if [ -n "$now" ]; then
         num() { printf '%s' "$now" | tr ',' '\n' | sed -n "s/^\"$1\"=\([0-9]*\)$/\1/p" | head -1; }
@@ -130,7 +130,7 @@ programs() {
     [ -n "$gates" ] && { echo "  refused after the gate said yes:"; printf '%s\n' "$gates" | sed 's/^/    /'; }
 }
 report() {
-    # (the pipe's counters in the registry are those of the end of the bring-up until this is read: ArcXe 0.16.0)
+    # (the pipe's counters in the registry are those of the end of the bring-up until this is read)
     sysctl -n debug.arcxe_agdc >/dev/null 2>&1
     echo "== ArcXe report, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
     echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)), $(uname -m), Darwin $(uname -r)"
@@ -166,21 +166,21 @@ report() {
     ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplay"' | sed -e 's/^ *"ArcXeDisplay" = {//' -e 's/}$//' -e 's/,"/\
   "/g' -e 's/^"/  "/'
     echo
-    # (a second monitor, on the driver's second head: ArcXe 0.19.0, config display-heads=2)
+    # (a second monitor, on the driver's second head: config display-heads=2)
     if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeDisplaySecond"'; then
         echo "== mode setting, the second monitor (ArcXeDisplaySecond)"
         ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplaySecond"' | sed -e 's/^ *"ArcXeDisplaySecond" = {//' -e 's/}$//' -e 's/,"/\
   "/g' -e 's/^"/  "/'
         echo
     fi
-    # (a third monitor, on the driver's third head: ArcXe 0.23.0, config display-heads=3, or lit by hand)
+    # (a third monitor, on the driver's third head: config display-heads=3, or lit by hand)
     if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeDisplayThird"'; then
         echo "== mode setting, the third monitor (ArcXeDisplayThird)"
         ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplayThird"' | sed -e 's/^ *"ArcXeDisplayThird" = {//' -e 's/}$//' -e 's/,"/\
   "/g' -e 's/^"/  "/'
         echo
     fi
-    # (hot-plug: ArcXe 0.20.0, config display-hotplug=1. Reading the sysctl above brought its counts up to date)
+    # (hot-plug: config display-hotplug=1. Reading the sysctl above brought its counts up to date)
     if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeHotplug"'; then
         echo "== hot-plug (ArcXeHotplug)"
         ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeHotplug"' | sed -e 's/^ *"ArcXeHotplug" = {//' -e 's/}$//' -e 's/,"/\

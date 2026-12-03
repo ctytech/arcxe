@@ -30,8 +30,8 @@
 # What goes where:
 #   /Library/GPUBundles/ArcXeMTLDriver.bundle     owned by root, readable by everyone, writable by nobody else;
 #                                                 with --webkit a link to the bundle in CoreTypes' folder (above)
-#   /Library/GPUBundles/ArcXeMTLDriver.allow      one process name per line, owned by root. Beside the bundle since
-#                                                 2026-11-29, because a sandboxed process (a browser's GPU process) may
+#   /Library/GPUBundles/ArcXeMTLDriver.allow      one process name per line, owned by root. Beside the bundle
+#                                                 because a sandboxed process (a browser's GPU process) may
 #                                                 read /Library/GPUBundles and nothing of /Library/ArcXe; the lines
 #                                                 of a list at the old place, /Library/ArcXe/metal-allow, are moved over
 # Metal loads the bundle only while ArcXe's accelerator service is in the registry (README.md, "Metal"): installing

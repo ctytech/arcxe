@@ -17,8 +17,8 @@
 #   close     the holder closes its connections and lives: nothing is withdrawn; then it exits: nothing either
 #   exit      the holder exits without closing anything: the session over, both objects gone
 #   term      the holder ends by SIGTERM in a long pipe wait: the session over, both objects gone
-#   bringup   a bring-up asked for while the holder has the device open (0.15.2): refused, and nothing of the session
-#             is withdrawn by the asking; until 0.15.1 the pipe and the accelerator went before the refusal came
+#   bringup   a bring-up asked for while the holder has the device open: refused, and nothing of the session is
+#             withdrawn by the asking (the pipe and the accelerator stay)
 # At the end the config is put back to level=2 auto=0.
 set -u
 R=${1:?arcxe-rehearse}

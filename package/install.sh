@@ -19,8 +19,8 @@
 #                      for every name that begins so). Untried programs find what is not in the driver yet.
 #   --all              with --desktop --apps: EVERY program, not a list of names: a star alone on the list, and off
 #                      it again the two processes a login session cannot do without, loginwindow and SecurityAgent
-#                      (ArcXe 0.21.0 serves 512 connections where it served 64; README.md, "Programs on the
-#                      card", says what was tried so and what a program still finds missing).
+#                      (the driver serves up to 512 connections; README.md, "Programs on the card", says what
+#                      was tried so and what a program still finds missing).
 #   --deny <name>      with --desktop --apps: not this process, whatever else the list says (a star at the end as
 #                      for --allow). For a program that does not get on with the driver while every other has it.
 #   --webkit           with --desktop --apps: WebKit's GPU process too (Safari, Mail, every program's web views):
