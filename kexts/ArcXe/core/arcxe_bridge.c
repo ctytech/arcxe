@@ -66,6 +66,9 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .pc_wait_ms = opt->pcWaitMs,
         .no_low_latency = opt->noLowLatency,
         .all_low_latency = opt->allLowLatency,
+        .media = opt->media,
+        .media_no_irq = opt->mediaNoIrq,
+        .media_no_lrc = opt->mediaNoLrc,
         .display_place_offset = opt->displayPlaceOffset,
         .display_place_bytes = opt->displayPlaceBytes,
         .display_force_ports = opt->displayForcePorts,
@@ -296,6 +299,60 @@ void arcxe_core_info(const void *core, struct ArcXeInfo *info)
         info->ctTargetBeyondBar = t->target_beyond_bar;
         for (i = 0; i < 4; i++)
             info->ctMicroseconds[i] = t->exec_us[i];
+    }
+
+    {
+        /* the video engines (xe_media.c) */
+        const struct xe_mediatest *m = &xe->media;
+        const struct xe_hw_engine *hwe;
+        unsigned int id, n = 0;
+        size_t used = 0;
+
+        info->mdWanted = xe->opt.media;
+        info->mdOffered = m->offered;
+        info->mdIrq = m->irq;
+        info->mdEnginesOk = m->engines_ok;
+        info->mdBatchOk = m->batch_ok;
+        info->mdLrcOk = m->lrc_ok;
+        info->mdClientOk = m->client_ok;
+        info->mdFailedStage = (uint32_t)m->failed;
+        info->mdFailedName = m->failed ? xe_stage_name(m->failed) : "";
+        info->mdError = m->error;
+        info->mdEngines = m->engines;
+        info->mdDecoders = m->decoders;
+        info->mdEnhancers = m->enhancers;
+        info->mdEngineRegisters = m->engine_checked;
+        info->mdEngineRegistersWrong = m->engine_mismatches;
+        info->mdWhitelistEntries = m->whitelist_entries;
+        info->mdBatchInterrupts = m->batch_irqs;
+        for (i = 0; i < 12; i++)
+            info->mdBatchMicroseconds[i] = m->batch_us[i];
+        info->mdLrcClasses = m->lrc_classes;
+        info->mdLrcJobs = m->lrc_jobs;
+        info->mdClientListed = m->client_engines_listed;
+        info->mdClientContexts = m->client_queues;
+        info->mdClientJobs = m->client_jobs;
+        info->mdClientValues = m->client_values;
+        info->mdClientWrong = m->client_wrong;
+        info->mdClientSpread = m->client_spread;
+        info->mdNames[0] = 0;
+        for (id = 0; id < XE_NUM_HW_ENGINES; id++) {
+            size_t len;
+
+            hwe = &xe->gt.hw_engines[id];
+            if (!hwe->name || !hwe->ring_enabled || !xe_hw_engine_is_media(hwe) || n >= 12)
+                continue;
+            info->mdUserInterrupts[n] = hwe->irq_user;
+            info->mdClientContextsNow[n] = hwe->user_queues;
+            len = strlen(hwe->name);
+            if (used + len + 2 < sizeof(info->mdNames)) {
+                if (used)
+                    info->mdNames[used++] = ' ';
+                memcpy(info->mdNames + used, hwe->name, len + 1);
+                used += len;
+            }
+            n++;
+        }
     }
 
     {
@@ -1084,6 +1141,30 @@ void arcxe_core_pm_state(const void *core, struct ArcXePmState *out)
 
         for (i = 0; i + 1 < sizeof(out->failedAt) && pm->failed_at[i]; i++)
             out->failedAt[i] = pm->failed_at[i];
+    }
+}
+
+void arcxe_core_media_status(void *core, struct arcxe_media_status *out)
+{
+    struct xe_device *xe = core;
+    const struct xe_mediatest *m = &xe->media;
+    unsigned int id;
+
+    memset(out, 0, sizeof(*out));
+    out->wanted = xe->opt.media;
+    out->failedName = m->failed ? xe_stage_name(m->failed) : "";
+    out->error = m->error;
+    out->serving = xe->serving && !xe->wedged && !xe->pm.suspended;
+    out->offered = m->offered;
+    for (id = 0; id < XE_NUM_HW_ENGINES && out->engines < 12; id++) {
+        const struct xe_hw_engine *hwe = &xe->gt.hw_engines[id];
+
+        if (!hwe->name || !hwe->ring_enabled || !xe_hw_engine_is_media(hwe))
+            continue;
+        out->name[out->engines] = hwe->name;
+        out->userInterrupts[out->engines] = hwe->irq_user;
+        out->contexts[out->engines] = hwe->user_queues;
+        out->engines++;
     }
 }
 

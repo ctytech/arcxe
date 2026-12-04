@@ -410,7 +410,16 @@ void xe_gt_job_log_state(struct xe_device *xe, const struct xe_exec_queue *q, co
             xe_lrc_read_ctx_reg(lrc, CTX_RING_HEAD), xe_lrc_read_ctx_reg(lrc, CTX_RING_TAIL),
             xe_lrc_read_ctx_reg(lrc, CTX_RING_START), xe_lrc_read_ctx_reg(lrc, CTX_RING_CTL),
             xe_lrc_read_ctx_reg(lrc, CTX_PDP0_UDW), xe_lrc_read_ctx_reg(lrc, CTX_PDP0_LDW), lrc->ring.tail);
-    xe_hw_engine_log_state(xe, q->hwe, why);
+    {
+        /* a video engine's registers are in a well of its own, which the callers' wells do not include */
+        const bool own_well = xe_hw_engine_is_media(q->hwe);
+
+        if (!own_well || !xe_force_wake_get(xe, q->hwe->domain)) {
+            xe_hw_engine_log_state(xe, q->hwe, why);
+            if (own_well)
+                xe_force_wake_put(xe, q->hwe->domain);
+        }
+    }
     xe_guc_ct_log_state(xe, why);
     xe_info(xe, "GuC status %#x, scratch 15 %#x; fault register %#x, fault address data %#x %#x; RC control %#x, "
             "RC state %#x, power gating %#x, GT core status %#x", xe_mmio_read32(xe, GUC_STATUS),
@@ -2017,8 +2026,12 @@ static int record_default_lrc(struct xe_device *xe, struct xe_hw_engine *hwe, u3
     xe_os_checkpoint(xe->os, hwe->class == XE_ENGINE_CLASS_RENDER ?
                      (wa_batch_ggtt ? "default-lrc: render engine, first context: the workaround batch" :
                                       "default-lrc: render engine, first context: its registers and a job") :
+                     hwe->class == XE_ENGINE_CLASS_COPY ?
                      (wa_batch_ggtt ? "default-lrc: copy engine, first context: the workaround batch" :
-                                      "default-lrc: copy engine, first context: its registers and a job"));
+                                      "default-lrc: copy engine, first context: its registers and a job") :
+                     hwe->class == XE_ENGINE_CLASS_VIDEO_DECODE ?
+                         "default-lrc: a video decoder, first context: the workaround batch" :
+                         "default-lrc: a video enhancer, first context: the workaround batch");
     ret = lrc_job(xe, q, wa_batch_ggtt ? wa_batch_ggtt : batch_ggtt, "the first context");
     if (ret)
         goto out;
@@ -2218,6 +2231,47 @@ out:
     return ret;
 }
 
+/*
+ * The default image of one more class, recorded the way level 8 records the render and the copy engine's (Linux:
+ * xe_gt_record_default_lrcs with emit_wa_job, which does this for every class the card has): on hwe, an engine of the
+ * class that is set up, from a context whose first job is the batch that loads the class's context registers. The
+ * image goes into the GuC's golden contexts. The caller holds the GT's wells and the engine's own. For the video
+ * classes (xe_media.c).
+ */
+int xe_gt_record_class_lrc(struct xe_device *xe, struct xe_hw_engine *hwe)
+{
+    const size_t wa_size = SZ_4K;
+    struct xe_bo *batch = NULL, *wa = NULL;
+    u32 len;
+    int ret;
+
+    if (!hwe->name || !hwe->ring_enabled || xe->gt.default_lrc[hwe->class])
+        return -XE_EINVAL;
+    /* a list that would not fit the page: the video classes' are a handful of registers and no state instructions */
+    if (1 + 2 * (size_t)hwe->reg_lrc.count + 1 > wa_size / sizeof(u32) || hwe->class == XE_ENGINE_CLASS_RENDER)
+        return -XE_E2BIG;
+
+    ret = xe_bo_create(xe, SZ_4K, XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT, &batch);
+    if (!ret)
+        ret = xe_bo_create(xe, wa_size, XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT, &wa);
+    if (ret)
+        goto out;
+    *(u32 *)batch->vaddr = MI_BATCH_BUFFER_END;
+    memset(wa->vaddr, 0, wa_size);
+    len = wa_batch_fill(xe, hwe, wa->vaddr);
+    xe_info(xe, "%s: the workaround batch loads %u register(s) and is %u dwords long", hwe->name, hwe->reg_lrc.count,
+            len);
+    ret = record_default_lrc(xe, hwe, batch->ggtt, wa->ggtt);
+    if (!ret) {
+        xe_os_checkpoint(xe->os, "default-lrc: the image goes into the GuC's golden contexts");
+        xe_guc_ads_populate_post_load(xe);
+    }
+out:
+    xe_bo_put(xe, wa);
+    xe_bo_put(xe, batch);
+    return ret;
+}
+
 void xe_gt_default_lrcs_fini(struct xe_device *xe)
 {
     unsigned int class;
@@ -2288,18 +2342,25 @@ void xe_gt_fini(struct xe_device *xe)
     /* clients first: closing them takes their contexts back from the GuC */
     xe_client_test_abort(xe);
     xe_state_test_abort(xe);
+    xe_media_test_abort(xe);
     while (xe->files)
         xe_file_close(xe, xe->files);
     xe->serving = false;
+    xe->media.offered = false;
+    xe->media.irq = false;
     gt_context_release(xe);
     xe_migrate_fini(xe);
     xe_guc_pc_fini(xe);
     xe_guc_stop(xe);
     xe_guc_submit_fini(xe);
-    if (rcs0(xe)->name)
-        xe_hw_engine_fini(xe, rcs0(xe));
-    if (bcs0(xe)->name)
-        xe_hw_engine_fini(xe, bcs0(xe));
+    {
+        /* every engine that was set up: the two of the levels, and the video engines of the media stages */
+        struct xe_hw_engine *hwe;
+        unsigned int id;
+
+        for_each_hw_engine(hwe, xe, id)
+            xe_hw_engine_fini(xe, hwe);
+    }
     xe_gt_default_lrcs_fini(xe);
     xe_sync_fini(xe);
 }

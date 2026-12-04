@@ -70,6 +70,10 @@
  *   8  state: the register state a 3D job relies on. The GT's workarounds and tunings, the engines' whitelists, the
  *      context workarounds recorded into the default context images, the MOCS table, the GuC's frequency control
  *      started, and a timer that takes a context away when its job has run for too long with nobody waiting
+ * Not a level of its own: with media=1 in the config a level 8 run goes on to the video engines (xe_media.c). They
+ * are set up, each runs a batch, their classes' default context images are recorded, and a client inside the driver
+ * runs jobs on them; then processes are offered them. A stage of these that fails leaves the device serving without
+ * video engines.
  */
 #define XE_LEVEL_OFF    0
 #define XE_LEVEL_PROBE  1
@@ -129,6 +133,10 @@ enum xe_stage {
     XE_STAGE_MOCS,          /* the MOCS table programmed; its registers read back */
     XE_STAGE_GUC_PC,        /* the GuC's frequency control started; limits set; the frequency read idle and under load */
     XE_STAGE_JOB_TIMER,     /* a job that never ends, with nobody waiting: the timer took its context away */
+    XE_STAGE_MEDIA_ENGINES, /* the video engines (decoders, enhancers) set up for execlist-mode submission */
+    XE_STAGE_MEDIA_BATCH,   /* every video engine executed a batch, and its user interrupt came for it */
+    XE_STAGE_MEDIA_LRC,     /* the default context images of the two video classes recorded and given to the GuC */
+    XE_STAGE_MEDIA_CLIENT,  /* a client ran jobs on every video engine through the calls; processes are offered them */
     XE_STAGE_COUNT
 };
 
@@ -159,7 +167,8 @@ struct xe_device_info {
 enum xe_fw_domain_id {
     XE_FW_GT = 0,
     XE_FW_RENDER,
-    XE_FW_MEDIA_VDBOX0,         /* one well per video decoder, and per video enhancer: only woken by level 8 */
+    XE_FW_MEDIA_VDBOX0,         /* one well per video decoder, and per video enhancer: woken by level 8 for the
+                                   GT's workarounds, and by whoever touches that engine's registers (xe_media.c) */
     XE_FW_MEDIA_VDBOX7 = XE_FW_MEDIA_VDBOX0 + 7,
     XE_FW_MEDIA_VEBOX0,
     XE_FW_MEDIA_VEBOX3 = XE_FW_MEDIA_VEBOX0 + 3,
@@ -281,6 +290,7 @@ struct xe_hw_engine {
     bool ring_enabled;
     /* interrupts (level 7) */
     struct xe_exec_queue *irq_queues;   /* clients' contexts on it with jobs not seen to finish (Linux: fence_irq) */
+    u32 user_queues;            /* clients' contexts on it (xe_exec.c): what a queue with several placements goes by */
     u32 irq_user;               /* user interrupts: a job's end */
     u32 irq_other;              /* any other vector it raised */
 };
@@ -1058,6 +1068,37 @@ struct xe_statetest {
     u32 checks, mismatches;
 };
 
+/*
+ * The video engines (xe_media.c): what the media stages did and found. `offered` is what the rest of the driver
+ * asks: a client may name a video engine (xe_exec.c) and is told of them (xe_query.c) only while it is set.
+ */
+#define XE_MEDIA_MAX_ENGINES    12          /* eight decoders and four enhancers: what a DG2's fuses can leave */
+
+struct xe_mediatest {
+    struct xe_file *xef;        /* the client of the last stage, while it is open */
+    bool engines_ok, batch_ok, lrc_ok, client_ok;
+    bool irq;                   /* the video engines' user interrupts are enabled and unmasked */
+    bool offered;               /* clients may use the video engines */
+    enum xe_stage failed;       /* the media stage that failed (XE_STAGE_NONE: none), and why */
+    int error;
+    /* media-engines */
+    u32 engines, decoders, enhancers;       /* set up */
+    u32 engine_entries, engine_checked, engine_mismatches;  /* their workaround registers, read back */
+    u32 whitelist_entries;
+    /* media-batch */
+    u32 batch_value[XE_MEDIA_MAX_ENGINES], batch_result[XE_MEDIA_MAX_ENGINES], batch_us[XE_MEDIA_MAX_ENGINES];
+    u32 batch_irqs;             /* engines whose user interrupt arrived for the batch */
+    u32 batch_woken;            /* ... and ended the sleep of the wait for it (a short job can be over before) */
+    /* media-lrc */
+    u32 lrc_classes;            /* classes with a recorded default image */
+    u32 lrc_jobs;               /* jobs of contexts made from the images, one on each engine */
+    /* media-client */
+    u32 client_engines_listed, client_queues, client_jobs, client_values, client_wrong;
+    u32 client_spread;          /* engines of the decode class that queues with every placement were put on */
+    u32 client_irq_sleeps;      /* its waits that an interrupt ended */
+    u32 checks, mismatches;
+};
+
 /* --- the device --------------------------------------------------------------------------------------------- */
 /* Switches for experiments on hardware; all zero is the normal sequence. Set from /Library/ArcXe/config. */
 struct xe_options {
@@ -1116,6 +1157,11 @@ struct xe_options {
                                        finding out, in one run, what a card makes of each of them */
     unsigned int pc_wait_ms;        /* how long the GuC's frequency control is given to report a state (0: Linux's
                                        5 ms) */
+    /* the video engines (xe_media.c) */
+    unsigned int media;             /* config media=1: after level 8's stages, set the video engines up and offer them */
+    unsigned int media_no_irq;      /* a control: their interrupts are left masked; stage media-batch must fail */
+    unsigned int media_no_lrc;      /* a control: no default image is recorded for their classes; stage media-lrc must
+                                       fail */
     /* mode setting: video memory kept out of use from the start for the second head's framebuffers, so that a
      * framebuffer driver can be told where a second monitor's screen will be before the card is touched (0: none) */
     u64 display_place_offset, display_place_bytes;
@@ -1164,6 +1210,7 @@ struct xe_device {
     struct xe_irqtest irqtest;
     struct xe_job_timer job_timer;
     struct xe_statetest statetest;
+    struct xe_mediatest media;      /* the video engines (xe_media.c) */
     struct xe_pm pm;                /* sleep and wake (xe_pm.c) */
 
     /* clients (level 6) */
@@ -1711,6 +1758,7 @@ void xe_irq_uninstall(struct xe_device *xe);
 void xe_irq_suspend(struct xe_device *xe);
 void xe_irq_resume(struct xe_device *xe, bool guc, bool hwe);
 void xe_irq_enable_hwe(struct xe_device *xe);
+void xe_irq_disable_media(struct xe_device *xe);
 void xe_irq_handler(void *arg);
 void xe_irq_wake(struct xe_device *xe);
 int  xe_irq_wait(struct xe_device *xe, u32 timeout_us);
@@ -1763,6 +1811,18 @@ int  xe_gt_state_mocs(struct xe_device *xe);
 int  xe_gt_state_guc_pc(struct xe_device *xe);
 int  xe_gt_state_job_timer(struct xe_device *xe);
 void xe_state_test_abort(struct xe_device *xe);
+
+/* xe_media.c: the video engines, after level 8 (config media=1) */
+int  xe_gt_media_engines(struct xe_device *xe);
+int  xe_gt_media_batch(struct xe_device *xe);
+int  xe_gt_media_lrc(struct xe_device *xe);
+int  xe_gt_media_client(struct xe_device *xe);
+void xe_media_withdraw(struct xe_device *xe, enum xe_stage failed, int error);
+void xe_media_test_abort(struct xe_device *xe);
+static inline bool xe_hw_engine_is_media(const struct xe_hw_engine *hwe)
+{
+    return hwe->class == XE_ENGINE_CLASS_VIDEO_DECODE || hwe->class == XE_ENGINE_CLASS_VIDEO_ENHANCE;
+}
 void xe_gt_state_lists_init(struct xe_device *xe);
 /* Does this bring-up go on to level 8's stages? Then it is their last one that lets processes in. */
 static inline bool xe_state_wanted(const struct xe_device *xe)
@@ -1780,6 +1840,7 @@ void xe_client_test_abort(struct xe_device *xe);
 /* xe_gt.c, xe_uc.c */
 int  xe_gt_record_default_lrcs(struct xe_device *xe);
 int  xe_gt_rerecord_default_lrcs(struct xe_device *xe, void *old_image[XE_ENGINE_CLASS_MAX]);
+int  xe_gt_record_class_lrc(struct xe_device *xe, struct xe_hw_engine *hwe);
 int  xe_gt_lrc_wait_saved(struct xe_device *xe, const struct xe_exec_queue *q, u32 timeout_us);
 u32  xe_lrc_emit_hwe_state_instructions(const struct xe_device *xe, const struct xe_hw_engine *hwe, u32 *cs);
 u32  xe_lrc_count_state_instructions(const void *image, size_t size, u32 *total);

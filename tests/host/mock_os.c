@@ -475,9 +475,30 @@ static void irq_set_dw(struct xe_os *os, unsigned int bank, u32 bit)
     irq_eval(os);
 }
 
+/* Where a source shows in GT_INTR_DW: the render engine, the copy engine and the GuC in the first, the video
+ * engines in the second (the decoders from bit 0 up, the enhancers from bit 31 down). */
+static unsigned int irq_source_bank(unsigned int src)
+{
+    return src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_GUC ? 1 : 0;
+}
+
 static u32 irq_source_bit(unsigned int src)
 {
+    if (src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_VECS(0))
+        return INTR_VCS(src - MOCK_IRQ_VCS(0));
+    if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC)
+        return INTR_VECS(src - MOCK_IRQ_VECS(0));
     return src == MOCK_IRQ_RCS ? INTR_RCS0 : src == MOCK_IRQ_BCS ? INTR_BCS(0) : INTR_GUC;
+}
+
+/* What a source's identity names: its class in 18:16 and its instance in 25:20. */
+static u32 irq_source_identity(unsigned int src)
+{
+    if (src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_VECS(0))
+        return (1u << 16) | ((src - MOCK_IRQ_VCS(0)) << 20);
+    if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC)
+        return (2u << 16) | ((src - MOCK_IRQ_VECS(0)) << 20);
+    return (src == MOCK_IRQ_RCS ? 0u : src == MOCK_IRQ_BCS ? 3u : 4u) << 16;
 }
 
 /* A source raises a vector. It gets as far as its class's enable and its instance's mask let it. */
@@ -485,19 +506,28 @@ static void irq_raise(struct xe_os *os, unsigned int src, u16 vec)
 {
     u32 enable, mask;
 
-    switch (src) {
-    case MOCK_IRQ_RCS:
+    if (src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_VECS(0)) {
+        /* the decoders' class in the enable's upper half; two instances to a mask register, the even one above */
+        const unsigned int n = src - MOCK_IRQ_VCS(0);
+        const u32 reg = n < 2 ? rd(os, VCS0_VCS1_INTR_MASK.addr) : n < 4 ? rd(os, VCS2_VCS3_INTR_MASK.addr) : ~0u;
+
+        enable = rd(os, VCS_VECS_INTR_ENABLE.addr) >> 16;
+        mask = (n & 1) ? reg & 0xffff : reg >> 16;
+    } else if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC) {
+        const unsigned int n = src - MOCK_IRQ_VECS(0);
+        const u32 reg = n < 2 ? rd(os, VECS0_VECS1_INTR_MASK.addr) : ~0u;
+
+        enable = rd(os, VCS_VECS_INTR_ENABLE.addr) & 0xffff;
+        mask = (n & 1) ? reg & 0xffff : reg >> 16;
+    } else if (src == MOCK_IRQ_RCS) {
         enable = rd(os, RENDER_COPY_INTR_ENABLE.addr) >> 16;
         mask = rd(os, RCS0_RSVD_INTR_MASK.addr) >> 16;
-        break;
-    case MOCK_IRQ_BCS:
+    } else if (src == MOCK_IRQ_BCS) {
         enable = rd(os, RENDER_COPY_INTR_ENABLE.addr) & 0xffff;
         mask = rd(os, BCS_RSVD_INTR_MASK.addr) >> 16;
-        break;
-    default:
+    } else {
         enable = rd(os, GUC_SG_INTR_ENABLE.addr) >> 16;
         mask = rd(os, GUC_SG_INTR_MASK.addr) >> 16;
-        break;
     }
     os->irq_raised[src]++;
     vec &= (u16)(enable & ~mask);
@@ -506,7 +536,7 @@ static void irq_raise(struct xe_os *os, unsigned int src, u16 vec)
         return;
     }
     os->irq_iir[src] |= vec;
-    irq_set_dw(os, 0, irq_source_bit(src));
+    irq_set_dw(os, irq_source_bank(src), irq_source_bit(src));
 }
 
 /* An interrupt register is touched: a test may have asked for an event at exactly this point. */
@@ -622,8 +652,12 @@ static bool irq_reg_write(struct xe_os *os, u32 offset, u32 value)
                 os->irq_ident_unacked++;
             os->irq_ident_wait[bank] = os->irq_identity_delay;
             for (src = 0; src < MOCK_IRQ_SOURCES; src++)
-                if (bank == 0 && irq_source_bit(src) == value)
+                if (bank == irq_source_bank(src) && irq_source_bit(src) == value)
                     break;
+            /* an interrupt a test raised by hand at the place of a source that has raised none itself */
+            if (src < MOCK_IRQ_SOURCES && !os->irq_iir[src] && os->irq_stray_iir && bank == os->irq_stray_bank &&
+                value == os->irq_stray_bit)
+                src = MOCK_IRQ_SOURCES;
             if (os->irq_identity_dead) {
                 os->irq_ident[bank] = 0;
                 return true;
@@ -640,8 +674,7 @@ static bool irq_reg_write(struct xe_os *os, u32 offset, u32 value)
                 return true;
             }
             /* class in 18:16, instance in 25:20, the vectors in 15:0; reading it out empties the source */
-            os->irq_ident[bank] = INTR_DATA_VALID | os->irq_iir[src] |
-                                  ((src == MOCK_IRQ_RCS ? 0u : src == MOCK_IRQ_BCS ? 3u : 4u) << 16);
+            os->irq_ident[bank] = INTR_DATA_VALID | os->irq_iir[src] | irq_source_identity(src);
             os->irq_iir[src] = 0;
             os->irq_dw_serviced[bank] |= value;
             return true;
@@ -1028,10 +1061,13 @@ static void tlb_flush_range(struct xe_os *os, u64 start, u64 length)
 {
     unsigned int i, k;
 
-    for (k = 0; k < MOCK_ENGINES; k++)
+    for (k = 0; k < MOCK_ENGINES; k++) {
+        if (!os->eng[k].contexts_run)
+            continue;               /* it has cached nothing */
         for (i = 0; i < MOCK_TLB_ENTRIES; i++)
             if (os->eng[k].tlb[i].va >= start && os->eng[k].tlb[i].va - start < length)
                 os->eng[k].tlb[i].gen = 0;
+    }
     os->tlb_range_flushes++;
 }
 
@@ -1585,7 +1621,7 @@ static int engine_exec(struct xe_os *os, struct mock_engine *eng, const char **w
         case 0x02:      /* MI_USER_INTERRUPT */
             os->user_interrupts++;
             if (!os->irq_engine_silent)
-                irq_raise(os, render ? MOCK_IRQ_RCS : MOCK_IRQ_BCS, GT_RENDER_USER_INTERRUPT);
+                irq_raise(os, (unsigned int)eng->index, GT_RENDER_USER_INTERRUPT);
             break;
         case 0x0a:      /* MI_BATCH_BUFFER_END */
             if (!e->depth) {
@@ -1744,8 +1780,18 @@ static int engine_exec(struct xe_os *os, struct mock_engine *eng, const char **w
                 if (!cs_fetch(os, eng, st, &dw[i], why, fault))
                     return CS_FAIL;
             os->flush_dws++;
-            if (dw[0] & (1u << 18))                                 /* TLB invalidate */
-                tlb_flush(os, eng);
+            if (dw[0] & (1u << 18)) {                               /* TLB invalidate */
+                /*
+                 * A decoder's bitstream unit keeps translations of its own, which it drops only when bit 7 says
+                 * so too (what i915 sets for every decoder; whether a real DG2 needs it was not shown). The model
+                 * has one cache per engine and takes the strict reading: a decoder's is dropped only when both
+                 * bits are set.
+                 */
+                if (eng->guc_class == GUC_VIDEO_CLASS && !(dw[0] & (1u << 7)))
+                    os->bsd_flushes_missing++;
+                else
+                    tlb_flush(os, eng);
+            }
             if (dw[0] & (1u << 16))                                 /* the compression metadata too */
                 os->ccs_pending = false;
             if (dw[0] & (1u << 14)) {                               /* post-sync: store */
@@ -1809,7 +1855,7 @@ static int engine_exec(struct xe_os *os, struct mock_engine *eng, const char **w
  */
 static int image_slots(const u32 *image, u32 base, u32 *slot_idx, u32 *slot_reg, const char **why)
 {
-    u32 i, n = 0;
+    u32 i, n = 0, relative;
 
     for (i = 0; i < MOCK_IMAGE_DWORDS; ) {
         u32 count;
@@ -1829,8 +1875,14 @@ static int image_slots(const u32 *image, u32 base, u32 *slot_idx, u32 *slot_reg,
             *why = "the context image has a register load of a bad length";
             return -1;
         }
+        /*
+         * A load that says its registers are the command streamer's own (bit 19) names them by their offset from
+         * the engine's base: the engine takes the low twelve bits and ignores the rest, which is why an image one
+         * engine of a class saved is good on another. A load without the bit names registers in full.
+         */
+        relative = image[i] & (1u << 19);
         for (i++; count; count--, i += 2) {
-            const u32 off = image[i] - base;
+            const u32 off = relative ? image[i] & 0xfff : image[i] - base;
 
             if (off >= 0x1000 || (off & 3)) {
                 *why = "the context image loads a register that is not the engine's";
@@ -1843,6 +1895,13 @@ static int image_slots(const u32 *image, u32 base, u32 *slot_idx, u32 *slot_reg,
     }
     *why = "the context image's register list does not end";
     return -1;
+}
+
+/* What the model leaves in an image beside its magic: whose engine state it is. The engines of a video class share
+ * a layout, so an image one of them saved is good on the others; the render and the copy engine have their own. */
+static u32 eng_state_mark(const struct mock_engine *eng)
+{
+    return eng->index < MOCK_VCS(0) ? (u32)eng->index : 0x80u | eng->guc_class;
 }
 
 /*
@@ -1872,7 +1931,7 @@ static bool ctx_restore(struct xe_os *os, struct mock_engine *eng, u64 lrca, con
         return false;
     }
     inhibit = ctl & CTX_CTRL_ENGINE_CTX_RESTORE_INHIBIT;
-    if (!inhibit && image[MOCK_STATE_DWORD] != (MOCK_STATE_MAGIC | (u32)eng->index)) {
+    if (!inhibit && image[MOCK_STATE_DWORD] != (MOCK_STATE_MAGIC | eng_state_mark(eng))) {
         *why = "context control: the engine would restore its state from an image that has none";
         return false;
     }
@@ -1949,7 +2008,7 @@ static void ctx_save(struct xe_os *os, struct mock_engine *eng, u64 lrca)
             image[idx[k]] = rd(os, eng->base + reg[k]);
         }
     }
-    image[MOCK_STATE_DWORD] = MOCK_STATE_MAGIC | (u32)eng->index;
+    image[MOCK_STATE_DWORD] = MOCK_STATE_MAGIC | eng_state_mark(eng);
     for (k = 0; k < (ENG_GPR_END - ENG_GPR0) / 4; k++)
         image[MOCK_STATE_DWORD + 1 + k] = rd(os, eng->base + ENG_GPR0 + 4 * (u32)k);
     if (os->ctx_save_garbles && eng->restored)
@@ -2013,16 +2072,33 @@ static void engine_finish(struct xe_os *os, struct mock_engine *eng)
     e->active = false;
 }
 
-/* The engine a context of this class, allowed on these instances, runs on; NULL when the model has none. */
+/* Is the engine one this card has? The render and the copy engine always; a video engine if its fuse leaves it. */
+static bool eng_present(struct xe_os *os, const struct mock_engine *eng)
+{
+    const u32 media = rd(os, 0x9140);                       /* bit set: present. 7:0 decoders, 19:16 enhancers */
+
+    if (eng->index >= MOCK_VCS(0) && eng->index < MOCK_VECS(0))
+        return (media >> (eng->index - MOCK_VCS(0))) & 1;
+    if (eng->index >= MOCK_VECS(0))
+        return (media >> (16 + eng->index - MOCK_VECS(0))) & 1;
+    return true;
+}
+
+/*
+ * The engine a context of this class, allowed on these instances, runs on: the first engine of the class, counted
+ * among those the card has, that the context's mask names. NULL when there is none.
+ */
 static struct mock_engine *engine_for(struct xe_os *os, const struct mock_ctx *ctx)
 {
-    unsigned int i;
+    unsigned int i, logical = 0;
 
-    if (!(ctx->submit_mask & 1))
-        return NULL;                /* the model has the first engine of each class only */
-    for (i = 0; i < MOCK_ENGINES; i++)
-        if (os->eng[i].guc_class == ctx->guc_class)
+    for (i = 0; i < MOCK_ENGINES; i++) {
+        if (os->eng[i].guc_class != ctx->guc_class || !eng_present(os, &os->eng[i]))
+            continue;
+        if (ctx->submit_mask & (1u << logical))
             return &os->eng[i];
+        logical++;
+    }
     return NULL;
 }
 
@@ -2044,7 +2120,9 @@ static int engine_run_context(struct xe_os *os, struct mock_engine *eng, u32 id,
     u32 head, tail, ctl;
 
     if (os->engine_hang || (os->bcs_hang && eng->guc_class == GUC_BLITTER_CLASS) ||
-        (os->rcs_hang && eng->guc_class == GUC_RENDER_CLASS)) {
+        (os->rcs_hang && eng->guc_class == GUC_RENDER_CLASS) ||
+        (os->media_hang && eng->index >= MOCK_VCS(0) &&
+         (!os->media_hang_engine || os->media_hang_engine == eng->index))) {
         *why = "forced by the test";
         return RUN_NOTHING;
     }
@@ -2921,6 +2999,17 @@ static bool well_asleep(struct xe_os *os, u32 off)
            (media && !(rd(os, media) & 1));
 }
 
+/* One of the two registers of an engine's timestamp? */
+static bool is_engine_timestamp(struct xe_os *os, u32 offset)
+{
+    unsigned int k;
+
+    for (k = 0; k < MOCK_ENGINES; k++)
+        if (offset == os->eng[k].base + 0x358 || offset == os->eng[k].base + 0x35c)
+            return true;
+    return false;
+}
+
 /* The frequency the GT runs at, as GT_PERF_STATUS gives it (bits 19:11, in units of 50/3 MHz). */
 static u32 mock_perf_status(struct xe_os *os)
 {
@@ -3052,8 +3141,7 @@ u32 xe_os_read32(struct xe_os *os, u32 offset)
         os->mcr_terminated_reads++;
         return 0;
     }
-    if (offset == os->eng[MOCK_RCS].base + 0x358 || offset == os->eng[MOCK_RCS].base + 0x35c ||
-        offset == os->eng[MOCK_BCS].base + 0x358 || offset == os->eng[MOCK_BCS].base + 0x35c) {
+    if (is_engine_timestamp(os, offset)) {
         /*
          * An engine's timestamp: 36 bits that count at the GT's reference clock (19.2 MHz), in two registers that
          * are not read in one go, so the upper one can change between the two reads.
@@ -4031,6 +4119,19 @@ struct xe_os *mock_create(void)
     os->ctx = calloc(MOCK_MAX_CTX, sizeof(os->ctx[0]));
     os->eng[MOCK_RCS] = (struct mock_engine){ .name = "rcs0", .base = 0x2000, .guc_class = GUC_RENDER_CLASS };
     os->eng[MOCK_BCS] = (struct mock_engine){ .name = "bcs0", .base = 0x22000, .guc_class = GUC_BLITTER_CLASS };
+    for (i = 0; i < ARRAY_SIZE(mock_engines); i++) {
+        /* the video engines, each at its place in the table whether the fuses leave it or not (eng_present) */
+        static const char *const names[12] = { "vcs0", "vcs1", "vcs2", "vcs3", "vcs4", "vcs5", "vcs6", "vcs7",
+                                               "vecs0", "vecs1", "vecs2", "vecs3" };
+        const struct mock_engine_desc *e = &mock_engines[i];
+
+        if (e->guc_class == GUC_VIDEO_CLASS)
+            os->eng[MOCK_VCS(e->instance)] = (struct mock_engine){ .name = names[e->instance], .base = e->base,
+                                                                   .guc_class = GUC_VIDEO_CLASS };
+        else if (e->guc_class == GUC_VIDEOENHANCE_CLASS)
+            os->eng[MOCK_VECS(e->instance)] = (struct mock_engine){ .name = names[8 + e->instance], .base = e->base,
+                                                                    .guc_class = GUC_VIDEOENHANCE_CLASS };
+    }
     for (i = 0; i < MOCK_ENGINES; i++) {
         os->eng[i].tlb = calloc(MOCK_TLB_ENTRIES, sizeof(os->eng[i].tlb[0]));
         os->eng[i].tlb_gen = 1;

@@ -12,7 +12,9 @@
  * __emit_job_gen12_render_compute, emit_migration_job_gen12, emit_job_gen12_copy; and from xe_gt.c the register
  * list of emit_wa_job. Copyright (c) 2022 Intel Corporation. The workarounds the render function tests for
  * (Wa_1409600907, Wa_16020292621) and the auxiliary-table invalidation are for other hardware than DG2. User
- * fences are not ported (there is no user yet). The video engines' variant is not ported: nothing sets them up.
+ * fences are not ported (there is no user yet). The video engines' variant (__emit_job_gen12_video) is, on a card
+ * without an auxiliary table, the one for engines that need nothing special, which is what they are given here
+ * (xe_media.c), with one bit more in a decoder's first flush (MI_INVALIDATE_BSD below).
  *
  * One thing is done differently. Registers that are part of a context (the engine's reg_lrc list: on the copy
  * engine BLIT_CCTL, the cache setting of blits that carry none) reach a context in Linux through the default
@@ -26,6 +28,16 @@
 #include "regs/xe_engine_regs.h"
 #include "instructions/xe_mi_commands.h"
 #include "instructions/xe_gpu_commands.h"
+
+/*
+ * MI_FLUSH_DW, bit 7: the video decoder's bitstream unit forgets the translations it has cached. i915 sets it with
+ * MI_INVALIDATE_TLB on every engine of the video decode class (gen8_engine_cs.c, gen12_emit_flush_xcs); Linux xe
+ * v6.12 does not. This driver follows i915: a process's new mapping is not announced to the card (XE_VMA_LAZY,
+ * xe_core.h), so the flush ahead of a job's batch is all that makes an engine see it, and a decoder reads its
+ * bitstream through that unit. Whether an A750 needs the bit was not shown: decodes came out the same with and
+ * without it.
+ */
+#define MI_INVALIDATE_BSD       REG_BIT(7)
 
 static u32 preparser_disable(bool state)
 {
@@ -49,9 +61,9 @@ static u32 emit_store_imm_ggtt(u32 addr, u32 value, u32 *dw, u32 i)
     return i;
 }
 
-static u32 emit_flush_imm_ggtt(u32 addr, u32 value, bool invalidate_tlb, u32 *dw, u32 i)
+static u32 emit_flush_imm_ggtt(u32 addr, u32 value, u32 invalidate, u32 *dw, u32 i)
 {
-    dw[i++] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_FLUSH_IMM_DW | (invalidate_tlb ? MI_INVALIDATE_TLB : 0);
+    dw[i++] = MI_FLUSH_DW | MI_FLUSH_DW_OP_STOREDW | MI_FLUSH_IMM_DW | invalidate;
     dw[i++] = addr | MI_FLUSH_DW_USE_GTT;
     dw[i++] = 0;
     dw[i++] = value;
@@ -171,13 +183,16 @@ static void emit_job_simple(struct xe_exec_queue *q, u64 batch_addr, u32 seqno)
 {
     struct xe_lrc *lrc = &q->lrc;
     const u32 ppgtt_flag = q->vm ? BIT(8) : 0;
+    /* what the engine is to forget before the batch: its translations, and a decoder its bitstream unit's too */
+    const u32 invalidate = MI_INVALIDATE_TLB |
+                           (q->hwe->class == XE_ENGINE_CLASS_VIDEO_DECODE ? MI_INVALIDATE_BSD : 0);
     u32 dw[MAX_JOB_SIZE_DW], i = 0;
 
     i = emit_copy_timestamp(lrc, dw, i);
 
     if (q->vm) {
         dw[i++] = preparser_disable(true);
-        i = emit_flush_imm_ggtt(xe_lrc_start_seqno_ggtt_addr(lrc), seqno, true, dw, i);
+        i = emit_flush_imm_ggtt(xe_lrc_start_seqno_ggtt_addr(lrc), seqno, invalidate, dw, i);
         dw[i++] = preparser_disable(false);
     } else {
         i = emit_store_imm_ggtt(xe_lrc_start_seqno_ggtt_addr(lrc), seqno, dw, i);
@@ -185,7 +200,7 @@ static void emit_job_simple(struct xe_exec_queue *q, u64 batch_addr, u32 seqno)
 
     i = emit_bb_start(batch_addr, ppgtt_flag, dw, i);
 
-    i = emit_flush_imm_ggtt(xe_lrc_seqno_ggtt_addr(lrc), seqno, false, dw, i);
+    i = emit_flush_imm_ggtt(xe_lrc_seqno_ggtt_addr(lrc), seqno, 0, dw, i);
 
     i = emit_user_interrupt(dw, i);
 

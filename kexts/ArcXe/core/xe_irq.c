@@ -123,6 +123,27 @@ void xe_irq_enable_hwe(struct xe_device *xe)
     /* Unmask interrupts for each engine instance */
     xe_mmio_write32(xe, RCS0_RSVD_INTR_MASK, ~smask);
     xe_mmio_write32(xe, BCS_RSVD_INTR_MASK, ~smask);
+
+    /*
+     * The video engines, once the media stages have set them up (xe_media.c; Linux enables them with the others):
+     * the decoders' class in the upper half of the enable and the enhancers' in the lower, and two instances to a
+     * mask register, the even one in its upper half.
+     */
+    if (xe->media.irq) {
+        xe_mmio_write32(xe, VCS_VECS_INTR_ENABLE, dmask);
+        xe_mmio_write32(xe, VCS0_VCS1_INTR_MASK, ~dmask);
+        xe_mmio_write32(xe, VCS2_VCS3_INTR_MASK, ~dmask);
+        xe_mmio_write32(xe, VECS0_VECS1_INTR_MASK, ~dmask);
+    }
+}
+
+/* The video engines' interrupts off again and masked, as gt_irq_reset leaves them (xe_media_withdraw). */
+void xe_irq_disable_media(struct xe_device *xe)
+{
+    xe_mmio_write32(xe, VCS_VECS_INTR_ENABLE, 0);
+    xe_mmio_write32(xe, VCS0_VCS1_INTR_MASK, ~0u);
+    xe_mmio_write32(xe, VCS2_VCS3_INTR_MASK, ~0u);
+    xe_mmio_write32(xe, VECS0_VECS1_INTR_MASK, ~0u);
 }
 
 static void gt_irq_reset(struct xe_device *xe)

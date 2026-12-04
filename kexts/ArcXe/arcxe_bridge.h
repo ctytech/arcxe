@@ -110,6 +110,18 @@ struct ArcXeInfo {
     uint32_t stTimerLimitMs, stTimerBanMicroseconds, stTimerResets, stTimerJobAfter;
     uint32_t stResetEngineWrong, stResetSlotsWrong, stResetMocsWrong;
     uint32_t gucEngineResets;
+    /* the video engines (0.27.0; core/xe_media.c): what the media stages did, and whether processes are offered them */
+    uint32_t mdWanted, mdOffered, mdIrq, mdEnginesOk, mdBatchOk, mdLrcOk, mdClientOk;
+    uint32_t mdFailedStage;                 /* the media stage that failed (0: none) */
+    int32_t  mdError;
+    const char *mdFailedName;
+    uint32_t mdEngines, mdDecoders, mdEnhancers, mdEngineRegisters, mdEngineRegistersWrong, mdWhitelistEntries;
+    uint32_t mdBatchInterrupts, mdBatchMicroseconds[12];
+    uint32_t mdLrcClasses, mdLrcJobs;
+    uint32_t mdClientListed, mdClientContexts, mdClientJobs, mdClientValues, mdClientWrong, mdClientSpread;
+    uint32_t mdUserInterrupts[12];          /* user interrupts of each video engine that is set up, in order */
+    uint32_t mdClientContextsNow[12];       /* clients' contexts on each now */
+    char mdNames[96];                       /* their names, in that order */
 };
 
 /* Experiment switches from /Library/ArcXe/config, handed to the core (struct xe_options there). */
@@ -124,6 +136,7 @@ struct ArcXeOptions {
     uint32_t waNoGt, waNoWhitelist, waNoLrc, noMocs, pcNoStart, pcGucRc, noJobTimer, gucRegsetLinux;   /* level 8 */
     uint32_t stateGoOn, pcWaitMs;
     uint32_t noLowLatency, allLowLatency;   /* config low-latency=0 and =2 (0.26.0) */
+    uint32_t media, mediaNoIrq, mediaNoLrc; /* config media=1 and its two controls (0.27.0) */
     /* mode setting: video memory kept out of use for the further heads' framebuffers from the start (0: none) */
     uint64_t displayPlaceOffset, displayPlaceBytes;
     /* ports whose hot-plug pin is taken as up from the start, a bit per port (config display-force-port=) */
@@ -352,6 +365,20 @@ void arcxe_core_pm_state(const void *core, struct ArcXePmState *out);
  * first such call. A negative errno if frequency control is not running or the card has no such frequency.
  */
 void arcxe_core_freq(void *core, uint32_t *actualMHz, uint32_t *minMHz, uint32_t *maxMHz);
+/*
+ * The video engines as they are now (0.27.0), for `sysctl debug.arcxe_media`, which makes one line of it: "offered"
+ * or "not offered" (or why not), then for each video engine that is set up its name, the user interrupts it has
+ * raised (a job's end) and the clients' contexts on it now, as name:interrupts/contexts.
+ */
+struct arcxe_media_status {
+    uint32_t wanted, serving, offered;
+    const char *failedName;         /* the media stage that failed, "" for none, and its error */
+    int32_t error;
+    uint32_t engines;
+    const char *name[12];
+    uint32_t userInterrupts[12], contexts[12];
+};
+void arcxe_core_media_status(void *core, struct arcxe_media_status *out);
 int  arcxe_core_freq_floor(void *core, uint32_t mhz);
 /* A port's hot-plug pin taken as up whatever it says (on), or as it says again (off): for a monitor whose pin stays
  * down, by hand (Linux's connector forced "on"). The ports forced now, a bit per port. */

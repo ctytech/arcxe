@@ -39,7 +39,7 @@ toward it (section 9). The stages that are not written yet are listed in [DEVELO
 | § | Section | What is in it |
 |---|---|---|
 | 1 | [The same approach as the NVIDIA driver, and where it differs](#1-the-same-approach-as-the-nvidia-driver-and-where-it-differs) | What ArcXe takes from nullmoth's NVIDIA driver for macOS (the vendor's driver logic over a replaced OS layer, a framebuffer of its own, Metal through a driver bundle) and where it goes another way |
-| 2 | [ArcXe.kext](#2-arcxekext) | The kernel extension: its files, [the bring-up sequence](#the-sequence-xe_device_probe), levels 3 to 9 (GuC submission, memory, the copy engine, clients, interrupts, the register state of a 3D job, the calls Mesa makes), the firmware's picture, the trace, [sleep and wake](#system-sleep-and-wake-arcxe-0240-arcxefb-0100) |
+| 2 | [ArcXe.kext](#2-arcxekext) | The kernel extension: its files, [the bring-up sequence](#the-sequence-xe_device_probe), levels 3 to 9 (GuC submission, memory, the copy engine, clients, interrupts, the register state of a 3D job, the calls Mesa makes), the firmware's picture, the trace, [sleep and wake](#system-sleep-and-wake-arcxe-0240-arcxefb-0100), [the video engines](#the-video-engines-arcxe-0270) |
 | 3 | [ArcXeFB.kext](#3-arcxefbkext-class-arcxeintelframebuffer-020-to-030) | The IOFramebuffer on a picture the firmware, or an emulated adapter, lit |
 | 3a | [Mode setting](#3a-mode-setting-arcxe-0170-0180-the-cards-own-output-lit-by-the-driver) | The card's own outputs lit by the driver: DisplayPort, the firmware's picture taken over, modes for macOS, more heads, HDMI, hot-plug |
 | 4 | [Testing without a card](#4-testing-without-a-card) | The register-level model of a DG2 (`tests/host/`) that the kext's core runs on, and what it holds the core to |
@@ -56,6 +56,7 @@ toward it (section 9). The stages that are not written yet are listed in [DEVELO
 |---|---|
 | How a Linux DRM driver's logic runs inside an IOKit kext | §1, then §2: [the sequence](#the-sequence-xe_device_probe) and the levels after it |
 | How to test a kernel driver without the hardware | §4 |
+| How a card's video decoders and encoders are brought up, and what a Vulkan Video client found | §2 [The video engines](#the-video-engines-arcxe-0270) |
 | How the display engine is driven: mode setting, HDMI, hot-plug, sleep | §3, §3a, §2 [System sleep and wake](#system-sleep-and-wake-arcxe-0240-arcxefb-0100) |
 | How Mesa's Vulkan driver runs on macOS without DRM, and how far | §6, §7 |
 | How Metal.framework finds a third-party driver, and loads it | §8 [How Metal finds and loads a driver](#how-metal-finds-and-loads-a-driver), [Who else is told](#who-else-is-told) |
@@ -995,6 +996,65 @@ its power change, since ArcXe's change waits behind it; so it owes the wake, and
 IOFramebuffer call it again on its power thread (`checkPowerWork` sets `kIOFBSpeedAttribute`), and
 `setAttribute` says the wake there. The registry's `ArcXeFBPower` counts sleeps, wakes and the wakes told late.
 Display sleep (states 2 and 1) is not touched: the monitors keep their signal, IOGraphics stops drawing.
+
+### The video engines (ArcXe 0.27.0)
+
+A DG2 has, beside the render, copy and compute engines, video decoders (VCS; the same engines encode) and video
+enhancers (VECS), as many as its fuses leave: an A750 has `vcs0 vcs2 vecs0 vecs1`. Up to 0.26.0 they were
+described to the GuC and nothing more. With `media=1` in the config a level 8 bring-up goes on to them
+(`core/xe_media.c`), in four stages after the last of level 8's, numbered 46 to 49.
+
+**What Linux does for them, and what was ported.** Nothing of their own: Linux brings every engine up in the same
+functions. So the port is the cases those functions have for these classes. Each video engine's registers are in a
+power well of its own (`FORCEWAKE_MEDIA_VDBOX(n)`, `..._VEBOX(n)`), which the driver now wakes for as long as it
+touches them; the GuC wakes the well when it puts a context on the engine, so a job needs nothing from the driver.
+A context of these classes has the DG2 list of context registers (`dg2_xcs_offsets`), two pages of image. Its job
+in the ring is the one of engines that need nothing special; a card without an auxiliary table leaves nothing of
+Linux's `__emit_job_gen12_video` beyond that. The two classes' interrupts are enabled in `VCS_VECS_INTR_ENABLE`
+and unmasked two instances to a register, and arrive in the second `GT_INTR_DW`. Each class gets a default context
+image, recorded on its first engine as level 8 records the render engine's; the image is good on every engine of
+the class, because the register loads in an image name registers by their offset from the engine's base (the
+model had to learn that: it took an image saved on `vcs0` for no image at all on `vcs2`).
+
+**What is this driver's own.** They come last and by a config key, and a stage that fails does not fail the
+bring-up: `xe_media_withdraw` takes back the status pages, the interrupts and the images, and the driver serves as
+it does without them. A client names a video engine by its number among its class's engines, which is what the
+engine query hands out. A queue that names several engines (Mesa names every decoder) is put on the one with the
+fewest clients' contexts when it is made and stays there; Linux gives the GuC all of them and the GuC chooses for
+every job. The flush ahead of a decoder's job also tells the decoder's bitstream unit to forget its translations
+(`MI_INVALIDATE_BSD`), as i915 does and Linux `xe` does not; whether an A750 needs it was not shown.
+
+**From a process.** Mesa's Intel Vulkan driver has Vulkan Video for these cards (decode: H.264, H.265, AV1, VP9;
+encode: H.264, H.265, AV1), compiled in by `-Dvideo-codecs` and switched on at run time by
+`ANV_DEBUG=video-decode,video-encode`. It makes one context on the video class for a Vulkan video queue. Three
+things had to change in Mesa's patch for it to work here:
+
+- *A session's memory must be mappable.* Mesa itself maps what a program binds to a video session (it zeroes
+  VP9's buffers and writes AV1's default tables), and offers every memory type for it. On a card whose BAR does not
+  reach all of its memory a buffer that was not made to be mapped cannot be mapped here (Linux moves such a buffer
+  when it is first touched), so a session is offered the mappable types only.
+- *One video queue, not one per decoder.* Mesa offers as many queues as the card has decoders, and ffmpeg spreads
+  the frames of one stream over them. Frames that depend on each other wait for each other; a keyframe depends on
+  nothing and was decoded on the second decoder while the last frames before it were still being decoded on the
+  first. Both came out damaged: the top rows right and the rest smeared, in some runs and not in others, and
+  always from a few frames before a keyframe to the end of the group after it. A session's scratch buffers are
+  one set, whichever engine uses them. With one queue 24 of 24 runs were clean where 29 of 30 had not been. Two
+  programs, or two devices, still get two decoders: each one's queue goes where the fewest contexts are.
+- *VP9 decode needs the HuC.* Mesa copies VP9's probability tables with the HuC's stream copy and offers the codec
+  without asking whether the HuC runs; without it the job never ended (the kext took its context away after five
+  seconds and the GuC reset the engine, which is what should happen, and other contexts went on). It is offered
+  only with the HuC now, as H.265 decode already was.
+
+**The HuC.** A second firmware, for the media engines: Mesa uses it for H.265 decode (a kernel that turns slice
+headers into commands), for VP9's copies and for an encoder's rate control. Linux `xe` v6.12 loads it by DMA into
+the WOPCM below the GuC and has the GuC authenticate it, and says of DG2 that it cannot: a DG2's HuC image has no
+header the DMA path could use. On these cards the HuC is loaded and authenticated by the card's GSC, asked over
+its HECI interface with a PXP message that names the image's place in video memory (i915: `intel_huc_fw.c`,
+`intel_pxp_huc.c`, and the `mei` drivers). This driver has no HECI client, so no HuC is loaded; the kext answers
+the firmware-version query for the HuC with "no such device", which is how Mesa knows. (The WOPCM on the PC that
+was tried is locked by the card's firmware with 1,440 KiB below the GuC, room enough.)
+
+What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-video-engines).
 
 ## 3. ArcXeFB.kext (class `ArcXeIntelFramebuffer`, 0.2.0 to 0.3.0)
 

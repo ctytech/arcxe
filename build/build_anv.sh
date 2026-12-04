@@ -28,6 +28,10 @@
 #   ANV_DEBUG_BUILD=1   assertions on and -O2 -g (buildtype debugoptimized) instead of a release build
 #   ANV_JOBS            parallel jobs (default: the number of CPUs)
 #   ANV_EXTRA_PATCHES   space-separated names of further patches in anv/ applied after anv-macos
+#   ANV_VIDEO_CODECS    Mesa's -Dvideo-codecs for Vulkan Video on the kext's video engines (config media=1). Unset:
+#                       Mesa's own default, the codecs without patent claims (AV1 decode and encode, VP9 decode).
+#                       "all" adds H.264 and H.265 decode and encode, which Mesa leaves out by default for the
+#                       patent licences they may need; whoever distributes such a build answers for that
 set -euo pipefail
 
 MESA_GIT=${1:?mesa git dir}; T=${2:?toolchain dir}; OUT=${3:?output dir}
@@ -118,6 +122,7 @@ meson setup "$B" "$S" --cross-file="$X" --wrap-mode=nodownload $KIND -Dvulkan-dr
   -Degl=disabled -Dglx=disabled -Dglvnd=disabled -Dllvm=disabled -Dmesa-clc=system -Dvulkan-layers= -Dtools= -Dbuild-tests=false \
   -Dexpat=enabled -Dzstd=disabled -Dlibunwind=disabled -Dlmsensors=disabled -Dvalgrind=disabled -Dxlib-lease=disabled \
   -Dgallium-rusticl=false -Dspirv-tools=disabled -Dshader-cache=enabled -Dshader-cache-default=false \
+  ${ANV_VIDEO_CODECS:+-Dvideo-codecs=$ANV_VIDEO_CODECS} \
   "-Dc_args=-ffile-prefix-map=$S=/src -ffile-prefix-map=$HOME=/build" "-Dcpp_args=-ffile-prefix-map=$S=/src -ffile-prefix-map=$HOME=/build -Wno-c99-designator" \
   "-Dc_link_args=-Wl,-oso_prefix,$B -Wl,-no_warn_duplicate_libraries" "-Dcpp_link_args=-Wl,-oso_prefix,$B -Wl,-no_warn_duplicate_libraries" \
   > "$OUT/setup.log" 2>&1 || { echo "STOP: meson setup failed"; tail -20 "$OUT/setup.log"; exit 4; }
@@ -142,4 +147,4 @@ for sym in _vk_icdGetInstanceProcAddr _vk_icdNegotiateLoaderICDInterfaceVersion;
   grep -qx "$sym" "$OUT/exports.txt" || { echo "STOP: the driver does not export $sym"; exit 6; }
 done
 UUID=$(otool -l "$OUT/libvulkan_intel.dylib" | awk '/uuid/{print $2; exit}')
-echo "Mesa $BASE + ${CHAIN% }  $([ -n "${ANV_DEBUG_BUILD:-}" ] && echo debug || echo release)  sha256 $(shasum -a 256 "$OUT/libvulkan_intel.dylib" | cut -c1-16)  LC_UUID $UUID  exports $(wc -l < "$OUT/exports.txt" | tr -d ' ')  $(stat -f %z "$OUT/libvulkan_intel.dylib") bytes" | tee "$OUT/BUILD.txt"
+echo "Mesa $BASE + ${CHAIN% }  $([ -n "${ANV_DEBUG_BUILD:-}" ] && echo debug || echo release)${ANV_VIDEO_CODECS:+  video-codecs=$ANV_VIDEO_CODECS}  sha256 $(shasum -a 256 "$OUT/libvulkan_intel.dylib" | cut -c1-16)  LC_UUID $UUID  exports $(wc -l < "$OUT/exports.txt" | tr -d ' ')  $(stat -f %z "$OUT/libvulkan_intel.dylib") bytes" | tee "$OUT/BUILD.txt"

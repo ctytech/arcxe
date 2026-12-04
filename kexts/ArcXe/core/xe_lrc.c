@@ -7,7 +7,7 @@
  *     executes to restore the context and rewrites to save it.
  *
  * Ported from Linux v6.12 drivers/gpu/drm/xe/xe_lrc.c: xe_gt_lrc_size, set_offsets, dg2_rcs_offsets,
- * gen12_xcs_offsets, reg_offsets,
+ * gen12_xcs_offsets, dg2_xcs_offsets, reg_offsets,
  * set_context_control, lrc_ring_mi_mode, reset_stop_ring, lrc_reg_size, xe_lrc_skip_size, the offset helpers,
  * xe_lrc_read_ctx_reg, xe_lrc_write_ctx_reg, empty_lrc_data, xe_lrc_set_ppgtt, xe_lrc_init, xe_lrc_set_ring_tail,
  * xe_lrc_write_ring, xe_lrc_descriptor, xe_lrc_seqno, xe_lrc_start_seqno, xe_hpg_svg_state,
@@ -19,8 +19,8 @@
  * context on each engine class: only the register offsets are filled in and the hardware is told not to restore
  * the engine state, so the context starts from whatever state the engine is in. Afterwards a context starts from
  * a copy of the default image, and the engine restores its state from that. The layouts here are the
- * render engine's and the copy engine's (which on a DG2 is gen12_xcs_offsets in Linux, not the DG2 list the video
- * and compute engines get; those are not ported, since nothing sets those engines up).
+ * render engine's, the copy engine's (which on a DG2 is gen12_xcs_offsets in Linux) and the video engines' (the DG2
+ * list, dg2_xcs_offsets, which Linux also gives the compute engines; nothing sets those up here).
  */
 #include <string.h>
 
@@ -113,6 +113,40 @@ static void set_offsets(u32 *regs, const u8 *data, u32 base)
     *regs = MI_BATCH_BUFFER_END | BIT(0);
 }
 
+static const u8 dg2_xcs_offsets[] = {
+    NOP(1),
+    LRI(15, POSTED),
+    REG16(0x244),
+    REG(0x034),
+    REG(0x030),
+    REG(0x038),
+    REG(0x03c),
+    REG(0x168),
+    REG(0x140),
+    REG(0x110),
+    REG(0x1c0),
+    REG(0x1c4),
+    REG(0x1c8),
+    REG(0x180),
+    REG16(0x2b4),
+    REG(0x120),
+    REG(0x124),
+
+    NOP(1),
+    LRI(9, POSTED),
+    REG16(0x3a8),
+    REG16(0x28c),
+    REG16(0x288),
+    REG16(0x284),
+    REG16(0x280),
+    REG16(0x27c),
+    REG16(0x278),
+    REG16(0x274),
+    REG16(0x270),
+
+    0
+};
+
 static const u8 dg2_rcs_offsets[] = {
     NOP(1),
     LRI(15, POSTED),
@@ -200,6 +234,9 @@ static const u8 *reg_offsets(enum xe_engine_class class)
         return dg2_rcs_offsets;         /* graphics 12.55 to 12.69 */
     case XE_ENGINE_CLASS_COPY:
         return gen12_xcs_offsets;       /* every graphics version before 20 */
+    case XE_ENGINE_CLASS_VIDEO_DECODE:
+    case XE_ENGINE_CLASS_VIDEO_ENHANCE:
+        return dg2_xcs_offsets;         /* graphics 12.55 and later, before 20 */
     default:
         return NULL;
     }

@@ -92,6 +92,10 @@ static const char *const stage_names[XE_STAGE_COUNT] = {
     [XE_STAGE_MOCS]       = "mocs",
     [XE_STAGE_GUC_PC]     = "guc-pc",
     [XE_STAGE_JOB_TIMER]  = "job-timer",
+    [XE_STAGE_MEDIA_ENGINES] = "media-engines",
+    [XE_STAGE_MEDIA_BATCH] = "media-batch",
+    [XE_STAGE_MEDIA_LRC]  = "media-lrc",
+    [XE_STAGE_MEDIA_CLIENT] = "media-client",
 };
 
 const char *xe_stage_name(enum xe_stage stage)
@@ -190,6 +194,45 @@ static int stage_forcewake(struct xe_device *xe)
     xe->vdbox_vebox_disable = xe_mmio_read32(xe, GT_VEBOX_VDBOX_DISABLE);
     xe_os_checkpoint(xe->os, "forcewake: let the GT sleep");
     return xe_force_wake_put(xe, XE_FW_GT);
+}
+
+/*
+ * The video engines (config media=1), after the last of level 8's stages: four stages of their own (xe_media.c). One
+ * that fails does not fail the run: what the stages set up is taken away again, and the device serves as it does
+ * without them.
+ */
+static void device_media(struct xe_device *xe)
+{
+    static const struct {
+        enum xe_stage stage;
+        int (*run)(struct xe_device *xe);
+    } stages[] = {
+        { XE_STAGE_MEDIA_ENGINES, xe_gt_media_engines },
+        { XE_STAGE_MEDIA_BATCH, xe_gt_media_batch },
+        { XE_STAGE_MEDIA_LRC, xe_gt_media_lrc },
+        { XE_STAGE_MEDIA_CLIENT, xe_gt_media_client },
+    };
+    unsigned int i;
+
+    for (i = 0; i < ARRAY_SIZE(stages); i++) {
+        int ret;
+
+        xe_os_checkpoint(xe->os, xe_stage_name(stages[i].stage));
+        ret = stages[i].run(xe);
+        if (ret) {
+            xe_err(xe, "stage %d (%s) failed, error %d: the video engines are taken away again; the device serves "
+                   "without them", (int)stages[i].stage, xe_stage_name(stages[i].stage), -ret);
+            xe_media_withdraw(xe, stages[i].stage, ret);
+            xe->reached = XE_STAGE_JOB_TIMER;
+            return;
+        }
+        xe->reached = stages[i].stage;
+        if (xe->opt.stop_after && (unsigned int)xe->reached >= xe->opt.stop_after) {
+            xe_info(xe, "stopping after stage %s, as the config asks", xe_stage_name(xe->reached));
+            xe_media_test_abort(xe);
+            return;
+        }
+    }
 }
 
 int xe_device_probe(struct xe_device *xe)
@@ -337,7 +380,10 @@ state_end:
         xe_info(xe, "stopping after stage %s, as the config asks", xe_stage_name(xe->reached));
         xe_client_test_abort(xe);
         xe_state_test_abort(xe);
+        return 0;
     }
+    if (xe->opt.media && xe->serving && xe->reached == XE_STAGE_JOB_TIMER)
+        device_media(xe);
     return 0;
 
 fail:

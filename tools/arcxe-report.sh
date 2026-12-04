@@ -187,6 +187,13 @@ report() {
   "/g' -e 's/^"/  "/'
         echo
     fi
+    # (ArcXe 0.27.0, config media=1: the decoders and enhancers. The sysctl is their state now; the registry's
+    # account is what the bring-up's media stages did)
+    if sysctl -n debug.arcxe_media >/dev/null 2>&1; then
+        echo "== video engines (sysctl debug.arcxe_media: $(sysctl -n debug.arcxe_media 2>/dev/null); each engine: user interrupts/clients' contexts)"
+        ioreg -r -c ArcXe -d 1 2>/dev/null | grep '"ArcXeMedia"' | sed 's/^ *//' || true
+        echo
+    fi
     echo "== ArcXe log"
     ioreg -r -c ArcXe -l -w0 2>/dev/null | grep '"ArcXeLog" = ' \
         | sed -e 's/^.*"ArcXeLog" = (//' -e 's/)$//' -e 's/^"//' -e 's/"$//' | awk '{ gsub(/","/, "\n"); print }' || true

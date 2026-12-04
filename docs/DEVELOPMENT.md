@@ -54,6 +54,9 @@ before the desktop is in [RECORD.md](RECORD.md#how-it-was-put-together-before-th
 | `tests/metal/compare.py` | Compares what the program read back on two machines (`--record`), value for value. |
 | `tests/host/test_metal2.h`, `tests/host/test_metal3.h`, `tests/host/spirv_probe.h`, `tests/host/spirv_probe2.h` | Host tests of the driver's four plain-C headers, on SPIR-V modules the translator made. (Corrected 2026-12-04: the host tests of the Metal driver are `tests/host/test_metal.h` to `test_metal6.h`, which also read `spirv_probe3.h` and `metallib_probe.h`; they run the nine headers named under `metal/` above and `metal/arcxe_mtl_gate.h` and `arcxe_mtl_gate_file.h`.) |
 | `tools/arcxe-bench.m` | How fast the card does a few plain things through Metal's public interface (10,000 draws in a pass, full-screen layers, a mesh, a kernel, tiny command buffers, uploads, a readback, buffers and textures made and released, a small frame), each timed with the processor time it took in the process and in the kernel; it checks nothing. Built by `build/build_metal_tests.sh` as `arcxe-bench` (for the machine with the card) and `arcxe-bench-ref` (`--ref`: this Mac's own device). What it showed: [HOW-IT-WORKS.md](HOW-IT-WORKS.md#10-what-a-draw-and-a-call-cost-0260), section 10. |
+| `kexts/ArcXe/core/xe_media.c` | The video engines (0.27.0, config `media=1`): the four stages after level 8's that set up the decoders and enhancers, run a batch on each, record the two classes' default context images and have a client inside the driver run jobs on them; and taking them away again when a stage fails. |
+| `tests/host/test_media.h` | Those stages on the model, whose card has the engines of an A750: what they leave on the card, a process on the engines, a job that never ends on a decoder, the controls, a card without video engines, a sleep. |
+| `tests/video/` | The video engines from a process, on the machine with the card: `make_clips.sh` makes the clips with an ffmpeg's software encoders, `decode.sh` decodes them on the card through an ffmpeg built with Vulkan and compares every frame with a software decode, `encode.sh` encodes on the card and measures the result against its source. |
 | `tools/arcxe-soak.sh` | A line a minute about a WindowServer that composites on the card (its process, the console's user, the pipe's counts), read-only, until it is gone or the hours are over. |
 | `tools/arcxe-bringup.sh`, `tools/arcxe-regid.m`, `tools/arcxe-kernel.m`, `tools/vm-restart.sh` | One bring-up by hand, waited for, with how it ended; what CoreDisplay asks Metal for a display's accelerator (`MTLCopyDeviceForRegistryID`), asked in any process, and with `--inherited` the creation methods Metal's base class answers in the driver's place; compute pipelines for every kernel of a compiled library, built the ways Core Animation builds its own; and the test VM's restart from the development Mac ([docs/TEST-VM.md](TEST-VM.md)). |
 | `licenses/` | Mesa's licence text; the translator's (LGPL-3.0 and the GPL-3.0 it refers to) and the list of the Rust crates it is built with. |
@@ -75,7 +78,8 @@ build/build_kexts.sh
 
 The first runs the core on the simulated card (99,564 checks; 99,800 when a real `dg2_guc_70.bin` is given as an
 argument or is at `tests/host/fw/`). The second writes `out/kexts/ArcXe.kext` and `out/kexts/ArcXeFB.kext`, and next
-to each a list of the kernel symbols it imports. (Corrected 2026-12-04: at commit `6dbec70` the first makes 104,282
+to each a list of the kernel symbols it imports. (With the video engines' tests, 2026-12-05: 107,772 checks.)
+(Corrected 2026-12-04: at commit `6dbec70` the first makes 104,282
 checks, none failed, from the repository alone; a checkout that also has the card's VBT reading at
 `out/readings/modeset-2026-11-29/a750-vbt.bin`, which is not in the repository, makes 104,286, and with the firmware
 file six more tests run on Intel's image, whose checks were not counted.)
@@ -423,6 +427,53 @@ On a machine whose list has the star, run the test program with `ARCXE_METAL_LEN
 otherwise it is a listed program and gets the driver's lenient pipeline states, which one check of `family`
 counts as a fault.
 
+### The video engines
+
+The kext sets them up with `media=1` in `/Library/ArcXe/config` (`sudo package/install.sh --desktop --video`
+writes it); `sysctl debug.arcxe_media` then reads `offered vcs0:<n>/<m> ...`: each engine's user interrupts and
+the clients' contexts on it now. Mesa reaches them through Vulkan Video, which it offers only when it is built with
+the codecs and asked for at run time:
+
+```bash
+ANV_VIDEO_CODECS=all build/build_anv.sh out/mesa-src/mesa out/mesa-toolchain out/anv-video
+```
+
+```bash
+clang -arch x86_64 -mmacosx-version-min=15.0 -O2 -Wall -dynamiclib tools/arcxe-vk-icd-shim.c -o out/video/libvulkan.1.dylib
+```
+
+The first builds Mesa with H.264 and H.265 beside AV1 and VP9 (without the variable Mesa builds the codecs it
+builds by default, AV1 and VP9: Mesa leaves the other two out for the patent licences they may need, and whoever
+hands such a build on answers for that). The second is the few lines a program written for a Vulkan loader needs
+in the loader's place; a copy of it named `libvulkan.dylib` beside it and `libvulkan_intel.dylib` in the same
+directory make that directory what such a program opens (`DYLD_LIBRARY_PATH=<directory>`). In the program's
+environment `ANV_DEBUG=video-decode,video-encode` switches Mesa's video queues on.
+
+The program that was tried is ffmpeg 8.0, built on the machine with the card from its source with
+`./configure --disable-autodetect --disable-doc --disable-ffplay --disable-debug --enable-vulkan
+--extra-cflags=-I<a directory with Mesa's include/vulkan and include/vk_video>` (it needs the headers only, and
+opens `libvulkan.dylib` when it runs). With it, an ffmpeg that has software encoders and decoders (Homebrew's) as
+the reference, and the clips:
+
+```bash
+tests/video/make_clips.sh <clips directory> <reference ffmpeg>
+```
+
+```bash
+tests/video/decode.sh <ffmpeg with Vulkan> <reference ffmpeg> <driver directory> <clips directory>/h264_*.mp4 <clips directory>/av1_*.mp4
+```
+
+```bash
+tests/video/encode.sh <ffmpeg with Vulkan> <reference ffmpeg> <driver directory> <clips directory>/raw_1080p.nut
+```
+
+`decode.sh` passes a clip when its frames came from the card (it asks for them on the card and fetches them, and
+counts the decoders' interrupts in the kext) and each has the hash of the software decode's; `encode.sh` passes an
+encoder when a software decoder reads its stream without complaint and the picture's PSNR against the source is
+at least 36 dB. H.265 and VP9 clips are refused by Mesa without the HuC firmware, which the script reports as a failure
+of that clip. A decode that the card never finishes is ended after `VIDEO_TEST_SECONDS` (120); the kext takes such
+a context away after five seconds by itself.
+
 ### The conformance tests
 
 ```bash
@@ -553,6 +604,8 @@ tools/arcxe-report.sh
 | `st-go-on=1` | Level 8: a stage that fails does not end the run. The stages after it are tried as well, each failure is logged, and the run ends as failed at the first one and serves nobody. For finding out in one run what a card makes of every stage |
 | `pc-wait-ms=<n>` | Level 8: how long the GuC's frequency control is given to report itself running (default: Linux's 5 ms; an A750 takes 0.5 to 0.75 ms) |
 | `low-latency=<n>` | 0.26.0, Linux's low-latency hint (in Linux since after v6.12). `1`, the default: a process's queue made with `DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT` is one whose work the GuC is told to answer with a high frequency at once, the GuC is given the strategy that acts on it, and the device says it takes the hint (Mesa gives it where its option `force_guc_low_latency` is true, which it is not by default, here as on Linux). `2`: every process's queue is such a queue, asked for or not. `0`: none is, the GuC is told nothing of it, and the device says it takes no hint, as with Linux v6.12. What it changes on an A750 was not settled ([RECORD.md](RECORD.md#what-the-card-showed-when-it-was-timed)). Beside it, not a config key: `sysctl debug.arcxe_freq` reads the frequency the GT runs at now, in MHz (0: it sleeps), and `sudo sysctl debug.arcxe_freq=<MHz>` sets the lowest frequency the GuC may choose until the next restart (`=0`: what it was) |
+| `media=1` | 0.27.0, after level 8's stages: the video engines (`kexts/ArcXe/core/xe_media.c`). Every decoder and enhancer the card's fuses leave is set up in its own power well and its user interrupt unmasked (stage `media-engines`), runs a batch from the global GTT with only the GT's wells held (`media-batch`), each of the two classes gets its default context image, recorded on its first engine and tried on every engine of the class (`media-lrc`), and a client inside the driver is told of the engines, makes a context on each and runs a batch through its page tables, and contexts that name every decoder are spread over them (`media-client`). From then on processes are told of the engines and may make contexts on them: a context that names several engines of a class is put on the one with the fewest clients' contexts. A stage that fails does not fail the bring-up: what the stages set up is taken away and the driver serves without video engines. `sysctl debug.arcxe_media` says how it stands, `ArcXeMedia` in the registry what the stages did. No HuC firmware is loaded |
+| `media-no-irq=1`, `media-no-lrc=1` | Controls of the media stages: the video engines' interrupts stay masked, and stage `media-batch` must fail; no default image is recorded for their classes, and stage `media-lrc` must fail. Either way the driver then serves without video engines |
 | `metal=1` | Allow the service Metal looks for (0.9.0). It is still not published: that takes a bring-up asked for by hand that ended serving, and then `sudo sysctl debug.arcxe_metal=<seconds>` (up to 3600), which publishes it for that long; `=0` takes it away, and reading the sysctl gives the seconds left. Every bring-up and the driver's stop take it away, and a run at boot never allows it. While it is published, Metal in every process finds `ArcXeMTLDriver.bundle` ([Metal](#the-metal-driver)) |
 | `pipe=1` | Allow the display pipe (0.10.0; [docs/HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 9). Nothing is there by it alone. After a bring-up asked for by hand that ended serving: `sudo sysctl debug.arcxe_agdc=<seconds>` (up to 3600) makes the AGDC object for that long, `=0` takes it away, reading gives the seconds left; and while the accelerator service is published (`metal=1`, `debug.arcxe_metal`) it answers `IOServiceOpen` type 4, the pipe's client, to root's processes. Every bring-up and the driver's stop take all of it away, and a run at boot never allows it. WindowServer cannot open either: the object lets no task in, and the client is root's. `ioreg -r -c ArcXe` shows it under `ArcXePipe` |
 | `desktop=1` | 0.16.0: at every boot whose bring-up runs to the end (level 8, `auto=1`, the boot guard open), the session for WindowServer: the accelerator service from the start of the boot, a Metal device for the first WindowServer of the boot, and the display pipe on the framebuffer ArcXeFB published. The setting stays in the file (the three `...-at-boot=1` marks give the same to one boot and are removed). Its brake: after two sessions in a row whose WindowServer ended within 20 s of taking the device, no session is offered until `/Library/ArcXe/desktop-guard` is removed (`install.sh` does). `package/install.sh --desktop` writes it with `level=8 auto=1 boot-settle-ms=2000` |
@@ -695,10 +748,15 @@ sudo package/uninstall.sh
 In the order they depend on each other:
 
 1. **Submission, the rest of it**: a scheduler in front of the GuC (a job goes into its context's ring at once;
-   one that must wait for another is retried, now after a sleep rather than a pause), the media and compute
+   one that must wait for another is retried, now after a sleep rather than a pause), the compute
    engines (their workarounds and whitelists are worked out and the GuC is given them, but the engines are not set
    up, so nothing of theirs is written) and their interrupts, and engine reset handling beyond taking the context
-   away. The compute engines are what the conformance tests miss most: ANV makes its compute queues of them, and
+   away. **The video engines are there since ArcXe 0.27.0** (`media=1`; [HOW-IT-WORKS.md](HOW-IT-WORKS.md),
+   "The video engines"). What they leave, in the order it would be built: the HuC firmware, which on a DG2 only
+   the card's GSC loads (a HECI client in the kext, and the PXP message that asks the GSC for it; with it Mesa
+   offers H.265 and VP9 decode and an encoder's rate control); a queue the GuC places anew for every job, as Linux
+   has it, instead of one placed when it is made; and macOS's own video path: VideoToolbox finds its decoders and
+   encoders elsewhere, and nothing here tells it of the card. The compute engines are what the conformance tests miss most: ANV makes its compute queues of them, and
    15,417 cases of the subset that was run want such a queue. Open from level 8: after a GT reset the device is wedged, so nothing writes the workarounds, the
    whitelists and the MOCS table again as Linux's restart does; `XEHP_SQCM` loses its tuning bit on the A750
    when the GT sleeps, and it was not looked at whether it keeps it with RC6 under the GuC; and when RC6 is

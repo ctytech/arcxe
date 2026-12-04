@@ -1375,7 +1375,7 @@ static void test_level3_pure_functions(void)
         if (!brought_up(os, &xe, XE_STAGE_ENGINE))
             return;
     }
-    CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_VCS0], NULL, SZ_16K) == -XE_EINVAL);
+    CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_CCS0], NULL, SZ_16K) == -XE_EINVAL);
     CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_RCS0], NULL, 3000) == -XE_EINVAL);
     CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_RCS0], NULL, SZ_16K) == 0);
     if (!lrc.bo.cpu) {
@@ -2614,7 +2614,7 @@ static void test_exec_queues(void)
     /* what is refused, leaving nothing behind */
     CHECK(xe_exec_queue_create(&xe, NULL, NULL, 0, &extra) == -XE_ENODEV && !extra);
     CHECK(xe_exec_queue_create(&xe, &xe.gt.hw_engines[XE_HW_ENGINE_VCS1], NULL, 0, &extra) == -XE_ENODEV);  /* fused off */
-    CHECK(xe_exec_queue_create(&xe, &xe.gt.hw_engines[XE_HW_ENGINE_VCS0], NULL, 0, &extra) == -XE_EINVAL);  /* no image */
+    CHECK(xe_exec_queue_create(&xe, &xe.gt.hw_engines[XE_HW_ENGINE_CCS0], NULL, 0, &extra) == -XE_EINVAL);  /* no image */
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, BIT(9), &extra) == -XE_EINVAL);
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, EXEC_QUEUE_FLAG_PERMANENT, &extra) == -XE_EINVAL);
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, EXEC_QUEUE_FLAG_HIGH_PRIORITY, &extra) == -XE_EINVAL);
@@ -4093,6 +4093,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_flip.h"
 #include "test_hdmi.h"
 #include "test_pm.h"
+#include "test_media.h"
 
 #define RUN(t)                                              \
     do {                                                    \
@@ -4271,6 +4272,11 @@ int main(int argc, char **argv)
     RUN(test_pm_straggler());
     RUN(test_pm_many_chunks());
     RUN(test_boot_session());
+    RUN(test_media_bringup());
+    RUN(test_media_off());
+    RUN(test_media_hang());
+    RUN(test_media_controls());
+    RUN(test_media_sleep());
     RUN(test_real_firmware(real_fw));
     RUN(test_real_firmware_level3(real_fw));
     RUN(test_real_firmware_level5(real_fw));

@@ -24,7 +24,25 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-Nothing on `main` since 0.26.0.
+ArcXe 0.27.0 (ArcXeFB unchanged), a change to Mesa's patch, an installer switch. Off unless asked for.
+
+- **The card's video engines** (`sudo package/install.sh --desktop --video`, or `media=1` in
+  `/Library/ArcXe/config`). After everything else of a bring-up the kext sets up the decoders (which also encode)
+  and the enhancers the card has, an A750's being `vcs0 vcs2 vecs0 vecs1`: each in its own power well, with its
+  interrupt, a default context image for each of the two classes, and a client inside the driver that runs jobs
+  on every one of them. Processes are then told of them and may make contexts on them. A stage of these that
+  fails leaves the driver serving as before, without video engines (`sysctl debug.arcxe_media` and `ArcXeMedia` in
+  the registry say which).
+- **Through Mesa's Vulkan Video**, by a program that loads the driver itself: on an A750 in a PC an ffmpeg built
+  with Vulkan decoded H.264 (720p, 1080p with B-frames, 2160p) and AV1 (8 and 10 bit) clips, every frame the same
+  as a software decode's, and encoded 1080p to H.264, H.265 and AV1 at a constant quantizer (H.264: 41.0 dB against
+  the source, where libx264 at the same quantizer gave 41.4) ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-with-the-video-engines)).
+  `ANV_VIDEO_CODECS=all build/build_anv.sh ...` builds Mesa with H.264 and H.265, which Mesa leaves out by default.
+- **Not there**: macOS's own video path (VideoToolbox: Safari, Chrome and QuickTime decode on the processor as
+  before); the HuC firmware, and with it H.265 and VP9 decode and an encoder's rate control.
+- Mesa's patch: a video session is given memory the driver can map; one video queue is offered, not one per
+  decoder (two frames of one session decoded at once on two decoders damaged each other); VP9 decode is offered
+  only with the HuC.
 
 ## 0.26.0
 

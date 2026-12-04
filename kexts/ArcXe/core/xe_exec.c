@@ -17,7 +17,10 @@
  *     are on a list of their engine, as Linux's fences are on hwe->fence_irq). A job that never finishes is
  *     noticed when somebody waits for it, when its queue is destroyed, or, from level 8 on, by a timer
  *     (xe_job_timer_fn), and its context is taken away then.
- *   - A queue has one context on one engine (no parallel submission).
+ *   - A queue has one context on one engine (no parallel submission). A queue that names several engines of a class
+ *     as its placements (Mesa names every decoder for a video queue) is put on one of them when it is made, the one
+ *     with the fewest clients' contexts, and stays there; Linux hands the GuC all of them and the GuC chooses anew
+ *     for every job.
  *   - A bind queue (DRM_XE_ENGINE_CLASS_VM_BIND) is a name and nothing more. Linux gives it a context on the copy
  *     engine, on which the page-table updates of the binds it is given run in order; here a bind is carried out by
  *     the CPU before its call returns (xe_vm.c), so there is nothing to run and nothing to order. The queue exists
@@ -54,19 +57,42 @@ static u32 prio_to_guc(u32 prio)
     }
 }
 
-/* The engine a client names, if the driver has set it up: the render engine and the copy engine, instance 0. */
+/*
+ * The engine a client names, if the driver has set it up: the render engine and the copy engine, instance 0, and
+ * once the media stages have passed (xe_media.c) a video engine, named by its number among its class's engines in
+ * order (Linux: the logical instance, which is what the engine query hands out).
+ */
 struct xe_hw_engine *xe_user_engine(struct xe_device *xe, const struct drm_xe_engine_class_instance *eci)
 {
-    struct xe_hw_engine *hwe;
+    struct xe_hw_engine *hwe = NULL, *e;
+    enum xe_engine_class class;
+    unsigned int id;
 
-    if (eci->gt_id || eci->engine_instance)
+    if (eci->gt_id)
         return NULL;
     switch (eci->engine_class) {
-    case DRM_XE_ENGINE_CLASS_RENDER:    hwe = &xe->gt.hw_engines[XE_HW_ENGINE_RCS0]; break;
-    case DRM_XE_ENGINE_CLASS_COPY:      hwe = &xe->gt.hw_engines[XE_HW_ENGINE_BCS0]; break;
-    default:                            return NULL;
+    case DRM_XE_ENGINE_CLASS_RENDER:
+        if (!eci->engine_instance)
+            hwe = &xe->gt.hw_engines[XE_HW_ENGINE_RCS0];
+        break;
+    case DRM_XE_ENGINE_CLASS_COPY:
+        if (!eci->engine_instance)
+            hwe = &xe->gt.hw_engines[XE_HW_ENGINE_BCS0];
+        break;
+    case DRM_XE_ENGINE_CLASS_VIDEO_DECODE:
+    case DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE:
+        if (!xe->media.offered)
+            return NULL;
+        class = eci->engine_class == DRM_XE_ENGINE_CLASS_VIDEO_DECODE ? XE_ENGINE_CLASS_VIDEO_DECODE :
+                                                                         XE_ENGINE_CLASS_VIDEO_ENHANCE;
+        for_each_hw_engine(e, xe, id)
+            if (e->class == class && e->logical_instance == eci->engine_instance)
+                hwe = e;
+        break;
+    default:
+        break;
     }
-    return hwe->name && hwe->ring_enabled ? hwe : NULL;
+    return hwe && hwe->name && hwe->ring_enabled ? hwe : NULL;
 }
 
 /* --- finishing, failing, taking away ------------------------------------------------------------------------ */
@@ -218,7 +244,6 @@ static void job_timer_arm(struct xe_device *xe, u64 when_us)
  */
 void xe_job_timer_fn(void *arg)
 {
-    static const enum xe_hw_engine_id ids[] = { XE_HW_ENGINE_RCS0, XE_HW_ENGINE_BCS0 };
     struct xe_device *xe = arg;
     struct xe_job_timer *t = &xe->job_timer;
     u64 now, next = 0;
@@ -231,8 +256,8 @@ void xe_job_timer_fn(void *arg)
         return;
     now = xe_os_time_us();
 
-    for (i = 0; i < ARRAY_SIZE(ids); i++) {
-        struct xe_hw_engine *hwe = &xe->gt.hw_engines[ids[i]];
+    for (i = 0; i < XE_NUM_HW_ENGINES; i++) {
+        struct xe_hw_engine *hwe = &xe->gt.hw_engines[i];
         struct xe_exec_queue *q, *q_next;
         u32 walked = 0;
 
@@ -342,7 +367,6 @@ void xe_job_timer_uninstall(struct xe_device *xe)
  */
 u32 xe_exec_quiesce(struct xe_device *xe, u32 timeout_ms)
 {
-    static const enum xe_hw_engine_id ids[] = { XE_HW_ENGINE_RCS0, XE_HW_ENGINE_BCS0 };
     const u64 deadline = xe_os_time_us() + (u64)timeout_ms * 1000;
     u32 banned = 0, rounds = 0;
     unsigned int i;
@@ -350,11 +374,11 @@ u32 xe_exec_quiesce(struct xe_device *xe, u32 timeout_ms)
     for (;;) {
         struct xe_exec_queue *busy = NULL;
 
-        for (i = 0; i < ARRAY_SIZE(ids) && !busy; i++) {
+        for (i = 0; i < XE_NUM_HW_ENGINES && !busy; i++) {
             struct xe_exec_queue *q, *next;
             u32 walked = 0;
 
-            for (q = xe->gt.hw_engines[ids[i]].irq_queues; q; q = next) {
+            for (q = xe->gt.hw_engines[i].irq_queues; q; q = next) {
                 if (walked++ > xe->user_queues)
                     break;
                 next = q->irq_next;         /* q leaves the list when it has no job left */
@@ -436,6 +460,8 @@ void xe_exec_queue_user_destroy(struct xe_device *xe, struct xe_exec_queue *q)
     }
     xe_fence_put(xe, q->last);
     q->last = NULL;
+    if (q->hwe->user_queues)
+        q->hwe->user_queues--;
     xe_exec_queue_destroy(xe, q);
 
     if (xe->user_queues)
@@ -531,13 +557,17 @@ int xe_exec_queue_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *
     if (args->width != 1)
         return -XE_EOPNOTSUPP;
 
-    /* calc_validate_logical_mask, for a queue of width 1: every placement an engine of one class */
+    /*
+     * calc_validate_logical_mask, for a queue of width 1: every placement an engine of one class. The queue goes
+     * on the one of them that has the fewest clients' contexts, the first named among equals.
+     */
     for (i = 0; i < len; i++) {
         struct xe_hw_engine *e = xe_user_engine(xe, &eci[i]);
 
         if (!e || (hwe && e->class != hwe->class))
             return -XE_EINVAL;
-        hwe = e;
+        if (!hwe || e->user_queues < hwe->user_queues)
+            hwe = e;
     }
 
     vm = xe_handle_lookup(&xef->vms, args->vm_id);
@@ -575,6 +605,7 @@ int xe_exec_queue_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *
         return ret;
     }
     xe->user_queues++;
+    hwe->user_queues++;
     args->exec_queue_id = id;
     return 0;
 }

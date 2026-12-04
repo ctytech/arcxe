@@ -47,14 +47,29 @@ static void *query_buf(struct xe_device *xe, size_t size)
     return p;
 }
 
+/* The DRM class of an engine clients are told of, or -1: the render and the copy engine, and once the media stages
+ * have passed the video engines (xe_media.c). */
+static int user_engine_class(const struct xe_device *xe, const struct xe_hw_engine *hwe)
+{
+    if (!hwe->name || !hwe->ring_enabled)
+        return -1;
+    switch (hwe->class) {
+    case XE_ENGINE_CLASS_RENDER:        return DRM_XE_ENGINE_CLASS_RENDER;
+    case XE_ENGINE_CLASS_COPY:          return DRM_XE_ENGINE_CLASS_COPY;
+    case XE_ENGINE_CLASS_VIDEO_DECODE:  return xe->media.offered ? DRM_XE_ENGINE_CLASS_VIDEO_DECODE : -1;
+    case XE_ENGINE_CLASS_VIDEO_ENHANCE: return xe->media.offered ? DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE : -1;
+    default:                            return -1;
+    }
+}
+
 static u32 user_engine_count(const struct xe_device *xe)
 {
+    unsigned int id;
     u32 n = 0;
 
-    if (xe->gt.hw_engines[XE_HW_ENGINE_RCS0].ring_enabled)
-        n++;
-    if (xe->gt.hw_engines[XE_HW_ENGINE_BCS0].ring_enabled)
-        n++;
+    for (id = 0; id < XE_NUM_HW_ENGINES; id++)
+        if (user_engine_class(xe, &xe->gt.hw_engines[id]) >= 0)
+            n++;
     return n;
 }
 
@@ -62,6 +77,7 @@ static int query_engines(struct xe_device *xe, struct xe_file *xef, struct drm_x
 {
     const size_t size = sizeof(struct drm_xe_query_engines) + user_engine_count(xe) * sizeof(struct drm_xe_engine);
     struct drm_xe_query_engines *engines;
+    unsigned int id;
     u32 i = 0;
     int ret = query_size(query, size);
 
@@ -70,13 +86,14 @@ static int query_engines(struct xe_device *xe, struct xe_file *xef, struct drm_x
     engines = query_buf(xe, size);
     if (!engines)
         return -XE_ENOMEM;
-    if (xe->gt.hw_engines[XE_HW_ENGINE_RCS0].ring_enabled) {
-        engines->engines[i].instance.engine_class = DRM_XE_ENGINE_CLASS_RENDER;
-        engines->engines[i++].instance.engine_instance = xe->gt.hw_engines[XE_HW_ENGINE_RCS0].logical_instance;
-    }
-    if (xe->gt.hw_engines[XE_HW_ENGINE_BCS0].ring_enabled) {
-        engines->engines[i].instance.engine_class = DRM_XE_ENGINE_CLASS_COPY;
-        engines->engines[i++].instance.engine_instance = xe->gt.hw_engines[XE_HW_ENGINE_BCS0].logical_instance;
+    for (id = 0; id < XE_NUM_HW_ENGINES; id++) {
+        const struct xe_hw_engine *hwe = &xe->gt.hw_engines[id];
+        const int class = user_engine_class(xe, hwe);
+
+        if (class < 0)
+            continue;
+        engines->engines[i].instance.engine_class = (u16)class;
+        engines->engines[i++].instance.engine_instance = hwe->logical_instance;
     }
     engines->num_engines = i;
     return query_out(xe, xef, query, engines, size, 0);

@@ -492,14 +492,15 @@ static void pm_state_restart(struct xe_device *xe)
     struct xe_hw_engine *hwe;
     unsigned int id;
 
-    if (xe_gt_fw_get(xe))
+    /* every well: a video engine's slots are in its own (xe_media.c) */
+    if (xe_force_wake_get_all(xe, NULL))
         return;
     for_each_hw_engine(hwe, xe, id)
         if (hwe->whitelist_applied)
             xe_reg_sr_apply_whitelist(xe, hwe);
     if (xe->gt.mocs_programmed)
         xe_mocs_init(xe);
-    xe_gt_fw_put(xe);
+    xe_force_wake_put_all(xe);
 }
 
 /*

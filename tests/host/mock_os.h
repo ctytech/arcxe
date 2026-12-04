@@ -12,19 +12,23 @@
 #define MOCK_MAX_VRAM_MAPS  128         /* BAR 2 windows, as the kext's ARCXE_MAX_VRAM_MAPS */
 #define MOCK_MAX_CTX        1024        /* context IDs the model's GuC keeps; the real one takes any below GUC_ID_MAX */
 #define MOCK_TLB_ENTRIES    16384       /* per engine */
-#define MOCK_ENGINES        2
+#define MOCK_ENGINES        14          /* the render engine, the copy engine, eight decoders and four enhancers */
 #define MOCK_RCS            0           /* the render engine */
 #define MOCK_BCS            1           /* the copy engine */
+#define MOCK_VCS(n)         (2 + (n))   /* video decoder n (0 to 7): there only if the fuses leave it */
+#define MOCK_VECS(n)        (10 + (n))  /* video enhancer n (0 to 3) */
 #define MOCK_VRAM_FILL      0xdb        /* what video memory holds before anybody writes it */
 #define MOCK_MAX_USER_PINS  64
 #define MOCK_MAX_USER_MAPS  256
 #define MOCK_STATE_MAGIC    0x57a7e000u /* what the model leaves in an image it has saved engine state into */
 #define MOCK_STATE_DWORD    512         /* ... at this dword of the image's first page */
-/* what can raise the card's interrupt in the model: the two engines and the GuC */
-#define MOCK_IRQ_RCS        0
-#define MOCK_IRQ_BCS        1
-#define MOCK_IRQ_GUC        2
-#define MOCK_IRQ_SOURCES    3
+/* what can raise the card's interrupt in the model: the engines (a source's number is its engine's) and the GuC */
+#define MOCK_IRQ_RCS        MOCK_RCS
+#define MOCK_IRQ_BCS        MOCK_BCS
+#define MOCK_IRQ_VCS(n)     MOCK_VCS(n)
+#define MOCK_IRQ_VECS(n)    MOCK_VECS(n)
+#define MOCK_IRQ_GUC        MOCK_ENGINES
+#define MOCK_IRQ_SOURCES    (MOCK_ENGINES + 1)
 #define MOCK_IRQ_STALE_MASTER 0x0c000000u   /* what GFX_MSTR_IRQ holds before anybody clears it (as on the A750) */
 #define MOCK_REGSET_MAX     128         /* registers of one engine's save/restore list the model's GuC keeps */
 #define MOCK_SVG_MAX        64          /* state instructions the render engine's current context has emitted */
@@ -242,6 +246,8 @@ struct xe_os {
     bool inhibit_loads_registers;   /* not a fault: "do not restore" still loads every register the image lists */
     bool ctx_save_garbles;          /* a context that was restored is saved as something that is not an image */
     bool rcs_hang;                  /* the render engine never executes what it is given */
+    bool media_hang;                /* a video engine never executes what it is given */
+    int  media_hang_engine;         /* ... only this one (a MOCK_VCS / MOCK_VECS number; 0: every video engine) */
     u64  timestamp_offset;          /* added to every engine's timestamp counter */
 #define MOCK_BCS_TIMESTAMP_LEAD 0x123456000ull  /* each engine counts for itself: the copy engine is this far ahead */
     u32  timestamp_step_us;         /* time that passes with every read of a timestamp register */
@@ -545,6 +551,8 @@ struct xe_os {
     const char *guc_fail_reason;
     int  guc_boots, guc_resets, guc_requests, tlb_invalidations;
     int  asleep_accesses, bad_writes, errors_logged, checkpoints, device_lost;
+    int  bsd_flushes_missing;       /* flushes on a decoder that were to drop its translations and left the bitstream
+                                       unit's in place */
     int  power_cycles;
     void (*checkpoint_hook)(struct xe_os *os, const char *what);    /* the test's, at each checkpoint */
     u32  pte_writes;

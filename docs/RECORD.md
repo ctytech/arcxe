@@ -776,6 +776,40 @@ other rows of that column the frequency touched was not measured, since 0.25.0 h
 - **Not looked at**: the windows of other people's programs and the desktop by eye; a game; long sessions; the
   second and third monitor (one was plugged in that day); the test VM.
 
+### What the card showed with the video engines
+
+2026-12-04 and 05, the A750 in the second PC (macOS 26.7.3, the desktop composited on the card throughout),
+ArcXe 0.27.0 with `media=1`, Mesa `90a959eb` with the project's patch built with `ANV_VIDEO_CODECS=all`, ffmpeg
+8.0 built there with Vulkan, Homebrew's ffmpeg 9.1 as the software reference.
+
+- **The stages**, at the first boot with them and at each of the three after: four engines set up
+  (`vcs0 vcs2 vecs0 vecs1`), their four workaround registers read back, each ran a batch 83 to 108 µs after
+  submission and its user interrupt came, both classes' default images recorded (8 KiB each) and a context made
+  from them ran on each engine, the client ran 8 jobs and its two contexts that named both decoders went onto two
+  engines. The four stages took about 80 ms. WindowServer took its session as before.
+- **Decode**, each frame's planes hashed and compared with the software decode's (`tests/video/decode.sh`): H.264
+  Baseline 1280 x 720 (120 frames), High 1920 x 1080 with B-frames and four reference frames (120), High
+  3840 x 2160 (60), AV1 Main 1920 x 1080 at 8 bits (120) and at 10 bits (120): every frame the same, in ten runs of
+  each in a row and once more after the next restart. The kext counted 121 decoder interrupts for a clip of 120
+  frames. A clip took 1.1 to 3.1 s from the program's start to its end, the software reference's time not
+  measured against it.
+- **Before one video queue was offered** the two H.264 clips with several keyframes came out with damaged frames
+  in 29 of 30 runs with the session's memory in mappable types, and in 3 of 8 runs of the 720p clip before that
+  change; the 2160p clip, which has one keyframe, and the AV1 clips never did. With one queue: 0 of 24, then
+  0 of 50 over all five clips.
+- **Encode** at a constant quantizer, 60 frames of 1920 x 1080 (`tests/video/encode.sh`), decoded in software and
+  measured against the source frame by frame: H.264 (qp 24) 4,303,881 bytes, 41.05 dB; H.265 (qp 24) 4,234,884
+  bytes, 41.23 dB; AV1 (qp 96) 5,410,925 bytes, 40.66 dB. libx264 at qp 24, no B-frames: 4,688,847 bytes,
+  41.37 dB. About a second each, the program's start included.
+- **Without the HuC**: an H.265 clip is refused by Mesa at the session. A VP9 clip was not, until Mesa's patch
+  refused it too: its third job never ended, the kext took the context away after 5 s ("a job did not finish in
+  time; 2 of its 3 jobs had finished"), the GuC reset the engine, and H.264 decoded on the same engine afterwards
+  as before.
+- **Not looked at**: any program but ffmpeg; two programs at once; the enhancers by anything but the stages' own
+  batches; H.264 at 10 bits, interlaced or with more than one slice a frame; AV1 with film grain (ffmpeg was told
+  to keep it out of the decoder's hands); encodes longer than two seconds or with B-frames; a sleep with a decode
+  running; the test VM.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

@@ -2,7 +2,7 @@
 # Installs ArcXe.kext and ArcXeFB.kext into /Library/Extensions, the GuC firmware into /Library/ArcXe/firmware, and
 # rebuilds the Auxiliary Kernel Collection. It does not touch OpenCore: see README.md for the settings it needs.
 #
-# Usage: sudo package/install.sh [--desktop [--apps [--all] [--webkit]] [--allow <process name>]... [--deny <process name>]...]
+# Usage: sudo package/install.sh [--desktop [--video] [--apps [--all] [--webkit]] [--allow <process name>]... [--deny <process name>]...]
 #                                [--kexts <dir>] [--with-fb]
 #                                [--firmware <dg2_guc_70.bin>] [--no-firmware] [--bundle <ArcXeMTLDriver.bundle>] [--dry]
 #   --desktop          everything for a desktop composited on the card: both kexts (as --with-fb), the Metal driver
@@ -26,6 +26,10 @@
 #   --webkit           with --desktop --apps: WebKit's GPU process too (Safari, Mail, every program's web views):
 #                      com.apple.WebKit.GPU on the list, and the bundle where that process's sandbox lets it be
 #                      loaded from, with a link to it in /Library/GPUBundles (package/install_metal.sh --webkit).
+#   --video            with --desktop: the card's video engines too (ArcXe 0.27.0): the setting media=1, with which
+#                      the kext sets up the decoders and enhancers after everything else and offers them to
+#                      processes. They are reached through Mesa's Vulkan Video only, by a program that loads the
+#                      driver itself; macOS's own video decoding (VideoToolbox) does not use them.
 #   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
 #   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
 #   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
@@ -42,7 +46,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/.." && pwd)
 SRC="$ROOT/out/kexts"; FW=""; NOFW=0; DRY=0; KEXTS="ArcXe"; DESKTOP=0; BUNDLE="$ROOT/out/metal/ArcXeMTLDriver.bundle"
-APPS=0; ALLOW=(); ALL=0; WEBKIT=()
+APPS=0; ALLOW=(); ALL=0; WEBKIT=(); VIDEO=0
 # what --all takes off the list again: a fault of the driver inside one of these ends the login session, or stands
 # between the user and a password dialog
 ALL_DENY=( loginwindow SecurityAgent )
@@ -60,6 +64,7 @@ while [ $# -gt 0 ]; do
         --deny) ALLOW+=(--deny "${2:?}"); shift 2 ;;
         --all) ALL=1; shift ;;
         --webkit) WEBKIT=(--webkit); shift ;;
+        --video) VIDEO=1; shift ;;
         --bundle) BUNDLE=${2:?}; shift 2 ;;
         --dry) DRY=1; shift ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -68,6 +73,7 @@ done
 [ $APPS -eq 0 ] || [ $DESKTOP -eq 1 ] || { echo "--apps goes with --desktop" >&2; exit 2; }
 [ ${#ALLOW[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--allow and --deny go with --desktop --apps" >&2; exit 2; }
 [ $ALL -eq 0 ] || [ $APPS -eq 1 ] || { echo "--all goes with --desktop --apps" >&2; exit 2; }
+[ $VIDEO -eq 0 ] || [ $DESKTOP -eq 1 ] || { echo "--video goes with --desktop" >&2; exit 2; }
 [ ${#WEBKIT[@]} -eq 0 ] || [ $APPS -eq 1 ] || { echo "--webkit goes with --desktop --apps" >&2; exit 2; }
 if [ $APPS -eq 1 ]; then for n in "${APPS_DEFAULT[@]}"; do ALLOW+=(--allow "$n"); done; fi
 if [ $ALL -eq 1 ]; then ALLOW+=(--allow '*'); for n in "${ALL_DENY[@]}"; do ALLOW+=(--deny "$n"); done; fi
@@ -206,7 +212,8 @@ if [ $DESKTOP -eq 1 ]; then
     # 1024 MiB all clients share by default: a quarter of the machine's memory, between 1 and 16 GiB.
     SYSMEM=$(( $(sysctl -n hw.memsize) / 4 / 1048576 )); [ $SYSMEM -ge 1024 ] || SYSMEM=1024; [ $SYSMEM -le 16384 ] || SYSMEM=16384
     { printf 'level=8\nauto=1\ndesktop=1\nboot-settle-ms=2000\n'; [ $APPS -eq 0 ] || printf 'client-any-user=1\n'
-      [ $ALL -eq 0 ] || printf 'client-sysmem-mb=%d\n' "$SYSMEM"; } > "$STATE/config" \
+      [ $ALL -eq 0 ] || printf 'client-sysmem-mb=%d\n' "$SYSMEM"
+      [ $VIDEO -eq 0 ] || printf 'media=1\n'; } > "$STATE/config" \
         && chown root:wheel "$STATE/config" && chmod 644 "$STATE/config" || echo "install: could not write $STATE/config" >&2
     say "settings written to $STATE/config: $(tr '\n' ' ' < "$STATE/config")"
     # The boot arguments are the machine owner's (OpenCore's config.plist); this only says what is missing.

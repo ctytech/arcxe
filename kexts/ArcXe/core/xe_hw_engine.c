@@ -4,7 +4,8 @@
  *
  * The list of engines comes from the platform (graphics_xehpg and media_xehpm in Linux's xe_pci.c) with the ones
  * the fuses disable taken out. All of them are described to the GuC in the ADS. The render engine (RCS0) and the
- * copy engine (BCS0) are set up to run something so far.
+ * copy engine (BCS0) are set up by the bring-up's levels 3 and 5; the video engines (VCS: decode and encode, VECS:
+ * enhance) by the media stages (xe_media.c, config media=1), each in a power well of its own.
  *
  * Ported from Linux v6.12 drivers/gpu/drm/xe: xe_hw_engine.c (engine_infos, xe_hw_engine_enable_ring,
  * hw_engine_setup_default_state, xe_hw_engine_setup_default_lrc_state, hw_engine_init_early, hw_engine_init,
@@ -16,7 +17,7 @@
  * default-state entries a DG2 matches are written out here.
  *
  * Not ported yet: the engine classes' scheduling properties beyond the defaults a context is given, and
- * everything for the media and compute engines past their description.
+ * everything for the compute engines past their description.
  */
 #include <string.h>
 
@@ -32,24 +33,25 @@ struct engine_info {
 };
 
 /*
- * The engines a DG2 can have. The media engines are in power wells of their own, which this driver does not wake
- * yet; domain is where Linux's XE_FW_RENDER engines are and is only used for those.
+ * The engines a DG2 can have, each with the power well its registers are in (Linux: engine_infos' domain). A video
+ * engine's well is its own: the driver wakes it for as long as it touches the engine's registers, and the GuC wakes
+ * it to run a context.
  */
 static const struct engine_info engine_infos[XE_NUM_HW_ENGINES] = {
     [XE_HW_ENGINE_RCS0]  = { "rcs0",  XE_ENGINE_CLASS_RENDER,        0, XE_FW_RENDER, RENDER_RING_BASE },
     [XE_HW_ENGINE_BCS0]  = { "bcs0",  XE_ENGINE_CLASS_COPY,          0, XE_FW_RENDER, BLT_RING_BASE },
-    [XE_HW_ENGINE_VCS0]  = { "vcs0",  XE_ENGINE_CLASS_VIDEO_DECODE,  0, XE_FW_GT,     BSD_RING_BASE },
-    [XE_HW_ENGINE_VCS1]  = { "vcs1",  XE_ENGINE_CLASS_VIDEO_DECODE,  1, XE_FW_GT,     BSD2_RING_BASE },
-    [XE_HW_ENGINE_VCS2]  = { "vcs2",  XE_ENGINE_CLASS_VIDEO_DECODE,  2, XE_FW_GT,     BSD3_RING_BASE },
-    [XE_HW_ENGINE_VCS3]  = { "vcs3",  XE_ENGINE_CLASS_VIDEO_DECODE,  3, XE_FW_GT,     BSD4_RING_BASE },
-    [XE_HW_ENGINE_VCS4]  = { "vcs4",  XE_ENGINE_CLASS_VIDEO_DECODE,  4, XE_FW_GT,     XEHP_BSD5_RING_BASE },
-    [XE_HW_ENGINE_VCS5]  = { "vcs5",  XE_ENGINE_CLASS_VIDEO_DECODE,  5, XE_FW_GT,     XEHP_BSD6_RING_BASE },
-    [XE_HW_ENGINE_VCS6]  = { "vcs6",  XE_ENGINE_CLASS_VIDEO_DECODE,  6, XE_FW_GT,     XEHP_BSD7_RING_BASE },
-    [XE_HW_ENGINE_VCS7]  = { "vcs7",  XE_ENGINE_CLASS_VIDEO_DECODE,  7, XE_FW_GT,     XEHP_BSD8_RING_BASE },
-    [XE_HW_ENGINE_VECS0] = { "vecs0", XE_ENGINE_CLASS_VIDEO_ENHANCE, 0, XE_FW_GT,     VEBOX_RING_BASE },
-    [XE_HW_ENGINE_VECS1] = { "vecs1", XE_ENGINE_CLASS_VIDEO_ENHANCE, 1, XE_FW_GT,     VEBOX2_RING_BASE },
-    [XE_HW_ENGINE_VECS2] = { "vecs2", XE_ENGINE_CLASS_VIDEO_ENHANCE, 2, XE_FW_GT,     XEHP_VEBOX3_RING_BASE },
-    [XE_HW_ENGINE_VECS3] = { "vecs3", XE_ENGINE_CLASS_VIDEO_ENHANCE, 3, XE_FW_GT,     XEHP_VEBOX4_RING_BASE },
+    [XE_HW_ENGINE_VCS0]  = { "vcs0",  XE_ENGINE_CLASS_VIDEO_DECODE,  0, XE_FW_MEDIA_VDBOX0 + 0, BSD_RING_BASE },
+    [XE_HW_ENGINE_VCS1]  = { "vcs1",  XE_ENGINE_CLASS_VIDEO_DECODE,  1, XE_FW_MEDIA_VDBOX0 + 1, BSD2_RING_BASE },
+    [XE_HW_ENGINE_VCS2]  = { "vcs2",  XE_ENGINE_CLASS_VIDEO_DECODE,  2, XE_FW_MEDIA_VDBOX0 + 2, BSD3_RING_BASE },
+    [XE_HW_ENGINE_VCS3]  = { "vcs3",  XE_ENGINE_CLASS_VIDEO_DECODE,  3, XE_FW_MEDIA_VDBOX0 + 3, BSD4_RING_BASE },
+    [XE_HW_ENGINE_VCS4]  = { "vcs4",  XE_ENGINE_CLASS_VIDEO_DECODE,  4, XE_FW_MEDIA_VDBOX0 + 4, XEHP_BSD5_RING_BASE },
+    [XE_HW_ENGINE_VCS5]  = { "vcs5",  XE_ENGINE_CLASS_VIDEO_DECODE,  5, XE_FW_MEDIA_VDBOX0 + 5, XEHP_BSD6_RING_BASE },
+    [XE_HW_ENGINE_VCS6]  = { "vcs6",  XE_ENGINE_CLASS_VIDEO_DECODE,  6, XE_FW_MEDIA_VDBOX0 + 6, XEHP_BSD7_RING_BASE },
+    [XE_HW_ENGINE_VCS7]  = { "vcs7",  XE_ENGINE_CLASS_VIDEO_DECODE,  7, XE_FW_MEDIA_VDBOX0 + 7, XEHP_BSD8_RING_BASE },
+    [XE_HW_ENGINE_VECS0] = { "vecs0", XE_ENGINE_CLASS_VIDEO_ENHANCE, 0, XE_FW_MEDIA_VEBOX0 + 0, VEBOX_RING_BASE },
+    [XE_HW_ENGINE_VECS1] = { "vecs1", XE_ENGINE_CLASS_VIDEO_ENHANCE, 1, XE_FW_MEDIA_VEBOX0 + 1, VEBOX2_RING_BASE },
+    [XE_HW_ENGINE_VECS2] = { "vecs2", XE_ENGINE_CLASS_VIDEO_ENHANCE, 2, XE_FW_MEDIA_VEBOX0 + 2, XEHP_VEBOX3_RING_BASE },
+    [XE_HW_ENGINE_VECS3] = { "vecs3", XE_ENGINE_CLASS_VIDEO_ENHANCE, 3, XE_FW_MEDIA_VEBOX0 + 3, XEHP_VEBOX4_RING_BASE },
     [XE_HW_ENGINE_CCS0]  = { "ccs0",  XE_ENGINE_CLASS_COMPUTE,       0, XE_FW_RENDER, COMPUTE0_RING_BASE },
     [XE_HW_ENGINE_CCS1]  = { "ccs1",  XE_ENGINE_CLASS_COMPUTE,       1, XE_FW_RENDER, COMPUTE1_RING_BASE },
     [XE_HW_ENGINE_CCS2]  = { "ccs2",  XE_ENGINE_CLASS_COMPUTE,       2, XE_FW_RENDER, COMPUTE2_RING_BASE },

@@ -43,6 +43,14 @@
 //                      with a high frequency at once; 2: every client's queue is; 0: none is (0.26.0)
 //   guc-regset-linux=1 level 8: give the GuC exactly Linux xe's save/restore list, without the whitelist slots and
 //                      MOCS registers
+//   media=1            0.27.0: after level 8's stages, the video engines (the decoders, which also encode, and the
+//                      enhancers; core/xe_media.c): each is set up and runs a batch, their classes' default context
+//                      images are recorded, a client inside the driver runs jobs on them, and processes are then
+//                      told of them and may make contexts on them (Mesa's Vulkan video queues). A stage of these
+//                      that fails leaves the device serving without video engines; ArcXeMedia in the registry says
+//                      which. No HuC firmware is loaded
+//   media-no-irq=1, media-no-lrc=1     its controls: the video engines' interrupts stay masked; no default image
+//                      is recorded for their classes. Stage media-batch, or media-lrc, must then fail
 //   st-go-on=1         level 8: a stage that fails does not end the run; the stages after it are tried too, and the
 //                      run ends as failed at the first that did. For finding out what a card makes of each stage
 //   pc-wait-ms=<n>     level 8: how long the GuC's frequency control is given to report a state (default: 5 ms)
@@ -190,7 +198,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.26.0"
+#define ARCXE_VERSION "0.27.0"
 #define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
@@ -630,6 +638,7 @@ private:
     IOMemoryMap *fDisplayMap = nullptr;             // the framebuffer, write-combining, for the test picture
     bool fDisplaySysctl = false;
     bool fFreqSysctl = false;
+    bool fMediaSysctl = false;
     int fDisplayCfg = 0;                            // config: display=
     ArcXeDisplayRequest fDisplayCfgReq {};          // config: display-width= and the others
     char fDisplayStatus[160] {};                    // what the sysctl reads (under fDisplayLock)
@@ -790,6 +799,7 @@ public:
     int agdcRequest(uint32_t seconds);
     uint32_t agdcSecondsLeft();
     uint32_t freqNow();
+    void mediaStatus(char *words, size_t size);
     int freqFloor(uint32_t mhz);
     void reportsRefresh() { if (!fOS.stopping) { pipeReport(); clientsReport(); } }
     void clientsReport();
@@ -943,6 +953,20 @@ static int arcxe_sysctl_freq SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, arcxe_freq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_freq,
             "I", "the frequency of the card's GT in MHz; write the lowest the driver may choose, 0 for the card's own");
 
+// debug.arcxe_media (0.27.0): the video engines as they are now, in one line: whether processes are offered them,
+// and for each that is set up its user interrupts (a job's end) and the clients' contexts on it, name:n/n.
+static int arcxe_sysctl_media SYSCTL_HANDLER_ARGS
+{
+    char words[192] = "the driver is not there";
+    ArcXe *me = gArcXe;
+
+    if (me) me->mediaStatus(words, sizeof(words));
+    return sysctl_handle_string(oidp, words, sizeof(words), req);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_media, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, nullptr, 0,
+            &arcxe_sysctl_media, "A", "ArcXe's video engines: offered or not, and each one's interrupts/contexts");
+
 // One thread at a time is in the core. It may sleep in there (xe_os_irq_wait lets go of the lock, so that the
 // interrupt's thread can run the core's handler); the flag keeps every other caller out meanwhile.
 void ArcXe::coreEnter()
@@ -1075,6 +1099,27 @@ void ArcXe::wakeEntry(thread_call_param_t p0, thread_call_param_t)
     if (me->fAsleep) return;            // (asleep again already: the next wake calls this again)
     arcxe_trace_release(&me->fOS);
     me->pmReport();
+}
+
+void ArcXe::mediaStatus(char *words, size_t size)
+{
+    arcxe_media_status st;
+    bool have = false;
+
+    coreEnter();
+    if (fCoreUsed && fCore) { arcxe_core_media_status(fCore, &st); have = true; }
+    coreLeave();
+    if (!have) { snprintf(words, size, "no bring-up has run"); return; }
+    if (!st.wanted) snprintf(words, size, "not asked for (media=1 in the config)");
+    else if (st.failedName && st.failedName[0])
+        snprintf(words, size, "not offered: stage %s failed (error %d)", st.failedName, -st.error);
+    else if (!st.serving) snprintf(words, size, "not offered: the device does not serve");
+    else snprintf(words, size, "%s", st.offered ? "offered" : "not offered");
+    size_t used = strlen(words);
+    for (uint32_t i = 0; i < st.engines && used + 1 < size; i++) {
+        snprintf(words + used, size - used, " %s:%u/%u", st.name[i], st.userInterrupts[i], st.contexts[i]);
+        used += strlen(words + used);
+    }
 }
 
 uint32_t ArcXe::freqNow()
@@ -1237,6 +1282,8 @@ bool ArcXe::start(IOService *provider)
     fDisplaySysctl = true;
     sysctl_register_oid(&sysctl__debug_arcxe_freq);
     fFreqSysctl = true;
+    sysctl_register_oid(&sysctl__debug_arcxe_media);
+    fMediaSysctl = true;
 
     // Power (0.24.0): off and on, in the power plane under the PCI device. The first setPowerState(1) comes at the
     // registration and finds nothing asleep; the driver asks to stay on, and only a system sleep takes it to off.
@@ -1419,6 +1466,9 @@ void ArcXe::bringUp()
             opt.gucRegsetLinux = (uint32_t)arcxe_config_int(text, len, "guc-regset-linux=", 0);
             opt.stateGoOn = (uint32_t)arcxe_config_int(text, len, "st-go-on=", 0);
             opt.pcWaitMs = (uint32_t)arcxe_config_int(text, len, "pc-wait-ms=", 0);
+            opt.media = arcxe_config_int(text, len, "media=", 0) == 1;
+            opt.mediaNoIrq = (uint32_t)arcxe_config_int(text, len, "media-no-irq=", 0);
+            opt.mediaNoLrc = (uint32_t)arcxe_config_int(text, len, "media-no-lrc=", 0);
             {
                 // low-latency=1 (default, as Linux): a queue made with Linux's low-latency hint is one the GuC is
                 // told to answer with a high frequency at once (Mesa gives the hint where its option
@@ -1623,7 +1673,7 @@ void ArcXe::bringUp()
                       "client-job-timeout-ms=%u client-sysmem-mb=%u clients=%d client-any-user=%d irq=%d "
                       "irq-no-guc=%u irq-no-engine=%u wa-no-gt=%u wa-no-whitelist=%u wa-no-lrc=%u no-mocs=%u "
                       "pc-no-start=%u pc-gucrc=%u no-job-timer=%u guc-regset-linux=%u st-go-on=%u pc-wait-ms=%u "
-                      "low-latency=%u metal=%d pipe=%d",
+                      "low-latency=%u media=%u media-no-irq=%u media-no-lrc=%u metal=%d pipe=%d",
                       fLevel, manual ? "manual" : "boot", unfinished, busMaster, opt.skipPcode, opt.settleMs,
                       opt.stopAfter, opt.fwTimeoutMs, manual ? 0 : bootSettleMs, opt.ggttBatch, opt.noSlpc,
                       opt.skipCtProbe, opt.batchTimeoutMs, opt.gucLogLevel, opt.keepContext, opt.onlyRcs,
@@ -1633,7 +1683,8 @@ void ArcXe::bringUp()
                       opt.clientSysmemMb, fServeClients ? 1 : 0, fAnyUser ? 1 : 0, opt.irqOff ? 0 : 1, opt.irqNoGuc,
                       opt.irqNoEngine, opt.waNoGt, opt.waNoWhitelist, opt.waNoLrc, opt.noMocs, opt.pcNoStart,
                       opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs,
-                      opt.noLowLatency ? 0u : opt.allLowLatency ? 2u : 1u, metal, pipe);
+                      opt.noLowLatency ? 0u : opt.allLowLatency ? 2u : 1u, opt.media, opt.mediaNoIrq,
+                      opt.mediaNoLrc, metal, pipe);
     setProperty("ArcXeState", "running");
     // What an earlier run lit goes dark with that run's core (xe_device_remove): its framebuffer is video memory
     // the next run hands out anew.
@@ -6489,6 +6540,73 @@ void ArcXe::publishReport()
     } else {
         removeProperty("ArcXeRegisterState");
     }
+    // The video engines (0.27.0, config media=1): what the media stages did, and what the engines have done since.
+    if (info.mdWanted || info.mdEngines) {
+        if (OSDictionary *d = OSDictionary::withCapacity(40)) {
+            d->setObject("Wanted", info.mdWanted ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("Offered", info.mdOffered ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("Interrupts", info.mdIrq ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestEngines", info.mdEnginesOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestBatch", info.mdBatchOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestContext", info.mdLrcOk ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("TestClient", info.mdClientOk ? kOSBooleanTrue : kOSBooleanFalse);
+            setNumber(d, "FailedStage", info.mdFailedStage, 32);
+            setString(d, "FailedStageName", info.mdFailedName ? info.mdFailedName : "");
+            setNumber(d, "FailedError", (uint32_t)(info.mdError < 0 ? -info.mdError : info.mdError), 32);
+            setString(d, "Engines", info.mdNames);
+            setNumber(d, "EnginesSetUp", info.mdEngines, 32);
+            setNumber(d, "Decoders", info.mdDecoders, 32);
+            setNumber(d, "Enhancers", info.mdEnhancers, 32);
+            setNumber(d, "EngineRegistersReadBack", info.mdEngineRegisters, 32);
+            setNumber(d, "EngineRegistersWrong", info.mdEngineRegistersWrong, 32);
+            setNumber(d, "WhitelistEntries", info.mdWhitelistEntries, 32);
+            setNumber(d, "BatchInterrupts", info.mdBatchInterrupts, 32);
+            setNumber(d, "DefaultImages", info.mdLrcClasses, 32);
+            setNumber(d, "DefaultImageJobs", info.mdLrcJobs, 32);
+            setNumber(d, "ClientEnginesListed", info.mdClientListed, 32);
+            setNumber(d, "ClientContexts", info.mdClientContexts, 32);
+            setNumber(d, "ClientJobs", info.mdClientJobs, 32);
+            setNumber(d, "ClientValues", info.mdClientValues, 32);
+            setNumber(d, "ClientValuesWrong", info.mdClientWrong, 32);
+            setNumber(d, "ClientDecodersUsed", info.mdClientSpread, 32);
+            if (OSArray *a = OSArray::withCapacity(12)) {
+                OSArray *b = OSArray::withCapacity(12), *c = OSArray::withCapacity(12);
+
+                for (uint32_t i = 0; i < info.mdEngines && i < 12; i++) {
+                    if (OSNumber *num = OSNumber::withNumber(info.mdBatchMicroseconds[i], 32)) {
+                        a->setObject(num);
+                        num->release();
+                    }
+                    if (b) {
+                        if (OSNumber *num = OSNumber::withNumber(info.mdUserInterrupts[i], 32)) {
+                            b->setObject(num);
+                            num->release();
+                        }
+                    }
+                    if (c) {
+                        if (OSNumber *num = OSNumber::withNumber(info.mdClientContextsNow[i], 32)) {
+                            c->setObject(num);
+                            num->release();
+                        }
+                    }
+                }
+                d->setObject("BatchMicroseconds", a);
+                a->release();
+                if (b) {
+                    d->setObject("UserInterrupts", b);
+                    b->release();
+                }
+                if (c) {
+                    d->setObject("ClientContextsNow", c);
+                    c->release();
+                }
+            }
+            setProperty("ArcXeMedia", d);
+            d->release();
+        }
+    } else {
+        removeProperty("ArcXeMedia");
+    }
     // Level 7: the card's interrupt. What arrived since it was taken, and what the self-test showed.
     if (info.irqInstalled || info.itQuietMicroseconds || fOS.irqSource) {
         if (OSDictionary *d = OSDictionary::withCapacity(64)) {
@@ -6694,6 +6812,7 @@ void ArcXe::stop(IOService *provider)
     if (fAgdcSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_agdc); fAgdcSysctl = false; }
     if (fDisplaySysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_display); fDisplaySysctl = false; }
     if (fFreqSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_freq); fFreqSysctl = false; }
+    if (fMediaSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_media); fMediaSysctl = false; }
     if (gArcXe == this) gArcXe = nullptr;
     // (no power change after this: one that is in progress ends first)
     if (fPMRegistered) {
