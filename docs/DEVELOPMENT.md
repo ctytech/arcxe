@@ -478,6 +478,59 @@ and passes them within 30% of it. H.265 clips are refused by Mesa without the Hu
 which the script reports as a failure of that clip. A decode that the card never finishes is ended after `VIDEO_TEST_SECONDS` (120); the kext takes such
 a context away after five seconds by itself.
 
+### VideoToolbox
+
+The decoder that makes the card's video engines one of VideoToolbox's decoders (HOW-IT-WORKS.md,
+"VideoToolbox") is built from `video/` with FFmpeg's source, which this repository does not hold and no script
+fetches: `ffmpeg-8.0.tar.xz` from https://ffmpeg.org/releases/ (11 MB), put at `out/ffmpeg/` or named with
+`FFMPEG_TARBALL`. It needs a Mesa built with the video codecs (above) and the Vulkan headers Mesa has
+(`VULKAN_HEADERS`, a directory with `vulkan/` and `vk_video/`):
+
+```bash
+build/build_vt.sh out/anv-video/libvulkan_intel.dylib out/vt
+```
+
+That builds FFmpeg's two libraries with only the three decoders in them (kept for the next run), then
+`out/vt/ArcXeVideoDecoder.bundle` and the test tool `out/vt/arcxe-vt`. The bundle is not installed by itself;
+it goes into the Metal bundle, and with that to the machine:
+
+```bash
+VIDEO=out/vt/ArcXeVideoDecoder.bundle TRANSLATOR=<libnvmtl_translate.dylib> build/build_metal.sh <libvulkan_intel.dylib> out/metal
+```
+
+On the machine with the card, with `media=1` and the HuC firmware as for the video engines:
+
+```bash
+tests/video/vt.sh <arcxe-vt> <ArcXeVideoDecoder.bundle> <clips directory>/*.mp4
+```
+
+```bash
+tests/video/vt.sh <arcxe-vt> installed <clips directory>/*.mp4
+```
+
+The first registers the decoder in the test program only and needs nothing installed; the second needs the
+installed Metal bundle to bring it (the tool asks Metal for its devices first, as a program with a window has).
+A clip passes when VideoToolbox says the session's decoder is a hardware one, every sample came back once and
+before its call returned, every picture has the MD5 of VideoToolbox's software decoder's for the clip
+(`VT_REFERENCE_FFMPEG=<ffmpeg>` gives the reference where VideoToolbox has no software decoder, AV1 on a Mac
+without Apple's), decoding synchronously and asynchronously, three sessions in a row give the same pictures, the
+kext counted the decoders' interrupts and has no decoder context left afterwards. `arcxe-vt` alone prints one
+line per picture (display time and MD5, the bytes ffmpeg's `-f framemd5` hashes for `nv12` and `p010le`) and has
+switches for what a session is asked (`--no-hardware`, `--require-hardware`, `--async`, `--temporal`, `--bgra`,
+`--skip`, `--repeat`, `--no-hash` for timing).
+
+In a program's environment `ARCXE_VIDEO_LOG=1` has the registration and the decoder report on stderr (a session's
+start and, at its end, samples, pictures and the time in the decoder and waiting for the card), `=2` adds FFmpeg's
+own messages; `ARCXE_VIDEO_DECODER=0` keeps the process from registering; `ARCXE_VIDEO_DRIVER=<file>` names
+another Mesa driver. For the whole machine, `sudo touch /Library/GPUBundles/ArcXeVideoDecoder.off` switches the
+decoder off and removing the file switches it on, for programs started afterwards. A program without Metal can
+be given the decoder by inserting the registration:
+`DYLD_INSERT_LIBRARIES=<bundle>/Contents/MacOS/ArcXeVideoRegister ffmpeg -hwaccel videotoolbox ...`.
+
+A browser: start Chrome as in "A browser" above with `ARCXE_VIDEO_LOG=1`, open a clip's `file://` address, and
+look for `ArcXeVideoDecoder: session` in `/tmp/arcxe-chrome.log` and at the decoders' interrupts in
+`sysctl debug.arcxe_media` before and after.
+
 ### The conformance tests
 
 ```bash

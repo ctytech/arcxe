@@ -608,6 +608,18 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/xe/anv_kmd_backend.c b/src/intel/
     struct drm_xe_gem_mmap_offset args = {
        .handle = bo->gem_handle,
     };
+diff -ruN -x build -x arcxe a/src/intel/vulkan/xe/anv_queue.c b/src/intel/vulkan/xe/anv_queue.c
+--- a/src/intel/vulkan/xe/anv_queue.c
++++ b/src/intel/vulkan/xe/anv_queue.c
+@@ -95,7 +95,7 @@
+    }
+ 
+    instances = vk_alloc(&device->vk.alloc,
+-                        sizeof(*instances) * queue_family->queueCount, 8,
++                        sizeof(*instances) * MAX2(engines->num_engines, 1), 8,
+                         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
+    if (!instances)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
 diff -ruN -x build -x arcxe a/src/util/anon_file.c b/src/util/anon_file.c
 --- a/src/util/anon_file.c
 +++ b/src/util/anon_file.c

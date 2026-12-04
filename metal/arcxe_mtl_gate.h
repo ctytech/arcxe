@@ -46,6 +46,9 @@
 #define ARCXE_MTL_HEADLESS_ENV  "ARCXE_METAL_HEADLESS"
 #define ARCXE_MTL_LENIENT_ENV   "ARCXE_METAL_LENIENT"   /* set to 1 for a process the list gave a device (ArcXeMTLDriver.m) */
 #define ARCXE_MTL_TEST_PROGRAM  "arcxe-metal"
+/* A file of this name, whatever is in it, keeps the bundle's video decoder out of every process (ArcXeMTLDriver.m).
+ * Beside the list, where a sandboxed process may look. */
+#define ARCXE_VIDEO_OFF_PATH    "/Library/GPUBundles/ArcXeVideoDecoder.off"
 
 enum arcxe_gate_answer {
     ARCXE_GATE_NO_NAME = 0,         /* the process has no name to go by */

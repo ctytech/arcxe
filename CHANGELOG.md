@@ -24,8 +24,9 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-ArcXe 0.28.0 (ArcXeFB unchanged; 0.27.0 had no release of its own), a change to Mesa's patch, an installer switch
-and a second firmware file. Off unless asked for.
+ArcXe 0.28.0 (ArcXeFB unchanged; 0.27.0 had no release of its own), a change to Mesa's patch, an installer switch,
+a second firmware file, and a video decoder for VideoToolbox that a Metal bundle can be built with. Off unless
+asked for.
 
 - **The card's video engines** (`sudo package/install.sh --desktop --video`, or `media=1` in
   `/Library/ArcXe/config`). After everything else of a bring-up the kext sets up the decoders (which also encode)
@@ -46,12 +47,25 @@ and a second firmware file. Off unless asked for.
   and again at a wake from a sleep in which the card lost its power. With it Mesa offers H.265 decode and the
   H.264 and H.265 encoders' rate control: on the A750, H.265 at 8 and 10 bits decoded frame for frame as software
   does, and both encoders kept 4 Mbit/s within 13%. Without the file the video engines are offered as in 0.27.0.
-- **Not there**: macOS's own video path (VideoToolbox: Safari, Chrome and QuickTime decode on the processor as
-  before); VP9 decode, which Mesa's code for it got wrong on this card with or without the HuC and which is
-  switched off; rate control for AV1.
+- **macOS's own video decoding on the card** (`video/`, `build/build_vt.sh`, then `build/build_metal.sh` with
+  `VIDEO=`; not in a release's bundle). A VideoToolbox decoder for H.264, H.265 and AV1: FFmpeg's decoders with
+  their Vulkan Video back end on Mesa's driver, giving every picture back before the call returns, as Apple's
+  decoders do. VideoToolbox takes a plug-in in its folders only if Apple signed it, so the Metal bundle's gate
+  loads a small library that registers the decoder in the process, for a process that gets a Metal device; the
+  decoder itself is loaded when the process first decodes. On the A750: seven clips through VideoToolbox, every
+  picture as Apple's software decoder's or ffmpeg's; Homebrew's ffmpeg with `-hwaccel videotoolbox`; Google Chrome
+  playing all seven on the card, H.265 among them, which that Chrome cannot play without a hardware decoder
+  ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-through-videotoolbox)). A file
+  `/Library/GPUBundles/ArcXeVideoDecoder.off` switches it off.
+- **Not there**: encoding through VideoToolbox; the first session of a program that has not used Metal, and
+  sessions in VideoToolbox's own service process, which stay with Apple's decoders; Safari and QuickTime, untried;
+  VP9 decode, which Mesa's code for it got wrong on this card with or without the HuC and which is switched off;
+  rate control for AV1.
 - Mesa's patch: a video session is given memory the driver can map; one video queue is offered, not one per
   decoder (two frames of one session decoded at once on two decoders damaged each other); VP9 decode is not
-  offered.
+  offered. Fixed on the way: with one queue offered and two decoders, Mesa's list of a queue's engines was
+  allocated for one entry and filled with two, eight bytes past its end. The system's allocator rounds the
+  request up and nothing showed; Chrome's ended its GPU process on it.
 
 ## 0.26.0
 

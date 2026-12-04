@@ -1091,6 +1091,96 @@ HuC's place in it is the GSC's business.)
 
 What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-video-engines).
 
+### VideoToolbox
+
+macOS's programs do not decode video themselves: they hand compressed samples to VideoToolbox and get pixel
+buffers back. `video/` makes the card's decoders one of VideoToolbox's decoders, for H.264, H.265 and AV1. Nothing
+of it is in the kext: it is the way from VideoToolbox to the Vulkan Video that the section above reaches the
+engines with.
+
+**What a decoder is to VideoToolbox.** A CoreMedia object with two tables of functions, one that every such
+object has and one for video decoders: start a session for a format, decode one sample, say whether another
+format can be taken, a few about properties. The SDK has no header for it, since only Apple writes decoders.
+`video/vt_decoder_abi.h` is what was read off macOS 26: the symbols are exported by CoreMedia and VideoToolbox,
+and the tables' layout was read from an instance of Apple's own software H.264 decoder
+(`arcxe-vt --tables ...`). The tables are packed to four bytes, so a function pointer follows the 32-bit version at
+offset 4. A decoder gets a sample and a token for it, and answers with a pixel buffer for that token
+(`VTDecoderSessionEmitDecodedFrame`). Apple's decoders answer before the call returns, in the order the samples
+come, and their table has no "finish delayed frames"; programs count on it (ffmpeg's VideoToolbox path waits for
+the picture after every sample).
+
+**How VideoToolbox finds decoders, and why this one cannot be installed as one.** Decoders are plug-in bundles in
+`/System/Library/Video/Plug-Ins` and `/Library/Video/Plug-Ins`, each with a list in its `Info.plist` of what it
+decodes, how it is rated, whether it is a hardware decoder and which registry key it needs. A bundle put into
+`/Library/Video/Plug-Ins` is read and never used. The reason was found in CoreMedia's registry with a debugger:
+for a bundle that is not on the system volume, `figRegistryAddResultItem` checks the bundle's signature against a
+requirement compiled into CoreMedia,
+
+    anchor apple or anchor apple generic and info[CFBundleIdentifier] = "com.apple."* and certificate leaf[...]
+
+and leaves the bundle out if it fails. The switch that turns the check off (`figregistry_ignore_codesign`) is
+read only on systems with Apple's internal content. So no folder will do, and nothing a user can set.
+
+What VideoToolbox does take from anyone is a decoder that the process itself registers
+(`VTRegisterVideoDecoderWithInfo`, with the same words a plug-in's list has: a hardware decoder, rated 500, above
+Apple's software decoders at 200 and its hardware ones at 400). Such a decoder runs in that process. That is also
+where it has to run: by default VideoToolbox decodes in a service process of its own, whose sandbox names the
+kernel services it may open, and ArcXe's is not one of them.
+
+**Who registers.** The part of ArcXe that is in every such process already is the Metal bundle. Its gate, when it
+has given a process a device, loads `ArcXeVideoRegister` from `Contents/Resources/ArcXeVideoDecoder.bundle` if
+the bundle was built with one (`build/build_metal.sh VIDEO=`; WindowServer is left out, and a file
+`/Library/GPUBundles/ArcXeVideoDecoder.off` switches it off for the machine). That library is a few lines: it
+does not link VideoToolbox and never loads it; it waits for VideoToolbox's image to appear in the process,
+registers on a thread of its own (the thread that loaded it may be inside VideoToolbox or inside the dynamic
+loader), and loads the decoder, with FFmpeg and Mesa in it, when VideoToolbox first asks for an instance. In
+VideoToolbox's service process it does nothing.
+
+One case is out of its reach. A program that has not used Metal when it makes its first decoding session has
+nothing of ArcXe in it. VideoToolbox itself asks Metal for its devices while it chooses a decoder (to look up the
+registry keys Apple's hardware decoders need), which loads the bundle and registers the decoder, but the choice is
+made from a list taken before. That session gets Apple's decoder; the next one in the same process gets the
+card's. A program with a window has had its Metal device long before it decodes; a command-line program has not.
+
+**The decoder** (`video/ArcXeVideoDecoder.c`) is FFmpeg's H.264, H.265 and AV1 decoders with their Vulkan Video
+back end, the combination `tests/video/decode.sh` proved with the ffmpeg program, on a Mesa of its own inside the
+bundle. FFmpeg is built with nothing else in it and to be given Vulkan's entry point by what it is linked into;
+the decoder has that function and gets it from Mesa's driver, so there is no Vulkan loader, no search path and
+no exported symbol but the factory.
+
+- *Every picture before the call returns.* FFmpeg's decoders hand pictures out in display order, late by the
+  reordering depth, and a decoder that is drained to get them forgets its reference pictures. So the picture is
+  taken where the decoder asks for its memory (`get_buffer2`): when the packet has been sent, that picture is the
+  one the sample decoded and the engine's work on it is queued. For AV1, a sample may show a picture decoded
+  earlier and decode none, and ffmpeg hands VideoToolbox one frame at a time, frames that are never shown among
+  them, and wants each one's picture: what the decoder hands out for the sample is given back if there is
+  something, otherwise the picture the sample decoded.
+- *The picture is copied.* The card writes it into a buffer of FFmpeg's that stays mapped, and its rows are copied
+  into the pixel buffer. FFmpeg's other way, having the driver take the pixel buffer's own pages as the buffer,
+  was slower here (7.6 ms a 1080p H.264 picture against 5.4): pinning and binding every picture's pages costs
+  more than copying them. No copy at all would need the decoded image to be an IOSurface's memory from the start,
+  which the kext cannot do for a Vulkan image yet.
+- *What is refused when the session starts*, so that VideoToolbox goes on to its next decoder: anything but H.264
+  at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 or 10 bits; AV1 with film grain (the engine does not
+  synthesise it); and everything when the Vulkan device cannot be made. VideoToolbox was seen to do so.
+- *The pixel buffers* come from VideoToolbox's pool for the session, in the two-plane formats (`420v`, `x420`,
+  the full-range ones for full-range streams). VideoToolbox attaches colour and shape from the format
+  description itself; asked for BGRA it converts, and the result was Apple's to the byte. The one property the
+  decoder has is that it is a hardware decoder, which a browser asks before it uses one.
+
+**A fault this brought out.** Mesa's patch offers one video queue (above). Mesa sized the list of a queue's
+engines by the number of queues and filled it with every engine of the class, so with one queue and two decoders
+it wrote eight bytes past the end. The system's allocator rounds eight bytes up to sixteen, and every run until
+then had been fine; Chrome's allocator checks, and ended Chrome's GPU process the first time the decoder made its
+device there. The list is now sized by the number of engines.
+
+**Licences.** FFmpeg's two libraries are LGPL and linked into the decoder's binary; the bundle carries the licence
+texts and the configuration, and `build/build_vt.sh` builds it again from this project's source and any FFmpeg
+with the same interfaces (`NOTICE`). H.264 and H.265 are in it, in FFmpeg's decoders and in the Mesa it needs:
+that is why no release's bundle has the decoder yet.
+
+What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-through-videotoolbox).
+
 ## 3. ArcXeFB.kext (class `ArcXeIntelFramebuffer`, 0.2.0 to 0.3.0)
 
 (Written before its first run. It has since run on the A750: section 9, "ArcXeFB on the card".) `install.sh`

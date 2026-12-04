@@ -824,6 +824,53 @@ ArcXe 0.27.0 with `media=1`, Mesa `90a959eb` with the project's patch built with
   to keep it out of the decoder's hands); encodes longer than two seconds or with B-frames; a sleep with a decode
   running; the test VM.
 
+### What the card showed through VideoToolbox
+
+2026-12-05, the A750 in the second PC (macOS 26.7.3, the desktop on the card), ArcXe 0.28.0 with `media=1` and
+the HuC loaded; the decoder built there from `video/` with FFmpeg 8.0 and Mesa `90a959eb` with the project's patch
+and all codecs; the Metal bundle release 0.26.0's with the gate rebuilt and the decoder put into it. The clips are
+those of `tests/video/`.
+
+- **Through VideoToolbox, the decoder registered in the test program** (`tests/video/vt.sh`): H.264 1280 x 720
+  (120 pictures), 1920 x 1080 with B-frames (120), 3840 x 2160 (60), H.265 Main and Main 10 1920 x 1080 (120
+  each): every picture's MD5 that of VideoToolbox's own software decoder. AV1 at 8 and 10 bits (120 each), for
+  which this Mac's VideoToolbox has no decoder at all: every picture as ffmpeg's software decode. Each sample
+  came back once and before its call returned, synchronously, asynchronously and with reordering allowed. Asked
+  for BGRA, VideoToolbox converted and the 120 pictures were those it makes from its own decoder's. The same
+  seven passed with the decoder brought in by the installed Metal bundle alone.
+- **Pictures a second, pixel buffer in hand, hashing off**: H.264 720p 348 (Apple's software decoder on this
+  machine's twelve threads: 276), 1080p 185 (79), 2160p 57 (33); H.265 1080p 352 (367), 10 bits 277 (307); AV1
+  335 and 268. Nearly all of a picture's time is waiting for the engine and bringing the picture back (1080p
+  H.264: about 5 of 5.4 ms); FFmpeg's reading of the stream is 0.25 ms.
+- **Thirty sessions one after the other in one process**: the same pictures every time, one decoder context in
+  the kext while a session ran and none after. **Three processes at once** (H.264, H.265 10 bits, AV1): all
+  pictures right, and the second decoder was used (121 interrupts on `vcs2`).
+- **A session that starts in the middle of a group of pictures** (seven samples left out): H.264 and H.265 gave
+  113 pictures of 113 (Apple's H.264 decoder reported 40 of them failed); AV1, whose clip has one key frame,
+  failed all 113 in 8 ms and nothing hung.
+- **Streams it does not take**: H.264 High 10 and H.265 4:2:2 at 10 bits were refused at the session and
+  VideoToolbox went on to Apple's decoders (which decode the second and not the first). With the driver file
+  taken away the same: Apple's decoder, every picture.
+- **ffmpeg 9.1 (Homebrew) with `-hwaccel videotoolbox`**, the registration inserted into it: all seven clips on
+  the card, every picture as its own software decode. Without the registration it has no AV1 through VideoToolbox
+  on this Mac. The first try at AV1 failed: ffmpeg hands over one frame at a time and wants a picture for a frame
+  that is never shown, which the decoder then did not give.
+- **Google Chrome 158**, its own profile, the clips opened as files, six seconds each: all seven played on the
+  card, 195 to 240 frames decoded and none or one dropped by Chrome's count, 203 to 241 decoder interrupts in the
+  kext for each, the 2160p clip among them. The first try ended Chrome's GPU process three times in a row at the
+  decoder's first device (the eight bytes of Mesa's, HOW-IT-WORKS.md "VideoToolbox"). With hardware decoding
+  switched off this Chrome does not play the H.265 clips at all.
+- **Chrome's picture of one H.264 frame, card against Chrome's own software decoder**, captured by the browser:
+  not the same. The middle tones are lighter by up to 16 of 255 on the card's path, the ends meet, a smooth
+  curve. The decoded samples are the same to the byte (above), so the difference is in how the two paths are
+  turned into colours; the clip names no colour space and VideoToolbox attaches its guess. Not looked into
+  further, and not compared with a Mac whose hardware decoder is Apple's.
+- **What VideoToolbox did with a plug-in in `/Library/Video/Plug-Ins`**: read its `Info.plist` and never loaded
+  it; the bundle was taken out again.
+- **Not looked at**: Safari and any web view (one try with the project's WebKit test program did not get as far
+  as a video), QuickTime Player and AVFoundation's players, H.265 with alpha, Dolby Vision, interlaced H.264,
+  streams whose size changes, playing for longer than a few seconds, a sleep with a session open, the test VM.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

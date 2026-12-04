@@ -251,6 +251,16 @@ Intel GuC and HuC firmware
   redistribution licence (LICENSE.i915 there). They are not part of this repository; package/fw_fetch.sh and
   package/huc_fetch.sh download them unmodified.
 
+FFmpeg (LGPL-2.1-or-later), https://ffmpeg.org, linked into the video decoder when it is built
+  video/ArcXeVideoDecoder.c uses FFmpeg's libavcodec and libavutil (its H.264, H.265 and AV1 decoders and their
+  Vulkan Video back ends). FFmpeg is not part of this repository: build/build_vt.sh builds the two libraries from
+  FFmpeg 8.0's source as published, unchanged, with nothing configured in that is under the GPL, and links them
+  into ArcXeVideoDecoder.bundle, which carries FFmpeg's licence texts and the configuration it was built with.
+  The decoder's own source is this project's, under its MIT licence; building the bundle again from it with
+  another libavcodec and libavutil is how those are replaced. A bundle that is handed on with H.264 and H.265 in
+  it (FFmpeg's decoders, and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for
+  whoever hands it on.
+
 Linux mei driver (GPL-2.0), read and not included
   kexts/ArcXe/core/xe_heci.c talks to the card's GSC over its HECI interface. The interface's register and
   message layouts, and the order of the steps, were read from Linux v6.12's driver for it (drivers/misc/mei:

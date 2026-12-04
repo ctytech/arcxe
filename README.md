@@ -47,6 +47,7 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
 | **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
+| **macOS's own video decoding** (VideoToolbox) on the card's decoders: H.264, H.265 and AV1, for a program that has a Metal device | not released yet: no kext of its own, a Metal bundle built with the decoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); Homebrew's ffmpeg through VideoToolbox; Google Chrome 158 playing the seven clips; minutes |
 | **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.27.0 and (the HuC firmware: H.265 decode, bit rates) 0.28.0, not released yet | `--video` (`media=1`), and a Mesa built with the codecs | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
@@ -86,12 +87,23 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   a program that uses them is told so at the call.
 - A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
   log. Also known to be missing for programs: writing an sRGB texture from a kernel, binary archives, tiled textures.
-- **macOS's own video decoding does not use the card.** The video engines (0.27.0) are reached through Mesa's
-  Vulkan Video only, by a program that loads the driver itself (an ffmpeg built with Vulkan was the one tried).
-  VideoToolbox knows nothing of them, so Safari, Chrome, QuickTime and every other program still decode and encode
-  video on the processor. The Metal bundle of a release is built with the codecs Mesa builds by default (AV1 and
-  VP9); H.264 and H.265 need a Mesa built with `ANV_VIDEO_CODECS=all`
-  ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#the-video-engines)).
+- **macOS's own video decoding (VideoToolbox) uses the card only with a Metal bundle built for it**, which no
+  release is yet. VideoToolbox takes a decoder plug-in in its folders from Apple alone (it checks the signature),
+  so the decoder is registered inside each process by the Metal bundle, for a process that gets a Metal device
+  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#videotoolbox)). What follows from that and from how it is built:
+  - decoding only; encoding through VideoToolbox is not there;
+  - a program that makes its first decoding session before it has used Metal (a command-line program) gets
+    Apple's decoder for that session; sessions that VideoToolbox runs in its own service process always do;
+  - every picture is copied from the card into the pixel buffer the program gets (1080p H.264: about 5 ms a
+    picture all told; a 2160p clip decoded at 57 pictures a second);
+  - H.264 at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 and 10 bits without film grain; anything else is
+    left to Apple's decoders, as is everything when the card cannot be reached;
+  - tried with one test program, Homebrew's ffmpeg and Google Chrome. Not tried: Safari and every web view,
+    QuickTime Player and AVFoundation's players, H.265 with alpha and Dolby Vision (VideoToolbox puts its own
+    layer over whatever decodes H.265, now this decoder), interlaced H.264, long playing, a sleep while decoding;
+  - the decoder holds FFmpeg's libraries (LGPL) and a Mesa of its own built with H.264 and H.265
+    (`ANV_VIDEO_CODECS=all`), which Mesa leaves out by default for the patent licences they may need
+    ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
 - **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
   decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 is encoded at a constant
   quantizer only (Mesa has no rate control for it). Not tried: 10-bit H.264, more than one program at a time,

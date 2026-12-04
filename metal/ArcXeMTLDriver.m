@@ -34,6 +34,7 @@
 
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -148,23 +149,37 @@ static bool gate_claim_windowserver(mach_port_t port, int *error)
     return ok;
 }
 
-/* The driver: Contents/Resources/libarcxe_metal.dylib of the bundle this binary is in. */
-static Class gate_load_driver(void)
+/*
+ * A file of the bundle this binary is in, by its path from Contents/MacOS: is it there, and is it code this
+ * process may load (a regular file of root's or of this user's that nobody else can write)?
+ */
+enum gate_file { GATE_FILE_ABSENT, GATE_FILE_REFUSED, GATE_FILE_OK };
+
+static enum gate_file gate_bundle_file(const char *from_macos, char path[PATH_MAX])
 {
-    static const char driver[] = "/../Resources/libarcxe_metal.dylib";
-    char path[PATH_MAX];
     struct stat st;
     Dl_info info;
     char *slash;
 
-    if (!dladdr((const void *)&gate_load_driver, &info) || !info.dli_fname ||
-        strlen(info.dli_fname) + sizeof(driver) > sizeof(path))
-        return Nil;
-    strlcpy(path, info.dli_fname, sizeof(path));
+    path[0] = 0;
+    if (!dladdr((const void *)&gate_bundle_file, &info) || !info.dli_fname ||
+        strlen(info.dli_fname) + strlen(from_macos) + 1 > PATH_MAX)
+        return GATE_FILE_ABSENT;
+    strlcpy(path, info.dli_fname, PATH_MAX);
     if (!(slash = strrchr(path, '/')))
-        return Nil;
-    strlcpy(slash, driver, sizeof(path) - (size_t)(slash - path));
-    if (stat(path, &st) || !arcxe_gate_code_ok(S_ISREG(st.st_mode), st.st_uid, st.st_mode & 07777, geteuid())) {
+        return GATE_FILE_ABSENT;
+    strlcpy(slash, from_macos, PATH_MAX - (size_t)(slash - path));
+    if (stat(path, &st))
+        return GATE_FILE_ABSENT;
+    return arcxe_gate_code_ok(S_ISREG(st.st_mode), st.st_uid, st.st_mode & 07777, geteuid()) ? GATE_FILE_OK : GATE_FILE_REFUSED;
+}
+
+/* The driver: Contents/Resources/libarcxe_metal.dylib of the bundle this binary is in. */
+static Class gate_load_driver(void)
+{
+    char path[PATH_MAX];
+
+    if (gate_bundle_file("/../Resources/libarcxe_metal.dylib", path) != GATE_FILE_OK) {
         os_log_error(OS_LOG_DEFAULT, "ArcXeMTL: %{public}s is not loaded: it must be there, a file of root's or of "
                      "this user's, and nobody else may be able to write it", path);
         return Nil;
@@ -174,6 +189,35 @@ static Class gate_load_driver(void)
         return Nil;
     }
     return objc_getClass("AXMDevice");
+}
+
+/*
+ * The card's video decoder, for a process that got a device, if the bundle was built with one
+ * (Contents/Resources/ArcXeVideoDecoder.bundle; build/build_metal.sh VIDEO=). Nothing of Metal's: VideoToolbox
+ * takes a decoder that is not Apple's only from the process itself, and this bundle is what of ArcXe is in the
+ * process. All that is loaded here is the few lines that tell VideoToolbox, once VideoToolbox is in the process
+ * (video/ArcXeVideoRegister.c); the decoder follows when the process decodes video. A file named
+ * ARCXE_VIDEO_OFF_PATH switches it off for the whole machine.
+ */
+static void gate_load_video(void)
+{
+    char path[PATH_MAX];
+
+    if (!access(ARCXE_VIDEO_OFF_PATH, F_OK))
+        return;
+
+    switch (gate_bundle_file("/../Resources/ArcXeVideoDecoder.bundle/Contents/MacOS/ArcXeVideoRegister", path)) {
+    case GATE_FILE_ABSENT:
+        return;
+    case GATE_FILE_REFUSED:
+        os_log_error(OS_LOG_DEFAULT, "ArcXeMTL: %{public}s is not loaded: it must be a file of root's or of this "
+                     "user's, and nobody else may be able to write it", path);
+        return;
+    case GATE_FILE_OK:
+        if (!dlopen(path, RTLD_NOW | RTLD_LOCAL))
+            os_log_error(OS_LOG_DEFAULT, "ArcXeMTL: %{public}s", dlerror());
+        return;
+    }
 }
 
 @implementation ArcXeMTLGate
@@ -222,7 +266,10 @@ static Class gate_load_driver(void)
     driver = gate_load_driver();
     if (!driver)
         return nil;
-    return [[driver alloc] initWithAcceleratorPort:port];
+    id device = [[driver alloc] initWithAcceleratorPort:port];
+    if (device && answer != ARCXE_GATE_WINDOWSERVER_ONCE && answer != ARCXE_GATE_WINDOWSERVER)
+        gate_load_video();
+    return device;
 }
 
 @end
