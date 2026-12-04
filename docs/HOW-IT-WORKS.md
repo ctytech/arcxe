@@ -1040,19 +1040,54 @@ things had to change in Mesa's patch for it to work here:
   always from a few frames before a keyframe to the end of the group after it. A session's scratch buffers are
   one set, whichever engine uses them. With one queue 24 of 24 runs were clean where 29 of 30 had not been. Two
   programs, or two devices, still get two decoders: each one's queue goes where the fewest contexts are.
-- *VP9 decode needs the HuC.* Mesa copies VP9's probability tables with the HuC's stream copy and offers the codec
-  without asking whether the HuC runs; without it the job never ended (the kext took its context away after five
-  seconds and the GuC reset the engine, which is what should happen, and other contexts went on). It is offered
-  only with the HuC now, as H.265 decode already was.
+- *No VP9 decode.* Mesa copies VP9's probability tables with the HuC's stream copy and offers the codec without
+  asking whether the HuC runs; without it a job never ended (the kext took its context away after five seconds and
+  the GuC reset the engine, which is what should happen, and other contexts went on). With the HuC loaded (0.28.0)
+  it was no better: one clip's third job still never ended, and another clip decoded its first frame right and
+  the 119 after it wrong. What is wrong in that path was not looked for; the codec is not offered.
 
-**The HuC.** A second firmware, for the media engines: Mesa uses it for H.265 decode (a kernel that turns slice
-headers into commands), for VP9's copies and for an encoder's rate control. Linux `xe` v6.12 loads it by DMA into
-the WOPCM below the GuC and has the GuC authenticate it, and says of DG2 that it cannot: a DG2's HuC image has no
-header the DMA path could use. On these cards the HuC is loaded and authenticated by the card's GSC, asked over
-its HECI interface with a PXP message that names the image's place in video memory (i915: `intel_huc_fw.c`,
-`intel_pxp_huc.c`, and the `mei` drivers). This driver has no HECI client, so no HuC is loaded; the kext answers
-the firmware-version query for the HuC with "no such device", which is how Mesa knows. (The WOPCM on the PC that
-was tried is locked by the card's firmware with 1,440 KiB below the GuC, room enough.)
+**The HuC, through the GSC (ArcXe 0.28.0).** A second firmware, for the media engines: Mesa uses it for H.265
+decode (a kernel that turns slice headers into commands), for VP9's copies and for an encoder's rate control, and
+asks the driver whether one runs with the firmware-version query. Linux `xe` v6.12 loads a HuC by DMA into the
+WOPCM below the GuC and has the GuC authenticate it, and says of DG2 that it cannot: a DG2's HuC image
+(`i915/dg2_huc_gsc.bin`) has no header the DMA path could use. On these cards the card's GSC, its security
+processor, loads and verifies the HuC when it is asked to. i915 asks through Linux's `mei` driver; this kext has a
+small client of its own (`core/xe_heci.c`, `core/xe_huc.c`, stage 50, `media-huc`). What it takes, in order:
+
+1. *The GSC's memory.* Before the GSC has a PXP client at all it wants 4 MiB of video memory to work in. Three
+   registers of its HECI interface (at 0x373000 in the register BAR) name them; the memory is cleared first.
+2. *The bus conversation.* HECI is two circular buffers of dwords and a control register for each side. After a
+   reset the host says which version of the bus protocol it speaks (2.2, the first with what follows), asks for
+   the capability "the GSC's extended header", asks which addresses have a client, and asks each client what it
+   is. The kext does all of it on the calling thread, looking at the registers until an answer is there; it takes
+   no interrupt of the interface.
+3. *"Your memory is ready."* An eight-byte message to the GSC's own client at a fixed address. The GSC restarts
+   itself; its fifth status register says when it is back in the mode that has PXP (92 ms on the A750).
+4. *The PXP client.* After the restart the bus conversation starts anew, and the PXP client is not on the list
+   yet: the GSC adds it a quarter of a second later, which a host must have allowed when it asked for the list.
+   (The first try on the card did not allow it and found one client; the second found the client and tried to
+   connect to it, which is wrong too: on this card it is a fixed-address client, talked to without a connection
+   and without credits.)
+5. *The request.* The whole firmware file lies in video memory; a PXP message (version 4.3, command 0x3a) that
+   names its address lies in another page of it. What is sent over HECI is only an extended header with the two
+   addresses, the request's and the answer's. The GSC answers with how many bytes it wrote, and the card then says
+   in `HUC_KERNEL_LOAD_INFO` that a verified HuC runs. If the answer is not heard and the card says so all the
+   same, the card's word counts.
+
+The memory, the image and the request's page are one range, the last 8 MiB of video memory the CPU reaches, kept
+out of use from the moment the manager is set up and the same at every bring-up; Linux allocates them anew at
+every start. The GSC goes on using its memory when the driver is taken down, so what it was told must stay
+nobody else's; for the same reason, whatever its registers name when the driver first looks is kept out of use
+too, HuC or no HuC. A restart of the machine resets the GSC (it was not in PXP mode at any start that was
+looked at), and so does a sleep in which the card loses its power: the wake asks again, 0.6 s like a start. A
+failure at any step leaves the video engines offered without the HuC, and Mesa then offers what does without.
+
+The interface's layouts were read from Linux's `mei` driver, which is GPL-2.0; no code of it was taken, and the
+kext's client and the model's GSC (`tests/host/mock_os.c`) are this project's own (`NOTICE`). The model's GSC can
+be made to refuse in each of the ways the client handles: a dead interface, an older bus protocol, no extended
+header, no PXP client after the restart or none added, a refusal, an answer that never comes, a HuC that is never
+verified. (The WOPCM on the PC that was tried is locked by the card's firmware with 1,440 KiB below the GuC; the
+HuC's place in it is the GSC's business.)
 
 What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-video-engines).
 

@@ -801,10 +801,24 @@ ArcXe 0.27.0 with `media=1`, Mesa `90a959eb` with the project's patch built with
   measured against the source frame by frame: H.264 (qp 24) 4,303,881 bytes, 41.05 dB; H.265 (qp 24) 4,234,884
   bytes, 41.23 dB; AV1 (qp 96) 5,410,925 bytes, 40.66 dB. libx264 at qp 24, no B-frames: 4,688,847 bytes,
   41.37 dB. About a second each, the program's start included.
-- **Without the HuC**: an H.265 clip is refused by Mesa at the session. A VP9 clip was not, until Mesa's patch
+- **Without the HuC** (0.27.0): an H.265 clip is refused by Mesa at the session. A VP9 clip was not, until Mesa's patch
   refused it too: its third job never ended, the kext took the context away after 5 s ("a job did not finish in
   time; 2 of its 3 jobs had finished"), the GuC reset the engine, and H.264 decoded on the same engine afterwards
   as before.
+- **With the HuC** (ArcXe 0.28.0, `i915/dg2_huc_gsc.bin` of linux-firmware 20261019: HuC 7.10.16, build 1046,
+  630,784 bytes), 2026-12-05. The stage took 604 to 606 ms at two starts and at a wake: the GSC's restart with
+  its memory 92 ms, its PXP client there 266 ms after the next bus conversation began, the request itself 23 ms;
+  `HUC_KERNEL_LOAD_INFO` 0x164001. The two tries before those ended at "the GSC has no PXP client" (it was not
+  on the list and the host had not allowed additions) and at the connection (the client has a fixed address), and
+  left the video engines offered without the HuC, as they should. H.265 Main and Main 10, 1920 x 1080, 120 frames
+  each: every frame as the software decode's, twice before and once after a sleep. H.264 and H.265 encoders asked
+  for 4,000 kbit/s over 60 frames: H.264 4,450 (constant) and 4,511 (variable) kbit/s at 37.3 dB, H.265 4,165 at
+  38.0 dB both ways; AV1 has no rate control in Mesa. The seven decode clips and the seven encodes of
+  `tests/video/` passed in one run after a restart. One sleep of 154 s (`pmset sleepnow`, woken by the clock, the
+  card without power meanwhile): the wake had the GSC load the HuC anew and the card was back in 835 ms.
+- **VP9 with the HuC**: the 8-bit clip's third job never ended, as without it; the 10-bit clip came back with
+  frame 0 as the software decode's and the other 119 different. Not looked into; Mesa's patch no longer offers
+  the codec.
 - **Not looked at**: any program but ffmpeg; two programs at once; the enhancers by anything but the stages' own
   batches; H.264 at 10 bits, interlaced or with more than one slice a frame; AV1 with film grain (ffmpeg was told
   to keep it out of the decoder's hands); encodes longer than two seconds or with B-frames; a sleep with a decode

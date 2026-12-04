@@ -196,6 +196,45 @@ int xe_ttm_vram_mgr_init(struct xe_device *xe)
             }
         }
     }
+    /*
+     * The GSC's (xe_huc.c). What its registers name as its memory already (a restart of the machine in which the
+     * card kept its power, or another driver before this one): it may still be writing there, so nobody else gets
+     * it. And, when the HuC is wanted, the place this driver gives it: the last 8 MiB the CPU reaches.
+     */
+    if (!ret) {
+        u64 base = 0, bytes = 0, place = 0;
+
+        if (xe_huc_wanted(xe) && m->visible_size >= 4ull * XE_HUC_PLACE_BYTES) {
+            place = ALIGN_DOWN(m->visible_size, (u64)SZ_2M) - XE_HUC_PLACE_BYTES;
+            if (mgr_all_free(m, place, XE_HUC_PLACE_BYTES)) {
+                ret = mgr_reserve(xe, m, place, place + XE_HUC_PLACE_BYTES);
+                if (!ret) {
+                    xe->huc.place = place;
+                    xe->huc.have_place = true;
+                }
+            } else {
+                xe_err(xe, "video memory manager: the 8 MiB at %#llx for the GSC and the HuC are not free: no HuC",
+                       (unsigned long long)place);
+            }
+        }
+        xe_heci_ext_op_mem_read(xe, &base, &bytes);
+        if (!ret && bytes && base >= v->tile_offset) {
+            const u64 at = ALIGN_DOWN(base - v->tile_offset, (u64)SZ_64K);
+            const u64 end = ALIGN(base - v->tile_offset + bytes, (u64)SZ_64K);
+
+            if (xe->huc.have_place && at >= place && end <= place + XE_HUC_PLACE_BYTES) {
+                /* its own place of an earlier bring-up */
+            } else if (end <= m->size && mgr_all_free(m, at, end - at)) {
+                ret = mgr_reserve(xe, m, at, end);
+                xe_info(xe, "video memory manager: %llu KiB at %#llx are named to the card's GSC as its memory: "
+                        "kept out of use", (unsigned long long)((end - at) >> 10), (unsigned long long)at);
+            } else {
+                xe_err(xe, "video memory manager: the card's GSC was told %llu KiB at %#llx are its memory, and "
+                       "they are not free memory of the card's", (unsigned long long)(bytes >> 10),
+                       (unsigned long long)base);
+            }
+        }
+    }
     if (ret) {
         xe_ttm_vram_mgr_fini(xe);
         return ret;
@@ -217,6 +256,7 @@ void xe_ttm_vram_mgr_fini(struct xe_device *xe)
     if (m->free)
         xe_os_free(xe->os, m->free, (size_t)m->cap * sizeof(m->free[0]));
     memset(m, 0, sizeof(*m));
+    xe->huc.have_place = false;
 }
 
 /*

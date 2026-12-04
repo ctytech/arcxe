@@ -341,7 +341,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .KHR_video_decode_h265                 = VIDEO_CODEC_H265DEC && video_decode_enabled && device->has_huc,
        .KHR_video_decode_av1                  = device->info.ver >= 12 && VIDEO_CODEC_AV1DEC && video_decode_enabled,
 +#ifdef __APPLE__
-+      .KHR_video_decode_vp9                  = VIDEO_CODEC_VP9DEC && video_decode_enabled && device->has_huc,
++      .KHR_video_decode_vp9                  = false,
 +#else
        .KHR_video_decode_vp9                  = VIDEO_CODEC_VP9DEC && video_decode_enabled,
 +#endif

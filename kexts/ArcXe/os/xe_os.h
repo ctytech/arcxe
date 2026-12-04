@@ -151,5 +151,9 @@ void xe_os_timer_cancel(struct xe_os *os);
 /* A firmware file by its linux-firmware name ("i915/dg2_guc_70.bin"). The data stays valid until the put. */
 int  xe_os_firmware_get(struct xe_os *os, const char *name, const void **data, size_t *size);
 void xe_os_firmware_put(struct xe_os *os, const void *data, size_t size);
+/* A second firmware file beside the first, held at the same time ("i915/dg2_huc_gsc.bin"). It is looked for once:
+ * XE_ENOENT when it is not there, with no wait for a volume (the first file was read from the same one). */
+int  xe_os_firmware2_get(struct xe_os *os, const char *name, const void **data, size_t *size);
+void xe_os_firmware2_put(struct xe_os *os, const void *data, size_t size);
 
 #endif

@@ -36,6 +36,7 @@ struct xe_os {
     uint32_t logSize, logUsed, logLines, logDropped;
 
     IOBufferMemoryDescriptor *firmware;
+    IOBufferMemoryDescriptor *firmware2;    /* the second file (the HuC's), while the core holds it */
     /* the core's windows onto video memory through BAR 2 */
     struct { IOMemoryMap *map; void *cpu; size_t size; } vramMaps[ARCXE_MAX_VRAM_MAPS];
     uint32_t vramMapsLive, vramBadUnmaps;

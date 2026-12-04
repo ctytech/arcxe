@@ -122,6 +122,15 @@ struct ArcXeInfo {
     uint32_t mdUserInterrupts[12];          /* user interrupts of each video engine that is set up, in order */
     uint32_t mdClientContextsNow[12];       /* clients' contexts on each now */
     char mdNames[96];                       /* their names, in that order */
+    /* the HuC firmware (0.28.0; core/xe_huc.c, core/xe_heci.c): what the card's GSC was asked and said */
+    uint32_t hucWanted, hucPlace, hucRunning, hucFoundRunning, hucPxpWasReady, hucLoads;
+    uint32_t hucMajor, hucMinor, hucPatch, hucBuild, hucBytes;
+    uint64_t hucPlaceOffset;
+    uint32_t hucLoadMicroseconds, hucRestartMicroseconds, hucPxpStatus, hucStatus1, hucStatus5, hucLoadInfo;
+    int32_t  hucError;
+    const char *hucFailedAt, *heciFailedAt;
+    uint32_t heciResets, heciSent, heciReceived, heciStray, heciTimeouts, heciClients, heciHostCsr, heciFirmwareCsr;
+    uint32_t heciBusMajor, heciBusMinor;
 };
 
 /* Experiment switches from /Library/ArcXe/config, handed to the core (struct xe_options there). */
@@ -137,6 +146,7 @@ struct ArcXeOptions {
     uint32_t stateGoOn, pcWaitMs;
     uint32_t noLowLatency, allLowLatency;   /* config low-latency=0 and =2 (0.26.0) */
     uint32_t media, mediaNoIrq, mediaNoLrc; /* config media=1 and its two controls (0.27.0) */
+    uint32_t mediaNoHuc;                    /* config media-no-huc=1: the HuC firmware is not asked for (0.28.0) */
     /* mode setting: video memory kept out of use for the further heads' framebuffers from the start (0: none) */
     uint64_t displayPlaceOffset, displayPlaceBytes;
     /* ports whose hot-plug pin is taken as up from the start, a bit per port (config display-force-port=) */
@@ -372,6 +382,7 @@ void arcxe_core_freq(void *core, uint32_t *actualMHz, uint32_t *minMHz, uint32_t
  */
 struct arcxe_media_status {
     uint32_t wanted, serving, offered;
+    uint32_t huc;                   /* a verified HuC runs */
     const char *failedName;         /* the media stage that failed, "" for none, and its error */
     int32_t error;
     uint32_t engines;

@@ -25,7 +25,8 @@
  * xe_ring_ops.c __emit_job_gen12_video, which on a card without an auxiliary table is __emit_job_gen12_simple with
  * the pre-parser switched off around the first flush). What is this driver's own is that they come after everything
  * else, by a config key, and can be taken away again. The HuC firmware, which some codecs need (H.265 decode, an
- * encoder's rate control), is not loaded here: on a DG2 only the card's GSC can load it.
+ * encoder's rate control), is a fifth stage of its own, media-huc (xe_huc.c): on a DG2 only the card's GSC can
+ * load it, and whether it does changes nothing of what the four stages here set up.
  */
 #include <string.h>
 

@@ -137,6 +137,7 @@ enum xe_stage {
     XE_STAGE_MEDIA_BATCH,   /* every video engine executed a batch, and its user interrupt came for it */
     XE_STAGE_MEDIA_LRC,     /* the default context images of the two video classes recorded and given to the GuC */
     XE_STAGE_MEDIA_CLIENT,  /* a client ran jobs on every video engine through the calls; processes are offered them */
+    XE_STAGE_MEDIA_HUC,     /* the card's GSC loaded and verified the HuC firmware: clients are told there is one */
     XE_STAGE_COUNT
 };
 
@@ -336,7 +337,7 @@ struct xe_gt {
 };
 
 /* --- video memory manager (xe_ttm_vram_mgr.c) --------------------------------------------------------------- */
-#define XE_VRAM_MAX_RESERVED    8
+#define XE_VRAM_MAX_RESERVED    12
 
 struct xe_vram_extent {
     u64 start, size;
@@ -1099,6 +1100,71 @@ struct xe_mediatest {
     u32 checks, mismatches;
 };
 
+/*
+ * The card's GSC over HECI (xe_heci.c): the bus conversation's state, the firmware's clients, one connection.
+ */
+#define XE_HECI1_BASE           0x373000u   /* DG2_GSC_HECI1_BASE: the interface the GSC's PXP client is behind */
+#define XE_HECI_HOST_ADDR       1           /* the host's end of the one connection this driver makes */
+#define XE_HECI_MAX_CLIENTS     32
+
+struct xe_heci_client {
+    u8  addr;                   /* the firmware's address of it */
+    u8  fixed;                  /* not 0: it is talked to without a connection */
+    u8  uuid[16];
+    u32 max_msg;
+};
+
+struct xe_heci {
+    bool up;                    /* the bus conversation has got as far as the list of clients */
+    bool gsc_cap;               /* the GSC's extended header was granted */
+    bool connected;
+    bool conn_fixed;            /* ... to a client with a fixed address: no connection was made, no credits count */
+    u8   major, minor;          /* the bus protocol's version both sides speak */
+    u8   depth;                 /* slots of the host's buffer */
+    u8   conn_me, conn_host;
+    u8   valid[32];             /* a bit for each address that has a client */
+    u32  nclients;
+    struct xe_heci_client client[XE_HECI_MAX_CLIENTS];
+    u32  tx_credits;            /* messages the host may still send over the connection */
+    u32  resets, sent, received, stray, timeouts;
+    u32  added;                 /* clients the firmware added after it had listed them */
+    const char *failed_at;      /* what last failed (NULL: nothing), with the error and the two status registers */
+    int  error;
+    u32  last_hcsr, last_mecsr;
+};
+
+/*
+ * The HuC (xe_huc.c): the media engines' second firmware. On a DG2 the card's GSC loads and authenticates it, from
+ * an image in video memory, when it is asked to over HECI. `place` is 8 MiB of video memory kept for it from the
+ * start: 4 MiB the GSC works in, then the image, then a page for the request and its answer.
+ */
+#define XE_HUC_PLACE_BYTES      (8u << 20)
+#define XE_HUC_OPMEM_BYTES      (4u << 20)
+#define XE_HUC_IMAGE_OFFSET     XE_HUC_OPMEM_BYTES
+#define XE_HUC_IMAGE_MAX        (2u << 20)
+#define XE_HUC_CMD_OFFSET       (XE_HUC_IMAGE_OFFSET + XE_HUC_IMAGE_MAX)
+
+struct xe_huc {
+    const void *data;           /* the firmware file, from the OS layer, while the device is up */
+    size_t size;
+    bool have_place;            /* the video memory manager kept the place */
+    u64  place;                 /* its offset in video memory */
+    bool running;               /* the card says the HuC is loaded and verified: clients are told there is one */
+    bool found_running;         /* ... and said so before anything was asked of the GSC (it survived a restart) */
+    bool pxp_was_ready;         /* the GSC was in the mode that has a PXP client already */
+    struct xe_fw_version version;
+    u16  build;
+    u32  loads;                 /* times the GSC was asked for it (bring-ups and wakes) */
+    u32  load_us;               /* how long the last took, everything included */
+    u32  pxp_wait_us;           /* ... of it, the wait for the GSC to restart with its memory */
+    u32  client_wait_us;        /* ... and the wait for its PXP client to be there */
+    u32  pxp_status;            /* the GSC's answer to the request */
+    u32  fwsts1, fwsts5;        /* the GSC's status registers after it */
+    u32  load_info;             /* HUC_KERNEL_LOAD_INFO after it */
+    const char *failed_at;      /* what failed (NULL: nothing) */
+    int  error;
+};
+
 /* --- the device --------------------------------------------------------------------------------------------- */
 /* Switches for experiments on hardware; all zero is the normal sequence. Set from /Library/ArcXe/config. */
 struct xe_options {
@@ -1162,6 +1228,7 @@ struct xe_options {
     unsigned int media_no_irq;      /* a control: their interrupts are left masked; stage media-batch must fail */
     unsigned int media_no_lrc;      /* a control: no default image is recorded for their classes; stage media-lrc must
                                        fail */
+    unsigned int media_no_huc;      /* the HuC firmware is not asked for: the video engines as ArcXe 0.27.0 had them */
     /* mode setting: video memory kept out of use from the start for the second head's framebuffers, so that a
      * framebuffer driver can be told where a second monitor's screen will be before the card is touched (0: none) */
     u64 display_place_offset, display_place_bytes;
@@ -1211,6 +1278,8 @@ struct xe_device {
     struct xe_job_timer job_timer;
     struct xe_statetest statetest;
     struct xe_mediatest media;      /* the video engines (xe_media.c) */
+    struct xe_heci heci;            /* the card's GSC over HECI (xe_heci.c) */
+    struct xe_huc huc;              /* the HuC firmware (xe_huc.c) */
     struct xe_pm pm;                /* sleep and wake (xe_pm.c) */
 
     /* clients (level 6) */
@@ -1357,6 +1426,25 @@ static inline u32 xe_uc_fw_rsa_offset(const struct xe_uc_fw *fw)
 {
     return fw->css_offset + 128 + fw->ucode_size;
 }
+
+/* xe_heci.c */
+u32  xe_heci_fwsts(struct xe_device *xe, unsigned int n);
+void xe_heci_ext_op_mem_read(struct xe_device *xe, u64 *base, u64 *bytes);
+void xe_heci_ext_op_mem_write(struct xe_device *xe, u64 base, u64 bytes);
+int  xe_heci_reset(struct xe_device *xe);
+int  xe_heci_start(struct xe_device *xe);
+const struct xe_heci_client *xe_heci_find(const struct xe_device *xe, const u8 uuid[16]);
+const struct xe_heci_client *xe_heci_wait_client(struct xe_device *xe, const u8 uuid[16], u32 timeout_ms);
+int  xe_heci_connect(struct xe_device *xe, const struct xe_heci_client *c);
+int  xe_heci_send_fixed(struct xe_device *xe, const struct xe_heci_client *c, const void *msg, u32 len);
+int  xe_heci_gsc_command(struct xe_device *xe, u8 client_id, u32 fence_id, u64 in_addr, u32 in_len, u64 out_addr,
+                         u32 out_len, u32 timeout_ms);
+
+/* xe_huc.c */
+bool xe_huc_wanted(const struct xe_device *xe);
+int  xe_huc_image_check(const void *data, size_t size, struct xe_fw_version *version, u16 *build, const char **why);
+int  xe_huc_load(struct xe_device *xe);
+void xe_huc_fini(struct xe_device *xe);
 
 /* xe_wopcm.c */
 u32  xe_wopcm_size(const struct xe_device *xe);
@@ -1817,6 +1905,7 @@ int  xe_gt_media_engines(struct xe_device *xe);
 int  xe_gt_media_batch(struct xe_device *xe);
 int  xe_gt_media_lrc(struct xe_device *xe);
 int  xe_gt_media_client(struct xe_device *xe);
+int  xe_gt_media_huc(struct xe_device *xe);
 void xe_media_withdraw(struct xe_device *xe, enum xe_stage failed, int error);
 void xe_media_test_abort(struct xe_device *xe);
 static inline bool xe_hw_engine_is_media(const struct xe_hw_engine *hwe)

@@ -246,9 +246,18 @@ PrimeBridge (MIT), https://github.com/myvoow/PrimeBridge, Copyright (c) 2026 myv
   The idea of adopting the firmware framebuffer after checking it against the card's BARs reached this project
   through the reference's NMGopFB, which credits PrimeBridge. No code from it is included.
 
-Intel GuC firmware
-  i915/dg2_guc_70.bin is Intel's, distributed in linux-firmware under Intel's firmware redistribution licence
-  (LICENSE.i915 there). It is not part of this repository; package/fw_fetch.sh downloads it unmodified.
+Intel GuC and HuC firmware
+  i915/dg2_guc_70.bin and i915/dg2_huc_gsc.bin are Intel's, distributed in linux-firmware under Intel's firmware
+  redistribution licence (LICENSE.i915 there). They are not part of this repository; package/fw_fetch.sh and
+  package/huc_fetch.sh download them unmodified.
+
+Linux mei driver (GPL-2.0), read and not included
+  kexts/ArcXe/core/xe_heci.c talks to the card's GSC over its HECI interface. The interface's register and
+  message layouts, and the order of the steps, were read from Linux v6.12's driver for it (drivers/misc/mei:
+  hw-me-regs.h, hw.h, hw-me.c, hbm.c, client.c, bus.c, bus-fixup.c, mkhi.h, Copyright (c) Intel Corporation,
+  GPL-2.0). No code and no header of that driver is in this repository: xe_heci.c and the part of xe_huc.c that
+  uses it are this project's own, under its MIT licence. The model of the GSC in tests/host/mock_os.c was written
+  from the same reading. What xe_huc.c asks of the GSC follows i915 (MIT), as its header says.
 
 Khronos Vulkan conformance tests (VK-GL-CTS, Apache-2.0), https://github.com/KhronosGroup/VK-GL-CTS, tag
 vulkan-cts-1.4.6.2 (commit f6a29701)

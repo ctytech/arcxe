@@ -58,6 +58,7 @@
 #include "abi/guc_errors_abi.h"
 #include "regs/xe_engine_regs.h"
 #include "xe_pcode_api.h"
+#include "xe_uc_fw_abi.h"
 
 #define GSM_OFFSET  SZ_8M
 
@@ -3119,6 +3120,472 @@ static bool mcr_terminated(struct xe_os *os, u32 off)
     return mcr_terminated_at(os, off, (sel >> 27) & 0xf, (sel >> 24) & 0x7);
 }
 
+
+/* --- the card's GSC behind HECI ------------------------------------------------------------------------------ */
+
+static void gsc_violation(struct xe_os *os, const char *what)
+{
+    if (!os->gsc.violations++)
+        os->gsc.first_violation = what;
+}
+
+/* A restart that was under way has ended, if its time is up: the GSC is back, with a PXP client if it has memory. */
+static void gsc_tick(struct xe_os *os)
+{
+    struct mock_gsc *g = &os->gsc;
+
+    if (g->restart_at && g_now_us >= g->restart_at) {
+        g->restart_at = 0;
+        g->pxp_mode = !g->never_pxp;
+        g->pxp_client_at = g_now_us + 50000;                /* its PXP client comes up a little later */
+    }
+}
+
+static void gsc_hbm_put(struct xe_os *os, const void *body, u32 len);
+static const u8 *gsc_client_uuid(const struct mock_gsc *g, u8 addr, u8 *fixed);
+
+/* A PXP client that has come up since the host was given the list: the host is told, if it allowed that. */
+static void gsc_late_client(struct xe_os *os)
+{
+    struct mock_gsc *g = &os->gsc;
+    u8 fixed, req[28];
+    const u8 *uuid = gsc_client_uuid(g, MOCK_GSC_PXP_ADDR, &fixed);
+    const u32 max = 4096;
+
+    if (!uuid || g->pxp_listed || !g->started || !g->enumerated || !g->allow_add || g->no_late_client || !g->me_ready)
+        return;
+    memset(req, 0, sizeof(req));
+    req[0] = 0x0f;
+    req[1] = MOCK_GSC_PXP_ADDR;
+    memcpy(req + 4, uuid, 16);
+    req[20] = 1;
+    req[21] = 1;
+    req[22] = fixed;
+    memcpy(req + 24, &max, 4);
+    g->pxp_listed = true;
+    g->adds++;
+    gsc_hbm_put(os, req, sizeof(req));
+}
+
+static void gsc_put(struct xe_os *os, u32 hdr, const void *body, u32 len)
+{
+    struct mock_gsc *g = &os->gsc;
+    u32 i;
+
+    if ((u8)(g->m_wp - g->m_rp) + 1 + (len + 3) / 4 > MOCK_GSC_DEPTH) {
+        gsc_violation(os, "the host left the firmware's buffer full");
+        return;
+    }
+    g->mbuf[g->m_wp++] = hdr | (len << 16) | (1u << 31);
+    for (i = 0; i < len; i += 4) {
+        u32 dw = 0;
+
+        memcpy(&dw, (const u8 *)body + i, len - i < 4 ? len - i : 4);
+        g->mbuf[g->m_wp++] = dw;
+    }
+    g->host_flags |= 2;                                     /* interrupt status */
+}
+
+static void gsc_hbm_put(struct xe_os *os, const void *body, u32 len)
+{
+    gsc_put(os, 0, body, len);
+}
+
+static const u8 mock_gsc_uuid_mkhi[16] = { 0xfb, 0xc1, 0xe0, 0x46, 0x46, 0xa5, 0x4f, 0x41,
+                                           0x91, 0x70, 0xb7, 0xf4, 0x6d, 0x57, 0xb4, 0xad };
+static const u8 mock_gsc_uuid_pxp[16] = { 0xf1, 0xfc, 0xf6, 0xfb, 0xcf, 0x96, 0x2e, 0x4e,
+                                          0xa6, 0xa6, 0x1b, 0xab, 0x8c, 0xbe, 0x36, 0xb1 };
+static const u8 mock_gsc_uuid_other[16] = { 0x7e, 0xab, 0x38, 0xb6, 0xe2, 0x94, 0xa2, 0x4e,
+                                            0xa5, 0x52, 0xd1, 0xc5, 0x4b, 0x62, 0x7f, 0x04 };
+
+static const u8 *gsc_client_uuid(const struct mock_gsc *g, u8 addr, u8 *fixed)
+{
+    *fixed = 0;
+    if (addr == MOCK_GSC_MKHI_ADDR) {
+        *fixed = MOCK_GSC_MKHI_ADDR;
+        return mock_gsc_uuid_mkhi;
+    }
+    if (addr == MOCK_GSC_OTHER_ADDR)
+        return mock_gsc_uuid_other;
+    if (addr == MOCK_GSC_PXP_ADDR && g->pxp_mode && g_now_us >= g->pxp_client_at) {
+        *fixed = g->pxp_dynamic ? 0 : MOCK_GSC_PXP_ADDR;
+        return mock_gsc_uuid_pxp;
+    }
+    return NULL;
+}
+
+/* The answer to a command, once the host has made room for one. */
+static void gsc_reply(struct xe_os *os)
+{
+    struct mock_gsc *g = &os->gsc;
+    u8 body[16] = { 1, 3, 0, 0, 2, 3, g->reply_client, 0 };
+    const u32 written = 16;
+
+    if (!g->reply_pending || (g->pxp_dynamic && !g->host_credits) || g->silent)
+        return;
+    g->reply_pending = false;
+    memcpy(body + 8, &g->reply_fence, 4);
+    memcpy(body + 12, &written, 4);
+    gsc_put(os, MOCK_GSC_PXP_ADDR | ((u32)g->conn_host << 8) | (1u << 28), body, sizeof(body));
+    /* ... and over a connection the host may send the next */
+    if (g->pxp_dynamic) {
+        g->host_credits--;
+        const u8 fc[8] = { 0x08, MOCK_GSC_PXP_ADDR, g->conn_host };
+
+        gsc_hbm_put(os, fc, sizeof(fc));
+        g->credits_given++;
+    }
+}
+
+/* The PXP request in video memory: load and verify the HuC whose image is at the address it names. */
+static void gsc_command(struct xe_os *os, const u8 *b, u32 len)
+{
+    struct mock_gsc *g = &os->gsc;
+    u32 sgl[6], req[6], out[4], status = 0;
+    u64 in_at, out_at, image;
+
+    if (g->pxp_dynamic) {
+        if (!g->credits_given) {
+            gsc_violation(os, "a command without a credit for it");
+            return;
+        }
+        g->credits_given--;
+    }
+    /* the list: one extended header of 9 dwords; it: the GSC's kind, physical addresses, one in and one out */
+    if (len != 40 || b[0] != 1 || b[1] != 9 || b[4] != 2 || b[5] != 9 || b[7] != 3 || b[12] != 1 || b[13] != 1) {
+        gsc_violation(os, "a command whose extended header is not the GSC's, with one address in and one out");
+        return;
+    }
+    memcpy(sgl, b + 16, sizeof(sgl));
+    in_at = sgl[0] | ((u64)sgl[1] << 32);
+    out_at = sgl[3] | ((u64)sgl[4] << 32);
+    if (in_at + sgl[2] > os->vram_usable || out_at + sgl[5] > os->vram_usable || sgl[2] < 24 || sgl[5] < 16) {
+        gsc_violation(os, "a command whose request or answer is not in video memory, or too short");
+        return;
+    }
+    g->huc_requests++;
+    memcpy(req, mock_vram(os, in_at), sizeof(req));
+    image = req[4] | ((u64)req[5] << 32);
+    if (req[0] != 0x00040003u || req[1] != 0x3a || req[3] != 8) {
+        status = 0x1002;                                    /* not the API version or command it knows */
+    } else if (g->refuse_huc) {
+        status = 0x100e;
+    } else if (rd(os, HUC_KERNEL_LOAD_INFO.addr) & 1) {
+        status = 0x4013;                                    /* it is loaded already */
+        g->already++;
+    } else if (!g->huc_image || image + g->huc_size > os->vram_usable ||
+               memcmp(mock_vram(os, image), g->huc_image, g->huc_size)) {
+        status = 0x1001;                                    /* what lies there is not the HuC's image */
+    } else {
+        g->huc_loads++;
+        if (!g->no_verify)
+            wr(os, HUC_KERNEL_LOAD_INFO.addr, rd(os, HUC_KERNEL_LOAD_INFO.addr) | 1);
+    }
+    out[0] = req[0];
+    out[1] = req[1];
+    out[2] = status;
+    out[3] = 0;
+    memcpy(mock_vram(os, out_at), out, sizeof(out));
+    g->reply_pending = true;
+    g->reply_client = b[6];
+    memcpy(&g->reply_fence, b + 8, 4);
+    gsc_reply(os);
+}
+
+/* One whole message of the host's. */
+static void gsc_message(struct xe_os *os, u32 hdr, const u8 *b, u32 len)
+{
+    struct mock_gsc *g = &os->gsc;
+    const u8 me = hdr & 0xff, host = (hdr >> 8) & 0xff;
+    u8 res[40];
+
+    memset(res, 0, sizeof(res));
+    if (me == 0 && host == 0 && len >= 4) {
+        switch (b[0]) {
+        case 0x01:                                          /* start: the version the host speaks */
+            res[0] = 0x81;
+            res[1] = !g->old_bus && b[3] == 2 && b[2] == 2;
+            res[2] = g->old_bus ? 1 : 2;
+            res[3] = 2;
+            g->started = res[1];
+            gsc_hbm_put(os, res, 4);
+            return;
+        case 0x13:                                          /* capabilities */
+            if (!g->started)
+                break;
+            res[0] = 0x93;
+            res[1] = g->no_gsc_cap ? 0 : b[1] & 2;
+            g->caps = res[1] & 2;
+            gsc_hbm_put(os, res, 4);
+            return;
+        case 0x04: {                                        /* which addresses have a client */
+            u8 fixed;
+            unsigned int a;
+
+            if (!g->started)
+                break;
+            res[0] = 0x84;
+            for (a = 1; a < 16; a++)
+                if (gsc_client_uuid(g, (u8)a, &fixed)) {
+                    res[4 + a / 8] |= (u8)(1u << (a % 8));
+                    if (a == MOCK_GSC_PXP_ADDR)
+                        g->pxp_listed = true;
+                }
+            g->allow_add = b[1] & 1;
+            g->enumerated = true;
+            gsc_hbm_put(os, res, 36);
+            return;
+        }
+        case 0x05: {                                        /* a client's properties */
+            u8 fixed;
+            const u8 *uuid = gsc_client_uuid(g, b[1], &fixed);
+            const u32 max = 4096;
+
+            if (!g->started)
+                break;
+            res[0] = 0x85;
+            res[1] = b[1];
+            res[2] = uuid ? 0 : 1;
+            if (uuid) {
+                memcpy(res + 4, uuid, 16);
+                res[20] = 1;
+                res[21] = 1;
+                res[22] = fixed;
+                memcpy(res + 24, &max, 4);
+            }
+            gsc_hbm_put(os, res, 28);
+            return;
+        }
+        case 0x06:                                          /* connect */
+            if (!g->started)
+                break;
+            res[0] = 0x86;
+            res[1] = b[1];
+            res[2] = b[2];
+            res[3] = b[1] == MOCK_GSC_PXP_ADDR && g->pxp_mode && g->pxp_dynamic && b[2] ? 0 : 1;
+            gsc_hbm_put(os, res, 4);
+            if (!res[3]) {
+                const u8 fc[8] = { 0x08, b[1], b[2] };
+
+                g->connected = true;
+                g->conn_host = b[2];
+                g->connects++;
+                g->credits_given = 1;
+                g->host_credits = 0;
+                gsc_hbm_put(os, fc, sizeof(fc));
+            }
+            return;
+        case 0x8f:                                          /* the host has noted a client that was added */
+            if (g->pxp_listed && b[1] == MOCK_GSC_PXP_ADDR && !b[2])
+                return;
+            break;
+        case 0x08:                                          /* a credit of the host's */
+            if (g->connected && b[1] == MOCK_GSC_PXP_ADDR && b[2] == g->conn_host) {
+                g->host_credits++;
+                gsc_reply(os);
+                return;
+            }
+            break;
+        default:
+            break;
+        }
+        gsc_violation(os, "a bus message out of turn, or one the model does not know");
+        return;
+    }
+    if (me == MOCK_GSC_MKHI_ADDR && host == 0 && g->started) {
+        /* "the graphics memory is ready", and the GSC may go into PXP mode: it restarts */
+        if (len == 8 && b[0] == 0x30 && b[1] == 0x01 && (b[4] & 1) && (g->opmem_limit & (1u << 31)) &&
+            (g->opmem_limit & 0x7fffffffu) == 1024 &&
+            (g->opmem_lo | ((u64)g->opmem_hi << 32)) + (4u << 20) <= os->vram_usable) {
+            g->mem_ready++;
+            g->restarts++;
+            g->me_ready = false;
+            g->started = g->connected = false;
+            g->restart_at = g_now_us + (g->restart_us ? g->restart_us : 300000);
+            return;
+        }
+        gsc_violation(os, "a message to the GSC's own client that is not \"memory ready\" with 4 MiB named");
+        return;
+    }
+    if (me == MOCK_GSC_PXP_ADDR && !g->pxp_dynamic && g->pxp_listed && host == 0 && (hdr & (1u << 28))) {
+        /* its PXP client at a fixed address: no connection, no credits */
+        if (!g->caps) {
+            gsc_violation(os, "an extended header that was not granted");
+            return;
+        }
+        g->conn_host = 0;
+        gsc_command(os, b, len);
+        return;
+    }
+    if (me == MOCK_GSC_PXP_ADDR && g->pxp_dynamic && g->connected && host == g->conn_host && (hdr & (1u << 28))) {
+        if (!g->caps) {
+            gsc_violation(os, "an extended header that was not granted");
+            return;
+        }
+        gsc_command(os, b, len);
+        return;
+    }
+    gsc_violation(os, "a message to a client that is not there, or not connected");
+}
+
+static bool gsc_reg_read(struct xe_os *os, u32 offset, u32 *v)
+{
+    struct mock_gsc *g = &os->gsc;
+
+    if (offset < MOCK_GSC_BASE || offset >= MOCK_GSC_BASE + 0x1000)
+        return false;
+    if (g->dead) {
+        *v = ~0u;
+        return true;
+    }
+    gsc_tick(os);
+    gsc_late_client(os);
+    switch (offset - MOCK_GSC_BASE) {
+    case 0x004:
+        *v = (MOCK_GSC_DEPTH << 24) | ((u32)g->h_wp << 16) | ((u32)g->h_rp << 8) | g->host_flags;
+        break;
+    case 0x008:
+        if (g->m_rp == g->m_wp) {
+            gsc_violation(os, "the firmware's buffer read when it was empty");
+            *v = 0;
+        } else {
+            *v = g->mbuf[g->m_rp++];
+        }
+        break;
+    case 0x00c:
+        *v = (MOCK_GSC_DEPTH << 24) | ((u32)g->m_wp << 16) | ((u32)g->m_rp << 8) | (g->me_ready ? 8 : 0);
+        break;
+    case 0x100: *v = g->opmem_lo; break;
+    case 0x104: *v = g->opmem_hi; break;
+    case 0x108: *v = g->opmem_limit; break;
+    case 0xc40: *v = 0x00000245; break;                     /* its first status register: working */
+    case 0xc68: *v = g->pxp_mode ? 3 : 1; break;            /* the fifth: how it was started */
+    default:    *v = 0; break;
+    }
+    return true;
+}
+
+static bool gsc_reg_write(struct xe_os *os, u32 offset, u32 value)
+{
+    struct mock_gsc *g = &os->gsc;
+
+    if (offset < MOCK_GSC_BASE || offset >= MOCK_GSC_BASE + 0x1000)
+        return false;
+    if (g->dead)
+        return true;
+    gsc_tick(os);
+    switch (offset - MOCK_GSC_BASE) {
+    case 0x000:
+        if ((u8)(g->h_wp - g->h_rp) >= MOCK_GSC_DEPTH)
+            gsc_violation(os, "the host's buffer written when it was full");
+        else
+            g->hbuf[g->h_wp++] = value;
+        break;
+    case 0x004:
+        g->host_flags &= ~(value & 2);                      /* interrupt status: written as 1 it is cleared */
+        g->host_flags = (g->host_flags & 2) | (value & 0x19);
+        if (value & 0x10) {
+            /* reset: both buffers empty, the conversation over; the firmware is ready again unless it restarts */
+            g->resets++;
+            g->h_wp = g->h_rp = g->m_wp = g->m_rp = 0;
+            g->started = g->caps = g->connected = g->reply_pending = false;
+            g->enumerated = g->allow_add = g->pxp_listed = false;
+            g->credits_given = g->host_credits = 0;
+            g->host_flags &= ~8u;                           /* the host is not ready while it resets */
+            g->me_ready = !g->restart_at;
+            break;
+        }
+        if ((value & 4) && g->me_ready) {
+            /* "look at your buffer": every whole message in it */
+            while (g->h_rp != g->h_wp) {
+                const u32 hdr = g->hbuf[g->h_rp], len = (hdr >> 16) & 0x1ff, slots = (len + 3) / 4;
+                u8 body[512];
+                u32 i;
+
+                if ((u8)(g->h_wp - g->h_rp) < 1 + slots)
+                    break;
+                if (!(g->host_flags & 8)) {
+                    gsc_violation(os, "a message from a host that has not said it is ready");
+                    g->h_rp = g->h_wp;
+                    break;
+                }
+                g->h_rp++;
+                for (i = 0; i < slots; i++)
+                    memcpy(body + 4 * i, &g->hbuf[g->h_rp++], 4);
+                gsc_message(os, hdr, body, len);
+                if (!g->me_ready)
+                    break;                                  /* it has gone to restart */
+            }
+        }
+        break;
+    case 0x100: g->opmem_lo = value; break;
+    case 0x104: g->opmem_hi = value; break;
+    case 0x108: g->opmem_limit = value; break;
+    default:
+        gsc_violation(os, "a write to a register of the interface the model does not know");
+        break;
+    }
+    return true;
+}
+
+/* A HuC image the way Intel ships one for these cards: a directory of named parts, the manifest among them. */
+void *mock_make_huc(u16 major, u16 minor, u16 hotfix, u16 build, size_t *size)
+{
+    const u32 manifest_at = 0x100, total = 0x3000;
+    u8 *f = calloc(1, total);
+    struct gsc_cpd_header_v2 *cpd = (void *)f;
+    struct gsc_cpd_entry *e = (void *)(f + sizeof(*cpd));
+    struct gsc_manifest_header *man = (void *)(f + manifest_at);
+    u32 i;
+
+    cpd->header_marker = GSC_CPD_HEADER_MARKER;
+    cpd->num_of_entries = 2;
+    cpd->header_version = 2;
+    cpd->entry_version = 1;
+    cpd->header_length = sizeof(*cpd);
+    memcpy(e[0].name, "HUCP.man", 8);
+    e[0].offset = manifest_at;
+    e[0].length = sizeof(*man);
+    memcpy(e[1].name, "huc_fw", 6);
+    e[1].offset = 0x1000;
+    e[1].length = 0x2000;
+    man->header_type = 4;
+    man->fw_version.major = major;
+    man->fw_version.minor = minor;
+    man->fw_version.hotfix = hotfix;
+    man->fw_version.build = build;
+    for (i = 0x1000; i < total; i++)
+        f[i] = (u8)(i * 31 + 7);
+    *size = total;
+    return f;
+}
+
+void mock_set_huc(struct xe_os *os, const void *data, size_t size)
+{
+    os->fw2_file = data;
+    os->fw2_file_size = size;
+    os->gsc.huc_image = data;
+    os->gsc.huc_size = size;
+}
+
+int xe_os_firmware2_get(struct xe_os *os, const char *name, const void **data, size_t *size)
+{
+    (void)name;
+    if (!os->fw2_file)
+        return -XE_ENOENT;
+    *data = os->fw2_file;
+    *size = os->fw2_file_size;
+    os->fw2_gets++;
+    return 0;
+}
+
+void xe_os_firmware2_put(struct xe_os *os, const void *data, size_t size)
+{
+    (void)data;
+    (void)size;
+    os->fw2_gets--;
+}
+
 u32 xe_os_read32(struct xe_os *os, u32 offset)
 {
     u32 v;
@@ -3127,6 +3594,8 @@ u32 xe_os_read32(struct xe_os *os, u32 offset)
         return ~0u;
     if (offset >= GSM_OFFSET)
         return rd(os, offset);
+    if (gsc_reg_read(os, offset, &v))
+        return v;
     if (irq_reg_read(os, offset, &v))
         return v;
     if (mock_display_read(os, offset, &v))
@@ -3173,6 +3642,8 @@ void xe_os_write32(struct xe_os *os, u32 offset, u32 value)
         os->irq_handler_stray_writes++;
 
     if (offset < GSM_OFFSET && mock_display_write(os, offset, value))
+        return;
+    if (gsc_reg_write(os, offset, value))
         return;
     if (os->nonpriv_sticky_slot && offset == os->eng[MOCK_RCS].base + 0x4d0 + 4 * (os->nonpriv_sticky_slot - 1)) {
         const u32 old = rd(os, offset);
@@ -4229,6 +4700,15 @@ void mock_power_cycle(struct xe_os *os)
     memset(os->irq_ident, 0, sizeof(os->irq_ident));
     memset(os->irq_ident_wait, 0, sizeof(os->irq_ident_wait));
     memset(os->irq_iir, 0, sizeof(os->irq_iir));
+
+    /* the GSC starts anew, without its memory, and with it goes the HuC (its register was zeroed above) */
+    os->gsc.me_ready = os->gsc.host_ready = os->gsc.started = os->gsc.caps = os->gsc.pxp_mode = false;
+    os->gsc.connected = os->gsc.reply_pending = false;
+    os->gsc.restart_at = os->gsc.pxp_client_at = 0;
+    os->gsc.enumerated = os->gsc.allow_add = os->gsc.pxp_listed = false;
+    os->gsc.host_flags = 0;
+    os->gsc.h_wp = os->gsc.h_rp = os->gsc.m_wp = os->gsc.m_rp = 0;
+    os->gsc.opmem_lo = os->gsc.opmem_hi = os->gsc.opmem_limit = 0;
 
     mock_display_power_cycle(os);
 }

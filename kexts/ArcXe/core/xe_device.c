@@ -96,6 +96,7 @@ static const char *const stage_names[XE_STAGE_COUNT] = {
     [XE_STAGE_MEDIA_BATCH] = "media-batch",
     [XE_STAGE_MEDIA_LRC]  = "media-lrc",
     [XE_STAGE_MEDIA_CLIENT] = "media-client",
+    [XE_STAGE_MEDIA_HUC]  = "media-huc",
 };
 
 const char *xe_stage_name(enum xe_stage stage)
@@ -232,6 +233,26 @@ static void device_media(struct xe_device *xe)
             xe_media_test_abort(xe);
             return;
         }
+    }
+
+    /*
+     * The HuC, which some of what the video engines do needs (xe_huc.c). Without it they stay as they are: a
+     * client is told there is none, and is offered what does without.
+     */
+    if (xe_huc_wanted(xe)) {
+        int ret;
+
+        xe_os_checkpoint(xe->os, xe_stage_name(XE_STAGE_MEDIA_HUC));
+        ret = xe_gt_media_huc(xe);
+        if (!ret)
+            xe->reached = XE_STAGE_MEDIA_HUC;
+        else if (ret > 0)
+            xe_info(xe, "no HuC firmware to load (%s): the video engines are offered without it",
+                    xe->huc.have_place ? "the file i915/dg2_huc_gsc.bin is not installed" :
+                                         "no video memory was kept for it");
+        else
+            xe_err(xe, "stage %d (%s) failed, error %d: the video engines are offered without the HuC",
+                   (int)XE_STAGE_MEDIA_HUC, xe_stage_name(XE_STAGE_MEDIA_HUC), -ret);
     }
 }
 
@@ -414,5 +435,6 @@ void xe_device_remove(struct xe_device *xe)
     xe_gt_fini(xe);
     xe_pt_pool_fini(xe);
     xe_ttm_vram_mgr_fini(xe);
+    xe_huc_fini(xe);
     xe_guc_fini(xe);
 }

@@ -24,7 +24,8 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-ArcXe 0.27.0 (ArcXeFB unchanged), a change to Mesa's patch, an installer switch. Off unless asked for.
+ArcXe 0.28.0 (ArcXeFB unchanged; 0.27.0 had no release of its own), a change to Mesa's patch, an installer switch
+and a second firmware file. Off unless asked for.
 
 - **The card's video engines** (`sudo package/install.sh --desktop --video`, or `media=1` in
   `/Library/ArcXe/config`). After everything else of a bring-up the kext sets up the decoders (which also encode)
@@ -38,11 +39,19 @@ ArcXe 0.27.0 (ArcXeFB unchanged), a change to Mesa's patch, an installer switch.
   as a software decode's, and encoded 1080p to H.264, H.265 and AV1 at a constant quantizer (H.264: 41.0 dB against
   the source, where libx264 at the same quantizer gave 41.4) ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-with-the-video-engines)).
   `ANV_VIDEO_CODECS=all build/build_anv.sh ...` builds Mesa with H.264 and H.265, which Mesa leaves out by default.
+- **The HuC firmware** (ArcXe 0.28.0; `--video` fetches `i915/dg2_huc_gsc.bin` with `package/huc_fetch.sh`). On
+  these cards only the card's GSC can load it. The kext now speaks to the GSC over the card's HECI interface
+  (`core/xe_heci.c`): it gives the GSC 4 MiB of video memory, tells it they are ready, waits for it to restart and
+  to bring its PXP client up, and asks it to load and verify the image (`core/xe_huc.c`); about 0.6 s at a start,
+  and again at a wake from a sleep in which the card lost its power. With it Mesa offers H.265 decode and the
+  H.264 and H.265 encoders' rate control: on the A750, H.265 at 8 and 10 bits decoded frame for frame as software
+  does, and both encoders kept 4 Mbit/s within 13%. Without the file the video engines are offered as in 0.27.0.
 - **Not there**: macOS's own video path (VideoToolbox: Safari, Chrome and QuickTime decode on the processor as
-  before); the HuC firmware, and with it H.265 and VP9 decode and an encoder's rate control.
+  before); VP9 decode, which Mesa's code for it got wrong on this card with or without the HuC and which is
+  switched off; rate control for AV1.
 - Mesa's patch: a video session is given memory the driver can map; one video queue is offered, not one per
-  decoder (two frames of one session decoded at once on two decoders damaged each other); VP9 decode is offered
-  only with the HuC.
+  decoder (two frames of one session decoded at once on two decoders damaged each other); VP9 decode is not
+  offered.
 
 ## 0.26.0
 

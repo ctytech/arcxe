@@ -1141,4 +1141,27 @@ void xe_os_firmware_put(struct xe_os *os, const void *data, size_t size)
     OSSafeReleaseNULL(os->firmware);
 }
 
+int xe_os_firmware2_get(struct xe_os *os, const char *name, const void **data, size_t *size)
+{
+    char path[256];
+    if (os->firmware2) return -EBUSY;
+    if (snprintf(path, sizeof(path), "%s/%s", ARCXE_FIRMWARE_DIR, name) >= (int)sizeof(path)) return -EINVAL;
+
+    IOBufferMemoryDescriptor *md = nullptr;
+    size_t len = 0;
+    const int err = readFirmwareFile(path, &md, &len);
+    if (err == EPERM)
+        xe_os_log(os, "ERROR: %s must be owned by root and not writable by group or others", path);
+    if (err) return -err;
+    os->firmware2 = md;
+    *data = md->getBytesNoCopy();
+    *size = len;
+    return 0;
+}
+
+void xe_os_firmware2_put(struct xe_os *os, const void *data, size_t size)
+{
+    OSSafeReleaseNULL(os->firmware2);
+}
+
 } // extern "C"

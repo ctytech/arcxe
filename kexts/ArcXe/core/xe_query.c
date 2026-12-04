@@ -247,7 +247,14 @@ static int query_uc_fw_version(struct xe_device *xe, struct xe_file *xef, struct
         resp.patch_ver = xe->guc.fw.compat.patch;
         break;
     case XE_QUERY_UC_TYPE_HUC:
-        return -XE_ENODEV;          /* the HuC is not loaded */
+        /* what the card's GSC loaded and verified (xe_huc.c); Mesa takes "no such device" for "no HuC" */
+        if (!xe->huc.running)
+            return -XE_ENODEV;
+        resp.branch_ver = 0;
+        resp.major_ver = xe->huc.version.major;
+        resp.minor_ver = xe->huc.version.minor;
+        resp.patch_ver = xe->huc.version.patch;
+        break;
     default:
         return -XE_EINVAL;
     }

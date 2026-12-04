@@ -47,7 +47,7 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
 | **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **The video engines**, through Mesa's Vulkan Video: H.264 and AV1 decode; H.264, H.265 and AV1 encode at a constant quantizer | 0.27.0, not released yet | `--video` (`media=1`), and a Mesa built with the codecs | one PC, an ffmpeg built with Vulkan: five clips decoded frame for frame as software decodes them, three encodes measured against their source; minutes |
+| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.27.0 and (the HuC firmware: H.265 decode, bit rates) 0.28.0, not released yet | `--video` (`media=1`), and a Mesa built with the codecs | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
 ([CHANGELOG.md](CHANGELOG.md)).
@@ -92,10 +92,14 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   video on the processor. The Metal bundle of a release is built with the codecs Mesa builds by default (AV1 and
   VP9); H.264 and H.265 need a Mesa built with `ANV_VIDEO_CODECS=all`
   ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#the-video-engines)).
-- No HuC firmware is loaded (on these cards only the card's own GSC can load it, over an interface this driver
-  does not speak), so what needs it is not offered: H.265 and VP9 decode, and an encoder's rate control (constant
-  quantizer only). Not tried: 10-bit H.264, more than one program at a time, film grain, the enhancers (VECS) by
-  anything but the driver's own self-test.
+- **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
+  decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 is encoded at a constant
+  quantizer only (Mesa has no rate control for it). Not tried: 10-bit H.264, more than one program at a time,
+  film grain, the enhancers (VECS) by anything but the driver's own self-test.
+- The HuC firmware (0.28.0; H.265 decode and the H.264 and H.265 encoders' rate control need it) is loaded by the
+  card's own GSC, which the driver asks over the card's HECI interface. That has run on one A750, at two starts
+  and one wake. Without the firmware file, or if the GSC does not do it, the video engines are offered without
+  what needs it.
 - No compute-only queues.
 - Programs are new. One browser was tried by name (Google Chrome 158). With every program given a device, a desktop
   session and 38 of macOS's own applications were started on one PC and watched for minutes each, by what they

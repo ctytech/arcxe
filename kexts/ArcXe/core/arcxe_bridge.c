@@ -69,6 +69,7 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .media = opt->media,
         .media_no_irq = opt->mediaNoIrq,
         .media_no_lrc = opt->mediaNoLrc,
+        .media_no_huc = opt->mediaNoHuc,
         .display_place_offset = opt->displayPlaceOffset,
         .display_place_bytes = opt->displayPlaceBytes,
         .display_force_ports = opt->displayForcePorts,
@@ -335,6 +336,37 @@ void arcxe_core_info(const void *core, struct ArcXeInfo *info)
         info->mdClientValues = m->client_values;
         info->mdClientWrong = m->client_wrong;
         info->mdClientSpread = m->client_spread;
+        info->hucWanted = xe_huc_wanted(xe);
+        info->hucPlace = xe->huc.have_place;
+        info->hucPlaceOffset = xe->huc.place;
+        info->hucRunning = xe->huc.running;
+        info->hucFoundRunning = xe->huc.found_running;
+        info->hucPxpWasReady = xe->huc.pxp_was_ready;
+        info->hucLoads = xe->huc.loads;
+        info->hucMajor = xe->huc.version.major;
+        info->hucMinor = xe->huc.version.minor;
+        info->hucPatch = xe->huc.version.patch;
+        info->hucBuild = xe->huc.build;
+        info->hucBytes = (uint32_t)xe->huc.size;
+        info->hucLoadMicroseconds = xe->huc.load_us;
+        info->hucRestartMicroseconds = xe->huc.pxp_wait_us;
+        info->hucPxpStatus = xe->huc.pxp_status;
+        info->hucStatus1 = xe->huc.fwsts1;
+        info->hucStatus5 = xe->huc.fwsts5;
+        info->hucLoadInfo = xe->huc.load_info;
+        info->hucError = xe->huc.error;
+        info->hucFailedAt = xe->huc.failed_at ? xe->huc.failed_at : "";
+        info->heciFailedAt = xe->heci.failed_at ? xe->heci.failed_at : "";
+        info->heciResets = xe->heci.resets;
+        info->heciSent = xe->heci.sent;
+        info->heciReceived = xe->heci.received;
+        info->heciStray = xe->heci.stray;
+        info->heciTimeouts = xe->heci.timeouts;
+        info->heciClients = xe->heci.nclients;
+        info->heciHostCsr = xe->heci.last_hcsr;
+        info->heciFirmwareCsr = xe->heci.last_mecsr;
+        info->heciBusMajor = xe->heci.major;
+        info->heciBusMinor = xe->heci.minor;
         info->mdNames[0] = 0;
         for (id = 0; id < XE_NUM_HW_ENGINES; id++) {
             size_t len;
@@ -1156,6 +1188,7 @@ void arcxe_core_media_status(void *core, struct arcxe_media_status *out)
     out->error = m->error;
     out->serving = xe->serving && !xe->wedged && !xe->pm.suspended;
     out->offered = m->offered;
+    out->huc = xe->huc.running;
     for (id = 0; id < XE_NUM_HW_ENGINES && out->engines < 12; id++) {
         const struct xe_hw_engine *hwe = &xe->gt.hw_engines[id];
 

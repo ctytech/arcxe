@@ -584,6 +584,13 @@ int xe_pm_resume(struct xe_device *xe)
     if (pm->irq_on)
         xe_irq_resume(xe, pm->irq_guc, pm->irq_hwe);
     pm_state_restart(xe);
+    /*
+     * The HuC, if one ran before the sleep: a card that lost its power has lost it, and its GSC has started anew.
+     * Clients have been told there is one, so a wake without it is said aloud; their jobs that need it then run
+     * into the job timer.
+     */
+    if (xe->huc.loads && xe_huc_wanted(xe) && xe_huc_load(xe))
+        xe_err(xe, "wake: the HuC is not back: what the video engines do with it will not finish");
     if (pm->pc_started && xe_guc_pc_start(xe))
         xe_err(xe, "wake: the GuC's frequency control did not start again; the card runs at its default clocks");
 

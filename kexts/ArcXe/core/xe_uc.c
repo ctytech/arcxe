@@ -4,8 +4,8 @@
  *
  * Follows Linux v6.12 drivers/gpu/drm/xe/xe_uc.c: xe_uc_init_post_hwconfig (xe_uc_sanitize_reset,
  * xe_guc_init_post_hwconfig) and the first step of xe_uc_init_hw (xe_guc_upload). Copyright (c) 2022 Intel
- * Corporation. The steps of xe_uc_init_hw after it are stages of their own here (xe_gt.c). There is no HuC and no
- * GSC firmware to load. The GuC's context ID manager (xe_guc_submit_init, which Linux calls from xe_guc_init) is
+ * Corporation. The steps of xe_uc_init_hw after it are stages of their own here (xe_gt.c). No HuC is loaded here: on a DG2 that is
+ * the card's GSC's to do, asked much later (xe_huc.c); there is no GSC firmware to load. The GuC's context ID manager (xe_guc_submit_init, which Linux calls from xe_guc_init) is
  * set up here, where contexts first become possible; its doorbell manager and its power-conservation state, which
  * xe_guc_init_post_hwconfig also sets up, are not ported yet.
  */

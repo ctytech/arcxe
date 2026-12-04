@@ -49,6 +49,11 @@
 //                      told of them and may make contexts on them (Mesa's Vulkan video queues). A stage of these
 //                      that fails leaves the device serving without video engines; ArcXeMedia in the registry says
 //                      which. No HuC firmware is loaded
+//                      0.28.0: and the HuC firmware, if /Library/ArcXe/firmware/i915/dg2_huc_gsc.bin is there: the
+//                      card's GSC is given 4 MiB of video memory, asked over its HECI interface to load and
+//                      verify the image, and clients are then told a HuC runs (Mesa offers H.265 and VP9 decode
+//                      and an encoder's rate control with it). Without the file, or if the GSC does not do it,
+//                      the video engines are offered without. media-no-huc=1: it is not asked for
 //   media-no-irq=1, media-no-lrc=1     its controls: the video engines' interrupts stay masked; no default image
 //                      is recorded for their classes. Stage media-batch, or media-lrc, must then fail
 //   st-go-on=1         level 8: a stage that fails does not end the run; the stages after it are tried too, and the
@@ -198,7 +203,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.27.0"
+#define ARCXE_VERSION "0.28.0"
 #define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
@@ -1114,7 +1119,7 @@ void ArcXe::mediaStatus(char *words, size_t size)
     else if (st.failedName && st.failedName[0])
         snprintf(words, size, "not offered: stage %s failed (error %d)", st.failedName, -st.error);
     else if (!st.serving) snprintf(words, size, "not offered: the device does not serve");
-    else snprintf(words, size, "%s", st.offered ? "offered" : "not offered");
+    else snprintf(words, size, "%s", !st.offered ? "not offered" : st.huc ? "offered, HuC" : "offered, no HuC");
     size_t used = strlen(words);
     for (uint32_t i = 0; i < st.engines && used + 1 < size; i++) {
         snprintf(words + used, size - used, " %s:%u/%u", st.name[i], st.userInterrupts[i], st.contexts[i]);
@@ -1469,6 +1474,7 @@ void ArcXe::bringUp()
             opt.media = arcxe_config_int(text, len, "media=", 0) == 1;
             opt.mediaNoIrq = (uint32_t)arcxe_config_int(text, len, "media-no-irq=", 0);
             opt.mediaNoLrc = (uint32_t)arcxe_config_int(text, len, "media-no-lrc=", 0);
+            opt.mediaNoHuc = (uint32_t)arcxe_config_int(text, len, "media-no-huc=", 0);
             {
                 // low-latency=1 (default, as Linux): a queue made with Linux's low-latency hint is one the GuC is
                 // told to answer with a high frequency at once (Mesa gives the hint where its option
@@ -1673,7 +1679,7 @@ void ArcXe::bringUp()
                       "client-job-timeout-ms=%u client-sysmem-mb=%u clients=%d client-any-user=%d irq=%d "
                       "irq-no-guc=%u irq-no-engine=%u wa-no-gt=%u wa-no-whitelist=%u wa-no-lrc=%u no-mocs=%u "
                       "pc-no-start=%u pc-gucrc=%u no-job-timer=%u guc-regset-linux=%u st-go-on=%u pc-wait-ms=%u "
-                      "low-latency=%u media=%u media-no-irq=%u media-no-lrc=%u metal=%d pipe=%d",
+                      "low-latency=%u media=%u media-no-irq=%u media-no-lrc=%u media-no-huc=%u metal=%d pipe=%d",
                       fLevel, manual ? "manual" : "boot", unfinished, busMaster, opt.skipPcode, opt.settleMs,
                       opt.stopAfter, opt.fwTimeoutMs, manual ? 0 : bootSettleMs, opt.ggttBatch, opt.noSlpc,
                       opt.skipCtProbe, opt.batchTimeoutMs, opt.gucLogLevel, opt.keepContext, opt.onlyRcs,
@@ -1684,7 +1690,7 @@ void ArcXe::bringUp()
                       opt.irqNoEngine, opt.waNoGt, opt.waNoWhitelist, opt.waNoLrc, opt.noMocs, opt.pcNoStart,
                       opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs,
                       opt.noLowLatency ? 0u : opt.allLowLatency ? 2u : 1u, opt.media, opt.mediaNoIrq,
-                      opt.mediaNoLrc, metal, pipe);
+                      opt.mediaNoLrc, opt.mediaNoHuc, metal, pipe);
     setProperty("ArcXeState", "running");
     // What an earlier run lit goes dark with that run's core (xe_device_remove): its framebuffer is video memory
     // the next run hands out anew.
@@ -6600,6 +6606,39 @@ void ArcXe::publishReport()
                     d->setObject("ClientContextsNow", c);
                     c->release();
                 }
+            }
+            // the HuC firmware (0.28.0): what the card's GSC was asked for it, and what it and the card said
+            d->setObject("HuCWanted", info.hucWanted ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("HuC", info.hucRunning ? kOSBooleanTrue : kOSBooleanFalse);
+            if (info.hucWanted) {
+                char hucVersion[40];
+                snprintf(hucVersion, sizeof(hucVersion), "%u.%u.%u (build %u)", info.hucMajor, info.hucMinor,
+                         info.hucPatch, info.hucBuild);
+                setString(d, "HuCVersion", info.hucBytes ? hucVersion : "");
+                setNumber(d, "HuCFileBytes", info.hucBytes, 32);
+                d->setObject("HuCPlaceKept", info.hucPlace ? kOSBooleanTrue : kOSBooleanFalse);
+                setNumber(d, "HuCPlaceVideoMemoryOffset", info.hucPlaceOffset, 64);
+                d->setObject("HuCFoundRunning", info.hucFoundRunning ? kOSBooleanTrue : kOSBooleanFalse);
+                d->setObject("GSCHadItsMemory", info.hucPxpWasReady ? kOSBooleanTrue : kOSBooleanFalse);
+                setNumber(d, "HuCLoads", info.hucLoads, 32);
+                setNumber(d, "HuCLoadMicroseconds", info.hucLoadMicroseconds, 32);
+                setNumber(d, "GSCRestartMicroseconds", info.hucRestartMicroseconds, 32);
+                setNumber(d, "GSCAnswerStatus", info.hucPxpStatus, 32);
+                setNumber(d, "GSCStatus1", info.hucStatus1, 32);
+                setNumber(d, "GSCStatus5", info.hucStatus5, 32);
+                setNumber(d, "HuCLoadInfoRegister", info.hucLoadInfo, 32);
+                setString(d, "HuCFailedAt", info.hucFailedAt ? info.hucFailedAt : "");
+                setNumber(d, "HuCError", (uint32_t)(info.hucError < 0 ? -info.hucError : info.hucError), 32);
+                setString(d, "HECIFailedAt", info.heciFailedAt ? info.heciFailedAt : "");
+                setNumber(d, "HECIResets", info.heciResets, 32);
+                setNumber(d, "HECIMessagesSent", info.heciSent, 32);
+                setNumber(d, "HECIMessagesReceived", info.heciReceived, 32);
+                setNumber(d, "HECIMessagesNotExpected", info.heciStray, 32);
+                setNumber(d, "HECITimeouts", info.heciTimeouts, 32);
+                setNumber(d, "HECIClients", info.heciClients, 32);
+                setNumber(d, "HECIBusVersion", info.heciBusMajor * 100 + info.heciBusMinor, 32);
+                setNumber(d, "HECIHostRegister", info.heciHostCsr, 32);
+                setNumber(d, "HECIFirmwareRegister", info.heciFirmwareCsr, 32);
             }
             setProperty("ArcXeMedia", d);
             d->release();

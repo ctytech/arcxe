@@ -29,7 +29,10 @@
 #   --video            with --desktop: the card's video engines too (ArcXe 0.27.0): the setting media=1, with which
 #                      the kext sets up the decoders and enhancers after everything else and offers them to
 #                      processes. They are reached through Mesa's Vulkan Video only, by a program that loads the
-#                      driver itself; macOS's own video decoding (VideoToolbox) does not use them.
+#                      driver itself; macOS's own video decoding (VideoToolbox) does not use them. Unless
+#                      --no-firmware is given, the HuC firmware is fetched too (package/huc_fetch.sh), which the
+#                      card's GSC loads for them (ArcXe 0.28.0): H.265 and VP9 decode and an encoder's rate
+#                      control need it.
 #   --bundle <dir>     with --desktop: the Metal driver bundle (default: out/metal/ArcXeMTLDriver.bundle)
 #   --kexts <dir>      where ArcXe.kext and ArcXeFB.kext are (default: out/kexts, where build/build_kexts.sh puts them)
 #   --with-fb          also install ArcXeFB.kext. Without it only ArcXe.kext is installed and an ArcXeFB.kext from an
@@ -131,6 +134,12 @@ if [ $NOFW -eq 0 ]; then
     if [ -n "$FW" ]; then "$HERE/fw_fetch.sh" "$T/fw" "$FW" || die "firmware file rejected; nothing was changed"
     elif [ -f "$STATE/firmware/i915/dg2_guc_70.bin" ]; then "$HERE/fw_fetch.sh" "$T/fw" "$STATE/firmware/i915/dg2_guc_70.bin" || die "installed firmware no longer passes the checks"
     else "$HERE/fw_fetch.sh" "$T/fw" || die "firmware could not be fetched (use --firmware <file> or --no-firmware); nothing was changed"
+    fi
+    # the HuC for the video engines: wanted, not needed. Without it they are offered without what needs it
+    if [ $VIDEO -eq 1 ]; then
+        if [ -f "$STATE/firmware/i915/dg2_huc_gsc.bin" ]; then "$HERE/huc_fetch.sh" "$T/fw" "$STATE/firmware/i915/dg2_huc_gsc.bin" || say "the installed HuC firmware no longer passes the checks: the video engines will be without it"
+        else "$HERE/huc_fetch.sh" "$T/fw" || say "the HuC firmware could not be fetched: the video engines will be without it (H.265 and VP9 decode, rate control)"
+        fi
     fi
 fi
 

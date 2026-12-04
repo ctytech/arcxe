@@ -4094,6 +4094,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_hdmi.h"
 #include "test_pm.h"
 #include "test_media.h"
+#include "test_huc.h"
 
 #define RUN(t)                                              \
     do {                                                    \
@@ -4277,6 +4278,12 @@ int main(int argc, char **argv)
     RUN(test_media_hang());
     RUN(test_media_controls());
     RUN(test_media_sleep());
+    RUN(test_huc_image());
+    RUN(test_huc_load());
+    RUN(test_huc_connection());
+    RUN(test_huc_sleep());
+    RUN(test_huc_failures());
+    RUN(test_huc_foreign_memory());
     RUN(test_real_firmware(real_fw));
     RUN(test_real_firmware_level3(real_fw));
     RUN(test_real_firmware_level5(real_fw));

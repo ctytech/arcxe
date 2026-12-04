@@ -107,6 +107,54 @@ struct mock_engine {
     int  contexts_run, batches_executed, tlb_flushes;
 };
 
+/*
+ * The card's GSC behind its HECI interface (0x373000), as far as loading the HuC goes: the two buffers and their
+ * control registers, the bus conversation (version 2.2, capabilities, the clients and their properties, a
+ * connection, credits), the message that says its memory is ready, upon which it restarts into the mode that has a
+ * PXP client, and the PXP request that has it load the HuC from video memory.
+ */
+#define MOCK_GSC_BASE       0x373000u
+#define MOCK_GSC_DEPTH      32u         /* slots of each buffer */
+#define MOCK_GSC_MKHI_ADDR  2           /* its own client, at a fixed address */
+#define MOCK_GSC_OTHER_ADDR 4           /* a client nobody here asks for */
+#define MOCK_GSC_PXP_ADDR   7           /* the PXP client: there only once the GSC has its memory */
+
+struct mock_gsc {
+    /* what a test may ask of it */
+    bool dead;                  /* its registers read all ones */
+    bool old_bus;               /* it speaks bus protocol 2.1: no capabilities, no extended header */
+    bool no_gsc_cap;            /* it does not grant the GSC's extended header */
+    bool never_pxp;             /* told its memory is ready, it restarts and has no PXP client all the same */
+    bool refuse_huc;            /* it answers the request with an error status */
+    bool no_verify;             /* it takes the request and the card never says the HuC is verified */
+    bool silent;                /* it takes the request and never answers */
+    bool pxp_dynamic;           /* its PXP client is not at a fixed address: it wants a connection, and credits count
+                                   (an A750's is fixed) */
+    bool no_late_client;        /* it never adds a client after its list (a host that did not allow it sees the same) */
+    u32  restart_us;            /* how long its restart takes */
+    const void *huc_image;      /* the image it is willing to load: what lies at the address it is given must be it */
+    size_t huc_size;
+    /* its state */
+    bool me_ready, host_ready, started, caps, pxp_mode, connected, reply_pending;
+    u64  restart_at;            /* a restart is under way until then (0: none) */
+    u64  pxp_client_at;         /* after a restart its PXP client is there from then on (0: as soon as it is asked) */
+    bool enumerated;            /* the host has been given the list of clients */
+    bool allow_add, pxp_listed; /* the host allowed clients to be added; the host has been told of the PXP client */
+    u32  host_flags;            /* the host's IE, IS, RDY and RST bits */
+    u32  hbuf[256], mbuf[256];  /* host to firmware, firmware to host */
+    u8   h_wp, h_rp, m_wp, m_rp;
+    u32  opmem_lo, opmem_hi, opmem_limit;
+    u8   conn_host;
+    u32  credits_given;         /* messages the host may still send over the connection */
+    u32  host_credits;          /* answers the host has made room for */
+    u8   reply_client;
+    u32  reply_fence;
+    /* what it saw */
+    int  resets, restarts, mem_ready, connects, huc_requests, huc_loads, already, adds;
+    int  violations;
+    const char *first_violation;
+};
+
 /* The display engine and up to three monitors, DisplayPort or HDMI (mock_display.c). */
 #define MOCK_SINKS  3
 #define MOCK_PIPES  3               /* the pipes that are modelled: A, C and D, the driver's three heads */
@@ -551,6 +599,10 @@ struct xe_os {
     const char *guc_fail_reason;
     int  guc_boots, guc_resets, guc_requests, tlb_invalidations;
     int  asleep_accesses, bad_writes, errors_logged, checkpoints, device_lost;
+    struct mock_gsc gsc;
+    const void *fw2_file;           /* what xe_os_firmware2_get returns (the HuC's file), NULL: there is none */
+    size_t fw2_file_size;
+    int  fw2_gets;
     int  bsd_flushes_missing;       /* flushes on a decoder that were to drop its translations and left the bitstream
                                        unit's in place */
     int  power_cycles;
@@ -582,6 +634,8 @@ void  mock_power_cycle(struct xe_os *os);               /* a system sleep: the c
 void  mock_display_power_cycle(struct xe_os *os);       /* ... the display engine's part */
 bool  mock_user_view_live(const struct xe_os *os, const void *task, u64 addr);
 void  mock_set_firmware(struct xe_os *os, const void *data, size_t size);
+void *mock_make_huc(u16 major, u16 minor, u16 hotfix, u16 build, size_t *size);
+void  mock_set_huc(struct xe_os *os, const void *data, size_t size);
 void *mock_make_firmware(u32 ucode_bytes, u32 key_bytes, u16 major, u16 minor, u16 patch, size_t *size);
 void  mock_poke32(struct xe_os *os, u32 off, u32 v);
 u32   mock_peek32(struct xe_os *os, u32 off);
