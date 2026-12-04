@@ -87,8 +87,12 @@ otool -L "$D" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/
 L="$OUT/licenses"; rm -rf "$L"; mkdir -p "$L" || exit 1
 cp "$ROOT/translator/LICENSE" "$L/translator-LGPL-3.0.txt" && cp "$ROOT/translator/COPYING" "$L/translator-GPL-3.0.txt" || exit 1
 cp "$ROOT/licenses/translator-rust-crates.txt" "$L/" || exit 1
+# (Only of the crates licenses/translator-rust-crates.txt names, by name and version: cargo's folder also holds what
+# the translator's tests are built with, once those were run, and nothing of that is in the library.)
+LISTED=$(awk '/^  [a-z][a-z0-9_-]* +[0-9]/ { print $1 "-" $2 }' "$ROOT/licenses/translator-rust-crates.txt")
 for d in "$CARGO_HOME"/registry/src/*/*/; do
     n=$(basename "$d")
+    echo "$LISTED" | grep -qxF "$n" || continue
     for f in "$d"LICENSE* "$d"LICENCE* "$d"COPYING* "$d"UNLICENSE*; do [ -f "$f" ] && cp "$f" "$L/crate-$n-$(basename "$f")"; done
 done
 for f in COPYRIGHT LICENSE-MIT LICENSE-APACHE; do cp "$STD/$f" "$L/rust-std-$f" || exit 1; done

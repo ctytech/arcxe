@@ -8,6 +8,7 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 | Release | Date | ArcXe | ArcXeFB | Metal bundle | What is new |
 |---|---|---|---|---|---|
+| [0.26.0](#0260) | 2026-12-04 | 0.26.0 | 0.10.0 (0.24.0's) | new, with a new build of the translator | A draw, a buffer and a readback cost less; Linux's low-latency hint (`low-latency=`) |
 | [0.25.0](#0250) | 2026-12-02 | 0.25.0 | 0.10.0 (0.24.0's) | new, with a new Mesa build | WebKit's GPU process on the card (`--webkit`) |
 | [0.24.0](#0240) | 2026-12-02 | 0.24.0 | 0.10.0 | new (a fix) | HDMI, a third monitor, system sleep and wake |
 | [0.22.0](#0220) | 2026-12-02 | 0.22.0 | 0.8.0 | new | Frames shown where they are drawn (`display-flip=1`), the cursor plane |
@@ -23,21 +24,29 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-Since 0.25.0, as ArcXe 0.26.0 with a new Metal bundle (the Mesa build is 0.25.0's): the driver made faster,
-measured on the A750 in a PC ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-when-it-was-timed)).
+Nothing on `main` since 0.26.0.
 
-- The Metal driver: a draw costs 443 ns of processor time where it cost 1,529 ns (a command buffer's pools are
-  kept for the next, a descriptor set is written only when what it is made of changed, a buffer's offset is
-  given when the set is bound); a new texture's set-up does not wait for the card; `getBytes` reads back at
-  3,395 MiB/s where it read at 543. A frame of 5,000 draws in Chrome's WebGL takes 12.3 ms where it took 32.
-- ArcXe 0.26.0: a process's new mapping is not announced to the GuC and waited for (as Linux), and the driver
-  reads its page tables from its own memory and not from the card: a buffer made, used and released is 59 µs
-  where it was 130. Linux's low-latency hint (`low-latency=`, off unless a program asks for it), and
-  `sysctl debug.arcxe_freq`.
+## 0.26.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.26.0), 2026-12-04. ArcXe 0.26.0, ArcXeFB 0.10.0 (as in
+0.24.0), a new Metal bundle with a new build of the shader translator; Mesa's driver in it is 0.25.0's, byte for
+byte.
+
+- **The driver made faster**, measured on the A750 in a PC
+  ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-when-it-was-timed)); nothing is to be switched on for it.
+  - The Metal driver: a draw costs 443 ns of processor time where it cost 1,529 ns (a command buffer's pools are
+    kept for the next, a descriptor set is written only when what it is made of changed, a buffer's offset is
+    given when the set is bound); a new texture's set-up does not wait for the card; `getBytes` reads back at
+    3,395 MiB/s where it read at 543. A frame of 5,000 draws in Chrome's WebGL takes 12.3 ms where it took 32.
+  - ArcXe 0.26.0: a process's new mapping is not announced to the GuC and waited for (as Linux), and the driver
+    reads its page tables from its own memory and not from the card: a buffer made, used and released is 59 µs
+    where it was 130.
+  - What the card itself limits (how much it fills, how many triangles it draws) is as it was.
+- **Linux's low-latency hint**, off unless a program asks for it, as on Linux: a queue made with it is one the GuC
+  answers with a high frequency at once. `low-latency=2` in the config gives it to every program's queue, `=0`
+  switches it off. What it changes on an A750 was not settled. `sysctl debug.arcxe_freq` reads the frequency the
+  card's GT runs at.
 - `tools/arcxe-bench.m`, the benchmark these figures are from.
-
-On `main` since 0.25.0, with no version changed:
-
 - `package/install.sh` stops before it changes `/Library/Extensions` when a kext's backup is not whole, and its
   restore says when a kext could not be put back; `package/fw_fetch.sh` stops when it cannot write the firmware
   file.
@@ -46,6 +55,9 @@ On `main` since 0.25.0, with no version changed:
 - Comments and documents brought in line with the code; the documentation reorganized: this page,
   [CONTRIBUTING.md](CONTRIBUTING.md), [docs/README.md](docs/README.md), and the development record split from the
   maintainer's guide ([docs/RECORD.md](docs/RECORD.md), [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)).
+- Checked: host tests 106,795 checks, none failed; on one PC the Metal test program (2,915 checks), the kext's
+  client tests, a test program's web view (19 checks), Chrome's WebGL and WebGPU, a sleep and wake. Not compared
+  with Linux on the same card; nobody looked at the screen; no game was tried.
 
 ## 0.25.0
 

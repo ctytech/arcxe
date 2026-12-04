@@ -759,6 +759,10 @@ other rows of that column the frequency touched was not measured, since 0.25.0 h
   checks, 0 failed; `tests/webkit/webkit.sh` 19 checks, 0 failed; the browser's `webgl.js`, `webgpu.js`,
   `canvas2d.js` and `control-flow.js` with the values they had before; WindowServer composited with Metal after
   each of the seven restarts made that day (`BootSet=M`).
+- **The release's own files** (0.26.0's archive: the same kexts, Mesa's driver as in 0.25.0 byte for byte, and
+  the bundle with a new build of the shader translator, the first since 0.22.0's), installed from the unpacked
+  archive and run after a restart: `arcxe-metal --all` 2,915 checks, and 2,907 inside WebKit's GPU profile, 0
+  failed; `arcxe-client` 59 and 72; the web view's 19; the browser scripts; Chrome's frame of 5,000 draws 12.1 ms.
 - **The GuC took Linux's low-latency hint**: the strategy parameter and a queue's `SLPM_GT_FREQUENCY` policy were
   acknowledged by GuC 70.53.0, and `arcxe-client` reads the device's flag (`flags 0x3` with the hint, `0x1` with
   `low-latency=0`).
