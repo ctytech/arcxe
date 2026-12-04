@@ -5,7 +5,8 @@
 #                               (out/metal/arcxe-metal-ref --ref --all): a check that fails there is a wrong check
 # and out/metal/arcxe-gate-probe with libarcxe-gate-probe.dylib (x86_64): the bundle's gate asked from a process
 # that is to be refused, without the service (tools/arcxe-gate-probe.m); and out/metal/arcxe-webkit (x86_64): the
-# checks of tests/browser/ in a WKWebView, which WebKit's own GPU process draws (tools/arcxe-webkit.m).
+# checks of tests/browser/ in a WKWebView, which WebKit's own GPU process draws (tools/arcxe-webkit.m); and
+# out/metal/arcxe-bench (x86_64) with arcxe-bench-ref (this Mac's architecture): the benchmark (tools/arcxe-bench.m).
 # The Command Line Tools are enough. Usage: build/build_metal_tests.sh [outdir]
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -29,6 +30,19 @@ build() {   # build <arch> <output>
 }
 build x86_64 "$OUT/arcxe-metal"
 build "$(uname -m)" "$OUT/arcxe-metal-ref"
+
+# The benchmark (tools/arcxe-bench.m): how fast the card does a few plain things through Metal, for the machine with
+# the card and for this Mac's own device (arcxe-bench-ref --ref).
+BENCH=( -O2 -g0 -Wall -Wextra -Wno-unused-parameter -fobjc-arc -mmacosx-version-min=15.0 )
+if xcrun clang -arch x86_64 "${BENCH[@]}" "$ROOT/tools/arcxe-bench.m" -framework Metal -framework Foundation -framework IOKit \
+        -o "$OUT/arcxe-bench" 2> "$OUT/tests-bench.log" &&
+   xcrun clang -arch "$(uname -m)" "${BENCH[@]}" "$ROOT/tools/arcxe-bench.m" -framework Metal -framework Foundation -framework IOKit \
+        -o "$OUT/arcxe-bench-ref" 2>> "$OUT/tests-bench.log"; then
+    grep -A3 "warning:" "$OUT/tests-bench.log" | head -20
+    codesign -f -s - "$OUT/arcxe-bench" 2>> "$OUT/tests-bench.log" && echo "arcxe-bench: x86_64; arcxe-bench-ref: $(uname -m)"
+else
+    echo "FAILED: arcxe-bench"; grep -E "error|Undefined|ld:" "$OUT/tests-bench.log" | head; fail=1
+fi
 
 # The gate probe (tools/arcxe-gate-probe.m): what a process that is refused sees of the bundle, without the
 # service. A program, and the same as a library to be inserted into a program that is not ours.

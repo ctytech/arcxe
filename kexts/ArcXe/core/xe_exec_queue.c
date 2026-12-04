@@ -26,7 +26,8 @@ int xe_exec_queue_create(struct xe_device *xe, struct xe_hw_engine *hwe, struct 
     *out = NULL;
     if (!hwe || !hwe->name)
         return -XE_ENODEV;
-    if (flags & ~(EXEC_QUEUE_FLAG_KERNEL | EXEC_QUEUE_FLAG_PERMANENT | EXEC_QUEUE_FLAG_HIGH_PRIORITY))
+    if (flags & ~(EXEC_QUEUE_FLAG_KERNEL | EXEC_QUEUE_FLAG_PERMANENT | EXEC_QUEUE_FLAG_HIGH_PRIORITY |
+                  EXEC_QUEUE_FLAG_LOW_LATENCY))
         return -XE_EINVAL;
     /* only kernel queues can be permanent, or raise their own priority */
     if ((flags & (EXEC_QUEUE_FLAG_PERMANENT | EXEC_QUEUE_FLAG_HIGH_PRIORITY)) && !(flags & EXEC_QUEUE_FLAG_KERNEL))

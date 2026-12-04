@@ -283,7 +283,9 @@ static void check_state_run(struct xe_os *os, struct xe_device *xe)
     CHECK(pc->started && pc->freq_ready && !pc->gucrc && t->pc_state == SLPC_GLOBAL_STATE_RUNNING);
     CHECK(pc->rp0_freq == 2400 && pc->rpn_freq == 800 && pc->rpe_freq == 1200);
     CHECK(t->pc_min == 800 && t->pc_max == 2400 && os->slpc_max == 2400 && os->slpc_min == 800);
-    CHECK(os->slpc_running && os->slpc_resets == 1 && os->slpc_params == 1 && os->slpc_queries >= 3 && !os->gucrc);
+    CHECK(os->slpc_running && os->slpc_resets == 1 && os->slpc_params == 2 && os->slpc_queries >= 3 && !os->gucrc);
+    /* ... and it was told to answer low-latency queues at once */
+    CHECK(os->slpc_strategies == SLPC_OPTIMIZED_STRATEGY_COMPUTE && pc->strategy_compute);
     CHECK(t->pc_freq_idle == 800 && t->pc_freq_load_min == 2400 && t->pc_freq_load_max == 2400 && t->pc_load_passes > 10);
     CHECK(mock_peek32(os, RC_CONTROL.addr) == 0 && os->gucrc_requests == 0);
 
@@ -1180,7 +1182,7 @@ static void test_level8_state(void)
               xe->statetest.wl_read_allowed == 3 && xe->statetest.wl_read_dropped == 0);
         CHECK((os->srm_dropped > 0) == (i == 7) && (os->srm_refused > 0) == (i != 7));
         CHECK(xe->statetest.lrc_ctx_ok == 8 && xe->statetest.svg_in_new == 50 && xe->statetest.reset_mocs_bad == 0);
-        CHECK(xe->statetest.pc_max == (i == 5 ? 2000u : 2400u) && os->slpc_params == (i == 5 ? 0 : 1));
+        CHECK(xe->statetest.pc_max == (i == 5 ? 2000u : 2400u) && os->slpc_params == (i == 5 ? 1 : 2));       /* (the strategy, and the limit brought down) */
         CHECK(xe->statetest.pc_freq_load_max == xe->statetest.pc_max);
         done6(os, xe);
     }
@@ -1367,7 +1369,8 @@ static void test_guc_pc(void)
     CHECK(os->slpc_running && os->slpc_resets == 1 && os->slpc_shared == pc->ggtt && pc->resets_sent == 1);
     CHECK(xe_guc_pc_global_state(xe) == SLPC_GLOBAL_STATE_RUNNING && pc->rpe_freq == 1200 && pc->rpn_freq == 800);
     u_settle(os);
-    CHECK(os->slpc_max == 2400 && os->slpc_min == 800 && os->slpc_params == 1 && os->gucrc_requests == 0);
+    CHECK(os->slpc_max == 2400 && os->slpc_min == 800 && os->slpc_params == 2 && os->gucrc_requests == 0);
+    CHECK(os->slpc_strategies == SLPC_OPTIMIZED_STRATEGY_COMPUTE && pc->strategy_compute);
     CHECK(xe_guc_pc_get_min_freq(xe, &f) == 0 && f == 800);
     CHECK(xe_guc_pc_get_max_freq(xe, &f) == 0 && f == 2400);
     /* limits outside the card's range are refused; inside it they reach the GuC */
@@ -1423,14 +1426,24 @@ static void test_guc_pc(void)
     u_settle(os);
     CHECK(os->slpc_min == 2400 && os->slpc_max == 2400);
     os->slpc_start_min = os->slpc_start_max = 0;
-    /* one whose limits are inside it is left alone */
+    /* one whose limits are inside it is left alone: it is told its strategy and nothing else */
     os->slpc_start_max = 2400;
     i = (u32)os->slpc_params;
     f = pc->params_set;
-    CHECK(xe_guc_pc_start(xe) == 0 && pc->params_set == f);
+    CHECK(xe_guc_pc_start(xe) == 0 && pc->params_set == f + 1);
     u_settle(os);
-    CHECK((u32)os->slpc_params == i && os->slpc_max == 2400);
+    CHECK((u32)os->slpc_params == i + 1 && os->slpc_max == 2400);
     os->slpc_start_max = 0;
+    /* with low-latency=0 not even that, and the strategy stays what the GuC starts with */
+    xe->opt.no_low_latency = 1;
+    os->slpc_start_max = 2400;
+    os->slpc_strategies = 0;
+    i = (u32)os->slpc_params;
+    CHECK(xe_guc_pc_start(xe) == 0 && !pc->strategy_compute);
+    u_settle(os);
+    CHECK((u32)os->slpc_params == i && os->slpc_strategies == 0);
+    os->slpc_start_max = 0;
+    xe->opt.no_low_latency = 0;
 
     /* RC6 to the GuC when the config asks, and back; the host then has it off */
     xe->opt.pc_gucrc = 1;

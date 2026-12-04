@@ -31,22 +31,76 @@ static dispatch_queue_t axm_handler_queue(dispatch_queue_t old, dispatch_queue_t
 
 /* --- a stage's set, written from the encoder's slots ----------------------------------------------------------- */
 
-static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule *m, const struct axm_slots *slots);
+static VkDescriptorSet write_set(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m,
+                                 const struct axm_slots *slots, uint32_t *dyn, bool *plain);
 
-VkDescriptorSet axm_write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule *m, const struct axm_slots *slots)
+VkDescriptorSet axm_write_set(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m,
+                              const struct axm_slots *slots, uint32_t *dyn, bool *plain)
 {
     const uint64_t t0 = axm_stat_t0();
-    const VkDescriptorSet set = write_set(cb, fn, m, slots);
+    const VkDescriptorSet set = write_set(cb, fn, m, slots, dyn, plain);
 
     axm_stat(AXM_STAT_SETS, 1);
     axm_stat_ns(AXM_STAT_NS_SETS, t0);
     return set;
 }
 
-static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule *m, const struct axm_slots *slots)
+/* An offset the card can be given for a buffer of this size: inside it, and a multiple of what the card asks. */
+static inline bool offset_ok(uint64_t offset, uint64_t size, uint64_t align)
+{
+    return offset < size && !(align > 1 && offset % align);
+}
+
+bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t number,
+                    __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m, const struct axm_slots *s,
+                    struct axm_stage_set *have, bool rebind)
 {
     const struct axm_bind_table *t = m->_table;
-    AXMDevice *dev = fn->_dev;
+    const uint32_t moved = s->offDirty & m->_used;
+    uint32_t dyn[AXM_DYN_MAX] = { 0 };
+    /* (a set that holds members of an argument buffer is made of the buffer's bytes, which may have changed since
+     * the last draw without the encoder being told: it is written for every draw) */
+    bool write = !have->set || have->m != m || !have->plain || s->dirty || t->embedded || (s->bufDirty & m->_used) || (moved & ~m->_dyn);
+
+    if (!t->n)
+        return true;
+    if (!write) {
+        if (!rebind && !(moved & m->_dyn))
+            return true;
+        /* the set as it is, with the offsets of now; one the card cannot be given: written anew, with zeroes there */
+        const uint64_t align = axm_vk_info()->limits.minStorageBufferOffsetAlignment;
+
+        for (uint32_t k = 0; k < m->_ndyn && !write; k++) {
+            __unsafe_unretained AXMBuffer *b = s->buffer[m->_dynSlot[k]];
+
+            if (!b || !offset_ok(s->offset[m->_dynSlot[k]], b->_b.size, align))
+                write = true;
+            else
+                dyn[k] = (uint32_t)s->offset[m->_dynSlot[k]];
+        }
+    }
+    if (write) {
+        bool plain = true;
+
+        memset(dyn, 0, sizeof(dyn));
+        have->set = axm_write_set(cb, fn, m, s, dyn, &plain);
+        have->m = m;
+        have->plain = plain;
+        if (!have->set)
+            return false;
+    }
+    axm_cmd_bind_set_at(&cb->_c, point, layout, number, have->set, m->_ndyn, dyn);
+    return true;
+}
+
+static VkDescriptorSet write_set(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m,
+                                 const struct axm_slots *slots, uint32_t *dyn, bool *plain)
+{
+    const struct axm_bind_table *t = m->_table;
+    /* (Nothing here is counted: the device outlives the function, and what a slot names is kept by the command
+     * buffer since it was set. A set is written for every draw that changed a slot, and counting each buffer and
+     * texture up and down again was a sixth of a draw's cost.) */
+    __unsafe_unretained AXMDevice *dev = fn->_dev;
     VkWriteDescriptorSet writes[AXM_BIND_MAX];
     union { VkDescriptorBufferInfo buffer; VkDescriptorImageInfo image; VkBufferView texels; } what[AXM_BIND_MAX];
     VkDescriptorImageInfo few[AXM_SLOTS_TEXTURE];       /* the textures of arrays of them (more of them: from the heap) */
@@ -75,12 +129,14 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
         w->descriptorCount = 1;
         switch (e->res) {
         case AXM_RES_BUFFER: {
-            AXMBuffer *b = slots->buffer[e->slot];
+            __unsafe_unretained AXMBuffer *b = slots->buffer[e->slot];
             uint64_t offset = slots->offset[e->slot];
+
+            const int k = m->_dynOf[i];
 
             /* A slot the program left empty, or an offset the card cannot take, is given a buffer of zeroes: the
              * card is never handed nothing. */
-            if (!b || offset >= b->_b.size || (align > 1 && offset % align)) {
+            if (!b || !offset_ok(offset, b->_b.size, align)) {
                 if (!b)
                     axm_error_once("draw or dispatch: buffer %u of %s is not set; the function reads zeroes", e->slot, fn->_name.UTF8String);
                 else
@@ -89,10 +145,17 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
                 b = [dev axmNoBuffer];
                 offset = 0;
                 [cb hold:b];
+                if (k >= 0)
+                    *plain = false;
             }
             if (!b)
                 goto done;
-            w->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            /* (one whose offset is given at the bind: the set holds the buffer from its start) */
+            if (k >= 0) {
+                dyn[k] = (uint32_t)offset;
+                offset = 0;
+            }
+            w->descriptorType = k >= 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             what[i].buffer.buffer = b->_b.buf;
             what[i].buffer.offset = offset;
             what[i].buffer.range = VK_WHOLE_SIZE;
@@ -113,7 +176,7 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
                 nmore += e->count;
             }
             for (uint32_t k = 0; k < e->count; k++) {
-                AXMTexture *tex = slots->texture[e->slot + k];
+                __unsafe_unretained AXMTexture *tex = slots->texture[e->slot + k];
 
                 /* (a texture that cannot be written from a function, given to one that writes: as if none were set) */
                 if (tex && storage && !((tex->_parent ?: tex)->_i.d.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
@@ -145,7 +208,7 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
              * or integers of one sign), and for a function that writes it, one that can be written. Anything else
              * is as if nothing were set: the function reads zeroes, and what it writes goes nowhere it is seen. */
             const bool storage = e->res == AXM_RES_STORAGE_TEXEL_BUFFER;
-            AXMTexelBuffer *tb = slots->texels[e->slot];
+            __unsafe_unretained AXMTexelBuffer *tb = slots->texels[e->slot];
 
             if (tb && (tb->_f->kind != e->comp || (storage && !tb->_storage))) {
                 axm_error_once("draw or dispatch: the texture buffer in texture slot %u of %s (%s) is not of the kind of texels the "
@@ -167,7 +230,7 @@ static VkDescriptorSet write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule 
             break;
         }
         case AXM_RES_SAMPLER: {
-            AXMSamplerState *s = slots->sampler[e->slot];
+            __unsafe_unretained AXMSamplerState *s = slots->sampler[e->slot];
 
             if (!s) {
                 axm_error_once("draw or dispatch: sampler %u of %s is not set", e->slot, fn->_name.UTF8String);
@@ -291,12 +354,31 @@ done:
 /* What the setters of the three encoders share: a slot is set, the object kept alive, the set marked stale. */
 static void slots_buffer(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index)
 {
-    if (index >= AXM_SLOTS_BUFFER || (buffer && ![(id)buffer isKindOfClass:[AXMBuffer class]]))
+    if (index >= AXM_SLOTS_BUFFER)
+        return;
+    /* the buffer the slot has already (a program names the same one draw after draw, with another offset or the
+     * same): at most its offset moved */
+    if (buffer && s->buffer[index] == (AXMBuffer *)buffer) {
+        if (s->offset[index] != offset) {
+            s->offset[index] = offset;
+            s->offDirty |= 1u << index;
+        }
+        return;
+    }
+    if (buffer && ![(id)buffer isKindOfClass:[AXMBuffer class]])
         return;
     [cb hold:buffer];
     s->buffer[index] = (AXMBuffer *)buffer;
     s->offset[index] = offset;
-    s->dirty = true;
+    s->bufDirty |= 1u << index;
+}
+
+static void slots_offset(struct axm_slots *s, NSUInteger offset, NSUInteger index)
+{
+    if (index < AXM_SLOTS_BUFFER && s->offset[index] != offset) {
+        s->offset[index] = offset;
+        s->offDirty |= 1u << index;
+    }
 }
 
 static void slots_texture(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLTexture> texture, NSUInteger index)
@@ -316,6 +398,9 @@ static void slots_texture(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLTextu
     [cb hold:texture];
     if (texture)
         [cb axmIn:(AXMTexture *)texture];
+    /* (the texture the slot has already: brought in step as any that is named, and nothing of the set changed) */
+    if (s->texture[index] == (AXMTexture *)texture && !s->texels[index])
+        return;
     s->texture[index] = (AXMTexture *)texture;
     s->texels[index] = nil;
     s->dirty = true;
@@ -324,6 +409,8 @@ static void slots_texture(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLTextu
 static void slots_sampler(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLSamplerState> sampler, NSUInteger index)
 {
     if (index >= AXM_SLOTS_SAMPLER || (sampler && ![(id)sampler isKindOfClass:[AXMSamplerState class]]))
+        return;
+    if (sampler && s->sampler[index] == (AXMSamplerState *)sampler)
         return;
     [cb hold:sampler];
     s->sampler[index] = (AXMSamplerState *)sampler;
@@ -387,6 +474,7 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
     uint32_t _visCount;
     uint32_t _visOffset[AXM_MAX_VISIBILITY];
     bool _rebind;                       /* the pipeline state changed: its sets and vertex buffers are to be bound anew */
+    struct axm_stage_set _vsSet, _fsSet;        /* the sets last written for the two stages */
     uint32_t _vbDirty;                  /* buffer slots set since vertex buffers were last bound, a bit each */
     MTLTriangleFillMode _fill;
     bool _clamp;                        /* depth clip mode: clamp */
@@ -405,6 +493,7 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
     struct axm_module_key _key;
     VkPipeline _bound;
     struct axm_slots _slots;
+    struct axm_stage_set _set;          /* the set last written for the kernel */
     uint32_t _memory[AXM_SLOTS_BUFFER]; /* the lengths of threadgroup memory, by buffer index */
     bool _rebind;
     bool _ended;
@@ -2003,8 +2092,7 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
     if (!_ended && index < AXM_SLOTS_BUFFER) {
-        _vs.offset[index] = offset;
-        _vs.dirty = true;
+        slots_offset(&_vs, offset, index);
         _vbDirty |= 1u << index;
     }
 }
@@ -2052,10 +2140,8 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setFragmentBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    if (!_ended && index < AXM_SLOTS_BUFFER) {
-        _fs.offset[index] = offset;
-        _fs.dirty = true;
-    }
+    if (!_ended)
+        slots_offset(&_fs, offset, index);
 }
 - (void)setFragmentBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range
 {
@@ -2424,8 +2510,11 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         _program = program;
         _rebind = true;                 /* (other modules: their sets are laid out differently) */
     }
-    const VkPipeline pipeline = [_state pipelineOf:program for:type fill:_fill clamp:_clamp];
-    if (!pipeline)
+    /* (the pipeline of this kind of draw: all but the first draw of a kind find it made, and read it from the
+     * program without a message or a lock) */
+    VkPipeline pipeline = (NSUInteger)type <= MTLPrimitiveTypeTriangleStrip ?
+        __atomic_load_n(&program->_p[axm_render_variant(type, _fill, _clamp)], __ATOMIC_ACQUIRE) : VK_NULL_HANDLE;
+    if (!pipeline && !(pipeline = [_state pipelineOf:program for:type fill:_fill clamp:_clamp]))
         return false;
     if (pipeline != _bound) {
         axm_cmd_bind_pipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
@@ -2451,22 +2540,12 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         }
     }
     _vbDirty = 0;
-    /* (a set that holds members of an argument buffer is made of the buffer's bytes, which may have changed since
-     * the last draw without the encoder being told: it is written for every draw) */
-    if ((_rebind || _vs.dirty || program->_vm->_table->embedded) && program->_vm->_table->n) {
-        const VkDescriptorSet set = axm_write_set(_cb, _state->_vs, program->_vm, &_vs);
-
-        if (!set)
-            return false;
-        axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 0, 1, &set);
-    }
-    if ((_rebind || _fs.dirty || (program->_fm && program->_fm->_table->embedded)) && program->_fm && program->_fm->_table->n) {
-        const VkDescriptorSet set = axm_write_set(_cb, _state->_fs, program->_fm, &_fs);
-
-        if (!set)
-            return false;
-        axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 1, 1, &set);
-    }
+    /* the two stages' sets: written, bound again with other offsets, or left as they are (axm_stage_bind) */
+    if (!axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 0, _state->_vs, program->_vm, &_vs, &_vsSet, _rebind))
+        return false;
+    if (program->_fm &&
+        !axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 1, _state->_fs, program->_fm, &_fs, &_fsSet, _rebind))
+        return false;
     /* the heap of all textures and samplers, for functions that read an argument buffer's */
     if (_rebind && program->_heap) {
         const VkDescriptorSet heap = axm_heap_set();
@@ -2474,6 +2553,7 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, AXM_HEAP_SET, 1, &heap);
     }
     _vs.dirty = _fs.dirty = false;
+    _vs.bufDirty = _vs.offDirty = _fs.bufDirty = _fs.offDirty = 0;
     _rebind = false;
     return true;
 }
@@ -2621,10 +2701,8 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
-    if (!_ended && index < AXM_SLOTS_BUFFER) {
-        _slots.offset[index] = offset;
-        _slots.dirty = true;
-    }
+    if (!_ended)
+        slots_offset(&_slots, offset, index);
 }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range
 {
@@ -2798,19 +2876,15 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         axm_cmd_bind_pipeline(c, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
         _bound = pipeline;
     }
-    if ((_rebind || _slots.dirty || _program->_m->_table->embedded) && _program->_m->_table->n) {
-        const VkDescriptorSet set = axm_write_set(_cb, _state->_fn, _program->_m, &_slots);
-
-        if (!set)
-            return false;
-        axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_COMPUTE, _program->_layout, 0, 1, &set);
-    }
+    if (!axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_COMPUTE, _program->_layout, 0, _state->_fn, _program->_m, &_slots, &_set, _rebind))
+        return false;
     if (_rebind && _program->_heap) {
         const VkDescriptorSet heap = axm_heap_set();
 
         axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_COMPUTE, _program->_layout, AXM_HEAP_SET, 1, &heap);
     }
     _slots.dirty = false;
+    _slots.bufDirty = _slots.offDirty = 0;
     _rebind = false;
     return true;
 }
@@ -2926,6 +3000,7 @@ static bool axm_size3(MTLSize s, uint32_t out[3])
         _rebind = true;
         _slots.dispatch = words;
         _slots.dispatch_offset = at;
+        _slots.dirty = true;            /* (the set holds where the dispatch's words are) */
         if (![self axmReady:local byBuffer:true])
             return;
     } else if (![self axmReady:local byBuffer:false]) {

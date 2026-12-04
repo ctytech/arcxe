@@ -45,14 +45,39 @@ static u64 pt_entry_size(unsigned int level)
     return 1ull << (XE_PTE_SHIFT + XE_PDE_SHIFT * level);
 }
 
+/*
+ * A table is in video memory, which the driver reaches through BAR 2: a read from there is a trip to the card and
+ * back, about a microsecond, and a mapping of a megabyte of single pages would make 256 of them only to see that
+ * its entries are free. So the driver keeps what it wrote in memory of its own (the shadow) and reads that; every
+ * write goes to both. The card itself is read (pt_read_card) only where the question is whether video memory took
+ * a write: twice when a table is made, once for each new table's entry in its parent, and once for the first
+ * entry a mapping writes.
+ */
 static void pt_write(struct xe_pt *pt, unsigned int index, u64 value)
 {
+    pt->shadow[index] = value;
     ((volatile u64 *)pt->cpu)[index] = value;
 }
 
 static u64 pt_read(const struct xe_pt *pt, unsigned int index)
 {
+    return pt->shadow[index];
+}
+
+static u64 pt_read_card(const struct xe_pt *pt, unsigned int index)
+{
     return ((const volatile u64 *)pt->cpu)[index];
+}
+
+/* (for the copy engine's address space, whose root xe_migrate.c fills in by hand) */
+void xe_pt_write_entry(struct xe_pt *pt, unsigned int index, u64 value)
+{
+    pt_write(pt, index, value);
+}
+
+u64 xe_pt_read_card(const struct xe_pt *pt, unsigned int index)
+{
+    return pt_read_card(pt, index);
 }
 
 /* --- entries ------------------------------------------------------------------------------------------------ */
@@ -222,8 +247,17 @@ int xe_pt_create(struct xe_device *xe, struct xe_vm *vm, unsigned int level, str
             return -XE_ENOMEM;
         }
     }
+    pt->shadow = xe_os_alloc(xe->os, XE_PAGE_SIZE);
+    if (!pt->shadow) {
+        xe->heap_fail++;
+        if (pt->children)
+            xe_os_free(xe->os, pt->children, XE_PDES * sizeof(pt->children[0]));
+        xe_os_free(xe->os, pt, sizeof(*pt));
+        return -XE_ENOMEM;
+    }
     ret = pool_page_get(xe, &pt->chunk, &index);
     if (ret) {
+        xe_os_free(xe->os, pt->shadow, XE_PAGE_SIZE);
         if (pt->children)
             xe_os_free(xe->os, pt->children, XE_PDES * sizeof(pt->children[0]));
         xe_os_free(xe->os, pt, sizeof(*pt));
@@ -239,7 +273,7 @@ int xe_pt_create(struct xe_device *xe, struct xe_vm *vm, unsigned int level, str
     /* video memory holds whatever was there before */
     for (i = 0; i < XE_PDES; i++)
         pt_write(pt, i, 0);
-    if (pt_read(pt, 0) || pt_read(pt, XE_PDES - 1)) {
+    if (pt_read_card(pt, 0) || pt_read_card(pt, XE_PDES - 1)) {
         xe_err(xe, "video memory at %#llx did not take a write through BAR 2", (unsigned long long)pt->dpa);
         xe_pt_destroy(xe, vm, pt);
         return -XE_EIO;
@@ -258,6 +292,7 @@ void xe_pt_destroy(struct xe_device *xe, struct xe_vm *vm, struct xe_pt *pt)
     pool_page_put(xe, pt->chunk, (unsigned int)(((u8 *)(void *)pt->cpu - pt->chunk->cpu) / XE_PAGE_SIZE));
     if (pt->children)
         xe_os_free(xe->os, pt->children, XE_PDES * sizeof(pt->children[0]));
+    xe_os_free(xe->os, pt->shadow, XE_PAGE_SIZE);
     xe_os_free(xe->os, pt, sizeof(*pt));
     xe->pt_pool.tables--;
     vm->tables--;
@@ -438,7 +473,7 @@ static int pt_bind_level(struct pt_bind_walk *w, struct xe_pt *pt, u64 addr, u64
             pt->num_live++;
             if (!w->checked) {
                 w->checked = true;
-                if (pt_read(pt, index) != pte) {
+                if (pt_read_card(pt, index) != pte) {
                     xe_err(w->xe, "video memory at %#llx did not hold a page-table entry",
                            (unsigned long long)pt->dpa);
                     return -XE_EIO;
@@ -460,7 +495,7 @@ static int pt_bind_level(struct pt_bind_walk *w, struct xe_pt *pt, u64 addr, u64
                 pt_write(pt, index, pde);
                 pt->children[index] = child;
                 pt->num_live++;
-                if (pt_read(pt, index) != pde) {
+                if (pt_read_card(pt, index) != pde) {
                     xe_err(w->xe, "video memory at %#llx did not hold a page-table entry",
                            (unsigned long long)pt->dpa);
                     return -XE_EIO;
@@ -530,7 +565,7 @@ static int pt_split_entry(struct xe_device *xe, struct xe_vm *vm, const struct x
     pt_write(pt, index, pde);
     pt->children[index] = child;
     vm->pt_splits++;
-    if (pt_read(pt, index) != pde) {
+    if (pt_read_card(pt, index) != pde) {
         xe_err(xe, "video memory at %#llx did not hold a page-table entry", (unsigned long long)pt->dpa);
         return -XE_EIO;
     }

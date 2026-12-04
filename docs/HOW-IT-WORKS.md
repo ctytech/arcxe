@@ -48,6 +48,7 @@ toward it (section 9). The stages that are not written yet are listed in [DEVELO
 | 7 | [Khronos's conformance tests on the card](#7-khronoss-conformance-tests-on-the-card) | dEQP-VK without a Vulkan loader: how a run is made, what is run, [the result](#the-result), and what did not pass and whose it is |
 | 8 | [Metal: the accelerator service and the driver bundle](#8-metal-the-accelerator-service-and-the-driver-bundle) | [How Metal finds and loads a driver](#how-metal-finds-and-loads-a-driver), the service, the bundle, shaders and the translator, what the device says of itself, drawables and a window, and programs on the card: Chrome, every program, a game through Vulkan, WebKit |
 | 9 | [WindowServer on the card](#9-windowserver-on-the-card-what-it-would-take) | Where WindowServer decides how to composite, what it and Core Animation ask of a device, the cost of a frame, the route to the screen, frames shown where they were drawn, [the security question](#the-security-question), and the dated record of the first composited frames |
+| 10 | [What a draw and a call cost](#10-what-a-draw-and-a-call-cost-0260) | The benchmark, where the time of a draw, a buffer and a frame went, what was changed for it in the Metal driver and in the kext, and what still separates the driver from Linux's |
 
 ### Reading paths
 
@@ -309,6 +310,15 @@ is a multiple of it, nothing between 2 and 16 MiB) and wait for its acknowledgem
 became empty and let go of the buffer. If the acknowledgement does not come, neither the tables nor the buffer are
 freed until the address space itself goes, because the card may still be using them. In an address space with
 scratch a new mapping is announced the same way, since an engine may have cached that nothing was there.
+(Since 0.26.0 only the driver's own mappings are: a process's new mapping is for the jobs it hands over next, every
+job drops what its engine cached before its batch starts, and Linux leaves such a mapping to that too. A mapping
+that replaces another still takes the old one out as above. See [section 10](#10-what-a-draw-and-a-call-cost-0260).)
+
+**Reading a table** (0.26.0). The tables are in video memory, which the driver reaches through BAR 2, uncached: a
+read from there is a trip to the card and back. Each table therefore has a copy of its 512 entries in the driver's
+own memory; every write goes to both, and what the driver reads is the copy. The card itself is read only where
+the question is whether video memory took a write: twice when a table is made, once for each new table's entry in
+its parent, once for the first entry a mapping writes.
 
 **The self-test** has no counterpart in Linux's driver (its tests of these things are in IGT). Seven buffers: the
 batch, two of 64 KiB and one of 2 MiB that the CPU can reach, 2 MiB + 128 KiB that it cannot (one 2 MiB entry and
@@ -3314,7 +3324,11 @@ descriptor set. The way from the one to the other:
   render pipeline's layout is the vertex function's set and the fragment function's; a kernel's is its one set.
 - **At a draw or dispatch**, if a slot of the stage changed or another pipeline state was set, a descriptor set
   is taken from a pool that lives as long as the command buffer, written from the slots through the function's
-  table, and bound. Bytes given with a call (`setVertexBytes:` and the like) go into a buffer of the command
+  table, and bound. (Since 0.26.0 less often: a slot set to what it holds already changes nothing; a set is
+  written anew only if something it is made of changed, or the function's module is another; up to four of a
+  module's buffers take their offset when the set is bound, so that a draw which only moved an offset binds the
+  set it has again; and the pools are kept from one command buffer to the next.
+  [Section 10](#10-what-a-draw-and-a-call-cost-0260).) Bytes given with a call (`setVertexBytes:` and the like) go into a buffer of the command
   buffer's own. A slot the program left empty is given a buffer of zeroes or a texture of one texel of the kind
   the shader declares, and the log says so once.
 - **Vertex data** comes from the same buffer slots, through the vertex descriptor. A card takes fewer vertex
@@ -6573,3 +6587,104 @@ What is large, plainly: stage 5, larger than everything section 8 describes, and
 composited desktop. What decides most now: stage 2, the first time WindowServer starts beside anything of this
 driver's, and stage 3, the first time its own code runs on the device. What is the owner's: the reboots, and
 each boot at which WindowServer meets something new.
+
+## 10. What a draw and a call cost (0.26.0)
+
+Asked for on 2026-12-04: the driver as fast as Linux's. There was no Linux to measure against (the machine with the
+Linux reference on the same card did not answer), so what follows is what was measured on the A750 in the PC, what
+was changed, and what Linux does differently where the driver was read against it.
+
+**The benchmark** (`tools/arcxe-bench.m`, built by `build/build_metal_tests.sh`): a few plain things through
+Metal's public interface, each timed, with the processor time the process spent in its own code and in the kernel.
+`draws`: one pass of 10,000 small textured quads, a buffer offset set for each, a texture for every sixteenth;
+`state`: the same with a pipeline state, a buffer and a texture set anew for every draw; `fill` and `depth`: 64
+full-screen layers at 2560x1440, blended, and front to back with a depth test; `geometry`: ten million triangles;
+`compute`; `submit`: a tiny command buffer committed and waited for; `upload`, `stream`, `readback`; `alloc`:
+buffers and textures made and released; `frame`: a small program's frame of 200 draws. It checks nothing, and
+`--ref` runs it on a Mac's own device.
+
+**Where the time went** on release 0.25.0 (sampled with `sample` on the benchmark's own process):
+
+- *A draw was 1.5 µs of processor time, a third of it in the kernel.* Each stage's descriptor set was allocated
+  and written anew for every draw that had changed a slot, from pools of 64 sets that were made for each command
+  buffer and destroyed with it. Mesa gives a descriptor pool a buffer of the card's: a pool made was a buffer
+  created, mapped into the address space and into the process, and all of it undone at the end, four to five calls
+  into the kernel for every 64 draws. Beside that: the pipeline looked up under a lock and with a 256-byte buffer
+  cleared for every draw; the two functions' names asked for at every draw for a trace line that is written only
+  when tracing is on; every buffer and texture of a set counted up and down again while the set was written.
+- *A call that maps or unmaps a buffer was about 45 µs.* The kext read each page-table entry from video memory
+  before it wrote it (a megabyte read through BAR 2 takes 64 ms on this PC, the report's
+  `ScreenMiBReadMicroseconds`: half a microsecond an entry), and it had the GuC confirm, for every new
+  mapping as for every removed one, that the engines had dropped what they cached. Linux reads its tables from its
+  own memory and tells the GuC only when a mapping goes.
+- *Making a texture waited for the card*, behind whatever the queue held: the command buffer that sets a new image
+  up and clears it was waited for.
+- *Reading a texture back* made a buffer of the texture's size for every call: wired memory, zeroed, mapped page
+  by page, and given back.
+
+**What was changed.** In the Metal driver: a command buffer's command pool, fence and descriptor pools are reset
+and kept for the next one (`axm_vk.c`, `axm_cmd_free`; nothing of one command buffer is seen by the next, and a
+lost device keeps nothing); a slot set to what it holds is not a change, and each stage remembers the set it last
+wrote and for which module, so a pipeline state that uses the same function binds that set again; a module's
+plain buffer arguments, up to four, are dynamic storage buffers, whose offset is given when the set is bound
+(`AXMModule`'s `_dyn`; a vertex and a fragment function together stay within the eight the card takes);
+`axm_stage_bind` is the one place the three encoders bring a set in step; the pipeline of a draw is read from the
+program without a message or a lock once it is made; a trace line's arguments are worked out only when tracing;
+the set writer counts nothing it is handed. A new image's set-up is handed to the card and not waited for (the
+queue runs it before whatever names the image; the image's end waits for it); `getBytes` and the copy of a surface
+through the processor take their buffer from the pool the uploads use. In the kext (0.26.0): the tables' copies
+and the mapping that is not announced ([section 2](#2-arcxekext), "Forgetting" and "Reading a table"); Linux's
+low-latency hint, which Linux gained after v6.12 (a queue made with `DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT` has the
+key `SLPM_GT_FREQUENCY` of its policy set to "compute", and the GuC is given the strategy that acts on it; config
+`low-latency=`); and `sysctl debug.arcxe_freq`, which reads the frequency the GT runs at and, written by root,
+sets the lowest the GuC may choose.
+
+**What it came to** on the same PC (median of 30 frames; release 0.25.0, then ArcXe 0.26.0 with the new bundle):
+
+| | 0.25.0 | 0.26.0 |
+|---|---|---|
+| `draws`: processor time to encode a draw | 1,529 ns | 443 ns |
+| `draws`: of a frame's 10,000 draws, time in the kernel | 7.3 ms | 1.1 ms |
+| `state`: to encode a draw | 3,434 ns | 1,912 ns |
+| `frame`: frames of 200 draws a second | 4,850 to 5,130 | 6,540 to 7,000 |
+| `readback` | 543 MiB/s | 3,395 MiB/s |
+| a 64 KiB buffer made, touched and released | 130 µs | 59 µs |
+| a 512x512 texture made and released | 268 µs | 136 µs |
+| `submit`: a tiny command buffer committed and waited for | 152 µs | 131 µs |
+| `fill` and `geometry`, with the card at its highest frequency | 97 Gpixel/s, 4.1 Gtriangle/s | 98 to 100 Gpixel/s, 4.1 Gtriangle/s |
+| Chrome, a WebGL 2 frame of 5,000 draws with two uniforms each, read back | 31.6 to 34.7 ms | 12.3 ms |
+
+Every check that was run before was run again on it and passed ([RECORD.md](RECORD.md#what-the-card-showed-when-it-was-timed)).
+
+**The frequency, and what was not settled.** The first two boots of that day showed the card slow to raise its
+frequency: `fill` ran at 28 to 40 Gpixel/s in the benchmark's 30 frames, and the new sysctl read 800 MHz for the
+first second of a full load before 2,200 and 2,400. Raising the floor to 2,400 MHz gave 100 Gpixel/s, and so did
+the first run with the low-latency hint. But in the five boots after that the GT was at 2,400 MHz within a tenth
+of a second of the load, with the hint, without it, and with `low-latency=0`; three idle minutes did not bring
+the slow start back; and the first run after one later boot came out between (64). So the hint is in, the GuC
+takes it, and it is off unless a program asks (Linux's default; `low-latency=2` gives it to every queue), and what
+made the two boots slow is not known.
+
+**What still separates the driver from Linux's**, largest first as far as reading and these measurements say:
+
+1. *A window's frame is copied twice.* A texture on an IOSurface has an image of its own in video memory; the
+   program's frame is copied into the surface's pages, and the compositor copies them into its own image
+   ([section 9](#9-windowserver-on-the-card-what-it-would-take)). Linux's compositor reads the buffer the program
+   drew into. This wants one buffer of the card's shared by the two processes, found by the surface.
+2. *The kext does one thing at a time, and waits.* One lock for every caller and the interrupt; a buffer in video
+   memory is cleared by the copy engine and the clear waited for inside it; a removed mapping waits for the GuC
+   (most of what is left of the 59 µs above); a job whose turn has not come is refused and tried again, where Linux queues it; every sleeper is
+   woken by every interrupt. A tiny job is 107 to 134 µs from hand-over to signalled.
+3. *Mesa makes and frees its own buffers as it goes* (a slab given back and taken again while a pass is recorded is
+   an unmapping and a mapping). It does so on Linux too; here each costs more, which is what is left of the kernel
+   time of `draws`.
+4. *BAR 2 is 256 MiB* ([DEVELOPMENT.md](DEVELOPMENT.md)): a buffer the processor must reach lies in system memory
+   once half of that is used, and the card reads it over the bus.
+5. *The plane's flips are polled* every millisecond, and macOS's vertical blank is a timer, not the pipe's.
+6. *In the Metal driver*: a draw that changes its pipeline and both sets is still 1.9 µs, most of it Mesa's own
+   work for a pipeline bound and two sets written; a barrier of everything before every pass, dispatch and copy;
+   every buffer in system memory, private ones too; pipelines for other primitive types made at the first draw;
+   no pipeline cache of Mesa's in a sandboxed process.
+
+Found on the way and left: the trace's line at the start of a bring-up names more options than the 480 characters
+a trace line holds, so the last of them (`low-latency=` among them) are not in the file.

@@ -123,6 +123,7 @@ struct ArcXeOptions {
     uint32_t irqOff, irqNoGuc, irqNoEngine;                                                 /* level 7 */
     uint32_t waNoGt, waNoWhitelist, waNoLrc, noMocs, pcNoStart, pcGucRc, noJobTimer, gucRegsetLinux;   /* level 8 */
     uint32_t stateGoOn, pcWaitMs;
+    uint32_t noLowLatency, allLowLatency;   /* config low-latency=0 and =2 (0.26.0) */
     /* mode setting: video memory kept out of use for the further heads' framebuffers from the start (0: none) */
     uint64_t displayPlaceOffset, displayPlaceBytes;
     /* ports whose hot-plug pin is taken as up from the start, a bit per port (config display-force-port=) */
@@ -344,6 +345,14 @@ struct ArcXePmState {
     char     failedAt[64];          /* the step the last resume failed at, or "" */
 };
 void arcxe_core_pm_state(const void *core, struct ArcXePmState *out);
+/*
+ * The GT's frequency (0.26.0), for `sysctl debug.arcxe_freq`. arcxe_core_freq: what it runs at now, in MHz (0: it
+ * sleeps), and the lowest and highest the GuC's frequency control may choose (0 each while that control is not
+ * running). arcxe_core_freq_floor: the lowest it may choose from now on, in MHz; 0 gives back what it was before the
+ * first such call. A negative errno if frequency control is not running or the card has no such frequency.
+ */
+void arcxe_core_freq(void *core, uint32_t *actualMHz, uint32_t *minMHz, uint32_t *maxMHz);
+int  arcxe_core_freq_floor(void *core, uint32_t mhz);
 /* A port's hot-plug pin taken as up whatever it says (on), or as it says again (off): for a monitor whose pin stays
  * down, by hand (Linux's connector forced "on"). The ports forced now, a bit per port. */
 uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on);

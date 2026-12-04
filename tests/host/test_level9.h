@@ -973,15 +973,16 @@ static void test_level9_split(void)
 
         /* the end taken out of such a mapping: the one cut is the lower one, and it is inside the entry and a unit */
         CHECK(xe_vm_bind(&xe, vm, s2, sys2m, 0, SZ_2M, 0) == 0 && level_at(vm, s2) == 1);
-        /* (first with the tables damaged: an entry that holds nothing inside a mapping; the cut is refused and says so) */
+        /* (first with the tables damaged: an entry that holds nothing inside a mapping; the cut is refused and says so.
+         * What the driver reads of a table is its own copy of the entries, so that is what is damaged.) */
         {
             struct xe_pt *pt = vm->root;
             u64 saved, *e;
 
             while (pt && pt->level > 1)
                 pt = pt->children ? pt->children[(s2 >> (12 + 9 * pt->level)) & 511] : NULL;
-            NEED(pt && pt->level == 1 && pt->cpu);
-            e = &((u64 *)pt->cpu)[(s2 >> 21) & 511];
+            NEED(pt && pt->level == 1 && pt->shadow);
+            e = &pt->shadow[(s2 >> 21) & 511];
             saved = *e;
             *e = xe_pt_empty_pte(vm, 1);
             splits = vm->pt_splits;
@@ -1126,8 +1127,11 @@ static void test_level9_split(void)
                   xlate(vm, g + SZ_1G - SZ_4K) == xe_bo_addr(&xe, v1g, SZ_1G - SZ_4K) &&
                   xlate(vm, g + 100ull * SZ_1M) == xe_bo_addr(&xe, v1g, 100ull * SZ_1M));
         }
-        /* two mappings' records, and for each of the two tables: its record and its list of children (or just a record) */
-        CHECK(n == 2 + 2 + 1 && vm->nvmas == 2 && xlate(vm, g + 100ull * SZ_1M + SZ_64K) == none && os->heap_live > heap);
+        /* How many tries failed: one for each of the two mappings' records, one for each of the three things the
+         * first new table is made of (its record, its list of children, its copy of its entries), and one for the
+         * second table's record. The first table stays where the second could not be made (what is mapped stays
+         * mapped through it), so the try after that makes only the second and has memory for all of it. */
+        CHECK(n == 2 + 3 + 1 && vm->nvmas == 2 && xlate(vm, g + 100ull * SZ_1M + SZ_64K) == none && os->heap_live > heap);
         CHECK(xlate(vm, g + 100ull * SZ_1M) == xe_bo_addr(&xe, v1g, 100ull * SZ_1M));
 
         /* the address space goes with its mappings in pieces: every table and every hold on a buffer goes too */
@@ -1172,6 +1176,62 @@ static int u_run(struct xe_device *xe, struct uclient *c, u32 ofs)
     return ret ? ret : u_wait(xe, c->xef, c->out, 1000000);
 }
 
+/*
+ * Linux's low-latency hint (0.26.0): a queue made with it is one the GuC is told to answer with a high frequency at
+ * once (the key SLPM_GT_FREQUENCY of its policy), a queue without it is told nothing of the kind, and the device
+ * says whether it takes the hint. mode 1 is the config's low-latency=0 (no queue has it), mode 2 its low-latency=2
+ * (every client's queue has it).
+ */
+static void test_low_latency(void)
+{
+    struct xe_device xe_, *xe = &xe_;
+    struct xe_os *os;
+    struct uclient c;
+    unsigned int mode;
+
+    for (mode = 0; mode < 3; mode++) {
+        struct drm_xe_engine_class_instance eci = { .engine_class = DRM_XE_ENGINE_CLASS_RENDER };
+        struct drm_xe_exec_queue_create qc = { .width = 1, .num_placements = 1, .instances = UP(&eci),
+                                               .flags = DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT };
+        union { struct drm_xe_query_config c; u64 words[8]; } u;
+        struct drm_xe_device_query dq = { .query = DRM_XE_DEVICE_QUERY_CONFIG, .size = sizeof(u.c) + 5 * 8, .data = UP(&u) };
+        const struct xe_exec_queue *plain, *asked;
+        const bool hinted = mode != 1, all = mode == 2;
+        u32 q0;
+
+        os = up_serving(xe, &(struct xe_options){ .mig_size_kb = 64, .no_low_latency = mode == 1, .all_low_latency = mode == 2 }, 0);
+        if (!os || !uclient_open(xe, &c, T1, false))
+            return;
+        memset(&u, 0, sizeof(u));
+        CHECK(UCALL(c.xef, DRM_IOCTL_XE_DEVICE_QUERY, dq) == 0);
+        CHECK(!!(u.c.info[DRM_XE_QUERY_CONFIG_FLAGS] & DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY) == hinted);
+        CHECK(u.c.info[DRM_XE_QUERY_CONFIG_FLAGS] & DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM);
+
+        /* the client's first queue was made without the hint; a second one with it (taken or not, never an error) */
+        qc.vm_id = c.vm;
+        CHECK(UCALL(c.xef, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, qc) == 0 && qc.exec_queue_id);
+        plain = xe_handle_lookup(&c.xef->queues, c.q);
+        asked = xe_handle_lookup(&c.xef->queues, qc.exec_queue_id);
+        NEED(plain && asked);
+        CHECK(!!(plain->flags & EXEC_QUEUE_FLAG_LOW_LATENCY) == all && !!(asked->flags & EXEC_QUEUE_FLAG_LOW_LATENCY) == hinted);
+
+        /* a job on each: the GuC hears of a queue's frequency only for one with the hint, and then just that */
+        CHECK(uclient_store(xe, &c, 0, 1, 0x11a7) == 0 && c.d[1] == 0x11a7);
+        q0 = c.q;
+        c.q = qc.exec_queue_id;
+        CHECK(uclient_store(xe, &c, 0x100, 2, 0x11a8) == 0 && c.d[2] == 0x11a8);
+        c.q = q0;
+        CHECK(os->ctx[plain->guc_id].policies == 1 && os->ctx[asked->guc_id].policies == 1);
+        CHECK(os->ctx[plain->guc_id].freq_reqs == (all ? 1u : 0u) && os->ctx[asked->guc_id].freq_reqs == (hinted ? 1u : 0u));
+        CHECK(os->ctx[plain->guc_id].freq_req == (all ? SLPC_CTX_FREQ_REQ_IS_COMPUTE : 0u));
+        CHECK(os->ctx[asked->guc_id].freq_req == (hinted ? SLPC_CTX_FREQ_REQ_IS_COMPUTE : 0u));
+        CHECK(os->ct_refusals == 0 && os->errors_logged == 0);
+
+        xe_file_close(xe, c.xef);
+        done6(os, xe);
+    }
+}
+
 static void test_level9_binds(void)
 {
     struct xe_device xe_, *xe = &xe_;
@@ -1196,9 +1256,22 @@ static void test_level9_binds(void)
         other = U_SYS(xe, f, 4 * SZ_4K);
         bigp = u_map(xe, f, big);
         otherp = u_map(xe, f, other);
-        CHECK(big && other && bigp && otherp && u_bind(xe, f, c.vm, big, A, 16 * SZ_4K) == 0);
-        if (!bigp || !otherp)
+        if (!big || !other || !bigp || !otherp) {
+            CHECK(big && other && bigp && otherp);
             return;
+        }
+        /*
+         * A process's mapping where nothing was mapped: the card is not told to drop what it cached of the range
+         * (XE_VMA_LAZY), though the engine has "nothing here" cached for it, as after this store that went nowhere.
+         * The next job drops what the engine cached before its batch runs: the stores below arrive.
+         */
+        cs = bb_sdi(c.bb, A + 8, 0x5ca7);
+        *cs++ = MI_BATCH_BUFFER_END;
+        CHECK(u_run(xe, &c, 0) == 0);
+        inv = v->invalidations;
+        i = (u32)os->ct_range_invalidations;
+        CHECK(u_bind(xe, f, c.vm, big, A, 16 * SZ_4K) == 0);
+        CHECK(v->invalidations == inv && (u32)os->ct_range_invalidations == i && bigp[2] == 0);
 
         /* a mapping over the middle of another: the middle is replaced, the rest stays where it was */
         cs = c.bb;
@@ -1208,6 +1281,7 @@ static void test_level9_binds(void)
         CHECK(u_run(xe, &c, 0) == 0);
         for (i = 0; i < 16; i++)
             CHECK(bigp[i * 1024 + 2] == 0xa000 + i);
+        CHECK(os->stale_tlb_uses == 0);
         {
             const struct drm_xe_vm_bind_op op = { .obj = other, .addr = A + 6 * SZ_4K, .range = 2 * SZ_4K,
                                                   .obj_offset = SZ_4K };
@@ -1340,7 +1414,7 @@ static void test_level9_binds(void)
             eci[0].gt_id = 1;
             CHECK(UCALL(f, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, qc) == -XE_EINVAL);
             eci[0].gt_id = 0;
-            qc.flags = 1;
+            qc.flags = 2;                               /* (1 is the low-latency hint: test_low_latency) */
             CHECK(UCALL(f, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, qc) == -XE_EINVAL);
             qc.flags = 0;
             /* its extensions are checked like any queue's */

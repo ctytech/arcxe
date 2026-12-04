@@ -2540,6 +2540,11 @@ static void guc_ct_dispatch(struct xe_os *os, u32 fence, const u32 *hxg, u32 len
         for (i = 2; i < len; i += 2)
             if ((hxg[i] >> 16) < 0x2001 || (hxg[i] >> 16) > 0x2005 || (hxg[i] & 0xffff) != 1)
                 return g2h_failure(os, fence, 0x41, "policy update with an unknown key or length");
+        for (i = 2; i < len; i += 2)
+            if ((hxg[i] >> 16) == GUC_CONTEXT_POLICIES_KLV_ID_SLPM_GT_FREQUENCY) {
+                os->ctx[id].freq_req = hxg[i + 1];
+                os->ctx[id].freq_reqs++;
+            }
         os->ctx[id].policies++;
         os->policy_updates++;
         break;
@@ -2655,6 +2660,8 @@ static void guc_ct_dispatch(struct xe_os *os, u32 fence, const u32 *hxg, u32 len
             }
             if (hxg[2] == SLPC_PARAM_IGNORE_EFFICIENT_FREQUENCY)
                 os->slpc_ignore_eff = hxg[3];
+            if (hxg[2] == SLPC_PARAM_STRATEGIES)
+                os->slpc_strategies = hxg[3];
             os->slpc_params++;
             break;
         case SLPC_EVENT_PARAMETER_UNSET:

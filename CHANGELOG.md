@@ -23,6 +23,19 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
+Since 0.25.0, as ArcXe 0.26.0 with a new Metal bundle (the Mesa build is 0.25.0's): the driver made faster,
+measured on the A750 in a PC ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-when-it-was-timed)).
+
+- The Metal driver: a draw costs 443 ns of processor time where it cost 1,529 ns (a command buffer's pools are
+  kept for the next, a descriptor set is written only when what it is made of changed, a buffer's offset is
+  given when the set is bound); a new texture's set-up does not wait for the card; `getBytes` reads back at
+  3,395 MiB/s where it read at 543. A frame of 5,000 draws in Chrome's WebGL takes 12.3 ms where it took 32.
+- ArcXe 0.26.0: a process's new mapping is not announced to the GuC and waited for (as Linux), and the driver
+  reads its page tables from its own memory and not from the card: a buffer made, used and released is 59 µs
+  where it was 130. Linux's low-latency hint (`low-latency=`, off unless a program asks for it), and
+  `sysctl debug.arcxe_freq`.
+- `tools/arcxe-bench.m`, the benchmark these figures are from.
+
 On `main` since 0.25.0, with no version changed:
 
 - `package/install.sh` stops before it changes `/Library/Extensions` when a kext's backup is not whole, and its

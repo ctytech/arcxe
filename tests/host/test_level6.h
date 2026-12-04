@@ -1231,7 +1231,7 @@ static void test_client_calls(void)
             bad.field_ = value_;                                                \
             CHECK(UCALL(f, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, bad) == (err_));     \
         } while (0)
-        BAD_Q(flags, 1, -XE_EINVAL);
+        BAD_Q(flags, 2, -XE_EINVAL);                    /* (1 is the low-latency hint: test_low_latency) */
         BAD_Q(reserved[1], 1, -XE_EINVAL);
         BAD_Q(width, 0, -XE_EINVAL);
         BAD_Q(num_placements, 0, -XE_EINVAL);

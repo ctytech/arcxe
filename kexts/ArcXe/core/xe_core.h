@@ -397,6 +397,7 @@ struct xe_pt_chunk {
 struct xe_pt {
     u64 dpa;                    /* the card's address of the table */
     u64 *cpu;
+    u64 *shadow;                /* what the table holds, in the driver's own memory: what the driver reads */
     struct xe_pt_chunk *chunk;
     struct xe_pt **children;    /* level > 0: the table each entry points at, NULL for none or a huge entry */
     struct xe_pt *next;         /* on a list of tables waiting to be freed */
@@ -414,6 +415,12 @@ struct xe_pt_pool {
 /* One mapping in an address space. */
 #define XE_VMA_READ_ONLY        BIT(0)
 #define XE_VMA_NULL             BIT(1)      /* maps nothing: reads give zero, writes are dropped */
+/* A mapping made for jobs that are yet to be handed over, not for a batch that is running: the card is not told to
+ * drop what it cached of the range (in an address space with scratch: "nothing here"). Every job drops what its
+ * engine cached before its batch starts (xe_ring_ops.c), so the jobs the mapping is for see it. This is what Linux
+ * does for every mapping of such an address space (xe_pt.c, bind_op_prepare), and what a process's mappings get:
+ * telling the card and waiting for its answer cost more than everything else a mapping does. */
+#define XE_VMA_LAZY             BIT(2)
 
 struct xe_vma {
     struct xe_vma *next;
@@ -469,6 +476,13 @@ struct xe_lrc {
 #define EXEC_QUEUE_FLAG_KERNEL              BIT(0)
 #define EXEC_QUEUE_FLAG_PERMANENT           BIT(1)      /* lives as long as the device does */
 #define EXEC_QUEUE_FLAG_VM                  BIT(2)      /* a client's bind queue: it names binds, it has no context */
+/* A client's queue whose work the GuC is to answer with a high frequency at once, where it otherwise watches the
+ * load first (Linux after v6.12, the "low latency hint": xe_exec_queue.c, and init_policies in xe_guc_submit.c). */
+#define EXEC_QUEUE_FLAG_LOW_LATENCY         BIT(3)
+/* (guc_actions_slpc_abi.h of Linux after v6.12: what a queue's SLPM_GT_FREQUENCY policy says for such a queue, and
+ * the strategy that makes the GuC act on it) */
+#define SLPC_CTX_FREQ_REQ_IS_COMPUTE        BIT(28)
+#define SLPC_OPTIMIZED_STRATEGY_COMPUTE     BIT(0)
 #define EXEC_QUEUE_FLAG_HIGH_PRIORITY       BIT(4)      /* kernel queues only */
 
 struct xe_exec_queue {
@@ -820,6 +834,8 @@ struct xe_guc_pc {
     u32 ggtt;
     u32 rp0_freq, rpe_freq, rpn_freq;       /* MHz: the card's highest, its efficient and its lowest frequency */
     u32 user_requested_min, user_requested_max;
+    u32 floor_before;           /* the lowest frequency as it was before arcxe_core_freq_floor first changed it */
+    bool strategy_compute;      /* the GuC took the strategy that answers low-latency queues at once */
     bool freq_ready;            /* started, and its limits adjusted */
     bool started;               /* the GuC took the start request and reports itself running */
     bool gucrc;                 /* RC6 was handed to the GuC */
@@ -1089,6 +1105,9 @@ struct xe_options {
     unsigned int no_mocs;           /* a control: the MOCS table is not programmed; stage mocs must fail */
     unsigned int pc_no_start;       /* a control: the GuC's frequency control is not started; stage guc-pc must fail */
     unsigned int pc_gucrc;          /* also hand RC6 to the GuC, as Linux does (default: RC6 is left as it was found) */
+    unsigned int no_low_latency;    /* a client's low-latency hint is not taken (and the device does not say it takes
+                                       one): every queue's frequency is the GuC's to find, as with Linux v6.12 */
+    unsigned int all_low_latency;   /* every client's queue is given the hint, asked for or not */
     unsigned int no_job_timer;      /* a control: the timer is never armed; stage job-timer must fail */
     unsigned int guc_regset_linux;  /* the GuC's save/restore list exactly as Linux xe v6.12 has it: without the
                                        whitelist slots and the MOCS registers i915 adds */
@@ -1504,6 +1523,9 @@ void xe_pt_destroy_list(struct xe_device *xe, struct xe_vm *vm, struct xe_pt *li
 void xe_pt_destroy_tree(struct xe_device *xe, struct xe_vm *vm, struct xe_pt *pt);
 u64  xe_pt_empty_pte(const struct xe_vm *vm, unsigned int level);
 void xe_pt_populate_empty(struct xe_vm *vm, struct xe_pt *pt);
+/* One entry written by hand, and one read from the card itself (xe_migrate.c, for the copy engine's root table). */
+void xe_pt_write_entry(struct xe_pt *pt, unsigned int index, u64 value);
+u64  xe_pt_read_card(const struct xe_pt *pt, unsigned int index);
 int  xe_pt_bind(struct xe_device *xe, struct xe_vm *vm, const struct xe_vma *vma);
 void xe_pt_unbind(struct xe_device *xe, struct xe_vm *vm, u64 start, u64 end, struct xe_pt **dead);
 int  xe_pt_split(struct xe_device *xe, struct xe_vm *vm, const struct xe_vma *vma, u64 addr, u64 *lo, u64 *hi);

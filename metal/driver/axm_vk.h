@@ -112,6 +112,7 @@ struct axm_image {
     struct axm_image_desc d;
     uint64_t alloc;
     bool heap;                      /* the memory is a heap's: not this image's to free */
+    uint64_t setup;                 /* the number of the command buffer that sets it up (axm_vk.c, run_soon) */
     uint64_t scan_address;          /* d.scanout: the card's address of the first pixel in this process's address
                                      * space, and the bytes of a row; 0: not known, the image is like any other */
     uint32_t scan_row;
@@ -120,7 +121,8 @@ struct axm_image {
 bool axm_vk_scanout_possible(void);
 bool axm_vk_image_ok_linear(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags);
 /* Makes the image, gives it memory on the card, puts it into VK_IMAGE_LAYOUT_GENERAL and clears it to zeroes (a
- * command buffer of its own, waited for). Why zeroes: Metal does not say what a new texture holds, and Apple's
+ * command buffer of its own, handed to the card and not waited for: the queue runs it before every command buffer
+ * that names the image, and axm_image_destroy waits for it). Why zeroes: Metal does not say what a new texture holds, and Apple's
  * device hands out memory that is zero unless the process itself just let go of it; the card's driver hands a
  * process its own freed memory as it was. Apple's frameworks read texels they never wrote and count on the first
  * (Metal Performance Shaders' local contrast normalization gave other numbers in the last row from run to run).
@@ -193,11 +195,14 @@ struct axm_cmd {
     VkCommandBuffer cb;
     VkFence fence;
     bool recording, submitted, rendering;
+    bool done;                      /* submitted, and waited for with success: the card is done with it */
+    bool dead;                      /* something failed on the way: its parts are not kept for another (axm_cmd_free) */
     VkDescriptorPool *pools;        /* the descriptor sets of this command buffer's draws and dispatches */
-    uint32_t npools;
+    uint32_t npools, cpools;
     VkQueryPool *queries;           /* the visibility results of its passes */
     uint32_t nqueries;
     VkCommandBuffer pre;            /* its prelude, if it has one: commands the card runs before everything in cb */
+    VkCommandBuffer spare_pre;      /* a prelude's command buffer that came with the pool, not yet begun */
     bool pre_recording;
     /* the viewports and scissors of the pass that is being recorded (axm_cmd_viewports) */
     uint32_t nvp, nsc, area_w, area_h;
@@ -220,6 +225,9 @@ VkDescriptorSet axm_cmd_alloc_set(struct axm_cmd *c, VkDescriptorSetLayout layou
 void axm_update_sets(uint32_t n, const VkWriteDescriptorSet *writes);
 void axm_cmd_bind_sets(struct axm_cmd *c, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t n,
                        const VkDescriptorSet *sets);
+/* One set, with the offsets of its buffers that take theirs at the bind (in the order of their bindings). */
+void axm_cmd_bind_set_at(struct axm_cmd *c, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t number, VkDescriptorSet set,
+                         uint32_t noffsets, const uint32_t *offsets);
 
 /* What earlier commands wrote is visible to what follows. */
 void axm_cmd_barrier(struct axm_cmd *c);

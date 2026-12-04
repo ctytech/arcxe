@@ -514,8 +514,9 @@ int xe_exec_queue_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *
     u32 len, i, id = 0;
     int ret;
 
-    if (args->flags || args->reserved[0] || args->reserved[1])
+    if ((args->flags & ~(u32)DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT) || args->reserved[0] || args->reserved[1])
         return -XE_EINVAL;
+    /* (a device that says it takes no hint is given none by Mesa; one that comes all the same is not an error) */
     len = (u32)args->width * args->num_placements;
     if (!len || len > XE_HW_ENGINE_MAX_INSTANCE)
         return -XE_EINVAL;
@@ -553,7 +554,10 @@ int xe_exec_queue_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *
             return ret;
         xe->user_fw_held = true;
     }
-    ret = xe_exec_queue_create(xe, hwe, vm, 0, &q);
+    ret = xe_exec_queue_create(xe, hwe, vm,
+                               !xe->opt.no_low_latency &&
+                               ((args->flags & DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT) || xe->opt.all_low_latency) ?
+                               EXEC_QUEUE_FLAG_LOW_LATENCY : 0, &q);
     if (!ret) {
         q->xef = xef;
         q->sched_props.priority = prio_to_guc(props.priority);

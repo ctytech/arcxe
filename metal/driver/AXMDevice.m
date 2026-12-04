@@ -62,7 +62,7 @@ bool axm_tracing(void)
     return on == 1;
 }
 
-void axm_trace(const char *fmt, ...)
+void axm_trace_line(const char *fmt, ...)
 {
     char line[512];
     va_list ap;

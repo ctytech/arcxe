@@ -467,6 +467,47 @@ static NSData *key_data(const struct axm_module_key *key)
         b[i].type = types[m->_table->e[i].res];
         b[i].count = m->_table->e[i].count;
     }
+    /*
+     * The buffers whose offset is given when the set is bound: plain buffer arguments, each in a slot nothing else
+     * of the set reads, the AXM_DYN_MAX of the lowest bindings. Not in a set with the table of addresses, which
+     * holds every slot's offset itself; and not the buffer that members of an argument buffer are read from.
+     */
+    {
+        const struct axm_bind_table *t = m->_table;
+        uint32_t once = 0, twice = 0;
+
+        memset(m->_dynOf, -1, sizeof(m->_dynOf));
+        for (uint32_t i = 0; i < t->n; i++) {
+            const struct axm_bind_entry *e = &t->e[i];
+            const bool plain = e->res == AXM_RES_BUFFER;
+
+            if (!plain && e->res != AXM_RES_EMBEDDED_TEXTURE && e->res != AXM_RES_EMBEDDED_STORAGE_TEXTURE && e->res != AXM_RES_EMBEDDED_SAMPLER)
+                continue;
+            if (e->slot >= AXM_SLOTS_BUFFER)
+                continue;
+            if (!plain || (once & (1u << e->slot)))
+                twice |= 1u << e->slot;
+            once |= 1u << e->slot;
+        }
+        m->_used = t->addresses ? ~0u : once;
+        while (!t->addresses && m->_ndyn < AXM_DYN_MAX) {
+            int next = -1;
+
+            for (uint32_t i = 0; i < t->n; i++) {
+                const struct axm_bind_entry *e = &t->e[i];
+
+                if (e->res == AXM_RES_BUFFER && e->slot < AXM_SLOTS_BUFFER && !(twice & (1u << e->slot)) && m->_dynOf[i] < 0 &&
+                    (next < 0 || e->binding < t->e[next].binding))
+                    next = (int)i;
+            }
+            if (next < 0)
+                break;
+            m->_dynOf[next] = (int8_t)m->_ndyn;
+            m->_dynSlot[m->_ndyn++] = t->e[next].slot;
+            m->_dyn |= 1u << t->e[next].slot;
+            b[next].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        }
+    }
     const VkShaderStageFlags stages = _type == MTLFunctionTypeVertex ? VK_SHADER_STAGE_VERTEX_BIT :
                                       _type == MTLFunctionTypeFragment ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT;
     if (axm_set_layout_create(b, m->_table->n, stages, &m->_layout)) {
@@ -1017,14 +1058,22 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
 - (VkPipeline)pipelineOf:(AXMRenderProgram *)program for:(MTLPrimitiveType)type fill:(MTLTriangleFillMode)fill clamp:(bool)clamp
 {
     const bool lines = fill == MTLTriangleFillModeLines;
-    char err[256] = "";
 
     if (!program || (NSUInteger)type > MTLPrimitiveTypeTriangleStrip)
         return VK_NULL_HANDLE;
-    const unsigned int v = (unsigned int)type + (lines ? 5 : 0) + (clamp ? 10 : 0);
+    const unsigned int v = axm_render_variant(type, fill, clamp);
+    /* All but the first draw of a kind find the pipeline made: that is read without the lock, here and by the
+     * encoder itself (AXMCommands.m, axmReadyFor:). A pipeline is written once, whole, under the lock, and never
+     * taken away while the program lives. */
+    const VkPipeline made = __atomic_load_n(&program->_p[v], __ATOMIC_ACQUIRE);
+
+    if (made)
+        return made;
     @synchronized(program) {
         if (!program->_p[v] && !program->_failed[v]) {
             struct axm_render_pipeline_desc d = _desc;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            char err[256] = "";
 
             d.vs = program->_vm->_spirv.bytes;
             d.vs_bytes = program->_vm->_spirv.length;
@@ -1035,10 +1084,12 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
             d.depth_clamp = clamp;
             if ((lines && !axm_vk_info()->features.fillModeNonSolid) || (clamp && !axm_vk_info()->features.depthClamp))
                 snprintf(err, sizeof(err), "the card has not this fill mode or depth clip mode");
-            if (err[0] || !axm_topology(type, &d.topology) || axm_render_pipeline_create(&d, &program->_p[v], err, sizeof(err))) {
+            if (err[0] || !axm_topology(type, &d.topology) || axm_render_pipeline_create(&d, &pipeline, err, sizeof(err))) {
                 axm_error("no pipeline for primitive type %lu, fill mode %lu, depth clamp %d: %s", (unsigned long)type,
                           (unsigned long)fill, clamp, err);
                 program->_failed[v] = true;
+            } else {
+                __atomic_store_n(&program->_p[v], pipeline, __ATOMIC_RELEASE);
             }
         }
         return program->_p[v];

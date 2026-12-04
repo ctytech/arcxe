@@ -47,7 +47,10 @@
 
 void axm_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));       /* when ARCXE_METAL_LOG=1 */
 bool axm_tracing(void);                                                         /* ARCXE_METAL_TRACE=1 */
-void axm_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));     /* a line per pass, draw, dispatch, copy */
+void axm_trace_line(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+/* A line per pass, draw, dispatch, copy. What the line says is worked out only when it is wanted: a draw's line
+ * names its functions, and asking them for their names at every draw costs more than the draw's own commands. */
+#define axm_trace(...) do { if (__builtin_expect(axm_tracing(), 0)) axm_trace_line(__VA_ARGS__); } while (0)
 /* axm_error, always to the system log: in axm_vk.h, which the C files include too */
 /*
  * Is a pipeline state whose function this driver could not translate or compile answered with a state that draws
@@ -403,6 +406,9 @@ struct axm_module_key {
     uint32_t stage_in[AXM_STAGE_IN_WORDS];
 };
 
+/* How many of a module's buffer arguments take their offset at the bind (AXMModule). */
+#define AXM_DYN_MAX 4
+
 /* One translation of a function: its SPIR-V, what the module declares, the translator's reflection, and from the
  * two the table of the stage's descriptor set (axm_bind.h), with the set's layout and the shader's own samplers.
  * A vertex function's and a kernel's arguments are in set 0, a fragment function's in set 1. */
@@ -415,6 +421,15 @@ struct axm_module_key {
     VkDescriptorSetLayout _layout;
     VkSampler _statics[AXM_MAX_STATIC_SAMPLERS];
     bool _byBuffer;
+    /* Which buffer slots the set is made of (a bit each; all of them if it holds the table of addresses), and of
+     * those the ones whose offset is not written into the set but given when the set is bound (Vulkan's dynamic
+     * storage buffers; no more than AXM_DYN_MAX a module, so that a vertex and a fragment function together stay
+     * within what the card takes): a draw that only moved such an offset binds the set it has again. _dynSlot
+     * names them in the order of their bindings, which is the order the offsets are given in; _dynOf says for
+     * each entry of the table which of them it is, or -1. */
+    uint32_t _used, _dyn;
+    uint8_t _ndyn, _dynSlot[AXM_DYN_MAX];
+    int8_t _dynOf[AXM_BIND_MAX];
 }
 @end
 
@@ -455,6 +470,11 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
  * for each set of pixel-coordinate samplers it was drawn with) one per primitive type, fill mode and depth clip
  * mode, each made when the first draw asks for it. */
 #define AXM_RENDER_VARIANTS (5 * 2 * 2)
+/* Which of them a draw takes (type: no more than MTLPrimitiveTypeTriangleStrip). */
+static inline unsigned int axm_render_variant(MTLPrimitiveType type, MTLTriangleFillMode fill, bool clamp)
+{
+    return (unsigned int)type + (fill == MTLTriangleFillModeLines ? 5 : 0) + (clamp ? 10 : 0);
+}
 @interface AXMRenderProgram : NSObject {
 @public
     AXMModule *_vm, *_fm;
@@ -654,11 +674,39 @@ struct axm_slots {
     uint32_t pixel;                     /* the sampler slots that hold a state with coordinates in pixels, a bit each */
     __unsafe_unretained AXMBuffer *dispatch;    /* a kernel's AXM_RES_DISPATCH: the driver's buffer, and where in it */
     uint64_t dispatch_offset;
-    bool dirty;                         /* something changed since a set was last written */
+    /* What changed since the encoder last made a draw or dispatch ready: a texture, texture buffer or sampler
+     * (dirty), the buffer of a slot (bufDirty, a bit a slot), or only a slot's offset (offDirty). */
+    bool dirty;
+    uint32_t bufDirty, offDirty;
 };
 
-/* Writes a set for a module's arguments from the slots and returns it; VK_NULL_HANDLE if there is none. */
-VkDescriptorSet axm_write_set(AXMCommandBuffer *cb, AXMShader *fn, AXMModule *m, const struct axm_slots *slots);
+/* The set an encoder last wrote for a stage: the module it was written for, and whether every buffer whose offset
+ * is given at the bind was one the card could be given as it was (if not, the set holds the buffer of zeroes in
+ * its place and is written anew for the next draw). */
+struct axm_stage_set {
+    VkDescriptorSet set;
+    __unsafe_unretained AXMModule *m;
+    bool plain;
+};
+
+/*
+ * Writes a set for a module's arguments from the slots and returns it; VK_NULL_HANDLE if there is none. dyn takes
+ * the offsets to bind it with (AXM_DYN_MAX of them: the module's _ndyn first are used), *plain whether each of
+ * those buffers was taken as the slot has it.
+ */
+VkDescriptorSet axm_write_set(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m,
+                              const struct axm_slots *slots, uint32_t *dyn, bool *plain);
+/*
+ * Brings a stage's set in step with the slots and binds it as set `number` of the layout, if anything is to be
+ * done: writes a new one if what the set is made of changed (or the module is another), binds the one it has with
+ * new offsets if only offsets given at the bind moved, binds it again if the pipeline is another (`rebind`).
+ * false if there is no set to be had.
+ * (Neither function counts what it is handed: the encoder that calls them keeps all of it alive, and they are
+ * called for every draw.)
+ */
+bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t number,
+                    __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m, const struct axm_slots *slots,
+                    struct axm_stage_set *have, bool rebind);
 
 /* Formats and other values of Metal's as Vulkan's. */
 VkCompareOp axm_compare_op(MTLCompareFunction f);

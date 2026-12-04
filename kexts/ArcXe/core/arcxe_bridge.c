@@ -64,6 +64,8 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .guc_regset_linux = opt->gucRegsetLinux,
         .state_go_on = opt->stateGoOn,
         .pc_wait_ms = opt->pcWaitMs,
+        .no_low_latency = opt->noLowLatency,
+        .all_low_latency = opt->allLowLatency,
         .display_place_offset = opt->displayPlaceOffset,
         .display_place_bytes = opt->displayPlaceBytes,
         .display_force_ports = opt->displayForcePorts,
@@ -1083,4 +1085,37 @@ void arcxe_core_pm_state(const void *core, struct ArcXePmState *out)
         for (i = 0; i + 1 < sizeof(out->failedAt) && pm->failed_at[i]; i++)
             out->failedAt[i] = pm->failed_at[i];
     }
+}
+
+void arcxe_core_freq(void *core, uint32_t *actualMHz, uint32_t *minMHz, uint32_t *maxMHz)
+{
+    struct xe_device *xe = core;
+    u32 lo = 0, hi = 0;
+
+    *actualMHz = *minMHz = *maxMHz = 0;
+    if (!xe->serving || xe->wedged || xe->pm.suspended)
+        return;
+    *actualMHz = xe_guc_pc_get_act_freq(xe);
+    if (!xe_guc_pc_get_min_freq(xe, &lo))
+        *minMHz = lo;
+    if (!xe_guc_pc_get_max_freq(xe, &hi))
+        *maxMHz = hi;
+}
+
+int arcxe_core_freq_floor(void *core, uint32_t mhz)
+{
+    struct xe_device *xe = core;
+    u32 now = 0;
+    int ret;
+
+    if (!xe->serving || xe->wedged || xe->pm.suspended)
+        return -XE_ENODEV;
+    /* (what it was before anybody asked: kept for the way back) */
+    if (!xe->guc.pc.floor_before) {
+        ret = xe_guc_pc_get_min_freq(xe, &now);
+        if (ret)
+            return ret;
+        xe->guc.pc.floor_before = now;
+    }
+    return xe_guc_pc_set_min_freq(xe, mhz ? mhz : xe->guc.pc.floor_before);
 }

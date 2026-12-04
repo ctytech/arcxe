@@ -1943,7 +1943,7 @@ static void test_address_space(void)
         CHECK(entry_at(vm, base, &level) == ((v64->vram_offset + SZ_64K) | 3 | ps64 | dm));
 
         /* no memory for a table, at each of the allocations a mapping needs: nothing of it stays */
-        for (n = 0; n < 12; n++) {
+        for (n = 0; n < 16; n++) {
             const u32 tables = vm->tables;
             int ret;
 
@@ -1956,9 +1956,10 @@ static void test_address_space(void)
             e = entry_at(vm, (40ull << 39) + SZ_2M - SZ_4K, &level);
             CHECK(level == 3 && e == (scratch ? (vm->scratch_pt->dpa | 3) : 0));
         }
-        if (n != 7)
+        if (n != 11)
             printf("    a mapping across two tables took %u allocations\n", n);
-        CHECK(n == 7);                  /* the mapping's record; two tables with a list of children, two without */
+        /* the mapping's record; two tables with a list of children, two without; each table's copy of its entries */
+        CHECK(n == 11);
         CHECK(vm->tables == base_tables + 3 + 4 && sys->refs == 2);     /* it straddles two lowest-level tables */
 
         /* system memory that happens to be one piece at the right place is mapped like video memory would be */
@@ -2034,7 +2035,7 @@ static void test_address_space(void)
         CHECK(xe.pt_pool.tables == 0 && xe.pt_pool.nchunks == 0 && os->vram_maps_live == 0);
         CHECK(xe_vm_bind(&xe, vm, base, sys, 0, SZ_4K, 0) == -XE_ENODEV);
     }
-    CHECK(xe.heap_fail == 2 * 7);
+    CHECK(xe.heap_fail == 2 * 11);
 
     /* what a range invalidation must name: a power of two, a start that is a multiple of it, never 2 to 8 MiB */
     xe_gt_tlb_invalidation_range_args(0x1000, 0x2000, &inv_start, &inv_len);
@@ -2352,7 +2353,8 @@ static void test_level4_failures(void)
         xe_device_remove(&xe);
         CHECK(os->errors_logged == 1);
         CHECK(xe.pt_pool.tables == 0 && xe.pt_pool.nchunks == 0 && os->vram_maps_live == 0 && !xe.vram_mgr.ready);
-        CHECK(os->heap_live == 5 && os->heap_bad_frees == 0);       /* it and its two tables' records are lost */
+        /* it, its two tables' records and their copies of their entries are lost */
+        CHECK(os->heap_live == 7 && os->heap_bad_frees == 0);
     }
     mock_destroy(os);
 
@@ -4194,6 +4196,7 @@ int main(int argc, char **argv)
     RUN(test_level9_timelines());
     RUN(test_level9_transfers());
     RUN(test_level9_binds());
+    RUN(test_low_latency());
     RUN(test_level9_userptr());
     RUN(test_level9_misc());
     RUN(test_level9_more());

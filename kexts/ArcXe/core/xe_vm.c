@@ -130,7 +130,7 @@ int xe_vm_bind_pat(struct xe_device *xe, struct xe_vm *vm, u64 addr, struct xe_b
         return -XE_ENODEV;
     if (xe_vm_is_migration(vm))
         return -XE_EINVAL;
-    if ((flags & ~(XE_VMA_READ_ONLY | XE_VMA_NULL)) || pat_index >= XE_PAT_ENTRIES)
+    if ((flags & ~(XE_VMA_READ_ONLY | XE_VMA_NULL | XE_VMA_LAZY)) || pat_index >= XE_PAT_ENTRIES)
         return -XE_EINVAL;
     if (!size || !IS_ALIGNED(addr | size | bo_offset, (u64)XE_PAGE_SIZE) || addr >= XE_VM_SIZE ||
         size > XE_VM_SIZE - addr)
@@ -186,10 +186,11 @@ int xe_vm_bind_pat(struct xe_device *xe, struct xe_vm *vm, u64 addr, struct xe_b
 
     /*
      * With scratch, the card may have cached "nothing here" for these addresses (bind_op_prepare). Linux leaves
-     * that to the flush at the start of the next batch unless the context runs without one; here a mapping may be
-     * made under a running batch, so the card is told now.
+     * that to the flush at the start of the next batch unless the context runs without one. Here the driver's own
+     * mappings may be made under a running batch (the memory test does it), so the card is told now; a process's
+     * mappings are for its next jobs and are left to that flush (XE_VMA_LAZY).
      */
-    if (vm->flags & XE_VM_FLAG_SCRATCH_PAGE) {
+    if ((vm->flags & XE_VM_FLAG_SCRATCH_PAGE) && !(flags & XE_VMA_LAZY)) {
         ret = vm_invalidate(xe, vm, vma->start, vma->end);
         if (ret)
             xe_err(xe, "the card did not confirm dropping what it cached of [%#llx, %#llx) after a new mapping "
@@ -659,7 +660,8 @@ int xe_vm_bind_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
                 ret = xe_vm_bind_pat(xe, vm, op[i].addr, bos[i],
                                      op[i].op == DRM_XE_VM_BIND_OP_MAP ? op[i].obj_offset : 0, op[i].range,
                                      ((op[i].flags & DRM_XE_VM_BIND_FLAG_READONLY) ? XE_VMA_READ_ONLY : 0) |
-                                     ((op[i].flags & DRM_XE_VM_BIND_FLAG_NULL) ? XE_VMA_NULL : 0), op[i].pat_index);
+                                     ((op[i].flags & DRM_XE_VM_BIND_FLAG_NULL) ? XE_VMA_NULL : 0) | XE_VMA_LAZY,
+                                     op[i].pat_index);
             break;
         case DRM_XE_VM_BIND_OP_UNMAP:
             ret = xe_vm_unbind_range(xe, vm, op[i].addr, op[i].range);

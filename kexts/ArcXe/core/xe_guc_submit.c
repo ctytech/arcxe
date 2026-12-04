@@ -197,6 +197,10 @@ static int init_policies(struct xe_device *xe, struct xe_exec_queue *q)
     __guc_exec_queue_policy_start_klv(&policy, q->guc_id);
     __guc_exec_queue_policy_add(&policy, GUC_CONTEXT_POLICIES_KLV_ID_SCHEDULING_PRIORITY, q->sched_props.priority);
     __guc_exec_queue_policy_add(&policy, GUC_CONTEXT_POLICIES_KLV_ID_EXECUTION_QUANTUM, q->sched_props.timeslice_us);
+    /* (Linux after v6.12 gives every queue this entry, zero for one without the hint. Here only a queue with the
+     * hint has it: for every other queue the GuC is told what it was told before there was a hint.) */
+    if (q->flags & EXEC_QUEUE_FLAG_LOW_LATENCY)
+        __guc_exec_queue_policy_add(&policy, GUC_CONTEXT_POLICIES_KLV_ID_SLPM_GT_FREQUENCY, SLPC_CTX_FREQ_REQ_IS_COMPUTE);
     __guc_exec_queue_policy_add(&policy, GUC_CONTEXT_POLICIES_KLV_ID_PREEMPTION_TIMEOUT,
                                 q->sched_props.preempt_timeout_us);
 

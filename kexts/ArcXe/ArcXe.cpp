@@ -39,6 +39,8 @@
 //                      is the control of stage wa-engine)
 //   no-slpc=1          level 8: leave the GuC's frequency control off (stage guc-pc is passed over)
 //   pc-gucrc=1         level 8: also hand RC6 to the GuC, as Linux does (default: RC6 is left as it was found)
+//   low-latency=<n>    1 (default): a client's queue made with Linux's low-latency hint is one the GuC answers
+//                      with a high frequency at once; 2: every client's queue is; 0: none is (0.26.0)
 //   guc-regset-linux=1 level 8: give the GuC exactly Linux xe's save/restore list, without the whitelist slots and
 //                      MOCS registers
 //   st-go-on=1         level 8: a stage that fails does not end the run; the stages after it are tried too, and the
@@ -188,7 +190,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.25.0"
+#define ARCXE_VERSION "0.26.0"
 #define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
@@ -627,6 +629,7 @@ private:
     IOLock *fDisplayLock = nullptr;                 // one request at a time; nothing else is taken under it but the core
     IOMemoryMap *fDisplayMap = nullptr;             // the framebuffer, write-combining, for the test picture
     bool fDisplaySysctl = false;
+    bool fFreqSysctl = false;
     int fDisplayCfg = 0;                            // config: display=
     ArcXeDisplayRequest fDisplayCfgReq {};          // config: display-width= and the others
     char fDisplayStatus[160] {};                    // what the sysctl reads (under fDisplayLock)
@@ -786,6 +789,8 @@ public:
     uint32_t metalSecondsLeft();
     int agdcRequest(uint32_t seconds);
     uint32_t agdcSecondsLeft();
+    uint32_t freqNow();
+    int freqFloor(uint32_t mhz);
     void reportsRefresh() { if (!fOS.stopping) { pipeReport(); clientsReport(); } }
     void clientsReport();
     // the boot session (arcxe_boot.h), asked in the opener's own context: binds the first WindowServer
@@ -920,6 +925,24 @@ static int arcxe_sysctl_display SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_debug, OID_AUTO, arcxe_display, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0,
             &arcxe_sysctl_display, "A", "ArcXe mode setting: on, off, detect, check, or <width>x<height>[@<hz>] with options");
 
+// debug.arcxe_freq (0.26.0): the frequency the card's GT runs at now, in MHz (0: it sleeps, or the driver is not
+// serving). Root writes a frequency in MHz: the lowest the GuC's frequency control may choose from then on (the
+// card's own steps; one it has not is refused), or 0 for what it was before. It is not kept over a restart.
+static int arcxe_sysctl_freq SYSCTL_HANDLER_ARGS
+{
+    ArcXe *me = gArcXe;
+    int value = me ? (int)me->freqNow() : 0;
+    const int err = sysctl_handle_int(oidp, &value, 0, req);
+    if (err || !req->newptr) return err;
+    if (value < 0) return EINVAL;
+    me = gArcXe;
+    if (!me) return ENXIO;
+    return me->freqFloor((uint32_t)value);
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, arcxe_freq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, &arcxe_sysctl_freq,
+            "I", "the frequency of the card's GT in MHz; write the lowest the driver may choose, 0 for the card's own");
+
 // One thread at a time is in the core. It may sleep in there (xe_os_irq_wait lets go of the lock, so that the
 // interrupt's thread can run the core's handler); the flag keeps every other caller out meanwhile.
 void ArcXe::coreEnter()
@@ -1052,6 +1075,26 @@ void ArcXe::wakeEntry(thread_call_param_t p0, thread_call_param_t)
     if (me->fAsleep) return;            // (asleep again already: the next wake calls this again)
     arcxe_trace_release(&me->fOS);
     me->pmReport();
+}
+
+uint32_t ArcXe::freqNow()
+{
+    uint32_t actual = 0, lo = 0, hi = 0;
+    coreEnter();
+    if (fCoreUsed && fCore) arcxe_core_freq(fCore, &actual, &lo, &hi);
+    coreLeave();
+    if (OSNumber *n = OSNumber::withNumber(lo, 32)) { setProperty("ArcXeFrequencyFloorMHz", n); n->release(); }
+    if (OSNumber *n = OSNumber::withNumber(hi, 32)) { setProperty("ArcXeFrequencyCeilingMHz", n); n->release(); }
+    return actual;
+}
+
+int ArcXe::freqFloor(uint32_t mhz)
+{
+    int ret = -ENXIO;
+    coreEnter();
+    if (fCoreUsed && fCore) ret = arcxe_core_freq_floor(fCore, mhz);
+    coreLeave();
+    return ret < 0 ? -ret : ret;
 }
 
 void ArcXe::pmReport()
@@ -1192,6 +1235,8 @@ bool ArcXe::start(IOService *provider)
     fAgdcSysctl = true;
     sysctl_register_oid(&sysctl__debug_arcxe_display);
     fDisplaySysctl = true;
+    sysctl_register_oid(&sysctl__debug_arcxe_freq);
+    fFreqSysctl = true;
 
     // Power (0.24.0): off and on, in the power plane under the PCI device. The first setPowerState(1) comes at the
     // registration and finds nothing asleep; the driver asks to stay on, and only a system sleep takes it to off.
@@ -1374,6 +1419,18 @@ void ArcXe::bringUp()
             opt.gucRegsetLinux = (uint32_t)arcxe_config_int(text, len, "guc-regset-linux=", 0);
             opt.stateGoOn = (uint32_t)arcxe_config_int(text, len, "st-go-on=", 0);
             opt.pcWaitMs = (uint32_t)arcxe_config_int(text, len, "pc-wait-ms=", 0);
+            {
+                // low-latency=1 (default, as Linux): a queue made with Linux's low-latency hint is one the GuC is
+                // told to answer with a high frequency at once (Mesa gives the hint where its option
+                // force_guc_low_latency says so); =2: every client's queue is such a queue, asked for or not;
+                // =0: none is, the GuC is not told of the strategy either, and the device says it takes no hint.
+                // What it buys was not settled on the card: in two boots of an A750 the GuC left the GT at 600 to
+                // 800 of 2400 MHz for the first 0.3 to 1 s of a full load, in five later ones it was at 2400 MHz
+                // within a tenth of a second, with the hint and without (docs/RECORD.md).
+                const int ll = arcxe_config_int(text, len, "low-latency=", 1);
+                opt.noLowLatency = ll == 0;
+                opt.allLowLatency = ll == 2;
+            }
             fServeClients = arcxe_config_int(text, len, "clients=", 1) != 0;
             fAnyUser = arcxe_config_int(text, len, "client-any-user=", 0) != 0;
             metal = arcxe_config_int(text, len, "metal=", 0);
@@ -1566,7 +1623,7 @@ void ArcXe::bringUp()
                       "client-job-timeout-ms=%u client-sysmem-mb=%u clients=%d client-any-user=%d irq=%d "
                       "irq-no-guc=%u irq-no-engine=%u wa-no-gt=%u wa-no-whitelist=%u wa-no-lrc=%u no-mocs=%u "
                       "pc-no-start=%u pc-gucrc=%u no-job-timer=%u guc-regset-linux=%u st-go-on=%u pc-wait-ms=%u "
-                      "metal=%d pipe=%d",
+                      "low-latency=%u metal=%d pipe=%d",
                       fLevel, manual ? "manual" : "boot", unfinished, busMaster, opt.skipPcode, opt.settleMs,
                       opt.stopAfter, opt.fwTimeoutMs, manual ? 0 : bootSettleMs, opt.ggttBatch, opt.noSlpc,
                       opt.skipCtProbe, opt.batchTimeoutMs, opt.gucLogLevel, opt.keepContext, opt.onlyRcs,
@@ -1575,7 +1632,8 @@ void ArcXe::bringUp()
                       opt.migNoClear, opt.migNoLrcRegs, opt.clientEmptyLrc, opt.clientNoFw, opt.clientJobTimeoutMs,
                       opt.clientSysmemMb, fServeClients ? 1 : 0, fAnyUser ? 1 : 0, opt.irqOff ? 0 : 1, opt.irqNoGuc,
                       opt.irqNoEngine, opt.waNoGt, opt.waNoWhitelist, opt.waNoLrc, opt.noMocs, opt.pcNoStart,
-                      opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs, metal, pipe);
+                      opt.pcGucRc, opt.noJobTimer, opt.gucRegsetLinux, opt.stateGoOn, opt.pcWaitMs,
+                      opt.noLowLatency ? 0u : opt.allLowLatency ? 2u : 1u, metal, pipe);
     setProperty("ArcXeState", "running");
     // What an earlier run lit goes dark with that run's core (xe_device_remove): its framebuffer is video memory
     // the next run hands out anew.
@@ -6635,6 +6693,7 @@ void ArcXe::stop(IOService *provider)
     if (fMetalSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_metal); fMetalSysctl = false; }
     if (fAgdcSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_agdc); fAgdcSysctl = false; }
     if (fDisplaySysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_display); fDisplaySysctl = false; }
+    if (fFreqSysctl) { sysctl_unregister_oid(&sysctl__debug_arcxe_freq); fFreqSysctl = false; }
     if (gArcXe == this) gArcXe = nullptr;
     // (no power change after this: one that is in progress ends first)
     if (fPMRegistered) {

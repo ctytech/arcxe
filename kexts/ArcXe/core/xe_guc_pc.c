@@ -510,6 +510,22 @@ int xe_guc_pc_start(struct xe_device *xe)
     if (ret)
         goto out;
 
+    /*
+     * Linux after v6.12 (xe_guc_pc_start, "Enable SLPC Optimized Strategy for compute"): with this strategy the GuC
+     * raises the frequency at once for the work of a queue whose policy says so (EXEC_QUEUE_FLAG_LOW_LATENCY,
+     * init_policies), where it otherwise watches the load first. A GuC that refuses the parameter goes on as
+     * before; Linux does not look at the answer either.
+     */
+    pc->strategy_compute = false;
+    if (!xe->opt.no_low_latency) {
+        const int set = pc_action_set_param(xe, SLPC_PARAM_STRATEGIES, SLPC_OPTIMIZED_STRATEGY_COMPUTE);
+
+        pc->strategy_compute = !set;
+        if (set)
+            xe_info(xe, "the GuC did not take the frequency strategy for low-latency queues (error %d): their work is "
+                    "answered as every other queue's", -set);
+    }
+
     if (xe->opt.pc_gucrc) {
         /* what RC6 is set to now is what it goes back to when the GuC gives it up */
         const u32 control = xe_mmio_read32(xe, RC_CONTROL), state = xe_mmio_read32(xe, RC_STATE);

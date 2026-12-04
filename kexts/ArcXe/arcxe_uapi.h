@@ -88,6 +88,19 @@ struct drm_arcxe_gem_munmap {
 #define DRM_IOCTL_ARCXE_GEM_MMAP    DRM_IOWR(DRM_COMMAND_BASE + DRM_ARCXE_GEM_MMAP, struct drm_arcxe_gem_mmap)
 #define DRM_IOCTL_ARCXE_GEM_MUNMAP  DRM_IOW(DRM_COMMAND_BASE + DRM_ARCXE_GEM_MUNMAP, struct drm_arcxe_gem_munmap)
 
+/*
+ * Two flags of Linux's interface that are younger than the v6.12 headers in vendor/linux (they are in the xe_drm.h
+ * Mesa is built with, with these values): a queue whose work is to be answered with a high frequency at once and not
+ * after the GuC has watched it for a second (drm_xe_exec_queue_create.flags), and the device's word that it takes
+ * that flag (DRM_XE_QUERY_CONFIG_FLAGS).
+ */
+#ifndef DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT
+#define DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT          (1 << 0)
+#endif
+#ifndef DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY
+#define DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY    (1 << 1)
+#endif
+
 /* What DRM_IOCTL_XE_GEM_MMAP_OFFSET returns for a handle: a token, not a file offset. */
 #define ARCXE_MMAP_OFFSET_TAG       (1ull << 40)
 #define ARCXE_MMAP_OFFSET(handle)   (ARCXE_MMAP_OFFSET_TAG | ((__u64)(handle) << 12))

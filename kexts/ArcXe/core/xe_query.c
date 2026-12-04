@@ -134,6 +134,9 @@ static int query_config(struct xe_device *xe, struct xe_file *xef, struct drm_xe
     config->num_params = num_params;
     config->info[DRM_XE_QUERY_CONFIG_REV_AND_DEVICE_ID] = xe->devid | ((u32)xe->revid << 16);
     config->info[DRM_XE_QUERY_CONFIG_FLAGS] = DRM_XE_QUERY_CONFIG_FLAG_HAS_VRAM;
+    /* (a queue may be made with the low-latency hint: Linux after v6.12 says so on every device) */
+    if (!xe->opt.no_low_latency)
+        config->info[DRM_XE_QUERY_CONFIG_FLAGS] |= DRM_XE_QUERY_CONFIG_FLAG_HAS_LOW_LATENCY;
     config->info[DRM_XE_QUERY_CONFIG_MIN_ALIGNMENT] = SZ_64K;
     config->info[DRM_XE_QUERY_CONFIG_VA_BITS] = 48;
     config->info[DRM_XE_QUERY_CONFIG_MAX_EXEC_QUEUE_PRIORITY] = xef->admin ? 2 : 1;     /* HIGH : NORMAL */

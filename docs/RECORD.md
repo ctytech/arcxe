@@ -720,6 +720,58 @@ What is in the left column passes its tests on the A750 and on Apple's own devic
   the test program; their code runs only inside WindowServer) and presentation; a machine with the boot
   arguments as they were before 2026-11-16 or with SIP's filesystem protections on; macOS 15.
 
+### What the card showed when it was timed
+
+2026-12-04, the A750 in the PC (Ryzen 5 4500, macOS 26.7.3, one monitor at 2560x1440 and 240 Hz, the desktop
+composited on the card with `display-flip=1`), with `tools/arcxe-bench` (30 frames a test after 3 that are not
+timed; the median). The design and what was changed are in
+[HOW-IT-WORKS.md](HOW-IT-WORKS.md#10-what-a-draw-and-a-call-cost-0260), section 10. The Linux reference on the same
+card could not be run that day: nothing here is a comparison with Linux.
+
+| Test | Release 0.25.0 | ArcXe 0.26.0 with the new bundle |
+|---|---|---|
+| `draws` (10,000 in a pass) | 543 thousand a second; 1,529 ns to encode one; 7.3 ms of a frame in the kernel | 1,541 thousand; 443 ns; 1.1 ms |
+| `state` (pipeline, buffer and texture set for each) | 254 thousand a second; 3,434 ns | 433 thousand; 1,912 ns |
+| `fill` (64 blended layers at 2560x1440) | 28 to 40 Gpixel/s in the first two boots, 97 in a later one | 98 to 100; 64 in the first run after one boot |
+| `depth` (the same front to back) | 434 Gpixel/s | 499 to 615 |
+| `geometry` | 4.1 Gtriangle/s | 4.1 |
+| `compute` | 371 Gstep/s | 425 to 428 |
+| `submit` (committed and waited for) | 152 to 157 µs | 131 to 133 µs |
+| `submit-q` (500 committed, the last waited for) | 36 µs each | 35 µs |
+| `upload` (`replaceRegion`, 1024x1024) | 5,979 MiB/s | 6,045 MiB/s |
+| `stream` (16 MiB written and blitted) | 3,613 MiB/s | 3,636 MiB/s |
+| `readback` (`getBytes`, 1024x1024) | 543 MiB/s | 3,395 MiB/s |
+| `alloc-buf` (64 KiB, made, touched, released) | 130 µs | 59 µs |
+| `alloc-tex` (512x512, made and released) | 268 µs | 136 µs |
+| `frame` (200 draws, one frame in flight) | 2,872 a second in the first boot, 4,850 to 5,130 in a later one | 6,540 to 7,000 |
+
+Where 0.25.0 has two figures, the lower is from the day's first boot (the PC had been up 20 hours), when the card
+was slow to raise its frequency, and the higher from a boot three hours later into the same release; which of the
+other rows of that column the frequency touched was not measured, since 0.25.0 has no way to read it.
+
+- **Chrome** (a profile of its own, `tests/browser/`): a WebGL 2 frame of 5,000 draws, two uniforms set for each,
+  one pixel read back at its end, 60 frames after 10: 31.6, 34.7 and 31.6 ms a frame on 0.25.0; 12.3, 12.3 and
+  12.3 ms on 0.26.0 with the new bundle (11.3 ms in an earlier boot of it).
+- **Checks run on that build, all passing**: `tests/run.sh` 106,795 checks, 0 failed (the tables' copies, the
+  mapping that is not announced and the low-latency hint each with checks of its own; the last proven to fail when
+  a job does not drop what its engine cached); on the PC `arcxe-metal --all` 2,915 checks, 0 failed, before and
+  after a sleep of two and a half minutes that the PC's clock ended; `arcxe-client` 59 checks and `--anv` 72
+  checks, 0 failed; `tests/webkit/webkit.sh` 19 checks, 0 failed; the browser's `webgl.js`, `webgpu.js`,
+  `canvas2d.js` and `control-flow.js` with the values they had before; WindowServer composited with Metal after
+  each of the seven restarts made that day (`BootSet=M`).
+- **The GuC took Linux's low-latency hint**: the strategy parameter and a queue's `SLPM_GT_FREQUENCY` policy were
+  acknowledged by GuC 70.53.0, and `arcxe-client` reads the device's flag (`flags 0x3` with the hint, `0x1` with
+  `low-latency=0`).
+- **The frequency was slow to rise in two boots and not in the others.** Day's first boot (0.25.0) and the next
+  (the first 0.26.0 build, before the hint): `fill` at 28 to 40 Gpixel/s, and `debug.arcxe_freq` read 800 MHz for
+  about the first second of a full load, then 2,200 and 2,400; with the floor written to 2,400 MHz `fill` was 100
+  Gpixel/s. In five later boots (the hint asked for, given to every queue, not asked for, and switched off with
+  `low-latency=0`; one of them release 0.25.0 again) the GT read 600 MHz while the processor was the limit and
+  2,400 MHz within a tenth of a second of a full load, and three idle minutes changed nothing. In the last boot
+  the first run gave 64 Gpixel/s and every later one 98 to 100. What made the difference is not known.
+- **Not looked at**: the windows of other people's programs and the desktop by eye; a game; long sessions; the
+  second and third monitor (one was plugged in that day); the test VM.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

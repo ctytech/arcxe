@@ -192,7 +192,7 @@ static int xe_migrate_prepare_vm(struct xe_device *xe, struct xe_migrate *m)
     pt29_ofs = bo->size - 3 * XE_PAGE_SIZE;
     pt30_ofs = bo->size - 2 * XE_PAGE_SIZE;
     entry = pde_encode_bo(xe, bo, pt29_ofs);
-    ((volatile u64 *)m->vm->root->cpu)[0] = entry;
+    xe_pt_write_entry(m->vm->root, 0, entry);
 
     /* Map the whole buffer in the lowest-level table at map_ofs: 64 KiB per entry, the compact layout. */
     for (i = 0, level = 0; i < num_entries; level++) {
@@ -230,7 +230,7 @@ static int xe_migrate_prepare_vm(struct xe_device *xe, struct xe_migrate *m)
     if (pt_rd(m, map_ofs) != xe_pte_encode_addr(xe_bo_addr(xe, bo, 0), XE_PAT_INDEX_WB, 0, true, 0) ||
         pt_rd(m, map_ofs + XE_PAGE_SIZE * 2 + 255 * 8) !=
             (xe_pte_encode_addr(0, XE_PAT_INDEX_WB, 2, true, 0) | XE_PTE_NULL) ||
-        ((const volatile u64 *)m->vm->root->cpu)[0] != pde_encode_bo(xe, bo, pt29_ofs)) {
+        xe_pt_read_card(m->vm->root, 0) != pde_encode_bo(xe, bo, pt29_ofs)) {
         xe_err(xe, "the copy engine's page tables did not read back from video memory as written");
         return -XE_EIO;
     }

@@ -71,6 +71,7 @@ struct mock_ctx {
     u32  guc_class, submit_mask;
     u64  desc;                      /* context descriptor: address of its image and the mode bits */
     u32  policies;                  /* policy updates received */
+    u32  freq_req, freq_reqs;       /* what it was last told of the context's frequency (key 0x2005), and how often */
     bool has_saved;                 /* it was taken off the engine in the middle of its work and waits its turn */
     struct mock_run saved;
 };
@@ -468,6 +469,7 @@ struct xe_os {
     u32  slpc_min, slpc_max, slpc_start_max;    /* MHz; slpc_start_max 0: MOCK_SLPC_RPMAX */
     u32  slpc_start_min;                    /* MHz; 0: the card's lowest */
     u32  slpc_ignore_eff;                   /* what it was last told about its "efficient frequency" rule */
+    u32  slpc_strategies;                   /* ... and about its strategies (SLPC_PARAM_STRATEGIES) */
     int  slpc_resets, slpc_queries, slpc_params, gucrc_requests;
 
     /*

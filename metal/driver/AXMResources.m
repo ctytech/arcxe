@@ -608,8 +608,14 @@ static bool axm_seeds_trusted(void)
     const size_t plane = root->_surfacePlane, tight = (size_t)root->_width * root->_f->bytes;
     const VkBufferImageCopy copy = { .imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 }, .imageExtent = { root->_width, root->_height, 1 } };
     struct axm_buffer staging, *st = &staging;
+    bool have;
 
-    if (axm_buffer_create(st, tight * root->_height)) {
+    /* (from the pool the uploads use: a surface that goes this way does so for every frame it changes in) */
+    uploads_init();
+    @synchronized(g_upload_lock) {
+        have = staging_get(st, tight * root->_height);
+    }
+    if (!have) {
         axm_error("a texture on an IOSurface: no buffer to carry its %zu bytes", tight * root->_height);
         return;
     }
@@ -642,7 +648,9 @@ static bool axm_seeds_trusted(void)
         if (!in)
             [root axmSurfaceWritten];
     }
-    axm_buffer_destroy(st);
+    @synchronized(g_upload_lock) {
+        staging_put(st);
+    }
 }
 - (void)axmLinearIn { [self axmLinear:true]; }
 - (void)axmLinearOut { [self axmLinear:false]; }
@@ -852,10 +860,18 @@ static bool axm_seeds_trusted(void)
               (unsigned long)r.origin.x, (unsigned long)r.origin.y, (unsigned long)level, (unsigned long)slice);
     struct axm_buffer staging;
     struct axm_buffer *st = &staging;
+    bool have = false;
 
-    if (!bytes || ![self axmRegionOk:r level:level slice:slice] ||
-        !axm_copy_layout(_f, AXM_ASPECT_ALL, r.size.width, r.size.height, r.size.depth, 0, 0, &tight) ||
-        axm_buffer_create(st, tight.bytes)) {
+    /* (the buffer the card copies into: one of the pool the uploads use, where a new one for every call was a
+     * megabyte of fresh memory made, mapped and given back for every megabyte read) */
+    uploads_init();
+    if (bytes && [self axmRegionOk:r level:level slice:slice] &&
+        axm_copy_layout(_f, AXM_ASPECT_ALL, r.size.width, r.size.height, r.size.depth, 0, 0, &tight)) {
+        @synchronized(g_upload_lock) {
+            have = staging_get(st, tight.bytes);
+        }
+    }
+    if (!have) {
         axm_error("getBytes: a region, level or slice this texture does not have, or a format with no one layout in memory");
         return;
     }
@@ -875,7 +891,9 @@ static bool axm_seeds_trusted(void)
                 memcpy((uint8_t *)bytes + z * bytesPerImage + y * bytesPerRow,
                        (const uint8_t *)st->map + (z * rows + y) * row_bytes, row_bytes);
     }
-    axm_buffer_destroy(st);
+    @synchronized(g_upload_lock) {
+        staging_put(st);
+    }
 }
 
 - (void)getBytes:(void *)bytes bytesPerRow:(NSUInteger)bytesPerRow fromRegion:(MTLRegion)r mipmapLevel:(NSUInteger)level

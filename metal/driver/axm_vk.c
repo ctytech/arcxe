@@ -14,9 +14,9 @@
     X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceFormatProperties) \
     X(vkGetPhysicalDeviceImageFormatProperties) X(vkEnumerateDeviceExtensionProperties) \
     X(vkCreateDevice) X(vkGetDeviceQueue) \
-    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) \
+    X(vkCreateCommandPool) X(vkDestroyCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandPool) \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) \
-    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) \
+    X(vkCreateFence) X(vkDestroyFence) X(vkWaitForFences) X(vkResetFences) X(vkResetDescriptorPool) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) \
     X(vkCreateImageView) X(vkDestroyImageView) X(vkCreateSampler) X(vkDestroySampler) \
     X(vkCreateBufferView) X(vkDestroyBufferView) \
@@ -627,8 +627,12 @@ int axm_memory_create(struct axm_memory *m, uint64_t size, bool cpu_visible)
     return 0;
 }
 
+static void setup_wait(uint64_t number);
+
 void axm_memory_destroy(struct axm_memory *m)
 {
+    /* (images made in a heap's memory may still be waiting to be set up: not under them) */
+    setup_wait(UINT64_MAX);
     release(m->mem, m->size);
     memset(m, 0, sizeof(*m));
 }
@@ -656,21 +660,74 @@ int axm_buffer_create_in(struct axm_buffer *b, uint64_t size, const struct axm_m
 
 /* --- images -------------------------------------------------------------------------------------------------- */
 
-/* One command buffer of the driver's own, run and waited for. */
-static VkResult run_now(void (*record)(struct axm_cmd *c, void *ctx), void *ctx)
+/*
+ * One command buffer of the driver's own, handed to the card and not waited for: what sets a new image up. The
+ * queue runs what it is handed in order, so every command buffer that names the image comes after it, and making a
+ * texture does not wait for the card (which may have a frame's work before it). The command buffers are kept in
+ * the order they were handed over, each with a number; a later call frees those the card is done with, and the
+ * image's end waits for its own (setup_wait): an image is not destroyed under a command buffer that names it.
+ */
+#define AXM_SETUP_MAX 32
+static struct {
+    pthread_mutex_t lock;
+    struct axm_cmd c[AXM_SETUP_MAX];    /* a ring: first is the oldest */
+    uint32_t first, n;
+    uint64_t handed, done;              /* the number of the last one handed over, and of the last one freed */
+} setup = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+/* (with the lock) The oldest, waited for if `wait`: freed, unless the card has not done with it yet. */
+static bool setup_reap(bool wait)
+{
+    struct axm_cmd *c = &setup.c[setup.first];
+    const VkResult r = axm_cmd_wait(c, wait ? UINT64_MAX : 0);
+
+    if (r == VK_TIMEOUT)
+        return false;
+    /* (one that failed: the device is lost, and nothing runs under what is destroyed from here on) */
+    axm_cmd_free(c);
+    setup.first = (setup.first + 1) % AXM_SETUP_MAX;
+    setup.n--;
+    setup.done++;
+    return true;
+}
+
+static VkResult run_soon(void (*record)(struct axm_cmd *c, void *ctx), void *ctx, uint64_t *number)
 {
     struct axm_cmd c;
     VkResult r;
 
+    *number = 0;
     if (axm_cmd_begin(&c))
         return VK_ERROR_INITIALIZATION_FAILED;
     record(&c, ctx);
+    pthread_mutex_lock(&setup.lock);
+    /* (handed over with the lock, so that the ring's order is the queue's) */
     r = axm_cmd_submit(&c);
-    if (r == VK_SUCCESS)
-        r = axm_cmd_wait(&c, UINT64_MAX);
-    if (r == VK_SUCCESS)
+    if (r != VK_SUCCESS) {
+        pthread_mutex_unlock(&setup.lock);
         axm_cmd_free(&c);
-    return r;
+        return r;
+    }
+    while (setup.n == AXM_SETUP_MAX)
+        setup_reap(true);
+    setup.c[(setup.first + setup.n++) % AXM_SETUP_MAX] = c;
+    *number = ++setup.handed;
+    /* what the card is done with by now; the one just handed over is hardly among it */
+    while (setup.n > 1 && setup_reap(false))
+        ;
+    pthread_mutex_unlock(&setup.lock);
+    return VK_SUCCESS;
+}
+
+/* Until the command buffer of this number is done and freed (UINT64_MAX: all of them). */
+static void setup_wait(uint64_t number)
+{
+    if (!number)
+        return;
+    pthread_mutex_lock(&setup.lock);
+    while (setup.n && setup.done < number)
+        setup_reap(true);
+    pthread_mutex_unlock(&setup.lock);
 }
 
 /* A new image is cleared to zeroes in the command buffer that sets it up (axm_vk.h says why), unless
@@ -784,7 +841,7 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
     }
     i->alloc = req.size;
     if ((r = note(vk.vkBindImageMemory(vk.dev, i->img, m ? m->mem : i->mem, m ? offset : 0))) != VK_SUCCESS ||
-        (r = run_now(to_general, i)) != VK_SUCCESS) {
+        (r = run_soon(to_general, i, &i->setup)) != VK_SUCCESS) {
         axm_image_destroy(i);
         return fail(err, errlen, "the image could not be set up", r);
     }
@@ -838,6 +895,8 @@ int axm_image_needs(const struct axm_image_desc *d, uint64_t *bytes, uint64_t *a
 
 void axm_image_destroy(struct axm_image *i)
 {
+    /* (the command buffer that set it up may not have run yet: not under it) */
+    setup_wait(i->setup);
     if (i->img)
         vk.vkDestroyImage(vk.dev, i->img, NULL);
     if (!i->heap)
@@ -1099,6 +1158,24 @@ VkDescriptorSetLayout axm_empty_layout(void)
 
 /* --- command buffers ----------------------------------------------------------------------------------------- */
 
+/*
+ * What a command buffer is made of is kept when the command buffer is done, and the next one takes it: a command
+ * pool with its command buffer (and its prelude's, once one was asked for) and a fence, and the descriptor pools
+ * its draws filled. Making them anew costs calls into the kernel (a descriptor pool is memory of the card's, made,
+ * bound and mapped), a program makes a command buffer or several for every frame, and a pass of many draws fills a
+ * pool every few dozen draws. What is kept is reset, not as it was left: nothing of the command buffer before is
+ * seen by the next. No more than AXM_SPARE_KITS and AXM_SPARE_SETS are kept; a lost device keeps nothing.
+ */
+#define AXM_SPARE_KITS 32
+#define AXM_SPARE_SETS 256
+static struct {
+    pthread_mutex_t lock;
+    struct axm_spare_kit { VkCommandPool pool; VkCommandBuffer cb, pre; VkFence fence; } kit[AXM_SPARE_KITS];
+    uint32_t nkits;
+    VkDescriptorPool sets[AXM_SPARE_SETS];
+    uint32_t nsets;
+} spare = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
 int axm_cmd_begin(struct axm_cmd *c)
 {
     const VkCommandPoolCreateInfo pci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, .queueFamilyIndex = vk.family };
@@ -1107,14 +1184,35 @@ int axm_cmd_begin(struct axm_cmd *c)
     const VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     const VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
                                           .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+    bool kept = false;
 
     memset(c, 0, sizeof(*c));
-    if (!vk.up || note(vk.vkCreateCommandPool(vk.dev, &pci, NULL, &c->pool)) != VK_SUCCESS)
+    if (!vk.up)
         return -1;
-    cai.commandPool = c->pool;
-    if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->cb)) != VK_SUCCESS ||
-        note(vk.vkCreateFence(vk.dev, &fci, NULL, &c->fence)) != VK_SUCCESS ||
-        note(vk.vkBeginCommandBuffer(c->cb, &bi)) != VK_SUCCESS) {
+    pthread_mutex_lock(&spare.lock);
+    if (spare.nkits) {
+        const struct axm_spare_kit *k = &spare.kit[--spare.nkits];
+
+        c->pool = k->pool;
+        c->cb = k->cb;
+        c->spare_pre = k->pre;
+        c->fence = k->fence;
+        kept = true;
+    }
+    pthread_mutex_unlock(&spare.lock);
+    if (!kept) {
+        if (note(vk.vkCreateCommandPool(vk.dev, &pci, NULL, &c->pool)) != VK_SUCCESS)
+            return -1;
+        cai.commandPool = c->pool;
+        if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->cb)) != VK_SUCCESS ||
+            note(vk.vkCreateFence(vk.dev, &fci, NULL, &c->fence)) != VK_SUCCESS) {
+            c->dead = true;
+            axm_cmd_free(c);
+            return -1;
+        }
+    }
+    if (note(vk.vkBeginCommandBuffer(c->cb, &bi)) != VK_SUCCESS) {
+        c->dead = true;
         axm_cmd_free(c);
         return -1;
     }
@@ -1138,12 +1236,18 @@ bool axm_cmd_pre_copy_buffer_to_image(struct axm_cmd *c, VkBuffer buf, VkImage i
                                     .dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
                                                      VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
 
-        if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->pre)) != VK_SUCCESS) {
+        /* (the one the command buffer before this one left in the pool, if it had a prelude) */
+        if (c->spare_pre) {
+            c->pre = c->spare_pre;
+            c->spare_pre = VK_NULL_HANDLE;
+        } else if (note(vk.vkAllocateCommandBuffers(vk.dev, &cai, &c->pre)) != VK_SUCCESS) {
             c->pre = VK_NULL_HANDLE;
             return false;
         }
-        if (note(vk.vkBeginCommandBuffer(c->pre, &bi)) != VK_SUCCESS)
-            return false;               /* (the pool frees it with the rest) */
+        if (note(vk.vkBeginCommandBuffer(c->pre, &bi)) != VK_SUCCESS) {
+            c->dead = true;             /* (the pool frees it with the rest, and is not kept) */
+            return false;
+        }
         c->pre_recording = true;
         vk.vkCmdPipelineBarrier(c->pre, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
     }
@@ -1164,13 +1268,17 @@ VkResult axm_cmd_submit(struct axm_cmd *c)
     if (c->rendering)
         axm_cmd_end_rendering(c);
     c->recording = false;
-    if ((r = note(vk.vkEndCommandBuffer(c->cb))) != VK_SUCCESS)
+    if ((r = note(vk.vkEndCommandBuffer(c->cb))) != VK_SUCCESS) {
+        c->dead = true;
         return r;
+    }
     /* the prelude first, in the same hand-over: the card runs the two in that order */
     if (c->pre_recording) {
         c->pre_recording = false;
-        if ((r = note(vk.vkEndCommandBuffer(c->pre))) != VK_SUCCESS)
+        if ((r = note(vk.vkEndCommandBuffer(c->pre))) != VK_SUCCESS) {
+            c->dead = true;
             return r;
+        }
         si.commandBufferCount = 2;
         si.pCommandBuffers = both;
     }
@@ -1179,29 +1287,69 @@ VkResult axm_cmd_submit(struct axm_cmd *c)
     pthread_mutex_unlock(&vk.queue_lock);
     if (r == VK_SUCCESS)
         c->submitted = true;
+    else
+        c->dead = true;                 /* (what a refused submit leaves of the fence is not known) */
     return r;
 }
 
 VkResult axm_cmd_wait(struct axm_cmd *c, uint64_t timeout_ns)
 {
+    VkResult r;
+
     if (!c->submitted)
         return VK_ERROR_INITIALIZATION_FAILED;
-    return note(vk.vkWaitForFences(vk.dev, 1, &c->fence, VK_TRUE, timeout_ns));
+    r = note(vk.vkWaitForFences(vk.dev, 1, &c->fence, VK_TRUE, timeout_ns));
+    if (r == VK_SUCCESS)
+        c->done = true;
+    else if (r != VK_TIMEOUT)
+        c->dead = true;
+    return r;
 }
 
-/* Not while the card may still be running it: the caller has waited, or never submitted. */
+/*
+ * Not while the card may still be running it: the caller has waited, or never submitted. Its parts are kept for
+ * the next command buffer (above) if the card is known to be done with them and nothing went wrong on the way:
+ * never submitted, or submitted and waited for with success; and not on a lost device.
+ */
 void axm_cmd_free(struct axm_cmd *c)
 {
-    for (uint32_t i = 0; i < c->npools; i++)
-        vk.vkDestroyDescriptorPool(vk.dev, c->pools[i], NULL);      /* (frees its sets) */
-    free(c->pools);
+    const bool keep = vk.up && !c->dead && !axm_vk_lost() && c->pool && c->cb && c->fence && (!c->submitted || c->done);
+    bool kit = false;
+
     for (uint32_t i = 0; i < c->nqueries; i++)
         vk.vkDestroyQueryPool(vk.dev, c->queries[i], NULL);
     free(c->queries);
-    if (c->fence)
-        vk.vkDestroyFence(vk.dev, c->fence, NULL);
-    if (c->pool)
-        vk.vkDestroyCommandPool(vk.dev, c->pool, NULL);             /* (frees its command buffer) */
+    if (keep) {
+        /* reset first, outside the lock: a pool on the list is one any thread may take */
+        for (uint32_t i = 0; i < c->npools; i++)
+            if (note(vk.vkResetDescriptorPool(vk.dev, c->pools[i], 0)) != VK_SUCCESS) {
+                vk.vkDestroyDescriptorPool(vk.dev, c->pools[i], NULL);
+                c->pools[i] = VK_NULL_HANDLE;
+            }
+        kit = note(vk.vkResetCommandPool(vk.dev, c->pool, 0)) == VK_SUCCESS &&
+              (!c->submitted || note(vk.vkResetFences(vk.dev, 1, &c->fence)) == VK_SUCCESS);
+        pthread_mutex_lock(&spare.lock);
+        for (uint32_t i = 0; i < c->npools; i++)
+            if (c->pools[i] && spare.nsets < AXM_SPARE_SETS) {
+                spare.sets[spare.nsets++] = c->pools[i];
+                c->pools[i] = VK_NULL_HANDLE;
+            }
+        if (kit && spare.nkits < AXM_SPARE_KITS)
+            spare.kit[spare.nkits++] = (struct axm_spare_kit){ c->pool, c->cb, c->pre ? c->pre : c->spare_pre, c->fence };
+        else
+            kit = false;
+        pthread_mutex_unlock(&spare.lock);
+    }
+    for (uint32_t i = 0; i < c->npools; i++)
+        if (c->pools[i])
+            vk.vkDestroyDescriptorPool(vk.dev, c->pools[i], NULL);      /* (frees its sets) */
+    free(c->pools);
+    if (!kit) {
+        if (c->fence)
+            vk.vkDestroyFence(vk.dev, c->fence, NULL);
+        if (c->pool)
+            vk.vkDestroyCommandPool(vk.dev, c->pool, NULL);             /* (frees its command buffers) */
+    }
     memset(c, 0, sizeof(*c));
 }
 
@@ -1210,6 +1358,7 @@ static VkDescriptorPool new_pool(struct axm_cmd *c)
 {
     static const VkDescriptorPoolSize sizes[] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 },
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 },
         { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 32 },
@@ -1218,13 +1367,22 @@ static VkDescriptorPool new_pool(struct axm_cmd *c)
                                             .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]), .pPoolSizes = sizes };
     VkDescriptorPool pool = VK_NULL_HANDLE, *grown;
 
-    if (note(vk.vkCreateDescriptorPool(vk.dev, &ci, NULL, &pool)) != VK_SUCCESS)
-        return VK_NULL_HANDLE;
-    if (!(grown = realloc(c->pools, (c->npools + 1) * sizeof(*grown)))) {
-        vk.vkDestroyDescriptorPool(vk.dev, pool, NULL);
-        return VK_NULL_HANDLE;
+    /* (the list grows by doubling: a pass of thousands of draws asks for hundreds of pools) */
+    if (c->npools == c->cpools) {
+        const uint32_t cap = c->cpools ? c->cpools * 2 : 8;
+
+        if (!(grown = realloc(c->pools, cap * sizeof(*grown))))
+            return VK_NULL_HANDLE;
+        c->pools = grown;
+        c->cpools = cap;
     }
-    c->pools = grown;
+    /* one that an earlier command buffer filled and that was reset when that one was done, or a new one */
+    pthread_mutex_lock(&spare.lock);
+    if (spare.nsets)
+        pool = spare.sets[--spare.nsets];
+    pthread_mutex_unlock(&spare.lock);
+    if (!pool && note(vk.vkCreateDescriptorPool(vk.dev, &ci, NULL, &pool)) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
     c->pools[c->npools++] = pool;
     return pool;
 }
@@ -1255,6 +1413,12 @@ void axm_cmd_bind_sets(struct axm_cmd *c, VkPipelineBindPoint point, VkPipelineL
                        const VkDescriptorSet *sets)
 {
     vk.vkCmdBindDescriptorSets(c->cb, point, layout, first, n, sets, 0, NULL);
+}
+
+void axm_cmd_bind_set_at(struct axm_cmd *c, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t number, VkDescriptorSet set,
+                         uint32_t noffsets, const uint32_t *offsets)
+{
+    vk.vkCmdBindDescriptorSets(c->cb, point, layout, number, 1, &set, noffsets, offsets);
 }
 
 void axm_cmd_barrier(struct axm_cmd *c)
