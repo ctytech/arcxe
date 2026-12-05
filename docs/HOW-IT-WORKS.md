@@ -1089,13 +1089,51 @@ header, no PXP client after the restart or none added, a refusal, an answer that
 verified. (The WOPCM on the PC that was tried is locked by the card's firmware with 1,440 KiB below the GuC; the
 HuC's place in it is the GSC's business.)
 
-What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-video-engines).
+**AV1 at a bit rate.** Mesa had the HuC keep a bit rate for H.264 and H.265 and encoded AV1 at a constant
+quantizer only. The patch adds AV1 (`genX_huc_brc.h`, `genX_cmd_video_enc.c`, the tables in
+`anv_video_brc_tables.c`), from what Intel's media driver for Linux, which is MIT too, says of the HuC's two AV1
+kernels: what they are handed and where (`NOTICE`). Before a picture is encoded the HuC is run on it:
+
+- It is given its own history, what the encoder counted in the picture before (the motion search's statistics
+  and the bytes that came out), the tables it works by, and those of the picture's commands that carry a
+  quantizer: the segment and in-loop filter states, the two cost commands of the motion search and the picture
+  state, laid one after the other in a buffer, each group ended as a batch is. It writes them again into a
+  second buffer with its quantizer, filter levels and costs in them, and the encode calls that buffer where it
+  would have had the commands.
+- It is given the frame header the same way, as the command that inserts it into the stream, with the bit at
+  which the quantizer stands, the loop filter's and CDEF's. It writes the header again: the quantizer it chose,
+  and the loop filter's levels, which lengthens the header by twelve bits when the levels were zero before (two
+  more levels follow when the first two are not zero).
+- So with rate control the picture goes out as one frame OBU, header and tile data behind one size. Without it
+  Mesa writes a frame header OBU, a padding OBU and a tile group OBU and has the engine's command streamer store
+  the tile group's size after the encode, at a place that depends on the header's length; a header that changes
+  length under the HuC's hands would move it. The frame OBU's size stands at the second byte whatever the header
+  holds, and is stored there from the count of bytes the engine wrote.
+- The entropy coder's start tables depend on the quantizer too: the HuC is given the four default sets and writes
+  the one for its quantizer where the encode takes it from, for a picture that does not continue a reference's.
+
+One pass is made (Intel's driver may encode a picture a second time when the HuC asks for it). The HuC's choice
+shows in the stream: a quantizer that moves from picture to picture, filter levels where ffmpeg had written
+zeros. What was tried is one tile a picture, which is all ffmpeg's encoder asks for; with several, the statistics
+the HuC sees are the last tile's alone.
+
+**AV1's motion search had no reference pictures.** Mesa's AV1 encoder named the pictures a frame is predicted
+from to the unit that writes the stream and not to the one that searches for motion, and gave that one no
+downscaled pictures to search coarsely first (the code said so: a TODO). The search ran against nothing, and
+what came out decoded correctly, since prediction itself had the right pictures, and cost far more bits than it
+should: a predicted picture was nine tenths the size of a key picture. The patch names the references and their
+downscaled copies, and has the encoder write the downscaled copies of each picture it keeps. On the test clip
+the same quantizer then gave half the bits at a low rate and a quarter fewer at a high one, and a predicted
+picture is two fifths of a key picture.
+
+What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-video-engines) and, for AV1 at a
+bit rate, in [RECORD.md](RECORD.md#what-the-card-showed-with-av1-at-a-bit-rate).
 
 ### VideoToolbox
 
 macOS's programs do not decode or encode video themselves: they hand compressed samples to VideoToolbox and get
 pixel buffers back, or the other way round. `video/` makes the card's video engines one of VideoToolbox's
-decoders, for H.264, H.265 and AV1, and one of its encoders, for H.264 and H.265. Nothing of it is in the kext:
+decoders and one of its encoders, for H.264, H.265 and AV1. Nothing of it is in the kext:
 it is the way from VideoToolbox to the Vulkan Video that the section above reaches the engines with.
 
 **What a decoder is to VideoToolbox.** A CoreMedia object with two tables of functions, one that every such
@@ -1170,8 +1208,8 @@ no exported symbol but the factory.
   description itself; asked for BGRA it converts, and the result was Apple's to the byte. The one property the
   decoder has is that it is a hardware decoder, which a browser asks before it uses one.
 
-**The encoder** (`video/ArcXeVideoEncoder.c`) is FFmpeg's `h264_vulkan` and `hevc_vulkan`, the encoders
-`tests/video/encode.sh` proved with the ffmpeg program, in the same file as the decoder and on the same Vulkan
+**The encoder** (`video/ArcXeVideoEncoder.c`) is FFmpeg's `h264_vulkan`, `hevc_vulkan` and `av1_vulkan`, the
+encoders `tests/video/encode.sh` proved with the ffmpeg program, in the same file as the decoder and on the same Vulkan
 device. Its table was read with a stand-in whose every slot reported its call: the third slot is "complete
 frames", before the properties, and a frame's two times are passed by value.
 
@@ -1183,8 +1221,11 @@ frames", before the properties, and a frame's two times are passed by value.
   is taken up at once only where a key picture comes anyway or when it moved by more than a quarter, and waits
   for the next key picture otherwise.
 - *What a session can be asked.* H.264 Constrained Baseline, Main, High; H.265 Main and Main 10, the depth going
-  by the pixel buffers unless the profile was named. An average bit rate, with a limit over a time, or a
-  constant one, or a quality from 0 to 1 (a quantizer from 46 down to 18; 26 if nothing was asked). The rates
+  by the pixel buffers unless the profile was named; AV1 Main at 8 or 10 bits as the pixel buffers are (it has
+  no profile to name: VideoToolbox has no names for AV1's, and the other two are not 4:2:0), up to 4096 x 2304,
+  the largest picture that is one tile. An average bit rate, with a limit over a time, or a
+  constant one, or a quality from 0 to 1 (a quantizer from 46 down to 18; 26 if nothing was asked; AV1 counts
+  its quantizer four times as finely, 184 down to 72 and 104). The rates
   are the HuC firmware's work: an encoder that cannot be opened at a rate is opened at a constant quantizer and
   says so in its log. A key picture at an interval in pictures or seconds, and for any one picture on request.
   No B-pictures, so every sample comes back before the call returns and "complete frames" has nothing to wait for.
@@ -1195,7 +1236,10 @@ frames", before the properties, and a frame's two times are passed by value.
   encoders give: each unit behind its four-byte length, the parameter sets in the sample's format description
   (made by CoreMedia from the sets FFmpeg wrote, then by VideoToolbox into the session's own, which adds colour
   and shape; for those VideoToolbox asks the encoder for what the program set), key pictures and the others
-  marked as such.
+  marked as such. AV1 has no start codes and no parameter sets apart: a packet is a row of OBUs, each with its
+  size, and that is what a sample is too. The format description carries the sequence header in an `av1C`
+  record, as a file's sample entry does (four bytes read out of the sequence header, then the header itself),
+  and a key picture's sample begins with the sequence header; padding and delimiters are left out.
 - *What VideoToolbox itself refuses.* A session that asks for the low-latency rate control
   (`EnableLowLatencyRateControl`) is refused with -12902 on the PC that was tried, with this encoder as with
   Apple's alone: VideoToolbox runs that rate control itself and does not get it going there. Chrome asks for it

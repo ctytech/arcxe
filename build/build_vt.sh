@@ -15,7 +15,7 @@
 #                             out/mesa-src/mesa/include)
 #
 # FFmpeg is built here with nothing in it but what the bundle uses: its H.264, H.265 and AV1 decoders with their
-# Vulkan Video back ends, its Vulkan Video encoders for H.264 and H.265, and libavutil; no program, no file
+# Vulkan Video back ends, its Vulkan Video encoders for H.264, H.265 and AV1, and libavutil; no program, no file
 # formats, no assembly (the pictures are decoded and encoded by the card). It is built to be given Vulkan's entry
 # point by what it is linked into (--enable-vulkan-static): the bundle's binary has that function and gets it
 # from Mesa's driver. configure wants to see a libvulkan with the function before it believes that, so one is
@@ -52,7 +52,7 @@ CONFIG=( --arch=x86_64 --cc="xcrun clang -arch x86_64" --target-os=darwin --enab
   --disable-avformat --disable-avfilter --disable-avdevice --disable-swscale --disable-swresample
   --disable-network --disable-x86asm --disable-inline-asm --enable-pic --enable-static --disable-shared
   --enable-decoder=h264,hevc,av1 --enable-hwaccel=h264_vulkan,hevc_vulkan,av1_vulkan
-  --enable-encoder=h264_vulkan,hevc_vulkan
+  --enable-encoder=h264_vulkan,hevc_vulkan,av1_vulkan
   --enable-vulkan --enable-vulkan-static )
 STAMP="$(shasum -a 256 "$TARBALL" 2>/dev/null | cut -c1-16) ${CONFIG[*]}"
 if [ ! -f "$BLD/libavcodec/libavcodec.a" ] || [ "$(cat "$FF/stamp" 2>/dev/null)" != "$STAMP" ]; then

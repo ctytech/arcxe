@@ -529,14 +529,81 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
  VkResult anv_device_map_bo(struct anv_device *device,
                             struct anv_bo *bo,
                             uint64_t offset,
+@@ -7138,6 +7154,10 @@
+    ANV_VID_MEM_BRC_DEBUG,
+    ANV_VID_MEM_BRC_PAK_MMIO_SEM,
+    ANV_VID_MEM_BRC_HUC_ERR_SEM,
++   ANV_VID_MEM_BRC_AV1_CDF_IN,
++   ANV_VID_MEM_BRC_AV1_CDF_OUT,
++   ANV_VID_MEM_BRC_AV1_PAK_INSERT,
++   ANV_VID_MEM_BRC_AV1_DATA,
+    ANV_VID_MEM_BRC_MAX,
+ };
+ 
+@@ -7206,6 +7226,7 @@
+    /* H.264 and H.265 rate control flag bits share the same values. */
+    uint32_t rc_flags;
+    uint32_t frame_counter;
++   uint64_t av1_target_fullness;
+ };
+ 
+ struct anv_video_session {
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video.c b/src/intel/vulkan/anv_video.c
 --- a/src/intel/vulkan/anv_video.c
 +++ b/src/intel/vulkan/anv_video.c
-@@ -1288,6 +1288,16 @@
-       (vid->vk.flags & VK_VIDEO_SESSION_CREATE_PROTECTED_CONTENT_BIT_KHR) ?
+@@ -438,7 +438,9 @@
+                                    VK_VIDEO_ENCODE_RATE_CONTROL_MODE_DISABLED_BIT_KHR;
+ 
+       if (((pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR) ||
+-           (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR)) &&
++           (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_H265_BIT_KHR) ||
++           (pVideoProfile->videoCodecOperation == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR &&
++            pdevice->info.verx10 == 125)) &&
+             anv_video_encode_brc_supported(pdevice)) {
+          enc_caps->rateControlModes |= VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR |
+                                        VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR;
+@@ -868,7 +870,13 @@
+    case ANV_VID_MEM_BRC_DEBUG:
+    case ANV_VID_MEM_BRC_PAK_MMIO_SEM:
+    case ANV_VID_MEM_BRC_HUC_ERR_SEM:
++   case ANV_VID_MEM_BRC_AV1_PAK_INSERT:
++   case ANV_VID_MEM_BRC_AV1_DATA:
+       return 4096;
++   case ANV_VID_MEM_BRC_AV1_CDF_IN:
++      return align64(4 * align64(av1_cdf_max_num_bytes, 64), 4096);
++   case ANV_VID_MEM_BRC_AV1_CDF_OUT:
++      return align64(av1_cdf_max_num_bytes, 4096);
+    default:
+       UNREACHABLE("unknown brc memory");
+    }
+@@ -941,6 +949,10 @@
+    vk_outarray(VkVideoSessionMemoryRequirementsKHR) *out = (void *)base;
+ 
+    for (unsigned i = ANV_VID_MEM_BRC_HISTORY; i < ANV_VID_MEM_BRC_MAX; i++) {
++      if (i >= ANV_VID_MEM_BRC_AV1_CDF_IN &&
++          vid->vk.op != VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR)
++         continue;
++
+       uint64_t size = get_brc_video_mem_size(vid, i);
+ 
+       vk_outarray_append_typed(VkVideoSessionMemoryRequirementsKHR, out, p) {
+@@ -1273,6 +1285,12 @@
+          p->memoryRequirements.memoryTypeBits = memory_types;
+       }
+    }
++
++   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR &&
++       dev->info->verx10 == 125 &&
++       anv_video_encode_brc_supported(dev->physical)) {
++      get_brc_video_session_mem_reqs(vid, &out.base, memory_types);
++   }
+ }
+ 
+ VkResult
+@@ -1289,6 +1307,16 @@
        device->physical->memory.protected_mem_types :
        device->physical->memory.default_buffer_mem_types;
-+
+ 
 +#ifdef __APPLE__
 +   if (!(vid->vk.flags & VK_VIDEO_SESSION_CREATE_PROTECTED_CONTENT_BIT_KHR)) {
 +      for (uint32_t i = 0; i < device->physical->memory.type_count; i++) {
@@ -546,9 +613,1407 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video.c b/src/intel/vulkan/an
 +      }
 +   }
 +#endif
- 
++
     switch (vid->vk.op) {
     case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
+    case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
+@@ -1649,6 +1677,47 @@
+       anv_device_unmap_bo(cmd->device, vid->vid_mem[ANV_VID_MEM_AV1_CDF_DEFAULTS_0 + i].mem->bo, ptr,
+                           vid->vid_mem[ANV_VID_MEM_AV1_CDF_DEFAULTS_0 + i].size, NULL);
+ 
++   }
++
++   struct anv_vid_mem *cdf_in = &vid->vid_mem[ANV_VID_MEM_BRC_AV1_CDF_IN];
++
++   if (vid->vk.op == VK_VIDEO_CODEC_OPERATION_ENCODE_AV1_BIT_KHR && cdf_in->mem) {
++      VkResult result =
++         anv_device_map_bo(cmd->device, cdf_in->mem->bo, cdf_in->offset,
++                           cdf_in->size, NULL, &ptr);
++
++      if (result != VK_SUCCESS) {
++         anv_batch_set_error(&cmd->batch, result);
++         return;
++      }
++
++      memset(ptr, 0, cdf_in->size);
++      for (unsigned i = 0; i < 4; i++)
++         init_all_av1_entry((uint16_t *)((uint8_t *)ptr + i * align(av1_cdf_max_num_bytes, 64)), i);
++
++      anv_device_unmap_bo(cmd->device, cdf_in->mem->bo, ptr, cdf_in->size, NULL);
++
++      static const uint32_t brc_bufs[] = {
++         ANV_VID_MEM_BRC_HISTORY,
++         ANV_VID_MEM_BRC_VDENC_STATS,
++         ANV_VID_MEM_BRC_EXEC_SLB,
++         ANV_VID_MEM_BRC_PAK_INFO,
++         ANV_VID_MEM_BRC_PAK_MMIO_SEM,
++         ANV_VID_MEM_BRC_AV1_CDF_OUT,
++         ANV_VID_MEM_BRC_AV1_PAK_INSERT,
++         ANV_VID_MEM_BRC_AV1_DATA,
++      };
++
++      for (unsigned i = 0; i < ARRAY_SIZE(brc_bufs); i++) {
++         if (!vid->vid_mem[brc_bufs[i]].mem)
++            continue;
++
++         result = anv_video_zero_mem(cmd->device, &vid->vid_mem[brc_bufs[i]]);
++         if (result != VK_SUCCESS) {
++            anv_batch_set_error(&cmd->batch, result);
++            return;
++         }
++      }
+    }
+ }
+ 
+diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video_brc_tables.c b/src/intel/vulkan/anv_video_brc_tables.c
+--- a/src/intel/vulkan/anv_video_brc_tables.c
++++ b/src/intel/vulkan/anv_video_brc_tables.c
+@@ -1075,3 +1075,174 @@
+    0xffffffff, 0xffffffff, 0xffff0000, 0x0000ffff,
+    0xffffffff, 0xffffffff, 0x0000ffff, 0xffffffff,
+ };
++
++const int8_t anv_av1_brc_inst_rate_thresh_i[4] = { 30, 50, 90, 115 };
++const int8_t anv_av1_brc_inst_rate_thresh_p[4] = { 30, 50, 70, 120 };
++const double anv_av1_brc_dev_thresh_i_neg[4] = { 0.80, 0.60, 0.34, 0.2 };
++const double anv_av1_brc_dev_thresh_i_pos[4] = { 0.2, 0.4, 0.66, 0.9 };
++const double anv_av1_brc_dev_thresh_pb_neg[4] = { 0.90, 0.66, 0.46, 0.3 };
++const double anv_av1_brc_dev_thresh_pb_pos[4] = { 0.3, 0.46, 0.70, 0.90 };
++const double anv_av1_brc_dev_thresh_vbr_neg[4] = { 0.90, 0.70, 0.50, 0.3 };
++const double anv_av1_brc_dev_thresh_vbr_pos[4] = { 0.4, 0.5, 0.75, 0.90 };
++const uint8_t anv_av1_brc_qp_thresholds[4] = { 40, 80, 120, 180 };
++const uint16_t anv_av1_brc_start_gadj_frame[4] = { 10, 50, 100, 150 };
++const uint8_t anv_av1_brc_rate_ratio_threshold[6] = { 40, 75, 97, 103, 125, 160 };
++const int8_t anv_av1_brc_rate_ratio_threshold_qp[7] = { -6, -4, -2, 0, 2, 4, 6 };
++const uint8_t anv_av1_brc_start_gadj_mult[5] = { 1, 1, 3, 2, 1 };
++const uint8_t anv_av1_brc_start_gadj_div[5] = { 40, 5, 5, 3, 1 };
++const uint8_t anv_av1_brc_dist_thresh[9] = { 4, 30, 60, 80, 120, 140, 200, 255, 0 };
++const uint8_t anv_av1_brc_dist_thresh_b[9] = { 2, 20, 40, 70, 130, 160, 200, 255, 0 };
++const uint8_t anv_av1_brc_max_frame_mult_i[5] = { 8, 9, 10, 11, 12 };
++const uint8_t anv_av1_brc_max_frame_mult_p[5] = { 4, 5, 6, 6, 7 };
++
++const int8_t anv_av1_brc_delta_qp_i[45] = {
++   2, 6, 10, 14, 18, 2, 4, 6, 10, 14, 0, 0, 2, 4, 8, 0,
++   0, 0, 2, 4, -2, 0, 0, 0, 2, -6, -4, -2, 0, 0, -10, -8,
++   -4, -2, 0, -14, -12, -8, -4, -2, -18, -14, -10, -4, -2,
++};
++
++const int8_t anv_av1_brc_delta_qp_p[45] = {
++   2, 4, 10, 16, 20, 2, 4, 8, 12, 16, 0, 2, 4, 8, 12, 0,
++   0, 0, 2, 4, -2, 0, 0, 0, 2, -4, -2, -2, 0, 0, -6, -4,
++   -2, -2, 0, -10, -6, -4, -2, 0, -14, -12, -8, -4, -2,
++};
++
++const int8_t anv_av1_brc_dist_delta_qp_i[81] = {
++   0, 0, 0, 0, 0, 8, 12, 16, 20, 0, 0, 0, 0, 0, 6, 10,
++   14, 18, -2, 0, 0, 0, 0, 6, 8, 12, 14, -4, -2, 0, 0, 0,
++   2, 4, 6, 10, -6, -4, -2, 0, 0, 0, 2, 6, 10, -8, -4, -2,
++   0, 0, 0, 2, 6, 10, -10, -6, -4, -2, 0, 0, 2, 6, 10, -12,
++   -8, -4, -2, 0, 0, 2, 6, 10, -12, -8, -4, -2, 0, 0, 2, 6,
++   10,
++};
++
++const int8_t anv_av1_brc_dist_delta_qp_p[81] = {
++   0, 0, 0, 0, 0, 6, 10, 14, 18, 0, 0, 0, 0, 0, 6, 10,
++   12, 16, -2, 0, 0, 0, 0, 6, 10, 14, 16, -4, -2, 0, 0, 0,
++   4, 8, 10, 12, -6, -4, -2, 0, 0, 0, 2, 8, 10, -8, -4, -2,
++   0, 0, 0, 2, 8, 10, -8, -4, -2, -2, 0, 0, 0, 8, 10, -8,
++   -6, -4, -2, 0, 0, 0, 2, 10, -10, -8, -4, -2, 0, 0, 0, 2,
++   8,
++};
++
++const uint8_t anv_av1_brc_lf_level_luma[256] = {
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2,
++   2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4,
++   4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6,
++   6, 7, 7, 7, 8, 8, 8, 8, 9, 9, 9, 9, 10, 10, 10, 10,
++   11, 11, 11, 11, 12, 12, 12, 12, 13, 13, 13, 14, 14, 14, 15, 15,
++   15, 16, 16, 16, 17, 17, 17, 17, 18, 18, 18, 19, 19, 20, 20, 20,
++   21, 21, 21, 22, 22, 22, 23, 23, 24, 24, 24, 25, 25, 25, 26, 26,
++   27, 27, 27, 28, 28, 29, 29, 29, 30, 30, 31, 31, 31, 32, 32, 33,
++   33, 34, 34, 34, 35, 35, 36, 36, 37, 37, 38, 38, 39, 39, 40, 41,
++   41, 42, 42, 43, 44, 45, 45, 46, 47, 48, 49, 50, 51, 52, 53, 55,
++   56, 58, 59, 61, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
++   63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
++   63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63, 63,
++};
++
++const uint8_t anv_av1_brc_lf_level_chroma[256] = {
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
++   0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 2,
++   2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3,
++   3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
++   5, 5, 5, 5, 5, 5, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6,
++   6, 6, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7, 8, 8,
++   8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 10,
++   10, 10, 10, 10, 11, 11, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15,
++   16, 17, 18, 19, 20, 21, 22, 24, 25, 26, 28, 30, 31, 31, 31, 31,
++   31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
++   31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
++   31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
++   31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
++   31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31, 31,
++};
++
++const uint32_t anv_av1_brc_mode_costs_i[312] = {
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
++
++const uint32_t anv_av1_brc_mode_costs_p[312] = {
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++   0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515,
++   0x00000000, 0x00000000, 0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000,
++   0x00000000, 0x00000000, 0x10102f1e, 0x001e1515, 0x00000000, 0x00000000, 0x00000000, 0x00000000,
++};
+diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video_brc_tables.h b/src/intel/vulkan/anv_video_brc_tables.h
+--- a/src/intel/vulkan/anv_video_brc_tables.h
++++ b/src/intel/vulkan/anv_video_brc_tables.h
+@@ -94,4 +94,31 @@
+ extern const uint32_t anv_hevc_brc_mode_costs_pb[364];
+ extern const uint32_t anv_hevc_brc_const_tables[900];
+ 
++extern const int8_t anv_av1_brc_inst_rate_thresh_i[4];
++extern const int8_t anv_av1_brc_inst_rate_thresh_p[4];
++extern const double anv_av1_brc_dev_thresh_i_neg[4];
++extern const double anv_av1_brc_dev_thresh_i_pos[4];
++extern const double anv_av1_brc_dev_thresh_pb_neg[4];
++extern const double anv_av1_brc_dev_thresh_pb_pos[4];
++extern const double anv_av1_brc_dev_thresh_vbr_neg[4];
++extern const double anv_av1_brc_dev_thresh_vbr_pos[4];
++extern const uint8_t anv_av1_brc_qp_thresholds[4];
++extern const uint16_t anv_av1_brc_start_gadj_frame[4];
++extern const uint8_t anv_av1_brc_rate_ratio_threshold[6];
++extern const int8_t anv_av1_brc_rate_ratio_threshold_qp[7];
++extern const uint8_t anv_av1_brc_start_gadj_mult[5];
++extern const uint8_t anv_av1_brc_start_gadj_div[5];
++extern const uint8_t anv_av1_brc_dist_thresh[9];
++extern const uint8_t anv_av1_brc_dist_thresh_b[9];
++extern const uint8_t anv_av1_brc_max_frame_mult_i[5];
++extern const uint8_t anv_av1_brc_max_frame_mult_p[5];
++extern const int8_t anv_av1_brc_delta_qp_i[45];
++extern const int8_t anv_av1_brc_delta_qp_p[45];
++extern const int8_t anv_av1_brc_dist_delta_qp_i[81];
++extern const int8_t anv_av1_brc_dist_delta_qp_p[81];
++extern const uint8_t anv_av1_brc_lf_level_luma[256];
++extern const uint8_t anv_av1_brc_lf_level_chroma[256];
++extern const uint32_t anv_av1_brc_mode_costs_i[312];
++extern const uint32_t anv_av1_brc_mode_costs_p[312];
++
+ #endif /* ANV_VIDEO_BRC_TABLES_H */
+diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulkan/genX_cmd_video.c
+--- a/src/intel/vulkan/genX_cmd_video.c
++++ b/src/intel/vulkan/genX_cmd_video.c
+@@ -113,6 +113,17 @@
+             if (h264_layer->useMaxQp)
+                rc->max_qp = MAX3(h264_layer->maxQp.qpI, h264_layer->maxQp.qpP, h264_layer->maxQp.qpB);
+          }
++
++         const VkVideoEncodeAV1RateControlLayerInfoKHR *av1_layer =
++            vk_find_struct_const(layer->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR);
++         if (av1_layer) {
++            rc->min_qp = av1_layer->useMinQIndex ?
++               MIN3(av1_layer->minQIndex.intraQIndex, av1_layer->minQIndex.predictiveQIndex,
++                    av1_layer->minQIndex.bipredictiveQIndex) : 0;
++            rc->max_qp = av1_layer->useMaxQIndex ?
++               MAX3(av1_layer->maxQIndex.intraQIndex, av1_layer->maxQIndex.predictiveQIndex,
++                    av1_layer->maxQIndex.bipredictiveQIndex) : 0;
++         }
+       }
+ 
+       const VkVideoEncodeH265RateControlInfoKHR *h265_rc =
+@@ -129,6 +140,15 @@
+          rc->idr_period = h264_rc->idrPeriod;
+          rc->consecutive_b_frames = h264_rc->consecutiveBFrameCount;
+          rc->rc_flags = h264_rc->flags;
++      }
++
++      const VkVideoEncodeAV1RateControlInfoKHR *av1_rc =
++         vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR);
++      if (av1_rc) {
++         rc->gop_frame_count = av1_rc->gopFrameCount;
++         rc->idr_period = av1_rc->keyFramePeriod;
++         rc->consecutive_b_frames = av1_rc->consecutiveBipredictiveFrameCount;
++         rc->rc_flags = av1_rc->flags;
+       }
+    }
+ }
+diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/vulkan/genX_cmd_video_enc.c
+--- a/src/intel/vulkan/genX_cmd_video_enc.c
++++ b/src/intel/vulkan/genX_cmd_video_enc.c
+@@ -3925,6 +3925,10 @@
+    int8_t poc_l1[4] = { -1, -2, -3, -4 };
+    uint8_t frame_idx_l0[3] = { 0, 0, 0 };
+    uint8_t frame_idx_l1 = 0;
++   const struct anv_image_view *vdenc_l0_iv[3] = { 0, };
++   uint32_t vdenc_l0_layer[3] = { 0, };
++   const struct anv_image_view *vdenc_l1_iv = NULL;
++   uint32_t vdenc_l1_layer = 0;
+ 
+    if (is_intra) {
+       poc_l0[0] = poc_l0[1] = poc_l0[2] = 0;
+@@ -3952,11 +3956,15 @@
+             if (num_ref_l1 < 1) {
+                poc_l1[0] = -diff;
+                frame_idx_l1 = slot;
++               vdenc_l1_iv = ref_name_iv[i];
++               vdenc_l1_layer = ref_name_layer[i];
+                num_ref_l1++;
+             }
+          } else if (num_ref_l0 < 3) {
+             poc_l0[num_ref_l0] = -diff;
+             frame_idx_l0[num_ref_l0] = slot;
++            vdenc_l0_iv[num_ref_l0] = ref_name_iv[i];
++            vdenc_l0_layer[num_ref_l0] = ref_name_layer[i];
+             num_ref_l0++;
+          }
+       }
+@@ -3966,12 +3974,124 @@
+       flush.VideoPipelineCacheInvalidate = 1;
+    }
+ 
++   const bool brc_enabled =
++      (vid->rc_mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR ||
++       vid->rc_mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_VBR_BIT_KHR) &&
++      vid->vid_mem[ANV_VID_MEM_BRC_HISTORY].mem != NULL;
++
+    anv_batch_emit(&cmd->batch, GENX(MI_FORCE_WAKEUP), wake) {
+       /* TODO: confirm AV1/VDEnc power well control bits */
+       wake.MFXPowerWellControl = 1;
++      if (brc_enabled)
++         wake.HEVCPowerWellControl = 1;
+       wake.MaskBits = 768;
+    }
+ 
++   struct anv_state brc_slb = ANV_STATE_NULL;
++   struct anv_batch brc_batch = { 0 };
++   uint32_t brc_scratch[GENX(AVP_PIC_STATE_length) + 4];
++   uint32_t brc_obu_hdr = 0;
++   uint32_t brc_obu_hdr_len = 0;
++
++   if (brc_enabled) {
++      const StdVideoAV1TileInfo *brc_ti = pic_info->pTileInfo;
++      struct anv_av1_brc_frame brc_frame = {
++         .width = src_img->vk.extent.width,
++         .height = src_img->vk.extent.height,
++         .is_10bit = is_10bit,
++         .is_intra = is_intra,
++         .low_delay = low_delay,
++         .error_resilient = pic_info->flags.error_resilient_mode ||
++            (pic_info->frame_type == STD_VIDEO_AV1_FRAME_TYPE_KEY && pic_info->flags.show_frame) ||
++            pic_info->frame_type == STD_VIDEO_AV1_FRAME_TYPE_SWITCH,
++         .segmentation_enabled = pic_info->flags.segmentation_enabled,
++         .enable_cdef = seq_hdr->flags.enable_cdef,
++         .primary_ref_none = is_intra ||
++            pic_info->primary_ref_frame >= STD_VIDEO_AV1_PRIMARY_REF_NONE,
++         .allow_intrabc = pic_info->flags.allow_intrabc,
++         .using_qmatrix = pic_info->pQuantization &&
++                          pic_info->pQuantization->flags.using_qmatrix,
++         .num_tiles = brc_ti ? brc_ti->TileCols * brc_ti->TileRows : 1,
++         .obu_size_byte_offset = frame_info->generateObuExtensionHeader ? 2 : 1,
++         .hdr = { .frame_obu = true },
++      };
++      uint32_t brc_hdr[128] = { 0 };
++      size_t brc_hdr_size = 0;
++
++      VkResult result =
++         vk_video_encode_av1_frame_hdr_layout(params, pic_info, base_q_idx,
++                                              reference_select, false,
++                                              frame_info->generateObuExtensionHeader,
++                                              brc_frame.width, brc_frame.height,
++                                              sizeof(brc_hdr), &brc_hdr_size, brc_hdr,
++                                              &brc_frame.hdr);
++      if (result != VK_SUCCESS) {
++         anv_batch_set_error(&cmd->batch, result);
++         return;
++      }
++
++      brc_obu_hdr_len = brc_frame.obu_size_byte_offset;
++      brc_obu_hdr = brc_hdr[0] & (brc_obu_hdr_len == 2 ? 0xffff : 0xff);
++
++      brc_slb = anv_cmd_buffer_alloc_temporary_state(cmd, 4096, 4096);
++      struct anv_state brc_pak =
++         anv_cmd_buffer_alloc_temporary_state(cmd, 4096, 4096);
++      struct anv_state brc_dmem =
++         anv_cmd_buffer_alloc_temporary_state(cmd, 4096, 4096);
++      struct anv_state brc_const =
++         anv_cmd_buffer_alloc_temporary_state(cmd, 4096, 4096);
++
++      if (brc_slb.map == NULL || brc_pak.map == NULL ||
++          brc_dmem.map == NULL || brc_const.map == NULL)
++         return;
++
++      memset(brc_slb.map, 0, 4096);
++      memset(brc_pak.map, 0, 4096);
++      memset(brc_dmem.map, 0, 4096);
++      memset(brc_const.map, 0, 4096);
++
++      struct anv_batch pak_batch = { 0 };
++      uint32_t hdr_dw = DIV_ROUND_UP(brc_hdr_size, 4);
++      uint32_t hdr_last_bits = (brc_hdr_size & 3) ? (brc_hdr_size & 3) * 8 : 32;
++
++      anv_batch_set_storage(&pak_batch,
++                            anv_cmd_buffer_temporary_state_address(cmd, brc_pak),
++                            brc_pak.map, 4096);
++      uint32_t *pak_dw = anv_batch_emitn(&pak_batch, hdr_dw + 2,
++                                         GENX(AVP_PAK_INSERT_OBJECT),
++                                         .LastHeader = brc_frame.num_tiles == 1,
++                                         .DataBitsInLastDW = hdr_last_bits);
++      memcpy(pak_dw + 2, brc_hdr, hdr_dw * 4);
++      anv_batch_emit(&pak_batch, GENX(MI_BATCH_BUFFER_END), bbe);
++
++      if (vid->rc.frame_counter == 0) {
++         struct anv_state brc_init =
++            anv_cmd_buffer_alloc_temporary_state(cmd, 4096, 4096);
++
++         if (brc_init.map == NULL)
++            return;
++
++         memset(brc_init.map, 0, 4096);
++         anv_av1_brc_fill_init_dmem(cmd, &brc_frame, brc_init.map);
++
++         anv_batch_emit(&cmd->batch, GENX(MI_STORE_DATA_IMM), sdi) {
++            sdi.Address = ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_PAK_INFO);
++            sdi.ImmediateData = 0;
++         }
++         anv_batch_emit(&cmd->batch, GENX(MI_STORE_DATA_IMM), sdi) {
++            sdi.Address = anv_address_add(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_PAK_INFO), 4);
++            sdi.ImmediateData = 0;
++         }
++         anv_video_emit_mi_flush_dw(cmd, true);
++
++         anv_av1_brc_emit_huc_init(cmd, brc_init);
++      }
++
++      anv_av1_brc_fill_update_dmem(cmd, &brc_frame, brc_dmem.map);
++      anv_av1_brc_fill_const_data(is_intra, brc_const.map);
++      anv_av1_brc_emit_huc_update(cmd, brc_dmem, brc_slb, brc_pak, brc_const);
++   }
++
+    anv_batch_emit(&cmd->batch, GENX(VDENC_CONTROL_STATE), v) {
+       v.VdencInitialization = true;
+    }
+@@ -3992,6 +4112,7 @@
+       vdenc_pipe_mode.SourceChromaTLBPrefetchEnable = false;
+       vdenc_pipe_mode.HzShift32Minus1Src = 0;
+       vdenc_pipe_mode.PrefetchOffsetforSource = 0;
++      vdenc_pipe_mode.FrameStatisticsStreamOutEnable = brc_enabled;
+    }
+ 
+    anv_batch_emit(&cmd->batch, GENX(VDENC_SRC_SURFACE_STATE), vdenc_surface) {
+@@ -4022,12 +4143,26 @@
+          recon_img->planes[0].primary_surface.isl.row_pitch_B;
+    }
+ 
+-   /* TODO: VDENC_DS_REF_SURFACE_STATE (8X/4X downscaled) - needs DS scratch surface allocation */
++   anv_vdenc_emit_ds_ref_surface_state(cmd,
++      anv_video_get_enc_ds_layout(recon_img->vk.extent.width,
++                                  recon_img->vk.extent.height), true);
+ 
+    anv_batch_emit(&cmd->batch, GENX(VDENC_PIPE_BUF_ADDR_STATE), vdenc_buf) {
+-      vdenc_buf.DSFWDREF0.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.DSFWDREF1.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.DSBWDREF0.PictureFields = ANV_VID_PIC(cmd->device, NULL);
++      if (vdenc_l0_iv[0])
++         vdenc_buf.DSFWDREF0.Address =
++            anv_image_ds_8x_address(vdenc_l0_iv[0], vdenc_l0_layer[0]);
++      if (vdenc_l0_iv[1])
++         vdenc_buf.DSFWDREF1.Address =
++            anv_image_ds_8x_address(vdenc_l0_iv[1], vdenc_l0_layer[1]);
++      if (vdenc_l1_iv)
++         vdenc_buf.DSBWDREF0.Address =
++            anv_image_ds_8x_address(vdenc_l1_iv, vdenc_l1_layer);
++      vdenc_buf.DSFWDREF0.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSFWDREF0.Address.bo);
++      vdenc_buf.DSFWDREF1.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSFWDREF1.Address.bo);
++      vdenc_buf.DSBWDREF0.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSBWDREF0.Address.bo);
+ 
+       vdenc_buf.OriginalUncompressedPicture.Address =
+          anv_image_dpb_address(iv, enc_info->srcPictureResource.baseArrayLayer);
+@@ -4048,21 +4183,58 @@
+       }
+       vdenc_buf.ColocatedMVReadBuffer.PictureFields =
+          ANV_VID_PIC(cmd->device, vdenc_buf.ColocatedMVReadBuffer.Address.bo);
+-      vdenc_buf.FWDREF0.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.FWDREF1.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.FWDREF2.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.BWDREF0.PictureFields = ANV_VID_PIC(cmd->device, NULL);
++      if (vdenc_l0_iv[0])
++         vdenc_buf.FWDREF0.Address =
++            anv_image_dpb_address(vdenc_l0_iv[0], vdenc_l0_layer[0]);
++      if (vdenc_l0_iv[1])
++         vdenc_buf.FWDREF1.Address =
++            anv_image_dpb_address(vdenc_l0_iv[1], vdenc_l0_layer[1]);
++      if (vdenc_l0_iv[2])
++         vdenc_buf.FWDREF2.Address =
++            anv_image_dpb_address(vdenc_l0_iv[2], vdenc_l0_layer[2]);
++      if (vdenc_l1_iv)
++         vdenc_buf.BWDREF0.Address =
++            anv_image_dpb_address(vdenc_l1_iv, vdenc_l1_layer);
++      vdenc_buf.FWDREF0.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.FWDREF0.Address.bo);
++      vdenc_buf.FWDREF1.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.FWDREF1.Address.bo);
++      vdenc_buf.FWDREF2.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.FWDREF2.Address.bo);
++      vdenc_buf.BWDREF0.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.BWDREF0.Address.bo);
++      if (brc_enabled)
++         vdenc_buf.VDEncStatisticsStreamOut.Address =
++            ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_VDENC_STATS);
+       vdenc_buf.VDEncStatisticsStreamOut.PictureFields =
+-         ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.DSFWDREF04X.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.DSFWDREF14X.PictureFields = ANV_VID_PIC(cmd->device, NULL);
+-      vdenc_buf.DSBWDREF04X.PictureFields = ANV_VID_PIC(cmd->device, NULL);
++         ANV_VID_PIC(cmd->device, vdenc_buf.VDEncStatisticsStreamOut.Address.bo);
++      if (vdenc_l0_iv[0])
++         vdenc_buf.DSFWDREF04X.Address =
++            anv_image_ds_4x_address(vdenc_l0_iv[0], vdenc_l0_layer[0]);
++      if (vdenc_l0_iv[1])
++         vdenc_buf.DSFWDREF14X.Address =
++            anv_image_ds_4x_address(vdenc_l0_iv[1], vdenc_l0_layer[1]);
++      if (vdenc_l1_iv)
++         vdenc_buf.DSBWDREF04X.Address =
++            anv_image_ds_4x_address(vdenc_l1_iv, vdenc_l1_layer);
++      vdenc_buf.DSFWDREF04X.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSFWDREF04X.Address.bo);
++      vdenc_buf.DSFWDREF14X.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSFWDREF14X.Address.bo);
++      vdenc_buf.DSBWDREF04X.PictureFields =
++         ANV_VID_PIC(cmd->device, vdenc_buf.DSBWDREF04X.Address.bo);
+       vdenc_buf.VDEncLCUPAK_OBJ_CMDBuffer.PictureFields =
+          ANV_VID_PIC(cmd->device, NULL);
++      if (enc_info->pSetupReferenceSlot) {
++         vdenc_buf.ScaledReferenceSurface8X.Address =
++            anv_image_ds_8x_address(recon_iv, recon_array_layer);
++         vdenc_buf.ScaledReferenceSurface4X.Address =
++            anv_image_ds_4x_address(recon_iv, recon_array_layer);
++      }
+       vdenc_buf.ScaledReferenceSurface8X.PictureFields =
+-         ANV_VID_PIC(cmd->device, NULL);
++         ANV_VID_PIC(cmd->device, vdenc_buf.ScaledReferenceSurface8X.Address.bo);
+       vdenc_buf.ScaledReferenceSurface4X.PictureFields =
+-         ANV_VID_PIC(cmd->device, NULL);
++         ANV_VID_PIC(cmd->device, vdenc_buf.ScaledReferenceSurface4X.Address.bo);
+       vdenc_buf.VP9SegmentationMapStreamInBuffer.PictureFields =
+          ANV_VID_PIC(cmd->device, NULL);
+       vdenc_buf.VP9SegmentationMapStreamOutBuffer.PictureFields =
+@@ -4083,8 +4255,11 @@
+ 
+       vdenc_buf.ColocatedMVAVCWriteBuffer.PictureFields =
+          ANV_VID_PIC(cmd->device, NULL);
++      if (vdenc_l0_iv[2])
++         vdenc_buf.Additional4XDSFWDREF.Address =
++            anv_image_ds_4x_address(vdenc_l0_iv[2], vdenc_l0_layer[2]);
+       vdenc_buf.Additional4XDSFWDREF.PictureFields =
+-         ANV_VID_PIC(cmd->device, NULL);
++         ANV_VID_PIC(cmd->device, vdenc_buf.Additional4XDSFWDREF.Address.bo);
+    }
+ 
+    /* Multi-tile scaffold (phase 1): the per-tile block runs once for now.
+@@ -4319,6 +4494,9 @@
+          if (primary_ref_iv && !pic_info->flags.disable_frame_end_update_cdf) {
+             buf.CDFTablesInitializationBufferAddress =
+                anv_image_av1_table_address(primary_ref_iv, primary_ref_layer);
++         } else if (brc_enabled) {
++            buf.CDFTablesInitializationBufferAddress =
++               ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_AV1_CDF_OUT);
+          } else {
+             uint32_t cdf_qindex = anv_video_encode_quantizer(vid, frame_info->constantQIndex,
+                pic_info->pQuantization ? pic_info->pQuantization->base_q_idx : 0);
+@@ -4394,7 +4572,15 @@
+       uint32_t frame_width = src_img->vk.extent.width;
+       uint32_t frame_height = src_img->vk.extent.height;
+ 
+-      anv_batch_emit(&cmd->batch, GENX(AVP_PIC_STATE), pic) {
++      struct anv_batch *pic_batch = &cmd->batch;
++      uint32_t brc_pic_offset = ANV_AV1_BRC_SLB_PIC_STATE_OFFSET +
++         (tile_idx > 0 ? ANV_AV1_BRC_SLB_PIC_STATE_SIZE : 0);
++      if (brc_enabled)
++         pic_batch = anv_av1_brc_slb_batch(cmd, &brc_batch, brc_slb, tile_idx < 2,
++                                           brc_pic_offset,
++                                           ANV_AV1_BRC_SLB_PIC_STATE_SIZE, brc_scratch);
++
++      anv_batch_emit(pic_batch, GENX(AVP_PIC_STATE), pic) {
+          pic.FrameWidth = frame_width - 1;
+          pic.FrameHeight = frame_height - 1;
+ 
+@@ -4595,6 +4781,11 @@
+          }
+       }
+ 
++      if (brc_enabled) {
++         anv_batch_emit(&brc_batch, GENX(MI_BATCH_BUFFER_END), bbe);
++         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_EXEC_SLB, brc_pic_offset);
++      }
++
+       /* SavedOrderHints / ActiveReferenceBitmask are only consumed for motion
+        * field projection (use_ref_frame_mvs);
+        * The encode std headers carry no per-reference saved order hints,
+@@ -4604,7 +4795,13 @@
+       anv_batch_emit(&cmd->batch, GENX(AVP_INTER_PRED_STATE), inter) {
+       }
+ 
+-      anv_batch_emit(&cmd->batch, GENX(AVP_SEGMENT_STATE), seg) {
++      struct anv_batch *seg_batch = &cmd->batch;
++      if (brc_enabled)
++         seg_batch = anv_av1_brc_slb_batch(cmd, &brc_batch, brc_slb, tile_idx == 0,
++                                           ANV_AV1_BRC_SLB_SEGMENT_OFFSET,
++                                           ANV_AV1_BRC_SLB_CMD1_OFFSET, brc_scratch);
++
++      anv_batch_emit(seg_batch, GENX(AVP_SEGMENT_STATE), seg) {
+          seg.SegmentID = 0;
+          seg.SegmentLosslessFlag = coded_lossless;
+          /* TODO: per-segment features when segmentation_enabled */
+@@ -4629,7 +4826,7 @@
+          }
+       }
+ 
+-      anv_batch_emit(&cmd->batch, GENX(AVP_INLOOP_FILTER_STATE), fil) {
++      anv_batch_emit(seg_batch, GENX(AVP_INLOOP_FILTER_STATE), fil) {
+          if (lf) {
+             fil.LumaYDeblockerFilterLevelVertical = lf->loop_filter_level[0];
+             fil.LumaYDeblockerFilterLevelHorizontal = lf->loop_filter_level[1];
+@@ -4676,6 +4873,12 @@
+          /* TODO: super-res and loop-restoration unit size when those tools are enabled */
+       }
+ 
++      if (brc_enabled) {
++         anv_batch_emit(&brc_batch, GENX(MI_BATCH_BUFFER_END), bbe);
++         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_EXEC_SLB,
++                                    ANV_AV1_BRC_SLB_SEGMENT_OFFSET);
++      }
++
+       uint32_t tile_col = tile_idx % num_tile_cols;
+       uint32_t tile_row = tile_idx / num_tile_cols;
+       uint32_t col_start_sb, row_start_sb, tile_w_sb, tile_h_sb;
+@@ -4729,7 +4932,17 @@
+       /* The sequence header OBU is not inserted here: the app writes it into the
+        * bitstream itself (anv_GetEncodedVideoSessionParametersKHR). The frame and
+        * tile-group headers are inserted only on the first tile. */
+-      if (tile_idx == 0) {
++      if (tile_idx == 0 && brc_enabled) {
++         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_AV1_PAK_INSERT, 0);
++
++         if (num_tiles > 1) {
++            uint32_t *dw = anv_batch_emitn(&cmd->batch, 3,
++                                           GENX(AVP_PAK_INSERT_OBJECT),
++                                           .LastHeader = true,
++                                           .DataBitsInLastDW = 8);
++            dw[2] = 0;
++         }
++      } else if (tile_idx == 0) {
+          uint32_t frame_hdr[128] = { 0 };
+          size_t hdr_size = 0;
+          ASSERTED VkResult result =
+@@ -4862,11 +5075,24 @@
+       v[28] = 0x10101010; /* dw29 */
+       v[29] = 0x1a1a1a1a; /* dw30 */
+ 
+-      anv_batch_emit(&cmd->batch, GENX(VDENC_CMD1), cmd1) {
++      struct anv_batch *cmd1_batch = &cmd->batch;
++      if (brc_enabled)
++         cmd1_batch = anv_av1_brc_slb_batch(cmd, &brc_batch, brc_slb, tile_idx == 0,
++                                            ANV_AV1_BRC_SLB_CMD1_OFFSET,
++                                            ANV_AV1_BRC_SLB_CMD2_OFFSET -
++                                            ANV_AV1_BRC_SLB_CMD1_OFFSET, brc_scratch);
++
++      anv_batch_emit(cmd1_batch, GENX(VDENC_CMD1), cmd1) {
+          for (unsigned i = 0; i < 32; i++)
+             cmd1.Values[i] = v[i];
+       }
+ 
++      if (brc_enabled) {
++         anv_batch_emit(&brc_batch, GENX(MI_BATCH_BUFFER_END), bbe);
++         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_EXEC_SLB,
++                                    ANV_AV1_BRC_SLB_CMD1_OFFSET);
++      }
++
+       anv_batch_emit(&cmd->batch, GENX(VDENC_HEVC_VP9_TILE_SLICE_STATE), til) {
+          bool tile_enable = true;
+          uint32_t tile_w_pix = MIN2(tile_w_sb * sb_size,
+@@ -4886,7 +5112,7 @@
+             4 * (row_start_sb * pic_width_in_sb + col_start_sb * tile_h_sb);
+          til.RowStoreOffsetEnable = row_start_sb == 0 ? tile_enable : false;
+          til.TileStreamoutOffsetEnable = tile_enable;
+-         til.TileStreamoutOffset = tile_idx * 19;
++         til.TileStreamoutOffset = brc_enabled ? 0 : tile_idx * 19;
+          til.LCUStreamOutOffsetEnable = tile_enable;
+          til.TileLCUStreamOutOffset = lcu_tile_offset;
+ 
+@@ -4903,7 +5129,14 @@
+       uint32_t max_cu = (sb_size / 8) * (sb_size / 8);
+       lcu_tile_offset += DIV_ROUND_UP(2 * 4 * tile_w_sb * tile_h_sb * (5 + max_cu * 8), 64);
+ 
+-      anv_batch_emit(&cmd->batch, GENX(VDENC_CMD2), cmd2) {
++      struct anv_batch *cmd2_batch = &cmd->batch;
++      if (brc_enabled)
++         cmd2_batch = anv_av1_brc_slb_batch(cmd, &brc_batch, brc_slb, tile_idx == 0,
++                                            ANV_AV1_BRC_SLB_CMD2_OFFSET,
++                                            ANV_AV1_BRC_SLB_PIC_STATE_OFFSET -
++                                            ANV_AV1_BRC_SLB_CMD2_OFFSET, brc_scratch);
++
++      anv_batch_emit(cmd2_batch, GENX(VDENC_CMD2), cmd2) {
+          int32_t y_dc_delta_q = pic_info->pQuantization ? pic_info->pQuantization->DeltaQYDc : 0;
+          uint32_t qp_prime_y_dc = CLAMP((int32_t)base_q_idx + y_dc_delta_q, 0, 255);
+ 
+@@ -5044,6 +5277,12 @@
+          cmd2.AV1L1RefID3 = 1;
+       }
+ 
++      if (brc_enabled) {
++         anv_batch_emit(&brc_batch, GENX(MI_BATCH_BUFFER_END), bbe);
++         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_EXEC_SLB,
++                                    ANV_AV1_BRC_SLB_CMD2_OFFSET);
++      }
++
+       anv_batch_emit(&cmd->batch, GENX(VDENC_WALKER_STATE), walker) {
+          walker.DWordLength = 1;
+          walker.FirstSuperSlice = true;
+@@ -5107,10 +5346,16 @@
+     */
+    struct mi_builder b;
+    mi_builder_init(&b, cmd->device->info, &cmd->batch);
++
++   if (brc_enabled) {
++      tg_leb128_addr = anv_address_add(dst_buffer->address,
++                                       enc_info->dstBufferOffset & ~4095);
++      tg_payload_prefix = brc_obu_hdr_len + 4;
++   }
+    mi_builder_set_mocs(&b, anv_mocs_for_address(cmd->device, &tg_leb128_addr));
+ 
+    struct mi_value tile_bytes;
+-   if (num_tiles > 1) {
++   if (num_tiles > 1 || brc_enabled) {
+       /* Running sum of per-tile with-header bytecounts (whole frame output);
+        * subtract the frame-header/OBU-header prefix to get the tile group
+        * OBU payload size. */
+@@ -5143,7 +5388,26 @@
+ 
+    struct mi_value leb128 =
+       mi_ior(&b, mi_ior(&b, leb0, leb1), mi_ior(&b, leb2, leb3));
+-   mi_store(&b, mi_mem32(tg_leb128_addr), leb128);
++   if (brc_enabled) {
++      struct anv_address tile_bs_accum =
++         ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_AV1_ENCODE_TILE_BITSTREAM_ACCUM);
++      struct mi_value leb = mi_value_to_gpr(&b, leb128);
++      uint32_t keep = 0xffffffffu << (8 * brc_obu_hdr_len);
++
++      mi_store(&b, mi_mem32(tg_leb128_addr),
++               mi_ior(&b, mi_ishl_imm(&b, mi_value_ref(&b, leb), 8 * brc_obu_hdr_len),
++                      mi_imm(brc_obu_hdr)));
++      mi_store(&b, mi_mem32(anv_address_add(tg_leb128_addr, 4)),
++               mi_ior(&b, mi_iand(&b, mi_mem32(anv_address_add(tg_leb128_addr, 4)),
++                                  mi_imm(keep)),
++                      mi_ushr32_imm(&b, leb, 32 - 8 * brc_obu_hdr_len)));
++      mi_store(&b, mi_mem32(ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_BRC_PAK_INFO)),
++               mi_mem32(tile_bs_accum));
++
++      vid->rc.frame_counter++;
++   } else {
++      mi_store(&b, mi_mem32(tg_leb128_addr), leb128);
++   }
+ 
+ #endif // GFX_VERx10 == 125
+ }
+diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_huc_brc.h b/src/intel/vulkan/genX_huc_brc.h
+--- a/src/intel/vulkan/genX_huc_brc.h
++++ b/src/intel/vulkan/genX_huc_brc.h
+@@ -1795,4 +1795,614 @@
+    anv_h265_brc_emit_huc_tail(cmd);
+ }
+ 
++#if GFX_VERx10 == 125
++#define ANV_HUC_AV1_BRC_INIT_KERNEL_DESCRIPTOR   18
++#define ANV_HUC_AV1_BRC_UPDATE_KERNEL_DESCRIPTOR 19
++#define ANV_HUC_AV1_BRC_FLAG_CBR                 0x10
++#define ANV_HUC_AV1_BRC_FLAG_VBR                 0x20
++#define ANV_AV1_BRC_CDF_TABLE_SIZE               15104
++
++#define ANV_AV1_BRC_SLB_SEGMENT_OFFSET 0
++#define ANV_AV1_BRC_SLB_INLOOP_OFFSET \
++   (GENX(AVP_SEGMENT_STATE_length) * 4)
++#define ANV_AV1_BRC_SLB_CMD1_OFFSET \
++   (ANV_AV1_BRC_SLB_INLOOP_OFFSET + \
++    (GENX(AVP_INLOOP_FILTER_STATE_length) + GENX(MI_BATCH_BUFFER_END_length)) * 4)
++#define ANV_AV1_BRC_SLB_CMD2_OFFSET \
++   (ANV_AV1_BRC_SLB_CMD1_OFFSET + \
++    (GENX(VDENC_CMD1_length) + GENX(MI_BATCH_BUFFER_END_length)) * 4)
++#define ANV_AV1_BRC_SLB_PIC_STATE_OFFSET \
++   (ANV_AV1_BRC_SLB_CMD2_OFFSET + \
++    (GENX(VDENC_CMD2_length) + GENX(MI_BATCH_BUFFER_END_length)) * 4)
++#define ANV_AV1_BRC_SLB_PIC_STATE_SIZE \
++   ((GENX(AVP_PIC_STATE_length) + GENX(MI_BATCH_BUFFER_END_length)) * 4)
++#define ANV_AV1_BRC_SLB_SIZE(num_pic_states) \
++   align(ANV_AV1_BRC_SLB_PIC_STATE_OFFSET + \
++         (num_pic_states) * ANV_AV1_BRC_SLB_PIC_STATE_SIZE, 64)
++
++struct anv_huc_av1_brc_init_dmem {
++   uint32_t BRCFunc;
++   uint32_t INIT_ProfileLevelMaxFrame;
++   uint32_t INIT_InitBufFullness;
++   uint32_t INIT_BufSize;
++   uint32_t INIT_TargetBitrate;
++   uint32_t INIT_MaxRate;
++   uint32_t INIT_MinRate;
++   uint32_t INIT_FrameRateM;
++   uint32_t INIT_FrameRateD;
++   uint32_t RSVD32[8];
++
++   uint16_t INIT_BRCFlag;
++   uint16_t Reserved1;
++   uint16_t INIT_GopP;
++   uint16_t INIT_GopB;
++   uint16_t INIT_FrameWidth;
++   uint16_t INIT_FrameHeight;
++   uint16_t INIT_MinQP;
++   uint16_t INIT_MaxQP;
++   uint16_t INIT_LevelQP;
++   uint16_t INIT_GoldenFrameInterval;
++   uint16_t INIT_EnableScaling;
++   uint16_t INIT_OvershootCBR_pct;
++   uint16_t INIT_GopB1;
++   uint16_t INIT_GopB2;
++   uint16_t INIT_GopB3;
++   uint16_t INIT_GopPicSize;
++   uint16_t RSVD16[6];
++
++   int8_t   INIT_InstRateThreshP0[4];
++   int8_t   Reserved2[4];
++   int8_t   INIT_InstRateThreshI0[4];
++   int8_t   INIT_DevThreshPB0[8];
++   int8_t   INIT_DevThreshVBR0[8];
++   int8_t   INIT_DevThreshI0[8];
++   uint8_t  INIT_InitQPP;
++   uint8_t  INIT_InitQPI;
++   uint8_t  INIT_SegMapGenerating;
++   uint8_t  INIT_Total_Level;
++   uint8_t  INIT_MaxLevel_Ratio[16];
++   uint8_t  INIT_SLIDINGWINDOW_ENABLE;
++   uint8_t  INIT_SLIDINGWINDOW_SIZE;
++   uint8_t  RSVD8[22];
++};
++
++struct anv_huc_av1_brc_update_dmem {
++   int32_t  UPD_TARGET_BUF_FULLNESS;
++   uint32_t UPD_FRAMENUM;
++   int32_t  UPD_HRD_BUFF_FULLNESS;
++   int32_t  UPD_HRD_BUFF_FULLNESS_UPPER;
++   int32_t  UPD_HRD_BUFF_FULLNESS_LOWER;
++   uint32_t UPD_UserMaxFrame;
++   uint32_t UPD_TR_TargetSize;
++   uint32_t UPD_LA_TargetFULNESS;
++   uint32_t UPD_CDF_BufferSize;
++   uint32_t UPD_UserMaxFramePB;
++   uint32_t RSVD32[14];
++
++   uint16_t UPD_startGAdjFrame[4];
++   uint16_t UPD_CurWidth;
++   uint16_t UPD_CurHeight;
++   uint16_t UPD_Asyn;
++   uint16_t UPD_SLBBSize;
++   uint16_t UPD_AVPPiCStateCmdNum;
++   uint16_t UPD_AVPSegmentStateOffset;
++   uint16_t UPD_AVPInloopFilterStateOffset;
++   uint16_t UPD_VDEncCmd1Offset;
++   uint16_t UPD_VDEncCmd2Offset;
++   uint16_t UPD_AVPPicStateOffset;
++
++   uint16_t UPD_MaxBRCLevel;
++   uint16_t UPD_AdditionalHrdSizeByteCount;
++   uint16_t UPD_VDEncTileSliceStateOffset;
++   uint16_t UPD_TileNum;
++   uint16_t RSVD16[10];
++
++   uint16_t UPD_LoopFilterParamsBitOffset;
++   uint16_t UPD_QIndexBitOffset;
++   uint16_t UPD_SegmentationBitOffset;
++   uint16_t UPD_CDEFParamsBitOffset;
++   uint16_t UPD_CDEFParamsSizeInBits;
++   uint16_t UPD_FrameHdrOBUSizeInBits;
++   uint16_t UPD_FrameHdrOBUSizeByteOffset;
++   uint16_t UPD_FrameHdrOBUSizeInBytes;
++   uint16_t RSVD16_1[8];
++
++   uint8_t  UPD_FrameType;
++   uint8_t  UPD_ErrorResilientMode;
++   uint8_t  UPD_IntraOnly;
++   uint8_t  UPD_PrimaryRefFrame;
++   uint8_t  UPD_SegOn;
++   uint8_t  UPD_SegMapUpdate;
++   uint8_t  UPD_SegTemporalUpdate;
++   uint8_t  UPD_SegUpdateData;
++   uint8_t  UPD_IsFrameOBU;
++   uint8_t  UPD_EnableCDEFUpdate;
++   uint8_t  UPD_EnableLFUpdate;
++   uint8_t  UPD_PaletteOn;
++   uint8_t  RSVD8_1[20];
++
++   uint8_t  UPD_OverflowFlag;
++   uint8_t  UPD_MaxNumPAKs;
++   int8_t   UPD_CurrFrameType;
++   uint8_t  UPD_QPThreshold[4];
++   uint8_t  UPD_gRateRatioThreshold[6];
++   int8_t   UPD_startGAdjMult[5];
++   int8_t   UPD_startGAdjDiv[5];
++   int8_t   UPD_gRateRatioThresholdQP[7];
++   uint8_t  UPD_DistThreshldI[9];
++   uint8_t  UPD_DistThreshldP[9];
++   uint8_t  UPD_DistThreshldB[9];
++   int8_t   UPD_MaxFrameThreshI[5];
++   int8_t   UPD_MaxFrameThreshP[5];
++   int8_t   UPD_MaxFrameThreshB[5];
++   uint8_t  UPD_PAKPassNum;
++   int8_t   UPD_DeltaQPForSadZone[4];
++   int8_t   UPD_DeltaQPForMvZero;
++   int8_t   UPD_DeltaQPForMvZone[3];
++   int8_t   UPD_DeltaQPForAvgLuminZone[10];
++   uint8_t  UPD_Temporal_Level;
++   uint8_t  UPD_SegMapGenerating;
++   uint8_t  UPD_Lowdelay;
++   uint8_t  UPD_Delta;
++   uint8_t  UPD_LALength;
++   uint8_t  UPD_DisableCdfUpdate;
++   uint8_t  UPD_EnableDMAForCdf;
++   uint8_t  UPD_EnableAdaptiveRounding;
++   uint8_t  UPD_TCBRC_SCENARIO;
++   uint8_t  UPD_TCBRC_REPEAT;
++   uint8_t  UPD_ROM_CURRENT;
++   uint8_t  UPD_ROM_ZERO;
++   uint8_t  UPD_CQMEnabled;
++   uint8_t  UPD_TempCurrentlayer;
++   uint8_t  UPD_TempScalable;
++   uint8_t  UPD_AdaptiveTUEnabled;
++   uint8_t  UPD_EnableAdaptiveChromaDeltaQP;
++   uint8_t  UPD_QMatrixEnabled;
++   uint8_t  UPD_LADsRatio;
++   uint8_t  RSVD8_2;
++   uint8_t  UPD_LaDataBufferEnabled_U8;
++   uint8_t  RSVD8_3[56];
++};
++
++struct anv_huc_av1_brc_const_data {
++   uint8_t  CONST_ModeCosts[52][24];
++   int8_t   CONST_QPAdjTabI[45];
++   int8_t   CONST_QPAdjTabP[45];
++   int8_t   CONST_QPAdjTabB[45];
++   int8_t   CONST_DistQPAdjTabI[81];
++   int8_t   CONST_DistQPAdjTabP[81];
++   int8_t   CONST_DistQPAdjTabB[81];
++   uint8_t  CONST_LoopFilterLevelTabLuma[256];
++   uint8_t  CONST_LoopFilterLevelTabChroma[256];
++   uint8_t  RSVD[38];
++};
++
++static_assert(sizeof(struct anv_huc_av1_brc_init_dmem) == 192, "huc av1 brc init dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_init_dmem, INIT_BRCFlag) == 68, "huc av1 brc init dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_init_dmem, INIT_InstRateThreshP0) == 112, "huc av1 brc init dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_init_dmem, INIT_InitQPP) == 148, "huc av1 brc init dmem layout");
++static_assert(sizeof(struct anv_huc_av1_brc_update_dmem) == 384, "huc av1 brc update dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_update_dmem, UPD_startGAdjFrame) == 96, "huc av1 brc update dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_update_dmem, UPD_LoopFilterParamsBitOffset) == 152, "huc av1 brc update dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_update_dmem, UPD_FrameType) == 184, "huc av1 brc update dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_update_dmem, UPD_OverflowFlag) == 216, "huc av1 brc update dmem layout");
++static_assert(offsetof(struct anv_huc_av1_brc_update_dmem, UPD_PAKPassNum) == 288, "huc av1 brc update dmem layout");
++static_assert(sizeof(struct anv_huc_av1_brc_const_data) == 2176, "huc av1 brc const data layout");
++
++struct anv_av1_brc_frame {
++   uint32_t width;
++   uint32_t height;
++   bool is_10bit;
++   bool is_intra;
++   bool low_delay;
++   bool error_resilient;
++   bool segmentation_enabled;
++   bool enable_cdef;
++   bool primary_ref_none;
++   bool allow_intrabc;
++   bool using_qmatrix;
++   uint32_t num_tiles;
++   uint32_t obu_size_byte_offset;
++   struct vk_video_av1_frame_hdr_layout hdr;
++};
++
++static double
++anv_av1_brc_input_bits_per_frame(const struct anv_video_session *vid)
++{
++   const struct anv_video_rc_state *rc = &vid->rc;
++   bool is_cbr = vid->rc_mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
++   uint32_t frame_rate_m = rc->frame_rate_num ? rc->frame_rate_num : 30;
++   uint32_t frame_rate_d = rc->frame_rate_den ? rc->frame_rate_den : 1;
++   uint32_t target_bps = DIV_ROUND_UP(rc->average_bitrate, 1000) * 1000;
++   uint32_t max_bps = is_cbr || rc->max_bitrate < rc->average_bitrate ? target_bps :
++                      DIV_ROUND_UP(rc->max_bitrate, 1000) * 1000;
++
++   return (double)max_bps * frame_rate_d / frame_rate_m;
++}
++
++static void
++anv_av1_brc_fill_init_dmem(struct anv_cmd_buffer *cmd,
++                           const struct anv_av1_brc_frame *frame,
++                           struct anv_huc_av1_brc_init_dmem *dmem)
++{
++   struct anv_video_session *vid = cmd->video.vid;
++   struct anv_video_rc_state *rc = &vid->rc;
++   bool is_cbr = vid->rc_mode == VK_VIDEO_ENCODE_RATE_CONTROL_MODE_CBR_BIT_KHR;
++   uint32_t frame_rate_m = rc->frame_rate_num ? rc->frame_rate_num : 30;
++   uint32_t frame_rate_d = rc->frame_rate_den ? rc->frame_rate_den : 1;
++   uint32_t target_bps = DIV_ROUND_UP(rc->average_bitrate, 1000) * 1000;
++   uint32_t max_bps = is_cbr || rc->max_bitrate < rc->average_bitrate ? target_bps :
++                      DIV_ROUND_UP(rc->max_bitrate, 1000) * 1000;
++   uint32_t gop = rc->gop_frame_count ? MIN2(rc->gop_frame_count, 9999) : 9999;
++   uint32_t gop_ref_dist = MAX2(rc->consecutive_b_frames + 1, 1);
++   double input_bits_per_frame = anv_av1_brc_input_bits_per_frame(vid);
++   uint32_t vbv_size = MAX2(rc->vbv_size_bits, (uint32_t)(input_bits_per_frame * 4));
++
++   dmem->BRCFunc = 0;
++   dmem->INIT_ProfileLevelMaxFrame = frame->width * frame->height;
++   dmem->INIT_TargetBitrate = target_bps;
++   dmem->INIT_MaxRate = max_bps;
++   dmem->INIT_MinRate = 0;
++   dmem->INIT_FrameRateM = frame_rate_m;
++   dmem->INIT_FrameRateD = frame_rate_d;
++   dmem->INIT_InitBufFullness = MIN2(rc->vbv_initial_fullness_bits, rc->vbv_size_bits);
++   dmem->INIT_BufSize = vbv_size;
++   dmem->INIT_BRCFlag = is_cbr ? ANV_HUC_AV1_BRC_FLAG_CBR : ANV_HUC_AV1_BRC_FLAG_VBR;
++
++   if (gop_ref_dist > 1) {
++      uint32_t intra_period = DIV_ROUND_UP(gop - 1, gop_ref_dist) * gop_ref_dist;
++
++      dmem->INIT_GopP = intra_period / gop_ref_dist;
++      dmem->INIT_GopB = intra_period / gop_ref_dist;
++      dmem->INIT_GopB1 = dmem->INIT_GopP + dmem->INIT_GopB == intra_period ?
++                         0 : dmem->INIT_GopP * 2;
++      dmem->INIT_GopB2 = intra_period - dmem->INIT_GopP - dmem->INIT_GopB -
++                         dmem->INIT_GopB1;
++   } else {
++      dmem->INIT_GopP = gop - 1;
++      dmem->INIT_GopB = 0;
++   }
++
++   dmem->INIT_FrameWidth = frame->width;
++   dmem->INIT_FrameHeight = frame->height;
++   dmem->INIT_MinQP = rc->min_qp;
++   dmem->INIT_MaxQP = rc->max_qp == 0 ? 255 : rc->max_qp;
++   dmem->INIT_LevelQP = 0;
++   dmem->INIT_GoldenFrameInterval = 14;
++   dmem->INIT_EnableScaling = 0;
++   dmem->INIT_OvershootCBR_pct = 0;
++
++   memcpy(dmem->INIT_InstRateThreshI0, anv_av1_brc_inst_rate_thresh_i,
++          sizeof(dmem->INIT_InstRateThreshI0));
++   memcpy(dmem->INIT_InstRateThreshP0, anv_av1_brc_inst_rate_thresh_p,
++          sizeof(dmem->INIT_InstRateThreshP0));
++
++   double bps_ratio = input_bits_per_frame / ((double)dmem->INIT_BufSize / 30.0);
++   bps_ratio = CLAMP(bps_ratio, 0.1, 3.5);
++
++   for (uint32_t i = 0; i < 4; i++) {
++      dmem->INIT_DevThreshPB0[i] =
++         (int8_t)(-50.0 * pow(anv_av1_brc_dev_thresh_pb_neg[i], bps_ratio));
++      dmem->INIT_DevThreshPB0[i + 4] =
++         (int8_t)(50.0 * pow(anv_av1_brc_dev_thresh_pb_pos[i], bps_ratio));
++      dmem->INIT_DevThreshI0[i] =
++         (int8_t)(-50.0 * pow(anv_av1_brc_dev_thresh_i_neg[i], bps_ratio));
++      dmem->INIT_DevThreshI0[i + 4] =
++         (int8_t)(50.0 * pow(anv_av1_brc_dev_thresh_i_pos[i], bps_ratio));
++      dmem->INIT_DevThreshVBR0[i] =
++         (int8_t)(-50.0 * pow(anv_av1_brc_dev_thresh_vbr_neg[i], bps_ratio));
++      dmem->INIT_DevThreshVBR0[i + 4] =
++         (int8_t)(100.0 * pow(anv_av1_brc_dev_thresh_vbr_pos[i], bps_ratio));
++   }
++
++   uint32_t frame_size = (frame->width * frame->height * 3) >> 1;
++   if (frame->is_10bit)
++      frame_size = (frame_size * 10) >> 3;
++
++   const double x0 = 0.0, y0 = 1.19, x1 = 1.75, y1 = 1.75;
++   int32_t qp_p = (int32_t)(1.0 / 1.2 *
++      pow(10.0, (log10(frame_size * 2.0 / 3.0 * frame_rate_m /
++                       ((double)target_bps * frame_rate_d)) - x0) *
++                (y1 - y0) / (x1 - x0) + y0) + 0.5);
++   qp_p = qp_p * 5 - 20;
++   qp_p = CLAMP(qp_p, 1, 200);
++
++   int32_t qp_i = qp_p > 4 ? qp_p - 4 : qp_p;
++   int32_t qi_boost = (int32_t)dmem->INIT_GopP / 30 - 1;
++   qi_boost = CLAMP(qi_boost, 10, 20);
++   qp_i -= qi_boost;
++   qp_i = CLAMP(qp_i, 1, 200);
++
++   dmem->INIT_InitQPI = qp_i;
++   dmem->INIT_InitQPP = qp_i + 20;
++   dmem->INIT_SegMapGenerating = 0;
++   dmem->INIT_Total_Level = 1;
++   dmem->INIT_SLIDINGWINDOW_ENABLE = 0;
++   dmem->INIT_SLIDINGWINDOW_SIZE = 0;
++   dmem->INIT_GopPicSize = gop;
++}
++
++static void
++anv_av1_brc_fill_update_dmem(struct anv_cmd_buffer *cmd,
++                             const struct anv_av1_brc_frame *frame,
++                             struct anv_huc_av1_brc_update_dmem *dmem)
++{
++   struct anv_video_session *vid = cmd->video.vid;
++   struct anv_video_rc_state *rc = &vid->rc;
++   double input_bits_per_frame = anv_av1_brc_input_bits_per_frame(vid);
++   uint32_t vbv_size = MAX2(rc->vbv_size_bits, (uint32_t)(input_bits_per_frame * 4));
++   uint32_t delay = rc->vbv_initial_fullness_bits;
++   uint32_t gop_ref_dist = MAX2(rc->consecutive_b_frames + 1, 1);
++   uint32_t num_pic_states = frame->num_tiles > 1 ? 2 : 1;
++
++   if (delay == 0)
++      delay = 7 * (vbv_size / 8);
++   delay = MAX2(delay, (uint32_t)(input_bits_per_frame * 2));
++   delay = MIN2(delay, vbv_size);
++
++   if (rc->frame_counter == 0)
++      rc->av1_target_fullness = rc->vbv_initial_fullness_bits;
++
++   if (rc->av1_target_fullness > rc->vbv_size_bits) {
++      dmem->UPD_OverflowFlag = 1;
++      rc->av1_target_fullness -= rc->vbv_size_bits;
++   }
++
++   dmem->UPD_TARGET_BUF_FULLNESS = rc->av1_target_fullness;
++   dmem->UPD_CDF_BufferSize = ANV_AV1_BRC_CDF_TABLE_SIZE;
++   dmem->UPD_FRAMENUM = rc->frame_counter;
++   dmem->UPD_HRD_BUFF_FULLNESS = delay;
++   dmem->UPD_HRD_BUFF_FULLNESS_LOWER = 0;
++   dmem->UPD_HRD_BUFF_FULLNESS_UPPER = 0;
++   dmem->UPD_UserMaxFrame = frame->width * frame->height;
++   dmem->UPD_UserMaxFramePB = frame->width * frame->height;
++   dmem->UPD_CurWidth = frame->width;
++   dmem->UPD_CurHeight = frame->height;
++   dmem->UPD_EnableAdaptiveRounding = 0;
++
++   if (gop_ref_dist == 8)
++      dmem->UPD_MaxBRCLevel = 3;
++   else if (gop_ref_dist == 4)
++      dmem->UPD_MaxBRCLevel = 2;
++   else if (gop_ref_dist == 2)
++      dmem->UPD_MaxBRCLevel = 1;
++   else
++      dmem->UPD_MaxBRCLevel = 0;
++
++   if (frame->is_intra)
++      dmem->UPD_CurrFrameType = 2;
++   else
++      dmem->UPD_CurrFrameType = frame->low_delay ? 0 : 1;
++
++   memcpy(dmem->UPD_startGAdjFrame, anv_av1_brc_start_gadj_frame,
++          sizeof(dmem->UPD_startGAdjFrame));
++   memcpy(dmem->UPD_QPThreshold, anv_av1_brc_qp_thresholds,
++          sizeof(dmem->UPD_QPThreshold));
++   memcpy(dmem->UPD_gRateRatioThreshold, anv_av1_brc_rate_ratio_threshold,
++          sizeof(dmem->UPD_gRateRatioThreshold));
++   memcpy(dmem->UPD_gRateRatioThresholdQP, anv_av1_brc_rate_ratio_threshold_qp,
++          sizeof(dmem->UPD_gRateRatioThresholdQP));
++   memcpy(dmem->UPD_startGAdjMult, anv_av1_brc_start_gadj_mult,
++          sizeof(dmem->UPD_startGAdjMult));
++   memcpy(dmem->UPD_startGAdjDiv, anv_av1_brc_start_gadj_div,
++          sizeof(dmem->UPD_startGAdjDiv));
++   memcpy(dmem->UPD_DistThreshldI, anv_av1_brc_dist_thresh,
++          sizeof(dmem->UPD_DistThreshldI));
++   memcpy(dmem->UPD_DistThreshldP, anv_av1_brc_dist_thresh,
++          sizeof(dmem->UPD_DistThreshldP));
++   memcpy(dmem->UPD_DistThreshldB, anv_av1_brc_dist_thresh_b,
++          sizeof(dmem->UPD_DistThreshldB));
++   memcpy(dmem->UPD_MaxFrameThreshI, anv_av1_brc_max_frame_mult_i,
++          sizeof(dmem->UPD_MaxFrameThreshI));
++   memcpy(dmem->UPD_MaxFrameThreshP, anv_av1_brc_max_frame_mult_p,
++          sizeof(dmem->UPD_MaxFrameThreshP));
++   memcpy(dmem->UPD_MaxFrameThreshB, anv_av1_brc_max_frame_mult_p,
++          sizeof(dmem->UPD_MaxFrameThreshB));
++
++   dmem->UPD_Temporal_Level = 0;
++   dmem->UPD_Lowdelay = rc->vbv_initial_fullness_bits <= input_bits_per_frame * 2;
++
++   dmem->UPD_SLBBSize = ANV_AV1_BRC_SLB_SIZE(num_pic_states);
++   dmem->UPD_AVPPiCStateCmdNum = num_pic_states;
++   dmem->UPD_AVPSegmentStateOffset = ANV_AV1_BRC_SLB_SEGMENT_OFFSET;
++   dmem->UPD_AVPInloopFilterStateOffset = ANV_AV1_BRC_SLB_INLOOP_OFFSET;
++   dmem->UPD_VDEncCmd1Offset = ANV_AV1_BRC_SLB_CMD1_OFFSET;
++   dmem->UPD_VDEncCmd2Offset = ANV_AV1_BRC_SLB_CMD2_OFFSET;
++   dmem->UPD_AVPPicStateOffset = ANV_AV1_BRC_SLB_PIC_STATE_OFFSET;
++   dmem->UPD_VDEncTileSliceStateOffset = 0;
++   dmem->UPD_TileNum = frame->num_tiles;
++
++   dmem->UPD_LoopFilterParamsBitOffset = frame->hdr.loop_filter_bit_offset;
++   dmem->UPD_QIndexBitOffset = frame->hdr.q_index_bit_offset;
++   dmem->UPD_SegmentationBitOffset = frame->hdr.segmentation_bit_offset;
++   dmem->UPD_FrameHdrOBUSizeInBits = frame->hdr.hdr_bits;
++   dmem->UPD_FrameHdrOBUSizeInBytes = (frame->hdr.hdr_bits + 7) >> 3;
++   dmem->UPD_FrameHdrOBUSizeByteOffset = frame->obu_size_byte_offset;
++   dmem->UPD_FrameType = 0;
++   dmem->UPD_ErrorResilientMode = frame->error_resilient;
++   dmem->UPD_IntraOnly = 0;
++   dmem->UPD_PrimaryRefFrame = 0;
++   dmem->UPD_SegOn = frame->segmentation_enabled;
++   dmem->UPD_IsFrameOBU = frame->hdr.frame_obu;
++   dmem->UPD_EnableCDEFUpdate = frame->enable_cdef;
++   dmem->UPD_CDEFParamsBitOffset = frame->hdr.cdef_bit_offset;
++   dmem->UPD_CDEFParamsSizeInBits = frame->hdr.cdef_size_bits;
++   dmem->UPD_EnableLFUpdate = 1;
++   dmem->UPD_DisableCdfUpdate = !frame->primary_ref_none;
++   dmem->UPD_EnableDMAForCdf = 1;
++   dmem->UPD_AdditionalHrdSizeByteCount = 0;
++   dmem->UPD_PaletteOn = 0;
++
++   if (frame->allow_intrabc && frame->is_intra) {
++      dmem->UPD_EnableCDEFUpdate = 0;
++      dmem->UPD_EnableLFUpdate = 0;
++   }
++   dmem->UPD_QMatrixEnabled = frame->using_qmatrix;
++
++   dmem->UPD_MaxNumPAKs = 1;
++   dmem->UPD_PAKPassNum = 0;
++
++   rc->av1_target_fullness += (uint64_t)input_bits_per_frame;
++}
++
++static void
++anv_av1_brc_fill_const_data(bool is_intra, struct anv_huc_av1_brc_const_data *cd)
++{
++   memcpy(cd->CONST_QPAdjTabI, anv_av1_brc_delta_qp_i, sizeof(cd->CONST_QPAdjTabI));
++   memcpy(cd->CONST_QPAdjTabP, anv_av1_brc_delta_qp_p, sizeof(cd->CONST_QPAdjTabP));
++   memcpy(cd->CONST_QPAdjTabB, anv_av1_brc_delta_qp_p, sizeof(cd->CONST_QPAdjTabB));
++   memcpy(cd->CONST_DistQPAdjTabI, anv_av1_brc_dist_delta_qp_i,
++          sizeof(cd->CONST_DistQPAdjTabI));
++   memcpy(cd->CONST_DistQPAdjTabP, anv_av1_brc_dist_delta_qp_p,
++          sizeof(cd->CONST_DistQPAdjTabP));
++   memcpy(cd->CONST_DistQPAdjTabB, anv_av1_brc_dist_delta_qp_p,
++          sizeof(cd->CONST_DistQPAdjTabB));
++   memcpy(cd->CONST_LoopFilterLevelTabLuma, anv_av1_brc_lf_level_luma,
++          sizeof(cd->CONST_LoopFilterLevelTabLuma));
++   memcpy(cd->CONST_LoopFilterLevelTabChroma, anv_av1_brc_lf_level_chroma,
++          sizeof(cd->CONST_LoopFilterLevelTabChroma));
++   memcpy(cd->CONST_ModeCosts,
++          is_intra ? anv_av1_brc_mode_costs_i : anv_av1_brc_mode_costs_p,
++          sizeof(cd->CONST_ModeCosts));
++}
++
++static void
++anv_av1_brc_emit_huc_tail(struct anv_cmd_buffer *cmd)
++{
++   struct anv_video_session *vid = cmd->video.vid;
++   struct anv_state status_state =
++      anv_cmd_buffer_alloc_temporary_state(cmd, 8, 8);
++
++   if (status_state.map == NULL)
++      return;
++
++   anv_batch_emit(&cmd->batch, GENX(MI_STORE_REGISTER_MEM), srm) {
++      srm.RegisterAddress = ANV_HUC_STATUS2_MMIO_OFFSET;
++      srm.AddCSMMIOStartOffset = 1;
++      srm.MemoryAddress = anv_cmd_buffer_temporary_state_address(cmd, status_state);
++   }
++
++   anv_batch_emit(&cmd->batch, GENX(HUC_START), start) {
++      start.LastStreamObject = true;
++   }
++
++   anv_batch_emit(&cmd->batch, GENX(VD_PIPELINE_FLUSH), flush) {
++      flush.AVPPipelineDone = true;
++      flush.AVPPipelineCommandFlush = true;
++      flush.VDCommandMessageParserDone = true;
++   }
++
++   anv_video_emit_mi_flush_dw(cmd, true);
++
++   anv_batch_emit(&cmd->batch, GENX(MI_STORE_REGISTER_MEM), srm) {
++      srm.RegisterAddress = ANV_HUC_STATUS_MMIO_OFFSET;
++      srm.AddCSMMIOStartOffset = 1;
++      srm.MemoryAddress = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_PAK_MMIO_SEM);
++   }
++}
++
++static void
++anv_av1_brc_emit_huc_init(struct anv_cmd_buffer *cmd, struct anv_state dmem_state)
++{
++   struct anv_device *device = cmd->device;
++   struct anv_video_session *vid = cmd->video.vid;
++
++   anv_h265_brc_emit_huc_common(cmd, ANV_HUC_AV1_BRC_INIT_KERNEL_DESCRIPTOR,
++                                anv_cmd_buffer_temporary_state_address(cmd, dmem_state),
++                                sizeof(struct anv_huc_av1_brc_init_dmem));
++
++   anv_batch_emit(&cmd->batch, GENX(HUC_VIRTUAL_ADDR_STATE), va) {
++      struct anv_address history = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_HISTORY);
++
++      va.HUCVirtualAddressRegion[0] = (struct GENX(HUC_VIRTUAL_ADDR_REGION)) {
++         .Address = history,
++         .AddressAttributes = {
++            .MOCS = anv_mocs(device, history.bo, 0),
++         },
++      };
++
++      for (uint32_t i = 1; i < 16; i++) {
++         va.HUCVirtualAddressRegion[i].AddressAttributes = (struct GENX(MEMORYADDRESSATTRIBUTES)) {
++            .MOCS = anv_mocs(device, NULL, 0),
++         };
++      }
++   }
++
++   anv_av1_brc_emit_huc_tail(cmd);
++}
++
++static void
++anv_av1_brc_emit_huc_update(struct anv_cmd_buffer *cmd,
++                            struct anv_state dmem_state,
++                            struct anv_state input_slb_state,
++                            struct anv_state pak_insert_state,
++                            struct anv_state const_data_state)
++{
++   struct anv_device *device = cmd->device;
++   struct anv_video_session *vid = cmd->video.vid;
++
++   anv_h265_brc_emit_huc_common(cmd, ANV_HUC_AV1_BRC_UPDATE_KERNEL_DESCRIPTOR,
++                                anv_cmd_buffer_temporary_state_address(cmd, dmem_state),
++                                sizeof(struct anv_huc_av1_brc_update_dmem));
++
++   anv_batch_emit(&cmd->batch, GENX(HUC_VIRTUAL_ADDR_STATE), va) {
++      struct anv_address regions[16] = { 0 };
++
++      regions[0] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_HISTORY);
++      regions[1] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_VDENC_STATS);
++      regions[3] = anv_cmd_buffer_temporary_state_address(cmd, input_slb_state);
++      regions[4] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_AV1_DATA);
++      regions[5] = anv_cmd_buffer_temporary_state_address(cmd, const_data_state);
++      regions[6] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_EXEC_SLB);
++      regions[7] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_PAK_INFO);
++      regions[8] = anv_cmd_buffer_temporary_state_address(cmd, pak_insert_state);
++      regions[9] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_AV1_PAK_INSERT);
++      regions[10] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_AV1_CDF_IN);
++      regions[11] = anv_brc_mem_addr(vid, ANV_VID_MEM_BRC_AV1_CDF_OUT);
++
++      for (uint32_t i = 0; i < 16; i++) {
++         va.HUCVirtualAddressRegion[i] = (struct GENX(HUC_VIRTUAL_ADDR_REGION)) {
++            .Address = regions[i],
++            .AddressAttributes = {
++               .MOCS = anv_mocs(device, regions[i].bo, 0),
++            },
++         };
++      }
++   }
++
++   anv_av1_brc_emit_huc_tail(cmd);
++}
++
++static void
++anv_av1_brc_emit_slb_start(struct anv_cmd_buffer *cmd, uint32_t mem_idx, uint32_t offset)
++{
++   struct anv_video_session *vid = cmd->video.vid;
++
++   anv_batch_emit(&cmd->batch, GENX(MI_BATCH_BUFFER_START), bbs) {
++      bbs.SecondLevelBatchBuffer = Secondlevelbatch;
++      bbs.AddressSpaceIndicator = ASI_PPGTT;
++      bbs.BatchBufferStartAddress =
++         anv_address_add(anv_brc_mem_addr(vid, mem_idx), offset);
++   }
++}
++
++static struct anv_batch *
++anv_av1_brc_slb_batch(struct anv_cmd_buffer *cmd, struct anv_batch *batch,
++                      struct anv_state slb_state, bool live,
++                      uint32_t offset, uint32_t size,
++                      uint32_t *scratch)
++{
++   memset(batch, 0, sizeof(*batch));
++   if (live) {
++      anv_batch_set_storage(batch,
++                            anv_address_add(anv_cmd_buffer_temporary_state_address(cmd, slb_state),
++                                            offset),
++                            (uint8_t *)slb_state.map + offset, size);
++   } else {
++      anv_batch_set_storage(batch, ANV_NULL_ADDRESS, scratch, size);
++   }
++   return batch;
++}
++#endif
++
+ #endif /* GENX_HUC_BRC_H */
 diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_mi_builder.h b/src/intel/vulkan/genX_mi_builder.h
 --- a/src/intel/vulkan/genX_mi_builder.h
 +++ b/src/intel/vulkan/genX_mi_builder.h
@@ -934,6 +2399,193 @@ diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_image.h b/src/vulkan/runtime
     /* VK_EXT_drm_format_modifier
      *
      * Initialized by vk_image_create/init() to DRM_FORMAT_MOD_INVALID.  It's
+diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.c b/src/vulkan/runtime/vk_video.c
+--- a/src/vulkan/runtime/vk_video.c
++++ b/src/vulkan/runtime/vk_video.c
+@@ -3299,8 +3299,14 @@
+ }
+ 
+ /* Packs a frame header OBU (AV1 spec 5.9.2 uncompressed_header). */
++static uint32_t
++av1_hdr_bit_pos(const struct vl_bitstream_encoder *enc)
++{
++   return enc->offset * 8 + (32 - enc->bits_to_go);
++}
++
+ VkResult
+-vk_video_encode_av1_frame_hdr(const struct vk_video_session_parameters *params,
++vk_video_encode_av1_frame_hdr_layout(const struct vk_video_session_parameters *params,
+                               const StdVideoEncodeAV1PictureInfo *pic_info,
+                               uint32_t base_q_idx,
+                               bool reference_select, bool restoration_support,
+@@ -3308,7 +3314,8 @@
+                               uint32_t frame_width, uint32_t frame_height,
+                               size_t size_limit,
+                               size_t *data_size_ptr,
+-                              void *data_ptr)
++                              void *data_ptr,
++                              struct vk_video_av1_frame_hdr_layout *layout)
+ {
+    struct vl_bitstream_encoder enc;
+    const StdVideoAV1SequenceHeader *seq = &params->av1_enc.seq_hdr.base;
+@@ -3317,8 +3324,8 @@
+    const StdVideoEncodeAV1ExtensionHeader *ext =
+       generate_obu_extension ? pic_info->pExtensionHeader : NULL;
+    uint8_t *size_offset;
+-   uint8_t obu_size_bin[2];
+-   const int num_obu_size_bytes = 2;
++   uint8_t obu_size_bin[4];
++   const int num_obu_size_bytes = layout ? 4 : 2;
+    uint32_t obu_extension_flag = generate_obu_extension;
+    uint32_t temporal_id = ext ? ext->temporal_id : 0;
+    uint32_t spatial_id = ext ? ext->spatial_id : 0;
+@@ -3357,7 +3364,8 @@
+    /* AV1 does not need start code prevention */
+    enc.prevent_start_code = false;
+ 
+-   emit_obu_av1_header(&enc, OBU_FRAME_HEADER, obu_extension_flag, temporal_id, spatial_id);
++   emit_obu_av1_header(&enc, layout && layout->frame_obu ? OBU_FRAME : OBU_FRAME_HEADER,
++                       obu_extension_flag, temporal_id, spatial_id);
+ 
+    /* obu_size, use two bytes for header, the size will be written in afterwards */
+    size_offset = vl_bitstream_get_byte_offset(&enc);
+@@ -3586,6 +3594,8 @@
+    bool diff_uv_delta = false;
+ 
+    /* base_q_idx */
++   if (layout)
++      layout->q_index_bit_offset = av1_hdr_bit_pos(&enc);
+    vl_bitstream_put_bits(&enc, 8, base_q_idx);
+    av1_write_delta_q(&enc, y_dc_delta);
+    if (num_planes > 1) {
+@@ -3613,6 +3623,8 @@
+    /* segmentation_params() (5.9.14) */
+    bool enabled = pic_info->flags.segmentation_enabled;
+ 
++   if (layout)
++      layout->segmentation_bit_offset = av1_hdr_bit_pos(&enc);
+    vl_bitstream_put_bits(&enc, 1, enabled);
+    if (enabled) {
+       bool update_data = true;
+@@ -3668,6 +3680,8 @@
+    }
+ 
+    /* loop_filter_params() (5.9.11) */
++   if (layout)
++      layout->loop_filter_bit_offset = av1_hdr_bit_pos(&enc);
+    if (!coded_lossless && !pic_info->flags.allow_intrabc) {
+       const StdVideoAV1LoopFilter *lf = pic_info->pLoopFilter;
+       uint8_t level0 = lf ? lf->loop_filter_level[0] : 0;
+@@ -3708,6 +3722,8 @@
+    }
+ 
+    /* cdef_params() (5.9.19) */
++   if (layout)
++      layout->cdef_bit_offset = av1_hdr_bit_pos(&enc);
+    if (!coded_lossless && !pic_info->flags.allow_intrabc &&
+        seq->flags.enable_cdef) {
+       const StdVideoAV1CDEF *cdef = pic_info->pCDEF;
+@@ -3725,6 +3741,9 @@
+       }
+    }
+ 
++   if (layout)
++      layout->cdef_size_bits = av1_hdr_bit_pos(&enc) - layout->cdef_bit_offset;
++
+    /* lr_params() (5.9.20) */
+    if (!all_lossless && !pic_info->flags.allow_intrabc &&
+        seq->flags.enable_restoration) {
+@@ -3854,19 +3873,28 @@
+        (show_frame || pic_info->flags.showable_frame))
+       vl_bitstream_put_bits(&enc, 1, 0); /* apply_grain */
+ 
+-   /* trailing_one_bit */
+-   vl_bitstream_rbsp_trailing(&enc);
++   if (layout)
++      layout->hdr_bits = av1_hdr_bit_pos(&enc);
+ 
++   if (layout && layout->frame_obu) {
++      int left = vl_bitstream_get_num_bits_for_byte_align(&enc);
++      if (left)
++         vl_bitstream_put_bits(&enc, left, 0);
++   } else {
++      /* trailing_one_bit */
++      vl_bitstream_rbsp_trailing(&enc);
++   }
++
+    /* obu_size doesn't include the bytes within obu_header or obu_size syntax
+     * element (6.2.1), here we use num_obu_size_bytes for obu_size syntax
+     * which needs to be removed from the size.
+     */
+    uint32_t obu_size = (uint32_t)(vl_bitstream_get_byte_offset(&enc) -
+                                   size_offset - num_obu_size_bytes);
+-   vk_video_encode_av1_code_leb128(obu_size_bin, 2, obu_size);
++   vk_video_encode_av1_code_leb128(obu_size_bin, num_obu_size_bytes, obu_size);
+ 
+    /* update obu_size */
+-   for (int i = 0; i < sizeof(obu_size_bin); i++) {
++   for (int i = 0; i < num_obu_size_bytes; i++) {
+       *(size_offset++) = obu_size_bin[i];
+    }
+ 
+@@ -3874,6 +3902,25 @@
+    *data_size_ptr += vl_bitstream_get_byte_count(&enc);
+ 
+    return VK_SUCCESS;
++}
++
++VkResult
++vk_video_encode_av1_frame_hdr(const struct vk_video_session_parameters *params,
++                              const StdVideoEncodeAV1PictureInfo *pic_info,
++                              uint32_t base_q_idx,
++                              bool reference_select, bool restoration_support,
++                              bool generate_obu_extension,
++                              uint32_t frame_width, uint32_t frame_height,
++                              size_t size_limit,
++                              size_t *data_size_ptr,
++                              void *data_ptr)
++{
++   return vk_video_encode_av1_frame_hdr_layout(params, pic_info, base_q_idx,
++                                               reference_select, restoration_support,
++                                               generate_obu_extension,
++                                               frame_width, frame_height,
++                                               size_limit, data_size_ptr, data_ptr,
++                                               NULL);
+ }
+ 
+ static VkResult
+diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.h b/src/vulkan/runtime/vk_video.h
+--- a/src/vulkan/runtime/vk_video.h
++++ b/src/vulkan/runtime/vk_video.h
+@@ -398,6 +398,28 @@
+                               size_t *data_size_ptr,
+                               void *data_ptr);
+ 
++struct vk_video_av1_frame_hdr_layout {
++   bool frame_obu;
++   uint32_t q_index_bit_offset;
++   uint32_t segmentation_bit_offset;
++   uint32_t loop_filter_bit_offset;
++   uint32_t cdef_bit_offset;
++   uint32_t cdef_size_bits;
++   uint32_t hdr_bits;
++};
++
++VkResult
++vk_video_encode_av1_frame_hdr_layout(const struct vk_video_session_parameters *params,
++                                     const StdVideoEncodeAV1PictureInfo *pic_info,
++                                     uint32_t base_q_idx,
++                                     bool reference_select, bool restoration_support,
++                                     bool generate_obu_extension,
++                                     uint32_t frame_width, uint32_t frame_height,
++                                     size_t size_limit,
++                                     size_t *data_size_ptr,
++                                     void *data_ptr,
++                                     struct vk_video_av1_frame_hdr_layout *layout);
++
+ VkResult
+ vk_video_is_profile_supported(const VkVideoProfileInfoKHR *video_profile);
+ 
 diff -ruN -x build -x arcxe a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
 --- a/src/vulkan/wsi/meson.build
 +++ b/src/vulkan/wsi/meson.build

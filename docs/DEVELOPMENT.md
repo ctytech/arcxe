@@ -477,8 +477,8 @@ tests/video/encode.sh <ffmpeg with Vulkan> <reference ffmpeg> <driver directory>
 `decode.sh` passes a clip when its frames came from the card (it asks for them on the card and fetches them, and
 counts the decoders' interrupts in the kext) and each has the hash of the software decode's; `encode.sh` passes an
 encoder when a software decoder reads its stream without complaint and the picture's PSNR against the source is
-at least 36 dB; with the HuC loaded it also asks the H.264 and H.265 encoders for 4 Mbit/s, constant and variable,
-and passes them within 30% of it. H.265 clips are refused by Mesa without the HuC firmware and VP9 clips always,
+at least 36 dB; with the HuC loaded it also asks each encoder for 4 Mbit/s, constant and variable, and passes
+it within 30% of that. H.265 clips are refused by Mesa without the HuC firmware and VP9 clips always,
 which the script reports as a failure of that clip. A decode that the card never finishes is ended after `VIDEO_TEST_SECONDS` (120); the kext takes such
 a context away after five seconds by itself.
 
@@ -494,7 +494,7 @@ are built from `video/` with FFmpeg's source, which this repository does not hol
 build/build_vt.sh out/anv-video/libvulkan_intel.dylib out/vt
 ```
 
-That builds FFmpeg's two libraries with only the three decoders and the two encoders in them (kept for the
+That builds FFmpeg's two libraries with only the three decoders and the three encoders in them (kept for the
 next run), then `out/vt/ArcXeVideo.bundle` and the test tools `out/vt/arcxe-vt` and `out/vt/arcxe-vtenc`. The
 bundle is not installed by itself; it goes into the Metal bundle, and with that to the machine:
 
@@ -525,9 +525,9 @@ line per picture (display time and MD5, the bytes ffmpeg's `-f framemd5` hashes 
 switches for what a session is asked (`--no-hardware`, `--require-hardware`, `--async`, `--temporal`, `--bgra`,
 `--skip`, `--repeat`, `--no-hash` for timing).
 
-`vt_encode.sh` encodes each clip to H.264 and to H.265 at the default quality, at an average and at a constant
-bit rate, with a key picture asked for every 25 pictures and with the bit rate changed twice on the way (a
-10-bit clip to H.265 Main 10 only). A case passes when the encoder was a hardware one, every picture came back
+`vt_encode.sh` encodes each clip to H.264, to H.265 and to AV1 at the default quality, at an average and at a
+constant bit rate, with a key picture asked for every 25 pictures and with the bit rate changed twice on the way
+(a 10-bit clip to H.265 Main 10 and to AV1 only). A case passes when the encoder was a hardware one, every picture came back
 once as a sample before its call returned, the file that `arcxe-vtenc` wrote decodes in software without
 complaint to as many pictures as went in, at 36 dB or more against the source (33 at a bit rate), the bit rate
 is within 30% of what was asked, the key pictures are where they were asked for, and the kext has no context

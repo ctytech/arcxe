@@ -1009,6 +1009,57 @@ readings are in `out/readings/ws-metal3-2026-12-05` of the development machine.
 - **The screen**: no session saw it. The machine's owner looked at the desktop on the last of that day's boots
   (Metal3) and found it right.
 
+### What the card showed with AV1 at a bit rate
+
+2026-12-06, the A750 in the second PC (macOS 26.7.3, the desktop on the card), ArcXe 0.30.0 with `media=1` and the
+HuC loaded; Mesa `90a959eb` with the project's patch and all codecs, the ffmpeg 8.0 built there with Vulkan,
+ffmpeg 9.1 as the software decoder and the measure. The clips are the test pattern of `tests/video/make_clips.sh`
+(moving, with noise in every picture, so hard on an encoder), 1920 x 1080 at 30 pictures a second unless said, ten
+seconds unless said. No kext was changed; the PC was restarted once, for the Metal bundle with the new encoder.
+
+- **The first run** asked ffmpeg's `av1_vulkan` for a constant 4,000 kbit/s over two seconds and got 4,264, a
+  stream a software decoder read without complaint. In its headers: the quantizer 121, 121, 127 in the first
+  three pictures where the driver had been handed 128, loop filter levels 13, 13, 7, 7 where ffmpeg had written
+  zeros and so two more of them than the header had held, each picture one frame OBU with its size in four bytes.
+  The same encoder at a constant quantizer gave the bytes it had given before the change.
+- **The motion search without references**, which that run made plain: a predicted picture of 51 KB after a key
+  picture of 58 KB. With the references named: 23 KB. At quantizer 160, 6,609 kbit/s at 34.3 dB before and 3,251
+  at 35.1 dB after; at quantizer 96 over two seconds, 5,410,925 bytes at 40.7 dB before and 4,010,542 at 40.3
+  after (H.264 at 24: 4,303,881 at 41.0; H.265: 4,234,884 at 41.2).
+- **Rates, constant**: 2,000 asked, 2,007 came; 4,000, 4,052 (35.5 dB; before the references 33.7); 8,000, 8,035
+  (36.8; before 34.9); 20,000, 20,030. H.265 on the same clip: 3,943 at 36.7 dB and 7,984 at 38.0. **Average**,
+  with a peak half as high again or twice: 2,000, 2,059 (34.5 dB); 4,000, 4,044; 8,000, 8,090.
+- **Other sizes**: 1280 x 720 at 2,000, 1,988 (39.4 dB); 640 x 360 at an average 600, 626 (39.7); 3840 x 2160 at
+  12,000 over two seconds, 11,933 (40.2), and at quantizer 128, 17,823 (40.8). **10 bits** (four seconds): 4,000,
+  4,054; an average 8,000, 8,290. **A key picture every 300**: 3,993.
+- **Two minutes** at a constant 6,000: 3,600 pictures, 6,062 kbit/s; the twelve stretches of ten seconds between
+  5,922 and 6,249; no complaint from the decoder; no engine context left.
+- **Every picture a key picture**: 20,000 asked, 25,978 came; 40,000, 50,120; H.265, 22,389 of 20,000. The first
+  ten pictures are three times their share, the HuC then settles at about a sixth over.
+- **The HuC's rounding of its own** (a switch in what it is handed, which Intel's driver sets): 35.44 dB where
+  35.46 without. Left off.
+- **ffmpeg's B-pictures** (`-bf 2`, its default for this encoder): 200 pictures decode of 300 and their times
+  are wrong, at a constant quantizer and at a rate, and the same with the Mesa of before this work; H.265 with
+  `-bf 2` is whole. The stream lacks the headers that show a picture encoded earlier. Not looked into.
+- **`tests/video/encode.sh`** with that Mesa: nine cases passed, AV1's 4,183 (constant) and 4,313 (average) of
+  4,000 at 37.0 dB beside H.264's 4,450 and 4,511 at 37.3 and H.265's 4,165 at 38.0. `decode.sh`: the seven clips
+  as before.
+- **Through VideoToolbox** (`tests/video/vt_encode.sh`, the bundle named and then installed): 49 cases over four
+  clips passed, 17 of them AV1. At the default quality (quantizer 104) 42.1 to 45.2 dB; 1080p: 13,247 kbit/s at
+  42.1 dB where H.264 has 12,747 at 43.8. At a bit rate, average and constant: 1,894 and 1,824 of 1,843 for 720p
+  (41.6 and 41.5 dB), 4,286 and 4,105 of 4,147 for 1080p (38.0 and 37.9; H.264 38.4, H.265 39.4 and 39.6),
+  17,947 and 16,400 of 16,588 for 2160p (45.2 and 45.0). A key picture every 25 where asked and nowhere else; the
+  rate doubled and quartered on the way; 10-bit pictures at the default quality 44.3 dB and at 4,147, 4,304
+  (36.7 dB). The file AVFoundation wrote of the samples says AV1 Main and decodes to 120 pictures of 120. A 1080p
+  picture takes 2.6 ms to encode; the whole tool ran at 190 pictures a second. Three at once, each in its own
+  process: the same file three times, the second decoder's interrupts counted.
+- **Installed**: the Metal bundle of release 0.29.0's parts with this video part in it, one restart. A program
+  that only asks Metal for its devices then has the AV1 encoder: 19 encode cases and three decode clips passed,
+  and the Metal test program's 3,096 checks.
+- **Not looked at**: more than one tile a picture; a second encode of a picture when the HuC asks for one; AV1
+  at a bit rate without the HuC (the VideoToolbox encoder then falls back to a constant quantizer, which was
+  seen for H.264 and H.265 only); any program but ffmpeg and the project's test program; a sleep while encoding.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

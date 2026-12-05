@@ -12,7 +12,7 @@
 #                             library of shaders). It is LGPL-3.0-or-later: its licence texts go in with it.
 #   VIDEO=<ArcXeVideo.bundle>               put the card's VideoToolbox decoder and encoder into the bundle, as
 #                             build/build_vt.sh writes them: a process that gets a Metal device then also has
-#                             H.264, H.265 and AV1 decoded and H.264 and H.265 encoded by the card
+#                             H.264, H.265 and AV1 decoded and encoded by the card
 #                             (docs/HOW-IT-WORKS.md "VideoToolbox"). It holds FFmpeg's libraries
 #                             (LGPL-2.1-or-later) and a Mesa of its own with the video codecs; its licence texts are in it.
 #

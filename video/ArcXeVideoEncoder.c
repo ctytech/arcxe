@@ -1,11 +1,12 @@
 /*
- * ArcXeVideoEncoder: a VideoToolbox encoder on the card's video engines, for H.264 and H.265.
+ * ArcXeVideoEncoder: a VideoToolbox encoder on the card's video engines, for H.264, H.265 and AV1.
  *
  * A program that asks VideoToolbox to compress video gets an object made by ArcXeVideoEncoder_CreateInstance
  * below, in its own process (video/ArcXeVideoRegister.c is how VideoToolbox comes to know of it), sets
  * properties on it and hands it one pixel buffer after the other. The way to the card is the one
- * tests/video/encode.sh proved with the ffmpeg program: FFmpeg's h264_vulkan and hevc_vulkan write the
- * parameter sets and slice headers and keep the reference pictures, Mesa's driver builds the engine's commands,
+ * tests/video/encode.sh proved with the ffmpeg program: FFmpeg's h264_vulkan, hevc_vulkan and av1_vulkan write the
+ * parameter sets and slice headers (for AV1: the sequence header, and Mesa's driver the frame headers) and keep
+ * the reference pictures, Mesa's driver builds the engine's commands,
  * the kext's video engine runs them. What this file adds is VideoToolbox's side (video/vt_abi.h): its
  * properties turned into an encoder's settings, a pixel buffer put into the card's memory, and the bytes that
  * come back made into the sample buffer a program expects.
@@ -25,6 +26,9 @@
  *
  * FFmpeg writes a stream with start codes and its parameter sets in front; a program gets what Apple's encoders
  * give: each unit behind its length, the parameter sets in the format description and not in the samples.
+ * AV1 has no start codes: a packet is a row of OBUs, each with its size, and so is a sample; the format
+ * description carries the sequence header in an "av1C" record, as a file's sample entry does, and a key
+ * picture's sample begins with the sequence header as well. Temporal delimiters and padding are left out.
  *
  * The rate control of these encoders is the HuC firmware's. Without it Mesa has a constant quantizer only: an
  * encoder that cannot be opened at a bit rate is opened at a constant quantizer instead, and says so
@@ -122,6 +126,7 @@ static enum AVCodecID ve_codec_id(FourCharCode codec)
     switch (codec) {
     case 'avc1': return AV_CODEC_ID_H264;
     case 'hvc1': return AV_CODEC_ID_HEVC;
+    case 'av01': return AV_CODEC_ID_AV1;
     default:     return AV_CODEC_ID_NONE;
     }
 }
@@ -148,7 +153,8 @@ static int ve_format_full_range(OSType format)
 /*
  * The pixel buffers this encoder takes: two planes, 4:2:0, at the session's size. VideoToolbox converts what
  * the program hands in. H.264 is 8 bits here; H.265 takes 8 or 10 and makes Main or Main 10 of them, unless
- * the program named the profile, in which case the buffers are asked for at that depth.
+ * the program named the profile, in which case the buffers are asked for at that depth. AV1 takes 8 or 10: its
+ * Main profile has both.
  */
 static OSStatus ve_set_buffer_attributes(struct ve *e)
 {
@@ -216,6 +222,305 @@ static int ve_unit_is_parameters(enum AVCodecID id, const uint8_t *unit)
     }
 }
 
+/* ---- AV1: a row of OBUs ------------------------------------------------------------------------------------- */
+
+#define VE_OBU_SEQUENCE_HEADER 1
+#define VE_OBU_TEMPORAL_DELIMITER 2
+#define VE_OBU_TILE_LIST 8
+#define VE_OBU_PADDING 15
+
+/*
+ * The next OBU of a row of them, from *pos on: its type, where it begins (its header) and how long it is with
+ * header and size, and where what it holds begins and how long that is. 0 at the end or at a damaged one.
+ */
+static int ve_next_obu(const uint8_t *d, size_t n, size_t *pos, int *type, const uint8_t **obu, size_t *obu_len,
+                       const uint8_t **payload, size_t *payload_len)
+{
+    size_t i = *pos, size = 0;
+    int has_size;
+
+    if (i >= n || (d[i] & 0x80))
+        return 0;
+    *obu = d + i;
+    *type = (d[i] >> 3) & 15;
+    has_size = (d[i] >> 1) & 1;
+    i += (d[i] & 4) ? 2 : 1;
+    if (i > n)
+        return 0;
+    if (has_size) {
+        int shift = 0, more = 1;
+
+        while (more) {
+            if (i >= n || shift > 28)
+                return 0;
+            size |= (size_t)(d[i] & 0x7f) << shift;
+            more = d[i++] & 0x80;
+            shift += 7;
+        }
+        if (size > n - i)
+            return 0;
+    } else {
+        size = n - i;
+    }
+    *payload = d + i;
+    *payload_len = size;
+    *obu_len = (size_t)(d + i + size - *obu);
+    *pos = i + size;
+    return 1;
+}
+
+struct ve_bits {
+    const uint8_t *d;
+    size_t bits, at;
+};
+
+/* The next count bits, first bit highest; zeros past the end. */
+static uint32_t ve_bits(struct ve_bits *b, int count)
+{
+    uint32_t v = 0;
+
+    while (count-- > 0) {
+        v <<= 1;
+        if (b->at < b->bits)
+            v |= (b->d[b->at >> 3] >> (7 - (b->at & 7))) & 1;
+        b->at++;
+    }
+    return v;
+}
+
+/* AV1's uvlc(): as many zeros as there are bits after the one that ends them. */
+static void ve_skip_uvlc(struct ve_bits *b)
+{
+    int zeros = 0;
+
+    while (b->at < b->bits && !ve_bits(b, 1))
+        zeros++;
+    if (zeros < 32)
+        ve_bits(b, zeros);
+}
+
+/*
+ * The four bytes an "av1C" record begins with, read out of a sequence header (AV1's specification, 5.5; the
+ * record: AV1 Codec ISO Media File Format Binding, 2.3): profile, level and tier of the first operating point,
+ * and what the pictures are made of. 0 if the header ends before that was said.
+ */
+static int ve_av1c_head(const uint8_t *seq, size_t len, uint8_t head[4])
+{
+    struct ve_bits b = { seq, len * 8, 0 };
+    uint32_t profile, level = 0, tier = 0, reduced, high_bitdepth, twelve = 0, mono = 0, sub_x = 1, sub_y = 1, position = 0;
+    uint32_t model = 0, delay = 0, model_length = 0, order_hint, n;
+
+    profile = ve_bits(&b, 3);
+    ve_bits(&b, 1);                                             /* still_picture */
+    reduced = ve_bits(&b, 1);
+    if (reduced) {
+        level = ve_bits(&b, 5);
+    } else {
+        if (ve_bits(&b, 1)) {                                   /* timing_info_present_flag */
+            ve_bits(&b, 32);
+            ve_bits(&b, 32);
+            if (ve_bits(&b, 1))
+                ve_skip_uvlc(&b);
+            model = ve_bits(&b, 1);
+            if (model) {
+                model_length = ve_bits(&b, 5) + 1;
+                ve_bits(&b, 32);
+                ve_bits(&b, 10);
+            }
+        }
+        delay = ve_bits(&b, 1);
+        n = ve_bits(&b, 5) + 1;
+        for (uint32_t i = 0; i < n; i++) {
+            uint32_t l, t = 0;
+
+            ve_bits(&b, 12);
+            l = ve_bits(&b, 5);
+            if (l > 7)
+                t = ve_bits(&b, 1);
+            if (model && ve_bits(&b, 1)) {
+                ve_bits(&b, (int)model_length);
+                ve_bits(&b, (int)model_length);
+                ve_bits(&b, 1);
+            }
+            if (delay && ve_bits(&b, 1))
+                ve_bits(&b, 4);
+            if (i == 0) {
+                level = l;
+                tier = t;
+            }
+        }
+    }
+    n = ve_bits(&b, 4) + 1;                                     /* the bits of a width, of a height */
+    n += ve_bits(&b, 4) + 1;
+    ve_bits(&b, (int)n);
+    if (!reduced && ve_bits(&b, 1))                             /* frame_id_numbers_present_flag */
+        ve_bits(&b, 7);
+    ve_bits(&b, 3);                                             /* 128x128, filter intra, intra edge filter */
+    if (!reduced) {
+        ve_bits(&b, 4);                                         /* interintra, masked, warped, dual filter */
+        order_hint = ve_bits(&b, 1);
+        if (order_hint)
+            ve_bits(&b, 2);
+        n = ve_bits(&b, 1) ? 2 : ve_bits(&b, 1);                /* seq_force_screen_content_tools */
+        if (n > 0 && !ve_bits(&b, 1))
+            ve_bits(&b, 1);
+        if (order_hint)
+            ve_bits(&b, 3);
+    }
+    ve_bits(&b, 3);                                             /* superres, cdef, restoration */
+    high_bitdepth = ve_bits(&b, 1);
+    if (profile == 2 && high_bitdepth)
+        twelve = ve_bits(&b, 1);
+    if (profile != 1)
+        mono = ve_bits(&b, 1);
+    n = 0;
+    if (ve_bits(&b, 1)) {                                       /* color_description_present_flag */
+        n = ve_bits(&b, 24);
+    }
+    if (mono) {
+        ve_bits(&b, 1);
+    } else if (n == ((1u << 16) | (13u << 8) | 0)) {            /* sRGB: 4:4:4 */
+        sub_x = sub_y = 0;
+    } else {
+        ve_bits(&b, 1);                                         /* color_range */
+        if (profile == 1) {
+            sub_x = sub_y = 0;
+        } else if (profile == 2 && twelve) {
+            sub_x = ve_bits(&b, 1);
+            sub_y = sub_x ? ve_bits(&b, 1) : 0;
+        } else if (profile == 2) {
+            sub_y = 0;
+        }
+        if (sub_x && sub_y)
+            position = ve_bits(&b, 2);
+    }
+    if (b.at > b.bits)
+        return 0;
+    head[0] = 0x81;
+    head[1] = (uint8_t)(profile << 5 | level);
+    head[2] = (uint8_t)(tier << 7 | high_bitdepth << 6 | twelve << 5 | mono << 4 | sub_x << 3 | sub_y << 2 | position);
+    head[3] = 0;
+    return 1;
+}
+
+/* AV1's format description: the "av1C" record of the sequence header the open encoder wrote at its start. */
+static OSStatus ve_make_format_av1(struct ve *e)
+{
+    const uint8_t *obu, *payload, *seq = NULL;
+    size_t obu_len, payload_len, seq_len = 0, pos = 0;
+    uint8_t head[4];
+    int type;
+    CFMutableDataRef record;
+    CFDictionaryRef atoms, extensions;
+    CMVideoFormatDescriptionRef own = NULL;
+    const void *key, *value;
+    OSStatus err;
+
+    while (ve_next_obu(e->avctx->extradata, (size_t)e->avctx->extradata_size, &pos, &type, &obu, &obu_len, &payload, &payload_len)) {
+        if (type == VE_OBU_SEQUENCE_HEADER && ve_av1c_head(payload, payload_len, head)) {
+            seq = obu;
+            seq_len = obu_len;
+            break;
+        }
+    }
+    if (!seq || !(record = CFDataCreateMutable(NULL, 0)))
+        return kVTVideoEncoderMalfunctionErr;
+    CFDataAppendBytes(record, head, 4);
+    CFDataAppendBytes(record, seq, (CFIndex)seq_len);
+    key = CFSTR("av1C");
+    value = record;
+    atoms = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    key = kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms;
+    value = atoms;
+    extensions = CFDictionaryCreate(NULL, &key, &value, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    /* VideoToolbox makes the session's own of it: with what the session knows besides (colour, shape). */
+    err = VTEncoderSessionCreateVideoFormatDescription(e->session, e->codec, e->width, e->height, extensions, &own);
+    if (err || !own)
+        err = CMVideoFormatDescriptionCreate(NULL, e->codec, e->width, e->height, extensions, &own);
+    CFRelease(extensions);
+    CFRelease(atoms);
+    CFRelease(record);
+    if (err || !own)
+        return err ? err : kVTVideoEncoderMalfunctionErr;
+    if (e->format)
+        CFRelease(e->format);
+    e->format = own;
+    return noErr;
+}
+
+/* Does an OBU of this type go into a sample? */
+static int ve_obu_kept(int type)
+{
+    return type != VE_OBU_TEMPORAL_DELIMITER && type != VE_OBU_PADDING && type != VE_OBU_TILE_LIST;
+}
+
+/*
+ * An AV1 packet of the encoder's as a sample: its OBUs but for delimiters and padding; a key picture's begins
+ * with the sequence header, the encoder's own if the packet has one and the one of its start otherwise.
+ */
+static OSStatus ve_make_sample_av1(struct ve *e, const AVPacket *pkt, const struct ve_pending *p, CMSampleBufferRef *out)
+{
+    const int key = (pkt->flags & AV_PKT_FLAG_KEY) != 0;
+    const uint8_t *obu, *payload;
+    size_t obu_len, payload_len, pos = 0, total = 0, at = 0, lead = 0;
+    int type, has_sequence = 0, has_picture = 0;
+    CMBlockBufferRef block = NULL;
+    CMSampleBufferRef sample = NULL;
+    CMSampleTimingInfo timing = { p->duration, p->pts, kCMTimeInvalid };
+    CFArrayRef attachments;
+    char *bytes = NULL;
+    OSStatus err;
+
+    while (ve_next_obu(pkt->data, (size_t)pkt->size, &pos, &type, &obu, &obu_len, &payload, &payload_len)) {
+        if (!ve_obu_kept(type))
+            continue;
+        if (type == VE_OBU_SEQUENCE_HEADER)
+            has_sequence = 1;
+        else
+            has_picture = 1;
+        total += obu_len;
+    }
+    if (pos != (size_t)pkt->size || !has_picture)
+        return kVTVideoEncoderMalfunctionErr;
+    if (key && !has_sequence)
+        total += lead = (size_t)e->avctx->extradata_size;
+    err = CMBlockBufferCreateWithMemoryBlock(NULL, NULL, total, kCFAllocatorDefault, NULL, 0, total,
+                                             kCMBlockBufferAssureMemoryNowFlag, &block);
+    if (!err)
+        err = CMBlockBufferGetDataPointer(block, 0, NULL, NULL, &bytes);
+    if (err || !bytes) {
+        if (block)
+            CFRelease(block);
+        return err ? err : kVTAllocationFailedErr;
+    }
+    if (lead) {
+        memcpy(bytes, e->avctx->extradata, lead);
+        at = lead;
+    }
+    pos = 0;
+    while (ve_next_obu(pkt->data, (size_t)pkt->size, &pos, &type, &obu, &obu_len, &payload, &payload_len)) {
+        if (!ve_obu_kept(type))
+            continue;
+        memcpy(bytes + at, obu, obu_len);
+        at += obu_len;
+    }
+    err = CMSampleBufferCreateReady(NULL, block, e->format, 1, 1, &timing, 1, &total, &sample);
+    CFRelease(block);
+    if (err || !sample)
+        return err ? err : kVTAllocationFailedErr;
+    attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+    if (attachments && CFArrayGetCount(attachments) > 0) {
+        CFMutableDictionaryRef a = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+
+        CFDictionarySetValue(a, kCMSampleAttachmentKey_DependsOnOthers, key ? kCFBooleanFalse : kCFBooleanTrue);
+        if (!key)
+            CFDictionarySetValue(a, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+    }
+    e->bytes += total;
+    *out = sample;
+    return noErr;
+}
+
 /* The format description of what the open encoder writes, from the parameter sets it wrote at its start. */
 static OSStatus ve_make_format(struct ve *e)
 {
@@ -225,6 +530,8 @@ static OSStatus ve_make_format(struct ve *e)
     CMVideoFormatDescriptionRef plain = NULL, own = NULL;
     OSStatus err;
 
+    if (e->id == AV_CODEC_ID_AV1)
+        return ve_make_format_av1(e);
     while (n < 16 && ve_next_unit(e->avctx->extradata, (size_t)e->avctx->extradata_size, &pos, &unit, &len)) {
         if (e->id == AV_CODEC_ID_H264 ? ((unit[0] & 0x1f) == 7 || (unit[0] & 0x1f) == 8)
                                       : (((unit[0] >> 1) & 0x3f) >= 32 && ((unit[0] >> 1) & 0x3f) <= 34)) {
@@ -265,6 +572,8 @@ static OSStatus ve_make_sample(struct ve *e, const AVPacket *pkt, const struct v
     char *bytes = NULL;
     OSStatus err;
 
+    if (e->id == AV_CODEC_ID_AV1)
+        return ve_make_sample_av1(e, pkt, p, out);
     while (ve_next_unit(pkt->data, (size_t)pkt->size, &pos, &unit, &len))
         if (!ve_unit_is_parameters(e->id, unit))
             total += 4 + len;
@@ -343,12 +652,16 @@ static int ve_gop(const struct ve_wish *w)
     return gop < 1 ? 1 : gop;
 }
 
-/* A quality from 0 to 1 as a quantizer: 1 is 18, a half is 32, 0 is 46. */
-static int ve_qp(const struct ve_wish *w)
+/*
+ * A quality from 0 to 1 as a quantizer: 1 is 18, a half is 32, 0 is 46. AV1 counts its quantizer from 0 to 255
+ * and in steps a quarter as large: four times that.
+ */
+static int ve_qp(const struct ve *e)
 {
-    if (w->quality < 0)
-        return VE_DEFAULT_QP;
-    return (int)lrint(46.0 - 28.0 * (w->quality > 1 ? 1 : w->quality));
+    const struct ve_wish *w = &e->wish;
+    const int qp = w->quality < 0 ? VE_DEFAULT_QP : (int)lrint(46.0 - 28.0 * (w->quality > 1 ? 1 : w->quality));
+
+    return e->id == AV_CODEC_ID_AV1 ? 4 * qp : qp;
 }
 
 static const char *ve_profile_word(int profile)
@@ -366,7 +679,7 @@ static OSStatus ve_open_encoder(struct ve *e, OSType format)
 {
     const struct ve_wish *w = &e->wish;
     const int depth = ve_format_depth(format);
-    const char *name = e->id == AV_CODEC_ID_H264 ? "h264_vulkan" : "hevc_vulkan";
+    const char *name = e->id == AV_CODEC_ID_H264 ? "h264_vulkan" : e->id == AV_CODEC_ID_HEVC ? "hevc_vulkan" : "av1_vulkan";
     const AVCodec *codec = avcodec_find_encoder_by_name(name);
     const double fps = ve_fps(w);
     const int gop = ve_gop(w);
@@ -378,8 +691,10 @@ static OSStatus ve_open_encoder(struct ve *e, OSType format)
         return kVTVideoEncoderMalfunctionErr;
     if (e->id == AV_CODEC_ID_H264)
         profile = w->profile != AV_PROFILE_UNKNOWN ? w->profile : AV_PROFILE_H264_HIGH;
-    else
+    else if (e->id == AV_CODEC_ID_HEVC)
         profile = depth == 10 ? AV_PROFILE_HEVC_MAIN_10 : AV_PROFILE_HEVC_MAIN;
+    else
+        profile = AV_PROFILE_AV1_MAIN;
 
     e->frames = av_hwframe_ctx_alloc(e->device);
     if (!e->frames)
@@ -428,7 +743,7 @@ static OSStatus ve_open_encoder(struct ve *e, OSType format)
             av_opt_set(c->priv_data, "rc_mode", w->constant ? "cbr" : "vbr", 0);
         } else {
             av_opt_set(c->priv_data, "rc_mode", "cqp", 0);
-            av_opt_set_int(c->priv_data, "qp", ve_qp(w), 0);
+            av_opt_set_int(c->priv_data, "qp", ve_qp(e), 0);
         }
         if (!c->hw_frames_ctx || (r = avcodec_open2(c, codec, NULL)) < 0) {
             axv_log("encoder: %s does not open%s: %s", name, with_rate ? " at a bit rate" : "", av_err2str(r));
@@ -438,13 +753,13 @@ static OSStatus ve_open_encoder(struct ve *e, OSType format)
         e->avctx = c;
         if (w->bitrate > 0 && !with_rate)
             axv_log("encoder: %lld kbit/s was asked for and cannot be had; a constant quantizer of %d instead",
-                    (long long)(w->bitrate / 1000), ve_qp(w));
+                    (long long)(w->bitrate / 1000), ve_qp(e));
         if (with_rate)
             axv_log("encoder: %s %s, %d bits, %s bit rate %lld kbit/s, a key picture every %d, %.3f pictures a second", name,
                     ve_profile_word(profile), depth, w->constant ? "constant" : "average", (long long)(w->bitrate / 1000), gop, fps);
         else
             axv_log("encoder: %s %s, %d bits, constant quantizer %d, a key picture every %d, %.3f pictures a second", name,
-                    ve_profile_word(profile), depth, ve_qp(w), gop, fps);
+                    ve_profile_word(profile), depth, ve_qp(e), gop, fps);
         break;
     }
     if (!e->avctx || !e->avctx->extradata || ve_make_format(e) != noErr) {
@@ -583,14 +898,16 @@ static void ve_drain(struct ve *e, struct ve_out *outs, unsigned *n_outs)
 static OSStatus ve_start_session(VTVideoEncoderRef enc, VTVideoEncoderSession session, CMVideoDimensions dim)
 {
     struct ve *e = ve_of(enc);
-    const int limit = e->id == AV_CODEC_ID_H264 ? 4096 : 8192;
+    const int limit = e->id == AV_CODEC_ID_HEVC ? 8192 : 4096;
+    /* an AV1 picture is one tile here, and a tile is at most 4096 wide and 4096 x 2304 large */
+    const int too_large = e->id == AV_CODEC_ID_AV1 && (int64_t)dim.width * dim.height > 4096 * 2304;
     OSStatus err;
 
     pthread_mutex_lock(&e->lock);
     e->session = session;
     e->width = dim.width;
     e->height = dim.height;
-    if (dim.width < 32 || dim.height < 32 || dim.width > limit || dim.height > limit || (dim.width & 1) || (dim.height & 1)) {
+    if (dim.width < 32 || dim.height < 32 || dim.width > limit || dim.height > limit || too_large || (dim.width & 1) || (dim.height & 1)) {
         axv_log("encoder: not taken: %d x %d", dim.width, dim.height);
         err = kVTVideoEncoderNotAvailableNowErr;
     } else if (!e->device && !(e->device = axv_device_get())) {
@@ -722,10 +1039,10 @@ static CFStringRef ve_profile_name(const struct ve *e)
  */
 static OSStatus ve_copy_supported_properties(VTVideoEncoderRef enc, CFDictionaryRef *out)
 {
-    static CFDictionaryRef lists[2];
+    static CFDictionaryRef lists[3];
     static pthread_mutex_t lists_lock = PTHREAD_MUTEX_INITIALIZER;
     struct ve *e = ve_of(enc);
-    const int which = e->id == AV_CODEC_ID_H264 ? 0 : 1;
+    const int which = e->id == AV_CODEC_ID_H264 ? 0 : e->id == AV_CODEC_ID_HEVC ? 1 : 2;
 
     if (!out)
         return kVTParameterErr;
@@ -749,8 +1066,10 @@ static OSStatus ve_copy_supported_properties(VTVideoEncoderRef enc, CFDictionary
         CFDictionaryRef readable = CFDictionaryCreate(NULL, &k, &ro, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         CFMutableDictionaryRef d = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
 
+        /* AV1 has one profile here, and VideoToolbox no names for AV1's */
         for (size_t i = 0; i < sizeof(set) / sizeof(set[0]); i++)
-            if (which == 0 || set[i] != kVTCompressionPropertyKey_H264EntropyMode)
+            if ((which == 0 || set[i] != kVTCompressionPropertyKey_H264EntropyMode) &&
+                (which != 2 || set[i] != kVTCompressionPropertyKey_ProfileLevel))
                 CFDictionarySetValue(d, set[i], settable);
         for (size_t i = 0; i < sizeof(read) / sizeof(read[0]); i++)
             CFDictionarySetValue(d, read[i], readable);
@@ -821,7 +1140,9 @@ static OSStatus ve_set_property(CMBaseObjectRef obj, CFStringRef key, CFTypeRef 
             CFRelease(*said);
         *said = value ? CFRetain(value) : NULL;
     }
-    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
+    if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && e->id == AV_CODEC_ID_AV1) {
+        err = kVTPropertyNotSupportedErr;
+    } else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel)) {
         if (!value) {
             w->profile = AV_PROFILE_UNKNOWN;
             w->depth = 0;
@@ -955,7 +1276,7 @@ static OSStatus ve_copy_property(CMBaseObjectRef obj, CFStringRef key, CFAllocat
         v = CFRetain(kCFBooleanTrue);
     else if (CFEqual(key, kVTCompressionPropertyKey_NumberOfPendingFrames))
         v = ve_number_of(e->count, 1);
-    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel))
+    else if (CFEqual(key, kVTCompressionPropertyKey_ProfileLevel) && e->id != AV_CODEC_ID_AV1)
         v = CFRetain(ve_profile_name(e));
     else if (CFEqual(key, kVTCompressionPropertyKey_AverageBitRate))
         v = ve_number_of(w->constant ? 0 : (double)w->bitrate, 1);

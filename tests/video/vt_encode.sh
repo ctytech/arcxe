@@ -13,7 +13,7 @@
 #   <ffmpeg>              an ffmpeg with software decoders (Homebrew's): it decodes both files and measures
 #   VIDEO_TEST_SECONDS    how long one encode may take (120)
 #
-# For each clip, to H.264 and to H.265: at the default quality, at an average bit rate, at a constant bit rate,
+# For each clip, to H.264, to H.265 and to AV1: at the default quality, at an average bit rate, at a constant bit rate,
 # with a key picture asked for every 25 pictures, and with the bit rate changed on the way. A case passes when
 #   - VideoToolbox says the session's encoder is a hardware one, and the kext counted the engines' interrupts;
 #   - every picture came back once, as a sample, before the call that handed it in returned;
@@ -21,7 +21,7 @@
 #     36 dB or more against the source at a quality (33 dB at a bit rate), picture against picture;
 #   - at a bit rate, the file is within 30% of it; with key pictures asked for, they are where they were asked;
 #   - the kext has no engine context left when the program has ended.
-# A 10-bit clip is encoded to H.265 Main 10 only.
+# A 10-bit clip is encoded to H.265 Main 10 and to AV1 only.
 set -u
 VT=${1:?usage: vt_encode.sh <arcxe-vtenc> <ArcXeVideo.bundle | installed> <ffmpeg> <clip>...}
 PLUG=${2:?ArcXeVideo.bundle, or "installed"}
@@ -101,7 +101,7 @@ for clip in "$@"; do
     rate=$((w * h * 2 / 1000))
     case "$pix" in
         yuv420p)
-            for codec in h264 hevc; do
+            for codec in h264 hevc av1; do
                 one "$clip" "$codec at the default quality" 36 0 0 --codec $codec
                 one "$clip" "$codec at $rate kbit/s" 33 "$rate" 0 --codec $codec --bitrate "$rate"
                 one "$clip" "$codec at a constant $rate kbit/s" 33 "$rate" 0 --codec $codec --bitrate "$rate" --constant
@@ -110,7 +110,9 @@ for clip in "$@"; do
             done ;;
         yuv420p10le)
             one "$clip" "hevc Main 10 at the default quality" 36 0 0 --codec hevc --ten-bit
-            one "$clip" "hevc Main 10 at $rate kbit/s" 33 "$rate" 0 --codec hevc --ten-bit --bitrate "$rate" ;;
+            one "$clip" "hevc Main 10 at $rate kbit/s" 33 "$rate" 0 --codec hevc --ten-bit --bitrate "$rate"
+            one "$clip" "av1 at 10 bits at the default quality" 36 0 0 --codec av1 --ten-bit
+            one "$clip" "av1 at 10 bits at $rate kbit/s" 33 "$rate" 0 --codec av1 --ten-bit --bitrate "$rate" ;;
         *) echo "SKIP $(basename "$clip"): pixel format $pix" ;;
     esac
 done

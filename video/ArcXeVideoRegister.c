@@ -124,6 +124,7 @@ static void vr_register(void *unused)
         { 0, 'av01', "com.arcxe.videotoolbox.videodecoder.av1",  "ArcXe AV1 decoder (Intel Arc video engine)" },
         { 1, 'avc1', "com.arcxe.videotoolbox.videoencoder.avc",  "ArcXe H.264 encoder (Intel Arc video engine)" },
         { 1, 'hvc1', "com.arcxe.videotoolbox.videoencoder.hevc", "ArcXe H.265 encoder (Intel Arc video engine)" },
+        { 1, 'av01', "com.arcxe.videotoolbox.videoencoder.av1",  "ArcXe AV1 encoder (Intel Arc video engine)" },
     };
     /* VideoToolbox is in the process already (that is why this runs): this takes its handle and loads nothing. */
     void *vt = dlopen(VR_VIDEOTOOLBOX, RTLD_NOW | RTLD_NOLOAD);

@@ -47,11 +47,12 @@ Direct Rendering Manager headers (MIT-style permission notice in each file)
 Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
   Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
   commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
-  - anv/anv-macos.patch holds this project's changes to 27 of Mesa's files (the build files, src/util,
+  - anv/anv-macos.patch holds this project's changes to 37 of Mesa's files (the build files, src/util,
     src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build,
-    src/intel/vulkan, and two fixes that are not specific to macOS: one line of
-    src/compiler/spirv/vtn_structured_cfg.c, and in src/intel/vulkan/genX_mi_builder.h a place for the command
-    builder's commands when a batch could not grow, where it wrote through the NULL the batch hands out),
+    src/intel/vulkan, and what is not specific to macOS: one line of
+    src/compiler/spirv/vtn_structured_cfg.c, in src/intel/vulkan/genX_mi_builder.h a place for the command
+    builder's commands when a batch could not grow, where it wrote through the NULL the batch hands out, and
+    the AV1 encoder's rate control and reference pictures, see "Intel Media Driver" below),
     under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel Vulkan driver
     with those changes.
   - anv/arcxe/libdrm/xf86drm.h declares the device and version types the way Mesa's src/util/libdrm.h does
@@ -303,13 +304,35 @@ Intel GuC and HuC firmware
 
 FFmpeg (LGPL-2.1-or-later), https://ffmpeg.org, linked into the video decoder and encoder when they are built
   video/ArcXeVideoDecoder.c and video/ArcXeVideoEncoder.c use FFmpeg's libavcodec and libavutil (its H.264, H.265
-  and AV1 decoders with their Vulkan Video back ends, and its Vulkan Video encoders for H.264 and H.265). FFmpeg
+  and AV1 decoders with their Vulkan Video back ends, and its Vulkan Video encoders for the same three). FFmpeg
   is not part of this repository: build/build_vt.sh builds the two libraries from FFmpeg 8.0's source as
   published, unchanged, with nothing configured in that is under the GPL, and links them into ArcXeVideo.bundle,
   which carries FFmpeg's licence texts and the configuration it was built with. The bundle's own source is this
   project's, under its MIT licence; building the bundle again from it with another libavcodec and libavutil is
   how those are replaced. A bundle that is handed on with H.264 and H.265 in it (FFmpeg's decoders and encoders,
   and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for whoever hands it on.
+
+Intel Media Driver for VAAPI (MIT), https://github.com/intel/media-driver, commit f9d95d50 (2026-12-04)
+  Copyright (c) 2019-2026 Intel Corporation; its licence is licenses/intel-media-driver-LICENSE.md (the
+  project's LICENSE.md at that commit, unmodified). The driver is not in this repository. What
+  anv/anv-macos.patch adds to Mesa's AV1 encoder was written from its AV1 encoder
+  (media_softlet/agnostic/common/codec/hal/enc/av1: features/encode_av1_brc.cpp and .h,
+  features/encode_av1_vdenc_const_settings.cpp, packet/encode_av1_brc_init_packet.cpp and .h,
+  packet/encode_av1_brc_update_packet.cpp and .h, packet/encode_av1_vdenc_packet.cpp,
+  pipeline/encode_av1_reference_frames.cpp, and media_driver/media_softlet/agnostic/Xe_M/Xe_M_base/codec/hal/
+  enc/av1/packet/encode_av1_vdenc_packet_xe_m_base.cpp):
+  - the layouts of the three blocks of data the HuC's AV1 rate control kernels take (struct
+    anv_huc_av1_brc_init_dmem, anv_huc_av1_brc_update_dmem and anv_huc_av1_brc_const_data in
+    src/intel/vulkan/genX_huc_brc.h are VdencAv1HucBrcInitDmem, VdencAv1HucBrcUpdateDmem and
+    VdencAv1HucBrcConstantData), the kernels' numbers, which buffer goes into which of the HuC's regions,
+    and the order of the commands the HuC is handed;
+  - the constants those blocks are filled with (the anv_av1_brc_* tables in
+    src/intel/vulkan/anv_video_brc_tables.c are Av1VdencBrcConstSettings' numbers, unchanged) and the
+    arithmetic for the start values (anv_av1_brc_fill_init_dmem and anv_av1_brc_fill_update_dmem follow
+    Av1Brc::SetDmemForInit and Av1Brc::SetDmemForUpdate);
+  - which pictures the motion search is given (Av1ReferenceFrames' VDENC_PIPE_BUF_ADDR_STATE).
+  Mesa's files take no comments from this project (Mesa's own rule for generated text), so this is where
+  that is said.
 
 Linux mei driver (GPL-2.0), read and not included
   kexts/ArcXe/core/xe_heci.c talks to the card's GSC over its HECI interface. The interface's register and

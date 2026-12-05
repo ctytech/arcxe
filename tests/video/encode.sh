@@ -3,8 +3,8 @@
 # Vulkan, at a constant quantizer (no rate control: that needs the HuC firmware), then decodes what came out in
 # software and measures it against what went in. Run on the machine with the card, as decode.sh is.
 #
-# With the HuC firmware loaded (ArcXe 0.28.0) the H.264 and H.265 encoders are also asked to keep a bit rate
-# (VIDEO_TEST_KBIT, 4000), constant and variable; Mesa has no rate control for AV1.
+# With the HuC firmware loaded (ArcXe 0.28.0) the encoders are also asked to keep a bit rate (VIDEO_TEST_KBIT,
+# 4000), constant and variable: H.264, H.265 and AV1.
 #
 # usage: tests/video/encode.sh <ffmpeg with Vulkan> <reference ffmpeg> <dir with libvulkan*.dylib> <raw clip> [encoder...]
 #
@@ -30,7 +30,7 @@ size_wh=$("${REF%ffmpeg}ffprobe" -v error -select_streams v:0 -show_entries stre
 "$REF" -hide_banner -loglevel error -i "$RAW" -f rawvideo -pix_fmt yuv420p -y "$T/src.yuv" || exit 1
 
 fail=0
-# with the HuC (sysctl debug.arcxe_media says so) the H.264 and H.265 encoders also keep a bit rate
+# with the HuC (sysctl debug.arcxe_media says so) the encoders also keep a bit rate
 if sysctl -n debug.arcxe_media 2> /dev/null | grep -q "offered, HuC"; then RATE=${VIDEO_TEST_KBIT:-4000}; else RATE=0; fi
 secs_of=$(echo "$frames" | awk '{printf "%.3f", $1 / 30}')
 rate_test() {    # <encoder> <mode>
@@ -85,9 +85,7 @@ for enc in "$@"; do
         echo "FAIL $enc (qp $qp): $got of $frames frames, $size bytes, PSNR ${psnr:-none} dB (wanted $WANT), $errs complaint(s) of the software decoder"
         fail=1
     fi
-    case "$enc" in
-        h264_vulkan|hevc_vulkan) [ "$RATE" -eq 0 ] || { rate_test "$enc" cbr; rate_test "$enc" vbr; } ;;
-    esac
+    [ "$RATE" -eq 0 ] || { rate_test "$enc" cbr; rate_test "$enc" vbr; }
 done
 [ "$RATE" -ne 0 ] || echo "(no HuC runs: the encoders' rate control was not tried)"
 exit $fail

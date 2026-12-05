@@ -44,6 +44,21 @@ them is version 4). The Metal bundle is 0.29.0's.
   WindowServer's cursor manager, macOS 26.7.3). `tools/arcxe-displays unmirror all` takes them out in one step,
   which does not meet it.
 
+On branch `av1-encode`, not on `main`: AV1 encoding at a bit rate. No kext change; Mesa's patch, the
+VideoToolbox encoder and their tests.
+
+- **AV1 at a constant or an average bit rate** through Mesa's Vulkan Video (a Mesa built with
+  `ANV_VIDEO_CODECS=all`, the HuC firmware loaded): Mesa left AV1's rate control out, and the patch has the HuC
+  do it as it does for H.264 and H.265 (`-rc_mode cbr` or `vbr` with ffmpeg's `av1_vulkan`). At 8 and 10 bits.
+- **AV1's motion search given its reference pictures**: Mesa's AV1 encoder searched against nothing. The same
+  picture quality now takes between a quarter and a half fewer bits, at a constant quantizer as at a bit rate.
+- **An AV1 encoder for VideoToolbox**, beside the H.264 and H.265 ones in `ArcXeVideo.bundle`: Main at 8 or 10
+  bits, a quality or a bit rate, key pictures on request, up to 4096 x 2304.
+- Tried on one PC with ffmpeg (through Vulkan) and the project's test program (through VideoToolbox), for
+  minutes; no other program was tried with VideoToolbox's AV1 encoder, and ffmpeg has none of its own for
+  it. One tile a picture. Use `-bf 0` with ffmpeg's `av1_vulkan`: with its default
+  of two B-pictures a third of the pictures is never shown, as before this work.
+
 ## 0.29.0
 
 [Release](https://github.com/ctytech/arcxe/releases/tag/v0.29.0), 2026-12-05. ArcXe 0.29.0 (0.27.0 and 0.28.0 had

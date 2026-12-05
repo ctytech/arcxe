@@ -15,12 +15,12 @@
  *                           only, before the session is made. Nothing is installed.
  *     --metal-first         ask Metal for its devices before anything else, as a program with a window has done:
  *                           with the encoder inside the installed Metal bundle, that brings it into this process
- *     --codec h264|hevc     (default h264)
+ *     --codec h264|hevc|av1 (default h264)
  *     --bitrate <kbit/s>    an average bit rate (AverageBitRate)
  *     --constant            with --bitrate: a constant bit rate (ConstantBitRate)
  *     --peak <kbit/s>       a data rate limit over one second (DataRateLimits)
  *     --quality <0..1>      a quality instead of a bit rate (Quality)
- *     --profile <name>      baseline, main, high (H.264); main, main10 (H.265)
+ *     --profile <name>      baseline, main, high (H.264); main, main10 (H.265); AV1 has none to choose
  *     --keyint <n>          a key picture at least every n pictures (MaxKeyFrameInterval)
  *     --fps <n>             the expected frame rate (default: the track's)
  *     --realtime            RealTime
@@ -83,7 +83,7 @@ static void set(VTCompressionSessionRef s, CFStringRef key, id value, const char
 
 static int usage(void)
 {
-    fprintf(stderr, "usage: arcxe-vtenc [--plugin <file>] [--metal-first] [--codec h264|hevc] [--bitrate <kbit/s>] [--constant]\n"
+    fprintf(stderr, "usage: arcxe-vtenc [--plugin <file>] [--metal-first] [--codec h264|hevc|av1] [--bitrate <kbit/s>] [--constant]\n"
                     "                   [--peak <kbit/s>] [--quality <0..1>] [--profile <name>] [--keyint <n>] [--fps <n>] [--realtime] [--low-latency]\n"
                     "                   [--ten-bit] [--bgra] [--force-key <n>] [--rate-at <n>:<kbit/s>] [--colour] [--no-hardware]\n"
                     "                   [--require-hardware] [--frames <n>] <movie in> <movie out>\n");
@@ -126,7 +126,8 @@ int main(int argc, char **argv)
             else if (!out) out = a;
             else return usage();
         }
-        const FourCharCode codec = !strcmp(codec_name, "h264") ? kCMVideoCodecType_H264 : !strcmp(codec_name, "hevc") ? kCMVideoCodecType_HEVC : 0;
+        const FourCharCode codec = !strcmp(codec_name, "h264") ? kCMVideoCodecType_H264 : !strcmp(codec_name, "hevc") ? kCMVideoCodecType_HEVC :
+                                   !strcmp(codec_name, "av1") ? kCMVideoCodecType_AV1 : 0;
         if (!in || !out || !codec)
             return usage();
 
@@ -199,7 +200,7 @@ int main(int argc, char **argv)
                             !strcmp(profile, "main") ? (codec == kCMVideoCodecType_H264 ? kVTProfileLevel_H264_Main_AutoLevel : kVTProfileLevel_HEVC_Main_AutoLevel) :
                             !strcmp(profile, "high") ? kVTProfileLevel_H264_High_AutoLevel :
                             !strcmp(profile, "main10") ? kVTProfileLevel_HEVC_Main10_AutoLevel : NULL;
-            if (!p)
+            if (!p || codec == kCMVideoCodecType_AV1)
                 return usage();
             set(session, kVTCompressionPropertyKey_ProfileLevel, (__bridge id)p, "the profile");
         }

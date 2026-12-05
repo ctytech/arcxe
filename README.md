@@ -50,8 +50,8 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **HDMI 2.0**: above 340 MHz (4K at 60 Hz), any pixel clock, and an HDMI monitor found without its hot-plug pin | in the repository, not in a release yet (ArcXe 0.30.0) | always on | one PC, one 4K monitor: 3840 x 2160 at 60 Hz, checked by the monitor's own status, not yet by eye |
 | **Scaled and HiDPI modes** | in the repository, not in a release yet (ArcXeFB 0.11.0) | always on with `display-modes=1` | one PC: a "looks like 1504 x 846" desktop on the 4K monitor, minutes |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded, H.264 and H.265 encoded, for a program that has a Metal device | in the repository, not in a release's archive: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 32 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways; Google Chrome 158 playing the clips, encoding with WebCodecs, in a call; minutes |
-| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). The release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
+| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded and encoded, for a program that has a Metal device | in the repository, not in a release's archive: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 49 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways (H.264 and H.265); Google Chrome 158 playing the clips, encoding with WebCodecs, in a call (H.264 and H.265); AV1 encoding by the project's test program only; minutes |
+| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). The release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs. AV1 at a bit rate is in the repository, in no release | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
 ([CHANGELOG.md](CHANGELOG.md)).
@@ -118,9 +118,12 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
     buffer into the card's memory (1080p H.264: about 5 ms a picture decoded, 7.5 ms encoded);
   - decoded: H.264 at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 and 10 bits without film grain; anything
     else is left to Apple's decoders, as is everything when the card cannot be reached;
-  - encoded: H.264 Constrained Baseline, Main and High, H.265 Main and Main 10, at a quality or at an average or
-    constant bit rate, key pictures on request. No B-pictures, no AV1, no multi-pass, no layers. The bit rates
-    are the HuC firmware's work: without it the encoder uses a constant quantizer whatever rate was asked for.
+  - encoded: H.264 Constrained Baseline, Main and High, H.265 Main and Main 10, AV1 Main at 8 and 10 bits (up
+    to 4096 x 2304, one tile), at a quality or at an average or constant bit rate, key pictures on request. No
+    B-pictures, no multi-pass, no layers. The bit rates are the HuC firmware's work: without it the encoder
+    uses a constant quantizer whatever rate was asked for. AV1 was encoded by the project's test program
+    only: ffmpeg 9.1 has VideoToolbox encoders for H.264, H.265 and ProRes and none for AV1, and no other
+    program was tried with it.
     A bit rate changed while encoding takes effect at once only when it moves by more than a quarter, and then
     with a key picture; smaller steps wait for the next key picture;
   - VideoToolbox's low-latency rate control is refused by VideoToolbox itself on a Mac without Apple's hardware
@@ -135,9 +138,13 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
     (`ANV_VIDEO_CODECS=all`), which Mesa leaves out by default for the patent licences they may need
     ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
 - **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
-  decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 is encoded at a constant
-  quantizer only (Mesa has no rate control for it). Not tried: 10-bit H.264, more than one program at a time,
-  film grain, the enhancers (VECS) by anything but the driver's own self-test.
+  decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 at a bit rate (the
+  project's addition to Mesa, in the repository and in no release) was tried with one tile a picture, which is
+  what ffmpeg asks for; with every picture a key picture it runs a sixth over the rate it was given, and its
+  pictures are still about a decibel under H.265's at the same rate. ffmpeg's AV1 encoder with B-pictures (its
+  default: say `-bf 0`) writes a stream in which a third of the pictures is never shown, with this work as
+  before it. Not tried: 10-bit H.264, film grain, the enhancers (VECS) by anything but the driver's own
+  self-test.
 - The HuC firmware (0.28.0; H.265 decode and the H.264 and H.265 encoders' rate control need it) is loaded by the
   card's own GSC, which the driver asks over the card's HECI interface. That has run on one A750, at two starts
   and one wake. Without the firmware file, or if the GSC does not do it, the video engines are offered without
