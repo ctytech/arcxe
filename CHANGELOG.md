@@ -8,6 +8,7 @@ short version. A release is numbered after its kext (ArcXe), except 0.21.1, whos
 
 | Release | Date | ArcXe | ArcXeFB | Metal bundle | What is new |
 |---|---|---|---|---|---|
+| [0.30.0](#0300) | 2026-12-06 | 0.30.0 | 0.11.0 | new, with a new build of Mesa | A fourth monitor (`display-heads=4`), HDMI 2.0, an HDMI monitor found over DDC, scaled and HiDPI modes; AV1 encoded at a bit rate (in Mesa's patch) |
 | [0.29.0](#0290) | 2026-12-05 | 0.29.0 | 0.10.0 (0.24.0's) | new, with new builds of Mesa and the translator | GPU family Metal3, for programs and for the desktop's compositor; the card's video engines (`--video`) |
 | [0.26.0](#0260) | 2026-12-04 | 0.26.0 | 0.10.0 (0.24.0's) | new, with a new build of the translator | A draw, a buffer and a readback cost less; Linux's low-latency hint (`low-latency=`) |
 | [0.25.0](#0250) | 2026-12-02 | 0.25.0 | 0.10.0 (0.24.0's) | new, with a new Mesa build | WebKit's GPU process on the card (`--webkit`) |
@@ -25,8 +26,14 @@ short version. A release is numbered after its kext (ArcXe), except 0.21.1, whos
 
 ## Not released yet
 
-On `main`, in no release: ArcXe 0.30.0 and ArcXeFB 0.11.0 (the two go together: the link between
-them is version 4). The Metal bundle is 0.29.0's.
+Nothing on `main` since 0.30.0.
+
+## 0.30.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.30.0), 2026-12-06. ArcXe 0.30.0 and ArcXeFB 0.11.0 (the
+two go together: the link between them is version 4), and a Metal bundle that differs from 0.29.0's in Mesa's
+driver alone, built anew from this release's patch. What is new for a display is on as installed; the fourth
+monitor takes `display-heads=4`.
 
 - **A fourth monitor** (`display-heads=4`): a head on pipe B, so every connector of an A750 is lit at once.
 - **HDMI 2.0**: TMDS up to 600 MHz, scrambled above 340 MHz (3840 x 2160 at 60 Hz), and a PLL setting computed
@@ -38,26 +45,28 @@ them is version 4). The Metal bundle is 0.29.0's.
 - New config line `display-place-mb=<32..64>`. Each further monitor's screen is 32 MiB (3840 x 2160) unless the
   card's BAR 2 has room for more.
 - Run on one PC with three DisplayPort monitors and one 4K HDMI monitor, for minutes, and judged by what the card
-  and the monitor report; nobody has looked at the screens yet.
+  and the monitor report; nobody has looked at the screens yet. The release's own checks ran with one monitor.
 - Known, and not the driver's: with a monitor that calls itself a television macOS mirrors all displays, and
   taking them out of mirroring one at a time can end WindowServer the first time after a start (a fault in
   WindowServer's cursor manager, macOS 26.7.3). `tools/arcxe-displays unmirror all` takes them out in one step,
   which does not meet it.
 
-Also on `main`, in no release: AV1 encoding at a bit rate. No kext change; Mesa's patch, the
-VideoToolbox encoder and their tests.
+AV1 encoding at a bit rate: no kext change; Mesa's patch, the VideoToolbox encoder and their tests. As with
+0.29.0, the archive's Mesa has the codecs Mesa builds by default and its bundle no VideoToolbox part: through
+the archive AV1 is decoded, and what follows takes a Mesa built with `ANV_VIDEO_CODECS=all` and, for
+VideoToolbox, a bundle built with `VIDEO=`, both from the repository.
 
-- **AV1 at a constant or an average bit rate** through Mesa's Vulkan Video (a Mesa built with
-  `ANV_VIDEO_CODECS=all`, the HuC firmware loaded): Mesa left AV1's rate control out, and the patch has the HuC
-  do it as it does for H.264 and H.265 (`-rc_mode cbr` or `vbr` with ffmpeg's `av1_vulkan`). At 8 and 10 bits.
+- **AV1 at a constant or an average bit rate** through Mesa's Vulkan Video (the HuC firmware loaded): Mesa left
+  AV1's rate control out, and the patch has the HuC do it as it does for H.264 and H.265 (`-rc_mode cbr` or
+  `vbr` with ffmpeg's `av1_vulkan`). At 8 and 10 bits.
 - **AV1's motion search given its reference pictures**: Mesa's AV1 encoder searched against nothing. The same
   picture quality now takes between a quarter and a half fewer bits, at a constant quantizer as at a bit rate.
 - **An AV1 encoder for VideoToolbox**, beside the H.264 and H.265 ones in `ArcXeVideo.bundle`: Main at 8 or 10
   bits, a quality or a bit rate, key pictures on request, up to 4096 x 2304.
 - Tried on one PC with ffmpeg (through Vulkan) and the project's test program (through VideoToolbox), for
   minutes; no other program was tried with VideoToolbox's AV1 encoder, and ffmpeg has none of its own for
-  it. One tile a picture. Use `-bf 0` with ffmpeg's `av1_vulkan`: with its default
-  of two B-pictures a third of the pictures is never shown, as before this work.
+  it. One tile a picture. Use `-bf 0` with ffmpeg's `av1_vulkan`: with its default of two B-pictures a third of
+  the pictures is never shown, as before this work.
 
 ## 0.29.0
 

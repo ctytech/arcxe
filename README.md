@@ -46,12 +46,12 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **Hot-plug** | 0.20.0 | `display-hotplug=1` | one PC, minutes |
 | **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
 | **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
-| **Four monitors**: every connector of the card lit at once | in the repository, not in a release yet (ArcXe 0.30.0, ArcXeFB 0.11.0) | `display-heads=4` | one PC: three DisplayPort monitors and one HDMI, minutes |
-| **HDMI 2.0**: above 340 MHz (4K at 60 Hz), any pixel clock, and an HDMI monitor found without its hot-plug pin | in the repository, not in a release yet (ArcXe 0.30.0) | always on | one PC, one 4K monitor: 3840 x 2160 at 60 Hz, checked by the monitor's own status, not yet by eye |
-| **Scaled and HiDPI modes** | in the repository, not in a release yet (ArcXeFB 0.11.0) | always on with `display-modes=1` | one PC: a "looks like 1504 x 846" desktop on the 4K monitor, minutes |
+| **Four monitors**: every connector of the card lit at once | 0.30.0 | `display-heads=4` | one PC: three DisplayPort monitors and one HDMI, minutes |
+| **HDMI 2.0**: above 340 MHz (4K at 60 Hz), any pixel clock, and an HDMI monitor found without its hot-plug pin | 0.30.0 | always on | one PC, one 4K monitor: 3840 x 2160 at 60 Hz, checked by the monitor's own status, not yet by eye |
+| **Scaled and HiDPI modes** | 0.30.0 | always on with `display-modes=1` | one PC: a "looks like 1504 x 846" desktop on the 4K monitor, minutes |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
 | **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded and encoded, for a program that has a Metal device | in the repository, not in a release's archive: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 49 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways (H.264 and H.265); Google Chrome 158 playing the clips, encoding with WebCodecs, in a call (H.264 and H.265); AV1 encoding by the project's test program only; minutes |
-| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). The release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs. AV1 at a bit rate is in the repository, in no release | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
+| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). AV1 at a bit rate: 0.30.0's patch to Mesa. A release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
 ([CHANGELOG.md](CHANGELOG.md)).
@@ -73,14 +73,14 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   both copies off where the driver itself lit the monitor; it is not the default because one PC has run it, for
   minutes. In a virtual machine, and on a firmware's picture that was not taken over, frames are copied with or
   without it.
-- Mode setting is new and narrow. Up to release 0.29.0: no HiDPI or scaled modes. In the repository since: macOS's
+- Mode setting is new and narrow. Up to release 0.29.0: no HiDPI or scaled modes. Since 0.30.0: macOS's
   scaled modes are set through the pipe's scaler, with a framebuffer of at most 3840 x 2160 for each further
   monitor on a card whose BAR 2 is 256 MiB; the doubled (HiDPI) sizes exist only for monitors macOS itself takes
   as dense (a 4K one), as on any Mac. In a virtual machine macOS still sees the emulated adapter's one mode, and
   the desktop is copied to the card's output (`display-mirror=1`).
 - HDMI: no audio, no deep colour, nothing of HDMI 2.1. Up to release 0.29.0 at most 340 MHz of TMDS (no 4K at
   60 Hz), and a connector whose hot-plug pin never says a monitor is there has to be named
-  (`display-force-port=3`). In the repository since: up to 600 MHz with HDMI 2.0's scrambling, and such a
+  (`display-force-port=3`). Since 0.30.0: up to 600 MHz with HDMI 2.0's scrambling, and such a
   connector is asked over its DDC pins instead. Pulling the HDMI cable while macOS runs has been tried by the
   sysctl's `unplug` only, not by hand.
 - macOS mirrors every display when a monitor that calls itself a television is connected (an HDMI monitor with a
@@ -139,7 +139,7 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
     ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
 - **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
   decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 at a bit rate (the
-  project's addition to Mesa, in the repository and in no release) was tried with one tile a picture, which is
+  project's addition to Mesa, since 0.30.0; through a Mesa built with all codecs) was tried with one tile a picture, which is
   what ffmpeg asks for; with every picture a key picture it runs a sixth over the rate it was given, and its
   pictures are still about a decibel under H.265's at the same rate. ffmpeg's AV1 encoder with B-pictures (its
   default: say `-bf 0`) writes a stream in which a third of the pictures is never shown, with this work as
@@ -427,11 +427,11 @@ adapter's in a virtual machine. It can also light monitors itself. Every line be
 | `display=1` | The driver lights a monitor itself, in any mode the monitor lists that the link carries. On its own, only where no firmware lit the card (a virtual machine) | the installed settings | 0.18.0 |
 | `display-takeover=1` | On a PC whose firmware lit the card: that picture is taken over, with the desktop left on it | `display=1` | 0.18.0 |
 | `display-modes=1` | macOS gets the monitor's name, resolutions and refresh rates; System Settings changes them | `display-takeover=1` | 0.18.0 |
-| `display-heads=2`, `3` or `4` | A second (third, fourth) monitor plugged in at boot becomes a display in macOS; DisplayPort monitors first | `display-modes=1` | 0.19.0, 0.24.0; 4 not in a release yet |
+| `display-heads=2`, `3` or `4` | A second (third, fourth) monitor plugged in at boot becomes a display in macOS; DisplayPort monitors first | `display-modes=1` | 0.19.0, 0.24.0, 0.30.0 |
 | `display-hotplug=1` | Monitors may be unplugged and plugged in while macOS runs | `display-modes=1` | 0.20.0 |
 | `display-flip=1` | No copies: the display shows the image a frame was drawn into, and the pointer is on the cursor plane | `display-takeover=1`, `desktop=1` | 0.22.0 |
 | `display-force-port=<n>` | Port n's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up, for a monitor whose pin never rises (an HDMI one is found without it since ArcXe 0.30.0) | `display=1` | 0.24.0 |
-| `display-place-mb=<32..64>` | The memory kept for each further monitor's screen: 64 for a framebuffer up to 5120 x 2880, where the card's BAR 2 has the room | `display-heads=2` or more | not in a release yet |
+| `display-place-mb=<32..64>` | The memory kept for each further monitor's screen: 64 for a framebuffer up to 5120 x 2880, where the card's BAR 2 has the room | `display-heads=2` or more | 0.30.0 |
 | `desktop-family=1` or `2` | The desktop's compositor is told its Metal device is of GPU family Common1 alone (1) or up to Mac2 (2), as before 0.29.0, instead of Metal3. For telling whether a fault of the desktop's picture comes with the family | `desktop=1` | 0.29.0 |
 | `display-mirror=1` | In a virtual machine: the emulated console's screen is copied to the card's output | `display=1` | 0.18.0 |
 
