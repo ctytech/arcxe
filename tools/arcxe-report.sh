@@ -184,6 +184,13 @@ report() {
   "/g' -e 's/^"/  "/'
         echo
     fi
+    # (a fourth monitor, on the driver's fourth head: config display-heads=4, or lit by hand)
+    if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeDisplayFourth"'; then
+        echo "== mode setting, the fourth monitor (ArcXeDisplayFourth)"
+        ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep '"ArcXeDisplayFourth"' | sed -e 's/^ *"ArcXeDisplayFourth" = {//' -e 's/}$//' -e 's/,"/\
+  "/g' -e 's/^"/  "/'
+        echo
+    fi
     # (hot-plug: config display-hotplug=1. Reading the sysctl above brought its counts up to date)
     if ioreg -r -c ArcXe -d 1 -w0 2>/dev/null | grep -q '"ArcXeHotplug"'; then
         echo "== hot-plug (ArcXeHotplug)"

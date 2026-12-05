@@ -26,7 +26,7 @@
  *   intel_plane_initial.c   (the reverse of it: a framebuffer in video memory behind global GTT entries)
  * Copyright (c) Intel Corporation.
  *
- * What Linux computes for a whole atomic state is computed here for the one case this driver has, three times: a
+ * What Linux computes for a whole atomic state is computed here for the one case this driver has, four times: a
  * pipe, one output (DisplayPort or HDMI), one linear XRGB8888 plane. Only watermark level 0 is enabled: the deeper
  * levels exist for power states this driver never enters.
  *
@@ -43,18 +43,52 @@
  * plenty. Head 0 keeps slices 1 and 2. The one thing the heads share is the core clock, which must carry the
  * fastest of them: it is raised under a running pipe the way Linux raises it on this card (the squasher's
  * waveform; the PLL stays locked), and lowered only when every pipe is off.
+ *
+ * The fourth head (ArcXe 0.30.0) is pipe B, the one that was avoided: it shares slices 1 and 2 with pipe A, and
+ * Linux gives A slice 1 and B slice 2 when both run. This driver does what it does for C and D: where a fourth head
+ * may come, pipe A has slice 1 alone from the mode set that lights it (d->split_ab: four heads configured, or head 3
+ * lit once), so that nothing of A's changes when B comes or goes. Head 0 then has blocks 0 to 1023 and head 3 blocks
+ * 1024 to 2047 of that bus. With three heads or fewer configured, head 0 has both slices as before. Head 3 is not lit
+ * beside a head 0 that has both.
  */
 #include <string.h>
 #include "xe_core.h"
 #include "xe_display.h"
 
-static const u8 head_pipes[XE_DISPLAY_HEADS] = { 0, 2, 3 };         /* pipe A, pipe C, pipe D */
-/* the slices that are powered while a head runs (Linux's dg2_allowed_dbufs: slices 3 and 4 whenever pipe C or D
- * runs); which blocks of them a head's planes use is head_ddb_*: pipe C slice 3's, pipe D slice 4's */
-static const u8 head_slices[XE_DISPLAY_HEADS] = { 0x3, 0xc, 0xc };
-/* each head's blocks of its bus's data buffer: [start, start + count) */
-static const u16 head_ddb_start[XE_DISPLAY_HEADS] = { 0, 0, 1024 };
-static const u16 head_ddb_count[XE_DISPLAY_HEADS] = { 2048, 1024, 1024 };
+static const u8 head_pipes[XE_DISPLAY_HEADS] = { 0, 2, 3, 1 };      /* pipe A, pipe C, pipe D, pipe B */
+#define DDB_SLICE       1024u           /* blocks of one slice of the data buffer */
+
+/*
+ * A head's blocks of its memory bus's data buffer, [start, start + count), and the slices that are powered while it
+ * runs (Linux's dg2_allowed_dbufs). Pipes C and D: slices 3 and 4 are powered whenever either runs, C has slice 3's
+ * blocks and D slice 4's. Pipes A and B: A has slices 1 and 2, or slice 1 alone where B may run (d->split_ab), and B
+ * has slice 2. Taken once, at the mode set that lights the head (h->ddb_start, ddb_count, slices).
+ */
+static void head_ddb(const struct xe_display *d, unsigned int head, u16 *start, u16 *count, u8 *slices)
+{
+    switch (head) {
+    case 0:
+        *start = 0;
+        *count = d->split_ab ? DDB_SLICE : 2 * DDB_SLICE;
+        *slices = d->split_ab ? 0x1 : 0x3;
+        break;
+    case 1:
+        *start = 0;
+        *count = DDB_SLICE;
+        *slices = 0xc;
+        break;
+    case 2:
+        *start = DDB_SLICE;
+        *count = DDB_SLICE;
+        *slices = 0xc;
+        break;
+    default:
+        *start = DDB_SLICE;
+        *count = DDB_SLICE;
+        *slices = 0x2;
+        break;
+    }
+}
 #define DDB_CURSOR      32u             /* kept for a cursor plane, at the top of a head's blocks, as Linux keeps it */
 #define FB_GGTT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits */
 #define FB_ALIGN        ((u64)SZ_64K)
@@ -512,6 +546,12 @@ int xe_display_detect(struct xe_device *xe)
     if (!d->hw_ready)
         return -XE_ENODEV;
     xe_os_checkpoint(xe->os, "display: detect");
+    /* (an HDMI port whose pin is down is asked over its DDC pins whether a monitor is there: xe_display_ddc_probe) */
+    live = xe_display_hpd_live(xe);
+    for (p = 0; p < XE_PORT_COUNT; p++)
+        if (!((live >> p) & 1) && xe_display_ddc_probe(xe, p))
+            xe_info(xe, "display: port %s: its hot-plug pin is down and a monitor answers on its DDC pins: taken as "
+                    "plugged in", xe_port_descs[p].name);
     live = xe_display_hpd_live(xe);
     for (p = 0; p < XE_PORT_COUNT; p++) {
         struct xe_display_port *port = &d->ports[p];
@@ -557,6 +597,8 @@ int xe_display_detect_port(struct xe_device *xe, unsigned int p)
         return -XE_ENODEV;
     port = &d->ports[p];
     had = xe_display_port_usable(port);
+    if (port->vbt.present && !((xe_display_hpd_live(xe) >> p) & 1))
+        (void)xe_display_ddc_probe(xe, p);  /* (an HDMI port whose pin is down: is a monitor there all the same?) */
     if (!port->vbt.present || !((xe_display_hpd_live(xe) >> p) & 1)) {
         if (had) {
             port->changes++;
@@ -641,8 +683,26 @@ int xe_display_link_check(struct xe_device *xe, unsigned int head)
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS || !d->head[head].active)
         return -XE_ENODEV;
     h = &d->head[head];
-    if (h->hdmi)
-        return 0;                           /* (TMDS has no link to lose: nothing to read back below 340 MHz) */
+    if (h->hdmi) {
+        /*
+         * TMDS has no link to lose, with one exception: a monitor that is sent scrambled TMDS forgets that it was
+         * told so when it loses power or its cable for a moment, and then shows noise or nothing. Linux looks at
+         * the monitor's TMDS configuration after a pulse on the pin and sets the mode again when it is not what
+         * the port sends (intel_hdmi_reset_link); so does this, through the caller.
+         */
+        const struct xe_display_port *port = &d->ports[h->port];
+        u8 cfg = 0;
+
+        if (!h->hdmi_scrambling)
+            return 0;
+        if (xe_gmbus_read(xe, port->vbt.ddc_pin, XE_SCDC_ADDR, 0x20, &cfg, 1))
+            return -XE_ENODEV;
+        if ((cfg & 0x3) == (0x1 | (h->hdmi_high_ratio ? 0x2 : 0)))
+            return 0;
+        xe_info(xe, "display: the monitor on port %s has lost its scrambling setting (SCDC TMDS configuration %02x)",
+                xe_port_descs[h->port].name, cfg);
+        return -XE_EIO;
+    }
     aux = d->ports[h->port].vbt.aux_ch;
     /* 0x200 sink count, 0x201 the interrupt vector, 0x202.. lane status, alignment, sink status */
     if (xe_dp_aux_native_read(xe, aux, 0x200, st, sizeof(st)) < 0)
@@ -840,7 +900,7 @@ static u32 dbuf_slices_wanted(const struct xe_display *d)
 
     for (i = 0; i < XE_DISPLAY_HEADS; i++)
         if (d->head[i].active)
-            mask |= head_slices[i];
+            mask |= d->head[i].slices;
     return mask;
 }
 
@@ -965,8 +1025,8 @@ static void cursor_apply(struct xe_device *xe, struct xe_display_head *h, bool f
 static void write_plane(struct xe_device *xe, struct xe_display_head *h, bool arm)
 {
     const struct xe_display_fb *fb = &h->fb;
-    const unsigned int pipe = h->pipe, hi = head_index(&xe->display, h);
-    const u32 ddb_end = (u32)head_ddb_start[hi] + head_ddb_count[hi];
+    const unsigned int pipe = h->pipe;
+    const u32 ddb_end = (u32)h->ddb_start + h->ddb_count;
     unsigned int level;
 
     wr(xe, XD_PLANE_STRIDE(pipe), fb->stride / 64);
@@ -1030,7 +1090,7 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
     struct xe_display *d = &xe->display;
     struct xe_display_port *port = &d->ports[port_id];
     const struct xe_port_desc *pd = &xe_port_descs[port_id];
-    const unsigned int pipe = h->pipe, t = h->pipe, hi = head_index(d, h);
+    const unsigned int pipe = h->pipe, t = h->pipe;
     const u32 bpp = bpc * 3;
     const u32 pixel_rate = pipe_pixel_rate(mode, fb_w, fb_h);
     u32 func, v, linetime;
@@ -1038,10 +1098,10 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
 
     xe_os_checkpoint(xe->os, "display: port clock and power");
     if (h->hdmi) {
-        const struct xe_mpllb_state *pll = xe_hdmi_pll_state(mode->clock);
+        struct xe_mpllb_state pll;
 
         memset(&h->link, 0, sizeof(h->link));
-        ret = pll ? xe_mpllb_enable(xe, pd->phy, pll) : -XE_EINVAL;
+        ret = xe_hdmi_pll(mode->clock, &pll) ? xe_mpllb_enable(xe, pd->phy, &pll) : -XE_EINVAL;
     } else {
         h->link.rate = choice->rate;
         h->link.lanes = choice->lanes;
@@ -1084,6 +1144,12 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
             }
             wr(xe, XD_HSW_TVIDEO_DIP_CTL(t), dip | XD_VIDEO_DIP_ENABLE_AVI_HSW);
             func |= XD_TRANS_DDI_MODE_SELECT_HDMI;
+            /* HDMI 2.0 (intel_ddi_transcoder_func_reg_val_get): the transcoder scrambles, and above 340 MHz sends
+             * the clock lane at a fortieth of the bit rate */
+            if (h->hdmi_scrambling)
+                func |= XD_TRANS_DDI_HDMI_SCRAMBLING;
+            if (h->hdmi_high_ratio)
+                func |= XD_TRANS_DDI_HIGH_TMDS_CHAR_RATE;
         } else {
             memset(h->avi, 0, sizeof(h->avi));
             func |= XD_TRANS_DDI_MODE_SELECT_DVI;
@@ -1153,14 +1219,14 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
         XD_MBUS_DBOX_REGULATE_B2B_TRANSACTIONS_EN | XD_MBUS_DBOX_BW_CREDIT(2) | XD_MBUS_DBOX_B_CREDIT(12) |
         XD_MBUS_DBOX_A_CREDIT(2));
     h->latency_us = wm_latency_us(xe);
-    ret = compute_wm(pixel_rate, mode->htotal, fb_w, h->latency_us, head_ddb_count[hi] - DDB_CURSOR, &h->wm);
+    ret = compute_wm(pixel_rate, mode->htotal, fb_w, h->latency_us, h->ddb_count - DDB_CURSOR, &h->wm);
     if (ret) {
         xe_err(xe, "display: no watermark for %ux%u at %u kHz fits the data buffer", fb_w, fb_h, pixel_rate);
         return ret;
     }
     /* (counted from the first slice of the pipe's own memory bus; the cursor's blocks above the plane's) */
-    h->wm.ddb_start = head_ddb_start[hi];
-    h->wm.ddb_end = (u16)(head_ddb_start[hi] + head_ddb_count[hi] - DDB_CURSOR);
+    h->wm.ddb_start = h->ddb_start;
+    h->wm.ddb_end = (u16)(h->ddb_start + h->ddb_count - DDB_CURSOR);
     write_plane(xe, h, false);
 
     xe_os_checkpoint(xe->os, "display: enable the transcoder");
@@ -1177,13 +1243,21 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
         /* the port: every lane at the table's level, then its buffer, which must leave idle within 1.2 ms on a
          * DG2 (intel_wait_ddi_buf_active). The port width and the levels of DisplayPort mean nothing to TMDS. */
         xe_os_checkpoint(xe->os, "display: the HDMI port's buffer");
-        /* a monitor that can scramble may have been left scrambling at the 1/40 clock ratio by whoever drove it
-         * last: both off, as Linux sets them for a TMDS clock up to 340 MHz (intel_hdmi_handle_sink_scrambling) */
-        if (port->info.scdc && port->info.max_tmds > XE_HDMI_MAX_TMDS) {
-            const int r = xe_scdc_tmds_config(xe, port->vbt.ddc_pin, false, false);
+        /*
+         * What the monitor is to expect, said over its status registers before the port sends anything
+         * (intel_enable_ddi_hdmi, intel_hdmi_handle_sink_scrambling): scrambled or not, and the clock lane at a
+         * tenth or a fortieth of the bit rate. Also when it is neither: a monitor that can scramble may have been
+         * left scrambling by whoever drove it last. HDMI 2.0 has the source wait 1 to 100 ms after the clock ratio
+         * was written (drm_scdc_set_high_tmds_clock_ratio waits up to 2 ms).
+         */
+        if (port->info.scdc && port->info.scramble) {
+            const int r = xe_scdc_tmds_config(xe, port->vbt.ddc_pin, h->hdmi_scrambling, h->hdmi_high_ratio);
 
             if (r)
-                xe_info(xe, "display: the monitor on port %s did not take its scrambling off (error %d)", pd->name, -r);
+                xe_err(xe, "display: the monitor on port %s did not take %s over its status registers (error %d)%s",
+                       pd->name, h->hdmi_scrambling ? "the scrambling" : "its scrambling off", -r,
+                       h->hdmi_scrambling ? ": it will show nothing" : "");
+            xe_os_usleep(2000);
         }
         xe_snps_set_level(xe, pd->phy, h->hdmi_level);
         wr(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_CTL_ENABLE |
@@ -1191,6 +1265,39 @@ static int light(struct xe_device *xe, struct xe_display_head *h, enum xe_port_i
         /* (Linux waits up to 1.2 ms on a DG2 and goes on whatever it finds: intel_wait_ddi_buf_active) */
         if (wait_reg(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_IS_IDLE, 0, 1200, &v))
             xe_err(xe, "display: port %s's buffer stayed idle (DDI_BUF_CTL %#x)", pd->name, v);
+        /*
+         * A monitor that slept wakes when the clock comes, and may then have forgotten what it was told a moment
+         * before: its TMDS configuration reads 0 again and it locks to nothing (seen on a card with a 3840 x 2160
+         * monitor that had shown nothing since the boot: "sees the clock yes, channels locked none", and the same
+         * mode set a few seconds later took). Linux finds this at the pulse the waking monitor gives its hot-plug
+         * pin and sets the mode again (intel_hdmi_reset_link); here the monitor's setting is looked at while the
+         * mode is being set: where it is not what the port sends, the port's buffer stops, the monitor is told
+         * again, and the buffer starts (HDMI 2.0: nothing is sent while the monitor's clock ratio is changed). A
+         * few times, a tenth of a second apart; what is lost later is the hot-plug look's to find
+         * (xe_display_link_check).
+         */
+        if (h->hdmi_scrambling && port->info.scdc) {
+            const u8 want = (u8)(0x1 | (h->hdmi_high_ratio ? 0x2 : 0));
+            unsigned int tries;
+
+            for (tries = 0; tries < 4; tries++) {
+                u8 cfg = 0;
+
+                xe_os_usleep(tries ? 100000 : 50000);
+                if (xe_gmbus_read(xe, port->vbt.ddc_pin, XE_SCDC_ADDR, 0x20, &cfg, 1) || (cfg & 0x3) == want)
+                    break;
+                d->scdc_retold++;
+                xe_info(xe, "display: the monitor on port %s has forgotten that its TMDS is scrambled (configuration "
+                        "%02x): the port stops, it is told again, the port starts", pd->name, cfg);
+                wr(xe, XD_DDI_BUF_CTL(pd->ddi), rd(xe, XD_DDI_BUF_CTL(pd->ddi)) & ~XD_DDI_BUF_CTL_ENABLE);
+                (void)wait_reg(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_IS_IDLE, XD_DDI_BUF_IS_IDLE, 1000, NULL);
+                (void)xe_scdc_tmds_config(xe, port->vbt.ddc_pin, h->hdmi_scrambling, h->hdmi_high_ratio);
+                xe_os_usleep(2000);
+                wr(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_CTL_ENABLE |
+                   (port->vbt.lane_reversal ? XD_DDI_BUF_PORT_REVERSAL : 0));
+                (void)wait_reg(xe, XD_DDI_BUF_CTL(pd->ddi), XD_DDI_BUF_IS_IDLE, 0, 1200, NULL);
+            }
+        }
     }
     /* underruns of the start-up are not this picture's: the sticky bits are written back to clear them */
     wr(xe, XD_PIPE_STATUS(pipe), rd(xe, XD_PIPE_STATUS(pipe)));
@@ -1214,8 +1321,10 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
     struct xe_display_head *h, *taken;
     unsigned int nchoices, c, i;
     u32 fb_w, fb_h, cdclk;
+    u16 ddb_start, ddb_count;
+    u8 slices;
     bool others = false, hdmi;
-    char running[8] = "";
+    char running[10] = "";
     int port_id = -1, ret;
 
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
@@ -1290,7 +1399,7 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
     fb_w = req->fb_width ? req->fb_width : mode->hdisplay;
     fb_h = req->fb_height ? req->fb_height : mode->vdisplay;
     /* the scaler takes a source up to 5120 wide and shrinks by less than three (its window keeps the shape) */
-    if (fb_w < 64 || fb_h < 64 || fb_w > 5120 || fb_h > 4320 ||
+    if (fb_w < 64 || fb_h < 64 || fb_w > XE_SCALER_MAX_WIDTH || fb_h > XE_SCALER_MAX_HEIGHT ||
         fb_w >= 3u * mode->hdisplay || fb_h >= 3u * mode->vdisplay ||
         (u64)fb_w * mode->vdisplay >= 12ull * fb_h * mode->hdisplay ||
         (u64)fb_h * mode->hdisplay >= 12ull * fb_w * mode->vdisplay) {
@@ -1305,8 +1414,10 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
         goto fail;
     }
     if (hdmi) {
-        /* one try, at the mode's own clock: TMDS has no rates and lanes to choose from */
-        nchoices = xe_hdmi_clock_ok(&port->vbt, &port->info, mode->clock) ? 1 : 0;
+        /* one try, at the mode's own clock: TMDS has no rates and lanes to choose from. (DVI mode by hand stops
+         * at 340 MHz: what is above is HDMI 2.0's.) */
+        nchoices = xe_hdmi_clock_ok(&port->vbt, &port->info, mode->clock) &&
+                   !(req->hdmi_dvi && mode->clock > XE_HDMI_SCRAMBLE_ABOVE) ? 1 : 0;
         memset(choices, 0, sizeof(choices));
     } else {
         nchoices = link_choices(port, req, mode->clock, bpc * 3, choices, ARRAY_SIZE(choices));
@@ -1315,12 +1426,24 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
     if (!nchoices || !cdclk) {
         ret = -XE_EINVAL;
         if (hdmi && !nchoices)
-            xe_err(xe, "display: %ux%u at %u kHz is not a clock this driver makes for HDMI to \"%s\" (25 to %u MHz, "
-                   "one of Linux's PLL settings)", mode->hdisplay, mode->vdisplay, mode->clock, port->info.name,
-                   xe_hdmi_max_tmds(&port->vbt, &port->info) / 1000);
+            xe_err(xe, "display: %ux%u at %u kHz is not a clock for HDMI to \"%s\" (25 to %u MHz%s)", mode->hdisplay,
+                   mode->vdisplay, mode->clock, port->info.name, xe_hdmi_max_tmds(&port->vbt, &port->info) / 1000,
+                   req->hdmi_dvi ? "; DVI mode up to 340 MHz" : "");
         else
             xe_err(xe, "display: %ux%u at %u kHz and %u bits a colour is more than %s carries", mode->hdisplay,
                    mode->vdisplay, mode->clock, bpc, nchoices ? "the card's display clock" : "the link to this monitor");
+        goto fail;
+    }
+    /*
+     * Pipe B (head 3) beside pipe A: each has one slice of the bus they share, and A's share is not changed under
+     * its running picture. So B is lit only beside an A that has slice 1 alone, and from the first time B is lit, A
+     * is given slice 1 alone at its next mode set (d->split_ab; set from the start where four heads are configured).
+     */
+    if (head == 3 && d->head[0].active && d->head[0].ddb_count > DDB_SLICE) {
+        ret = -XE_EBUSY;
+        xe_err(xe, "display: pipe A (the first head) has both slices of the data buffer pipe B shares with it: a "
+               "fourth head is lit only where four were configured from the start (display-heads=4), or after the "
+               "first head was switched off");
         goto fail;
     }
     /* the core clock carries the fastest of the heads */
@@ -1332,7 +1455,7 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
         if (o == h || !o->active)
             continue;
         others = true;
-        if (n + 3 <= sizeof(running)) {         /* ("A", "A,C", "A,C,D": for the log) */
+        if (n + 3 <= sizeof(running)) {         /* ("A", "A,C", "A,C,D", "A,C,D,B": for the log) */
             if (n)
                 running[n++] = ',';
             running[n++] = (char)('A' + o->pipe);
@@ -1365,19 +1488,28 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
     if (ret)
         goto fail_dark;
     ret = xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + h->pipe, true, false,
-                                h->pipe == 0 ? "PW_A" : h->pipe == 2 ? "PW_C" : h->pipe == 3 ? "PW_D" : "pipe");
+                                h->pipe == 0 ? "PW_A" : h->pipe == 1 ? "PW_B" : h->pipe == 2 ? "PW_C" : "PW_D");
     if (ret)
         goto fail_dark;
     /* this head's slices beside the ones the other heads have */
-    ret = xe_display_dbuf_slices(xe, (others ? dbuf_slices_wanted(d) : 0x1) | head_slices[head]);
+    if (head == 3)
+        d->split_ab = true;
+    head_ddb(d, head, &ddb_start, &ddb_count, &slices);
+    ret = xe_display_dbuf_slices(xe, (others ? dbuf_slices_wanted(d) : 0x1) | slices);
     if (ret)
         goto fail_dark;
 
     h->active = true;                       /* from here on switching the head off has this driver's own work to undo */
+    h->ddb_start = ddb_start;
+    h->ddb_count = ddb_count;
+    h->slices = slices;
     h->port = (u8)port_id;
     h->bpc = (u8)bpc;
     h->hdmi = hdmi;
     h->hdmi_mode = hdmi && port->info.hdmi && !req->hdmi_dvi;
+    h->hdmi_scrambling = h->hdmi_mode && xe_hdmi_scrambled(&port->vbt, &port->info, mode->clock);
+    h->hdmi_high_ratio = h->hdmi_scrambling && mode->clock > XE_HDMI_SCRAMBLE_ABOVE;
+    h->scdc_said = 0;
     h->hdmi_level = (u8)(req->hdmi_level_plus1 && req->hdmi_level_plus1 <= 10 ? req->hdmi_level_plus1 - 1 :
                          xe_hdmi_level(&port->vbt));
     h->mode = *mode;
@@ -1414,7 +1546,9 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
                 "transmitter level %u%s; framebuffer %ux%u stride %u at video memory %#llx%s, GTT %#x%s; core clock %u kHz; "
                 "AVI PB0-5 %s", xe_port_descs[port_id].name, 'A' + h->pipe, mode->hdisplay, mode->vdisplay,
                 xe_mode_refresh_mhz(mode) / 1000, xe_mode_refresh_mhz(mode) % 1000, mode->clock,
-                h->hdmi_mode ? "HDMI mode with an AVI infoframe" : "DVI mode", mode->clock, h->hdmi_level,
+                !h->hdmi_mode ? "DVI mode" : h->hdmi_high_ratio ? "HDMI 2.0 mode (scrambled, clock ratio 1/40) with an "
+                "AVI infoframe" : h->hdmi_scrambling ? "HDMI mode (scrambled) with an AVI infoframe" :
+                "HDMI mode with an AVI infoframe", mode->clock, h->hdmi_level,
                 port->vbt.lane_reversal ? ", lanes reversed" : "", fb_w, fb_h, h->fb.stride,
                 (unsigned long long)h->fb.vram_offset, h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt,
                 h->scaled ? ", scaled by the pipe" : "", d->cdclk, avi);
@@ -1499,10 +1633,29 @@ int xe_display_check(struct xe_device *xe, unsigned int head, u32 wait_ms)
             if (r)
                 xe_info(xe, "display: the monitor on port %s did not answer at its status registers (error %d)",
                         xe_port_descs[h->port].name, -r);
-            else if ((flags & 0x0f) != 0x0f)
+            else if ((flags & 0x0f) != 0x0f && h->scdc_said != (u8)((flags & 0x0f) + 1))
                 xe_err(xe, "display: the monitor on port %s sees the clock %s, channels locked %s%s%s (SCDC status "
                        "%02x)", xe_port_descs[h->port].name, (flags & 1) ? "yes" : "no", (flags & 2) ? "0" : "",
                        (flags & 4) ? "1" : "", (flags & 8) ? "2" : "", flags);
+            if (!r)
+                h->scdc_said = (u8)((flags & 0x0f) + 1);
+            /* scrambled TMDS that the monitor does not unscramble is a picture of noise: that is a fault (its
+             * Scrambler_Status, 0x21 bit 0, says what it does; some monitors set it late or never). A fault only
+             * of a monitor that sees the clock: one that sees none is not looking at this input (it sleeps, or
+             * shows another), a mode set would tell it nothing, and it is told when it is lit next. */
+            if (!r && h->hdmi_scrambling) {
+                u8 cfg = 0, scrambler = 0;
+
+                if (!xe_gmbus_read(xe, port->vbt.ddc_pin, XE_SCDC_ADDR, 0x20, &cfg, 1) && (flags & 1) &&
+                    (cfg & 0x3) != (0x1 | (h->hdmi_high_ratio ? 0x2 : 0))) {
+                    xe_err(xe, "display: the monitor on port %s is not set to scrambled TMDS%s (SCDC TMDS "
+                           "configuration %02x)", xe_port_descs[h->port].name,
+                           h->hdmi_high_ratio ? " at the 1/40 clock ratio" : "", cfg);
+                    ret = -XE_EIO;
+                }
+                if (!xe_gmbus_read(xe, port->vbt.ddc_pin, XE_SCDC_ADDR, 0x21, &scrambler, 1))
+                    h->link.status[1] = scrambler;
+            }
         }
         return ret;
     }
@@ -1961,25 +2114,27 @@ int xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 y
 /* --- a head's own place ------------------------------------------------------------------------------------------- */
 /*
  * The part of the range the memory manager kept since the bring-up (xe_options: displayPlaceOffset) that is a head's:
- * all of it for head 1 when it holds one head's place, else XE_HEAD_PLACE_BYTES for each head from 1 on, in order.
+ * all of it for head 1 when it holds one head's place, else one head's part for each head from 1 on, in order
+ * (xe_options: display_place_each; XE_HEAD_PLACE_BYTES where none is named).
  */
 bool xe_display_kept_place(const struct xe_device *xe, unsigned int head, u64 *start, u64 *bytes)
 {
     const u64 size = xe->vram_mgr.place_size;
+    const u64 each = xe->opt.display_place_each ? xe->opt.display_place_each : XE_HEAD_PLACE_BYTES;
 
     if (!size || !head || head >= XE_DISPLAY_HEADS)
         return false;
-    if (size < 2 * XE_HEAD_PLACE_BYTES) {
+    if (size < 2 * each) {
         if (head != 1)
             return false;
         *start = xe->vram_mgr.place_start;
         *bytes = size;
         return true;
     }
-    if ((u64)head * XE_HEAD_PLACE_BYTES > size)
+    if ((u64)head * each > size)
         return false;
-    *start = xe->vram_mgr.place_start + (u64)(head - 1) * XE_HEAD_PLACE_BYTES;
-    *bytes = XE_HEAD_PLACE_BYTES;
+    *start = xe->vram_mgr.place_start + (u64)(head - 1) * each;
+    *bytes = each;
     return true;
 }
 
@@ -2186,6 +2341,8 @@ int xe_display_init(struct xe_device *xe)
     for (i = 0; i < XE_DISPLAY_HEADS; i++)
         d->head[i].pipe = head_pipes[i];
     d->hpd_force = xe->opt.display_force_ports & ((1u << XE_PORT_COUNT) - 1);
+    if (xe->opt.display_heads >= 4)
+        d->split_ab = true;
     ret = xe_display_hw_init(xe);
     if (ret) {
         d->last_error = ret;

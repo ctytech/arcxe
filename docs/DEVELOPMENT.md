@@ -698,8 +698,9 @@ tools/arcxe-report.sh
 | `display-mirror=1` | With `display=1`, where the boot console is on another display adapter (a virtual machine): no test picture; the framebuffer has the console's size and the console's screen is copied to it, sixty times a second at most and only when it changed |
 | `display-takeover=1` | With `display=1`, on a card a firmware lit and whose picture ArcXeFB adopted (a PC): the firmware's pipe is switched off and the monitor lit again by this driver at the desktop's size, with the framebuffer in the memory the firmware's was in; the screen is dark for the length of a mode set |
 | `display-modes=1` | With that: ArcXeFB offers macOS the monitor's modes and its EDID instead of the one mode it adopted, and a mode chosen in System Settings is set by this driver |
-| `display-heads=2`, `display-heads=3` | With `display=1`, `display-takeover=1` and `display-modes=1`: ArcXeFB is asked early at boot for a second (and third) framebuffer, offline until this driver has lit a monitor on its second head (pipe C) or third (pipe D). Each head takes the first monitor in port order that no other head has, DisplayPort before HDMI. Default 1 |
-| `display-force-port=<n>` | That port's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up whatever it says, so that a monitor whose pin never comes up is read and lit (Linux's `video=<connector>:e`) |
+| `display-heads=2`, `display-heads=3`, `display-heads=4` | With `display=1`, `display-takeover=1` and `display-modes=1`: ArcXeFB is asked early at boot for a second (third, fourth) framebuffer, offline until this driver has lit a monitor on its second head (pipe C), third (pipe D) or fourth (pipe B; ArcXe 0.30.0). Each head takes the first monitor in port order that no other head has, DisplayPort before HDMI. With 4 the first head has one slice of the data buffer from the start, so that pipe B can come beside it. Default 1 |
+| `display-place-mb=<32..64>` | ArcXe 0.30.0: the memory kept for each further head's screen, where the default (32 MiB, enough for 3840 x 2160; 64 MiB on a card with 1 GiB or more of BAR 2) is not what is wanted. All the screens together stay within half of BAR 2, else it is 32 |
+| `display-force-port=<n>` | That port's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up whatever it says, so that a monitor whose pin never comes up is read and lit (Linux's `video=<connector>:e`). Not needed for an HDMI port since ArcXe 0.30.0, which asks such a port over its DDC pins |
 | `display-hotplug=1` | With `display-modes=1`: once ArcXeFB has the monitor's modes, the hot-plug pins are looked at four times a second (`kexts/ArcXe/arcxe_hotplug.h`). A monitor unplugged: its head goes dark and macOS is told the display is disconnected, except for the last display macOS has, which is never taken away. A monitor plugged in on a port no head shows: a head that shows nothing lights it and macOS is told a display is connected. No display interrupt is taken |
 | `display-flip=1` | With `display-takeover=1` and `desktop=1`: a frame the desktop's compositor drew on the card is shown where it was drawn (the head's plane is pointed at it instead of the frame being copied), and the pointer is on the card's cursor plane. A head this driver did not light, or a surface that is not the screen's size, is copied as before |
 | `desktop-family=<n>` | 0.29.0, with `desktop=1`: the GPU family the desktop's compositor is told its Metal device is of. 3, or no line: Metal3, as every program is told. 2: up to Mac2. 1: Common1 alone, the answer until 0.29.0, with which Core Animation draws with its functions for floats. Nothing in the kernel depends on it: the number is the entry `DesktopFamily` of the registry property `ArcXePipe`, which the Metal driver in WindowServer reads (`metal/driver/axm_pipe.h`); `tools/arcxe-report.sh` prints the answer WindowServer's device gives |
@@ -937,12 +938,17 @@ In the order they depend on each other:
    times a second, `display-hotplug=1`, and a link is trained anew when the monitor asks, by a full mode set;
    what is left of (c) is the interrupt, and a retraining without the dark
    of a mode set); (d) HDMI (**there since release 0.24.0**, ArcXe 0.23.0: DDC over GMBUS,
-   Linux's HDMI PLL settings, up to 340 MHz; what is left is scrambling
-   above 340 MHz, audio, deep colour, and an HDMI port whose hot-plug pin does not rise); (e) the vertical blank interrupt (the framebuffer's vertical blank is a
+   Linux's HDMI PLL settings, up to 340 MHz; **ArcXe 0.30.0, not in a release yet**: HDMI 2.0's scrambling up
+   to 600 MHz, a PLL setting computed for any clock, and an HDMI port whose hot-plug pin does not rise found
+   over its DDC pins; what is left is audio, deep colour, HDMI 2.1's FRL, and a real cable pulled and put back,
+   which nobody has done yet); (e) the vertical blank interrupt (the framebuffer's vertical blank is a
    timer at the mode's rate, not the pipe's; **the cursor plane and a flip instead of a copy are there since
    release 0.22.0**, ArcXe 0.22.0 and ArcXeFB 0.8.0 with `display-flip=1`, run on one PC;
    what that leaves is an image the plane reads that is tiled, not linear,
-   the formats beyond four bytes a pixel, and a number for what it buys); (f) scaled and HiDPI modes through the pipe's scaler, 10 bits a
+   the formats beyond four bytes a pixel, and a number for what it buys); (f) scaled and HiDPI modes through the pipe's scaler (**ArcXeFB 0.11.0, not in a release yet**: macOS
+   installs its scaled sizes and the driver sets them; what is left is a framebuffer larger than a head's 32 MiB
+   on a card with a 256 MiB BAR, and the doubled sizes on monitors macOS does not take as dense, which need a
+   display override), 10 bits a
    colour from macOS; (g) sleep and wake (**there since release 0.24.0**, ArcXe 0.24.0 and ArcXeFB 0.10.0:
    the card's state kept across a system sleep and the desktop back after it, run on one PC,
    including three 3-minute sleeps in which the card lost its power. That PC needed a diagnostic kext,
@@ -952,7 +958,7 @@ In the order they depend on each other:
    processes hold kept away during the sleep, a sleep during the bring-up, the monitors switched off at display sleep, and hibernation). **A second monitor** is there since 0.19.0 (`display-heads=2`: a second head on pipe C, a second
    framebuffer, a second screen of the display pipe): two
    DisplayPort monitors that are both plugged in at boot, or (0.20.0, `display-hotplug=1`) plugged in later. What
-   that leaves: a third (**there since release 0.24.0**, `display-heads=3`, pipe D), a mode larger than the 32 MiB kept for the second screen, `system_profiler` naming both
+   that leaves: a third (**there since release 0.24.0**, `display-heads=3`, pipe D), a fourth (**ArcXe 0.30.0, not in a release yet**, `display-heads=4`, pipe B: every connector of an A750 lit at once), a mode larger than the 32 MiB kept for the second screen, `system_profiler` naming both
    displays, one copying thread for two screens, and why WindowServer aborts when macOS has no display at all
    (the driver keeps the last one for that reason).
 

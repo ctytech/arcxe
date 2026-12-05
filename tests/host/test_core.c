@@ -1528,7 +1528,8 @@ static void test_vram_manager(void)
     struct xe_os *os = up_for_memory(&xe, 256ull * SZ_1M);
     struct xe_vram_mgr *m = &xe.vram_mgr;
     const u64 usable = 8ull * SZ_1G - 96ull * SZ_1M, visible = 256ull * SZ_1M;
-    const u64 fb_reserved = 24ull * SZ_1M;      /* 7.9 MiB of plane rounded to 8, and 16 MiB of margin */
+    const u64 fb_reserved = 32ull * SZ_1M;      /* 7.9 MiB of plane rounded to 8, and 16 MiB of margin: 24, and so
+                                                 * the 32 every screen has at least (arcxe_display_boot_fb_keep) */
     struct { u64 at, size; bool vis; } live[160];
     u64 a, b, c, avail0, vis0;
     u32 nlive = 0, rng = 12345, i, j, nfree0;
@@ -1590,13 +1591,13 @@ static void test_vram_manager(void)
     os->errors_logged = errors;
 
     /* the reachable part fills up; what need not be reached still fits, and takes the reachable part last */
-    for (i = 0; i < 29; i++)
+    for (i = 0; i < 28; i++)
         CHECK(xe_ttm_vram_mgr_alloc(&xe, 8 * SZ_1M, SZ_2M, XE_VRAM_ALLOC_VISIBLE, &live[i].at) == 0);
     CHECK(m->visible_avail == 0);
     CHECK(xe_ttm_vram_mgr_alloc(&xe, SZ_4K, SZ_4K, XE_VRAM_ALLOC_VISIBLE, &a) == -XE_ENOSPC);
     CHECK(xe_ttm_vram_mgr_alloc(&xe, SZ_4K, SZ_4K, 0, &a) == 0 && a >= visible);
     xe_ttm_vram_mgr_free(&xe, a, SZ_4K);
-    for (i = 0; i < 29; i++)
+    for (i = 0; i < 28; i++)
         xe_ttm_vram_mgr_free(&xe, live[i].at, 8 * SZ_1M);
     for (i = 0; i < 6; i++)
         CHECK(xe_ttm_vram_mgr_alloc(&xe, SZ_1G, SZ_1G, 0, &live[i].at) == 0 && live[i].at == (6ull - i) * SZ_1G);
@@ -4093,6 +4094,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_display.h"
 #include "test_flip.h"
 #include "test_hdmi.h"
+#include "test_scaled.h"
 #include "test_pm.h"
 #include "test_media.h"
 #include "test_huc.h"
@@ -4270,6 +4272,8 @@ int main(int argc, char **argv)
     RUN(test_hdmi_edid_and_table());
     RUN(test_display_three_heads());
     RUN(test_display_hdmi_alone());
+    RUN(test_display_four_heads());
+    RUN(test_scaled_modes());
     RUN(test_hotplug_decide());
     RUN(test_pipe_clients());
     RUN(test_pm_sleep_wake());

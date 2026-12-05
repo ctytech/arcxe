@@ -88,6 +88,9 @@
 // for the second (the request names head 2, and its memory is the 32 MiB behind the second's), and everything said of
 // the second above holds for it. The first one keeps both; a third is made only once the second is there.
 //
+// A fourth monitor (0.11.0): display-heads=4 asks for a fourth object the same way (head 3, the 32 MiB behind the
+// third's), made only once the third is there.
+//
 // The pointer on the card's cursor plane (0.8.0). With display-flip=1 in ArcXe's config a frame of the desktop is
 // shown from the buffer the card drew it into, which this screen's memory is no part of: a pointer drawn into that
 // memory would not be seen. So before the pointer is drawn it is offered to ArcXe (arcxe_bridge.h, ARCXE_FN_CURSOR),
@@ -134,7 +137,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.10.0"
+#define ARCXEFB_VERSION "0.11.0"
 
 // Two of IOGraphics' own values, from its published source (IOGraphicsTypesPrivate.h), not in the SDK's headers:
 // the attribute IOFramebuffer sets on its power thread when the "low power" aggressiveness changes, and that
@@ -330,19 +333,20 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     volatile bool fStopping = false;
     arcxefb_geom fGeom {};
     // Which of ArcXe's heads this framebuffer shows: 0, the one on the picture a firmware lit (matched by IOKit),
-    // or 1 or 2, a further monitor's (made by the first: makeSecondHead). A further one is offline until ArcXe has
+    // or 1 to 3, a further monitor's (made by the first: makeSecondHead). A further one is offline until ArcXe has
     // lit its monitor and said so; fOnline is what IOGraphics is told of the connection.
     uint32_t fHead = 0;
     volatile bool fOnline = true;
     volatile bool fStarted = false;             // start() has ended well
-    static const uint32_t kHeads = 3;           // (ARCXE_DISPLAY_HEADS)
+    static const uint32_t kHeads = ARCXE_DISPLAY_HEADS;
     ArcXeIntelFramebuffer *fExtra[kHeads] = {}; // on the first: the further ones by head, once asked for (retained)
     bool fExtraMaking[kHeads] = {};             // ... and that somebody is making one now (both under fModeLock)
     IOReturn makeSecondHead(ArcXeFBSecondHead *req);
     uint64_t fPlaceCapacity = 0;                // on a further one: how much memory its screen has for any mode
-    const char *headWord() const { return fHead == 1 ? "second" : fHead == 2 ? "third" : "first"; }
-    // (what begins a log line of a further monitor's framebuffer, so that the trace says which of three it is)
-    const char *tag() const { return fHead == 1 ? "second monitor: " : fHead == 2 ? "third monitor: " : ""; }
+    static const char *headWordOf(uint32_t head) { return head == 1 ? "second" : head == 2 ? "third" : head == 3 ? "fourth" : "first"; }
+    const char *headWord() const { return headWordOf(fHead); }
+    // (what begins a log line of a further monitor's framebuffer, so that the trace says which of four it is)
+    const char *tag() const { return fHead == 1 ? "second monitor: " : fHead == 2 ? "third monitor: " : fHead == 3 ? "fourth monitor: " : ""; }
     bool fEngineConfirmed = false;      // ArcXe's display read agreed (a confirmation, not a prerequisite)
     IOPCIDevice *fConsoleAdapter = nullptr;     // the other adapter the console is on (arcxefb=2), retained
     bool fPowerRegistered = false;      // the power driver is registered (enableController)
@@ -406,6 +410,17 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     const ArcXeDisplayMode *monitorMode(IODisplayModeID mode, uint32_t *index);
     bool fListMonitor = false;              // which list the last getDisplayModeCount counted (see getDisplayModes)
     uint32_t fCurIndex = 0;                 // which of the monitor's modes is lit, from 1
+    // Scaled modes (0.11.0; arcxefb_modes.h): the timings macOS installed, each one of the monitor's modes with a
+    // framebuffer of another size that ArcXe has the pipe's scaler fit to it. Under fModeLock. fCurScaled: the number
+    // of the one that is lit (0: the framebuffer has the lit mode's own size). fListScaled: how many of them the
+    // last getDisplayModeCount counted.
+    arcxefb_scaled fScaled {};
+    uint32_t fCurScaled = 0, fListScaled = 0, fListBase = 0;
+    uint32_t fScaledAskedYes = 0, fScaledAskedNo = 0;       // timings macOS asked about: taken, not
+    bool fScalerOn = true;                                   // (boot argument arcxefbscale=0: no scaled modes)
+    const ArcXeDisplayMode *anyMode(IODisplayModeID mode, uint32_t *index, uint32_t *width, uint32_t *height, bool *scaled);
+    void publishScaler();
+    static bool timingOf(const void *description, IOByteCount size, arcxefb_timing *out);
     volatile uint64_t fFrameNs = 0;         // the vblank timer's period: the lit mode's (0: 60 Hz)
     uint32_t fModeSets = 0, fModeSetFailures = 0;
     uint8_t *fCursorBase = nullptr;         // the pointer's mapping of the screen (fCursorScreen.base while it draws)
@@ -460,6 +475,10 @@ public:
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override;
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override;
+    // Scaled modes (0.11.0): macOS asks whether a timing with a framebuffer of another size can be shown, and hands
+    // over the ones it installs (arcxefb_modes.h, "Scaled modes").
+    IOReturn validateDetailedTiming(void *description, IOByteCount descripSize) override;
+    IOReturn setDetailedTimings(OSArray *array) override;
     IOReturn connectFlags(IOIndex connectIndex, IODisplayModeID mode, IOOptionBits *flags) override;
     bool hasDDCConnect(IOIndex connectIndex) override;
     IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType, IOOptionBits options, UInt8 *data,
@@ -709,6 +728,12 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     }
     // What was adopted, for ArcXe's display pipe (arcxe_bridge.h), before the framebuffer is registered.
     setProperty("ArcXeFBVersion", ARCXEFB_VERSION);
+    {
+        // (scaled modes, 0.11.0: on unless the boot argument arcxefbscale=0 says otherwise)
+        uint32_t scale = 1;
+        PE_parse_boot_argn("arcxefbscale", &scale, sizeof(scale));
+        fScalerOn = scale != 0;
+    }
     setProperty(ARCXEFB_PROP_HEAD, (unsigned long long)fHead, 32);
     setProperty(ARCXEFB_PROP_HOTPLUG, kOSBooleanTrue);
     setProperty(ARCXEFB_PROP_FOREIGN, fGeom.foreign ? kOSBooleanTrue : kOSBooleanFalse);
@@ -760,10 +785,10 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
     return true;
 }
 
-// ArcXe asks for a further monitor's framebuffer (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD): a second (head 1) or
-// third (head 2, 0.9.0) object of this class on the same PCI device, started and registered here as IOKit starts and
-// registers the first. Asked again, the one there is answered. Only the first framebuffer makes one, only where its
-// picture is the card's own, and head 2's only once head 1's is there.
+// ArcXe asks for a further monitor's framebuffer (arcxe_bridge.h, ARCXEFB_FN_SECOND_HEAD): a second (head 1), third
+// (head 2, 0.9.0) or fourth (head 3, 0.11.0) object of this class on the same PCI device, started and registered here
+// as IOKit starts and registers the first. Asked again, the one there is answered. Only the first framebuffer makes
+// one, only where its picture is the card's own, and a head's only once the head before it has its own.
 IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
 {
     if (!req || (req->version != 1 && req->version != ARCXEFB_SECOND_HEAD_VERSION)) return kIOReturnBadArgument;
@@ -797,8 +822,8 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
             n > barLen - (at - barAt) || fGeom.phys < barAt || (at < fGeom.phys + fGeom.bytes && fGeom.phys < at + n) ||
             overlap) {
             FBLOG("no %s framebuffer: %llu KiB at %#llx is not memory of the card's beside this picture%s",
-                  head == 1 ? "second" : "third", (unsigned long long)(n >> 10), (unsigned long long)at,
-                  overlap ? " and the other further screen" : "");
+                  headWordOf(head), (unsigned long long)(n >> 10), (unsigned long long)at,
+                  overlap ? " and the other further screens" : "");
             return kIOReturnBadArgument;
         }
     }
@@ -811,7 +836,7 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
     IOLockLock(fModeLock);
     ArcXeIntelFramebuffer *made = fExtra[head];
     const bool busy = !made && fExtraMaking[head];
-    const bool order = head == 1 || fExtra[head - 1] != nullptr;    // (no third without a second: no gap)
+    const bool order = head == 1 || fExtra[head - 1] != nullptr;    // (no third without a second, no fourth without a third: no gap)
     if (!made && !busy && order) fExtraMaking[head] = true;
     IOLockUnlock(fModeLock);
     if (busy) return kIOReturnNotReady;
@@ -829,12 +854,12 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
             fb->fOnline = false;
             fb->fGeom.phys = req->physical;
             fb->fPlaceCapacity = req->capacity;
-            fb->setLocation(head == 1 ? "1" : "2");         // (a path of its own beside the first one's)
+            fb->setLocation(head == 1 ? "1" : head == 2 ? "2" : "3");   // (a path of its own beside the first one's)
             if (!fb->attach(provider)) {
                 why = kIOReturnError;
                 OSSafeReleaseNULL(fb);
             } else if (!fb->start(provider)) {
-                FBLOG("the %s monitor's framebuffer did not start", head == 1 ? "second" : "third");
+                FBLOG("the %s monitor's framebuffer did not start", headWordOf(head));
                 fb->detach(provider);
                 why = kIOReturnError;
                 OSSafeReleaseNULL(fb);
@@ -847,9 +872,9 @@ IOReturn ArcXeIntelFramebuffer::makeSecondHead(ArcXeFBSecondHead *req)
         if (!fb) return why;
         made = fb;
         // (IOFramebuffer's start has registered it, as it registers the first)
-        setProperty(head == 1 ? "ArcXeFBSecondHead" : "ArcXeFBThirdHead", kOSBooleanTrue);
+        setProperty(head == 1 ? "ArcXeFBSecondHead" : head == 2 ? "ArcXeFBThirdHead" : "ArcXeFBFourthHead", kOSBooleanTrue);
         FBLOG("a framebuffer for a %s monitor is made and registered (ArcXe asked: display-heads=%u)",
-              head == 1 ? "second" : "third", head + 1);
+              headWordOf(head), head + 1);
     }
     // (asked again: the one there, if it is the one asked for)
     if (made->fGeom.phys != req->physical || made->fPlaceCapacity != req->capacity) return kIOReturnBusy;
@@ -1409,6 +1434,9 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
             me->fCurIndex = d->screen.modeIndex;
             me->fAliasIndex = d->screen.modeIndex;
             me->fFrameNs = arcxefb_frame_ns(d->screen.refreshMilliHz);
+            // (the scaled modes were the monitor's before: macOS installs this one's when it has read it)
+            me->fScaled.n = 0;
+            me->fCurScaled = 0;
             me->fReplaced++;
             me->fReplugs++;
             me->fOnline = true;
@@ -1441,6 +1469,7 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
         me->setProperty("ArcXeFBCurrentMode", (unsigned long long)current, 32);
     }
     if (replaced) me->publishScreen();
+    if (now || replaced) me->publishScaler();
     me->setProperty("ArcXeFBConnected", online ? kOSBooleanTrue : kOSBooleanFalse);
     // (each read once: unregisterInterrupt may clear them meanwhile)
     const IOFBInterruptProc proc = me->fConnect.proc;
@@ -1563,6 +1592,45 @@ const ArcXeDisplayMode *ArcXeIntelFramebuffer::monitorMode(IODisplayModeID mode,
     return arcxefb_mode_by_id(fDisp, (uint32_t)mode, index);
 }
 
+// Any mode the framebuffer has by its number: one of the monitor's (monitorMode), or a scaled one macOS installed
+// (0.11.0), which is one of the monitor's modes with a framebuffer of another size. *width, *height: the
+// framebuffer's size in that mode. A number from the scaled modes' range that is not installed (a list that was
+// replaced since, a monitor that went) answers as what is lit, as every number does that macOS may still hold:
+// CoreDisplay asserts on one the framebuffer no longer knows. Called with fModeLock held.
+const ArcXeDisplayMode *ArcXeIntelFramebuffer::anyMode(IODisplayModeID mode, uint32_t *index, uint32_t *width,
+                                                       uint32_t *height, bool *scaled)
+{
+    const ArcXeDisplayMode *m = nullptr;
+    uint32_t i = 0, w = 0, h = 0;
+    bool sc = false;
+    if (!fJoined || !fDisp) return nullptr;
+    if ((uint32_t)mode >= ARCXEFB_SCALED_BASE) {
+        const arcxefb_scaled_mode *sm = arcxefb_scaled_by_id(&fScaled, (uint32_t)mode);
+        if (sm && arcxefb_mode_offered(fDisp, sm->index - 1)) {
+            m = &fDisp->modes[sm->index - 1];
+            i = sm->index;
+            w = sm->width;
+            h = sm->height;
+            sc = true;
+        } else if (arcxefb_mode_id_of(fDisp, fCurIndex)) {
+            m = &fDisp->modes[fCurIndex - 1];
+            i = fCurIndex;
+            w = fGeom.width;
+            h = fGeom.height;
+            sc = w != m->width || h != m->height;
+        }
+    } else if ((m = monitorMode(mode, &i)) != nullptr) {
+        w = m->width;
+        h = m->height;
+    }
+    if (!m) return nullptr;
+    if (index) *index = i;
+    if (width) *width = w;
+    if (height) *height = h;
+    if (scaled) *scaled = sc;
+    return m;
+}
+
 // The two calls come as a pair: the caller sizes its buffer by the count and then asks for the modes. ArcXe's
 // word that the monitor is its own can come between the two, on another thread; the modes written are therefore
 // those of the list the count spoke of, never more than it said.
@@ -1572,7 +1640,14 @@ IOItemCount ArcXeIntelFramebuffer::getDisplayModeCount()
     if (!fModeLock) return n;
     IOLockLock(fModeLock);
     fListMonitor = fJoined && fDisp;
-    if (fListMonitor) n = arcxefb_mode_ids(fDisp, nullptr, 0);
+    fListScaled = 0;
+    fListBase = 0;
+    if (fListMonitor) {
+        n = arcxefb_mode_ids(fDisp, nullptr, 0);
+        fListBase = n;
+        fListScaled = fScaled.n;            // (the scaled modes macOS installed, after the monitor's own)
+        n += fListScaled;
+    }
     IOLockUnlock(fModeLock);
     return n;
 }
@@ -1586,7 +1661,15 @@ IOReturn ArcXeIntelFramebuffer::getDisplayModes(IODisplayModeID *modes)
         if (fListMonitor && fDisp) {
             uint32_t ids[ARCXE_DISPLAY_MAX_MODES];
             const uint32_t n = arcxefb_mode_ids(fDisp, ids, ARCXE_DISPLAY_MAX_MODES);
-            for (uint32_t i = 0; i < n && i < ARCXE_DISPLAY_MAX_MODES; i++) modes[i] = (IODisplayModeID)ids[i];
+            uint32_t at = 0;
+            // (as many of the monitor's own as the count spoke of: another monitor's list, come between the two
+            // calls with more modes, is cut to that, and one with fewer is filled up with its last)
+            for (uint32_t i = 0; i < fListBase; i++)
+                modes[at++] = (IODisplayModeID)(i < n ? ids[i] : n ? ids[n - 1] : 0);
+            // (as many scaled ones as the count spoke of: fewer now are filled up with the last mode's number,
+            // which is a mode twice in a list and no harm; more now wait for the next pair of calls)
+            for (uint32_t k = 0; k < fListScaled; k++, at++)
+                modes[at] = k < fScaled.n ? (IODisplayModeID)fScaled.m[k].id : modes[at ? at - 1 : 0];
             monitor = true;
         }
         IOLockUnlock(fModeLock);
@@ -1600,7 +1683,10 @@ IOReturn ArcXeIntelFramebuffer::getCurrentDisplayMode(IODisplayModeID *mode, IOI
     IODisplayModeID now = kModeID;
     if (fModeLock) {
         IOLockLock(fModeLock);
-        if (fJoined && fDisp) now = (IODisplayModeID)arcxefb_mode_id_of(fDisp, fCurIndex);
+        if (fJoined && fDisp) {
+            now = (IODisplayModeID)arcxefb_mode_id_of(fDisp, fCurIndex);
+            if (fCurScaled && arcxefb_scaled_by_id(&fScaled, fCurScaled)) now = (IODisplayModeID)fCurScaled;
+        }
         IOLockUnlock(fModeLock);
     }
     if (mode) *mode = now;
@@ -1614,8 +1700,10 @@ IOReturn ArcXeIntelFramebuffer::connectFlags(IOIndex, IODisplayModeID mode, IOOp
     if (fModeLock) {
         IOLockLock(fModeLock);
         if (fJoined && fDisp) {
-            const ArcXeDisplayMode *m = monitorMode(mode, nullptr);
-            f = m ? (kDisplayModeValidFlag | kDisplayModeSafeFlag | ((m->flags & ARCXE_MODE_PREFERRED) ? kDisplayModeDefaultFlag : 0)) : 0;
+            bool scaled = false;
+            const ArcXeDisplayMode *m = anyMode(mode, nullptr, nullptr, nullptr, &scaled);
+            f = m ? (kDisplayModeValidFlag | kDisplayModeSafeFlag |
+                     ((m->flags & ARCXE_MODE_PREFERRED) && !scaled ? kDisplayModeDefaultFlag : 0)) : 0;
         }
         IOLockUnlock(fModeLock);
     }
@@ -1659,9 +1747,10 @@ IOReturn ArcXeIntelFramebuffer::setDisplayMode(IODisplayModeID mode, IOIndex dep
 // pixel information and the aperture and maps the screen anew.
 IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
 {
-    uint32_t index = 0, current = 0, wanted = 0, sequence = 0;
+    uint32_t index = 0, current = 0, wanted = 0, sequence = 0, fbW = 0, fbH = 0;
+    bool scaled = false;
     IOLockLock(fModeLock);
-    const bool known = monitorMode(mode, &index) != nullptr;
+    const bool known = anyMode(mode, &index, &fbW, &fbH, &scaled) != nullptr;
     // (0.7.0) Nothing connected, or a monitor that was plugged in is still to take the place of these lists: no
     // mode of a monitor that has gone is set.
     const bool away = !fOnline || fNext != nullptr;
@@ -1669,6 +1758,8 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
         wanted = arcxefb_mode_id_of(fDisp, index);              // number and a second copy of a timing have one there)
         current = arcxefb_mode_id_of(fDisp, fCurIndex);
         sequence = fDisp->sequence;                             // (whose list the index is a place in)
+        // (0.11.0: the same timing with a framebuffer of another size is another mode)
+        if (fbW != fGeom.width || fbH != fGeom.height) current = 0;
     }
     IOLockUnlock(fModeLock);
     if (!known) return kIOReturnUnsupportedMode;
@@ -1688,6 +1779,10 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
     io.head = fHead;
     io.modeIndex = index;
     io.sequence = sequence;
+    if (scaled) {
+        io.fbWidth = fbW;
+        io.fbHeight = fbH;
+    }
     cursorSuspend();
     const IOReturn r = arcxe->callPlatformFunction(fn, false, &io, nullptr, nullptr, nullptr);
     fn->release();
@@ -1704,10 +1799,14 @@ IOReturn ArcXeIntelFramebuffer::setMonitorMode(IODisplayModeID mode)
         fGeom.bytes = (uint64_t)io.screen.rowBytes * io.screen.height;
         if (io.screen.modeIndex) fCurIndex = io.screen.modeIndex;
         fFrameNs = arcxefb_frame_ns(io.screen.refreshMilliHz);
+        // (which number the lit mode has to macOS: the scaled one that was asked for and set; none when the screen
+        // has the mode's own size; as before when a failed mode set lit the scaled mode again that was there)
+        if (r == kIOReturnSuccess) fCurScaled = scaled ? (uint32_t)mode : 0;
+        else if (!io.screen.scaled) fCurScaled = 0;
     }
     if (r == kIOReturnSuccess) fModeSets++; else fModeSetFailures++;
     const uint32_t sets = fModeSets, failures = fModeSetFailures;
-    const uint32_t nowId = fDisp ? arcxefb_mode_id_of(fDisp, fCurIndex) : 0;
+    const uint32_t nowId = fCurScaled ? fCurScaled : fDisp ? arcxefb_mode_id_of(fDisp, fCurIndex) : 0;
     IOLockUnlock(fModeLock);
     cursorResume(fGeom.width, fGeom.height, fGeom.rowBytes);
     publishScreen();
@@ -1840,14 +1939,14 @@ IODeviceMemory *ArcXeIntelFramebuffer::getVRAMRange()
 IOReturn ArcXeIntelFramebuffer::getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info)
 {
     if (!info) return kIOReturnBadArgument;
-    bool monitor = false, found = false;
+    bool monitor = false, found = false, scaled = false;
     ArcXeDisplayMode m {};
-    uint32_t mmW = 0, mmH = 0;
+    uint32_t mmW = 0, mmH = 0, fbW = 0, fbH = 0;
     if (fModeLock) {
         IOLockLock(fModeLock);
         if (fJoined && fDisp) {
             monitor = true;
-            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) { m = *p; found = true; }
+            if (const ArcXeDisplayMode *p = anyMode(mode, nullptr, &fbW, &fbH, &scaled)) { m = *p; found = true; }
             mmW = fDisp->widthMm;
             mmH = fDisp->heightMm;
         }
@@ -1863,10 +1962,12 @@ IOReturn ArcXeIntelFramebuffer::getInformationForDisplayMode(IODisplayModeID mod
         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         return kIOReturnSuccess;
     }
-    info->nominalWidth = m.width;
-    info->nominalHeight = m.height;
+    // (a scaled mode's size is its framebuffer's: that is what macOS draws)
+    info->nominalWidth = fbW;
+    info->nominalHeight = fbH;
     info->refreshRate = (IOFixed1616)arcxefb_refresh_fixed(m.refreshMilliHz);
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((m.flags & ARCXE_MODE_PREFERRED) ? kDisplayModeDefaultFlag : 0);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag |
+                  ((m.flags & ARCXE_MODE_PREFERRED) && !scaled ? kDisplayModeDefaultFlag : 0);
     info->imageWidth = (UInt16)(mmW > 0xffff ? 0 : mmW);
     info->imageHeight = (UInt16)(mmH > 0xffff ? 0 : mmH);
     return kIOReturnSuccess;
@@ -1883,10 +1984,11 @@ IOReturn ArcXeIntelFramebuffer::getPixelInformation(IODisplayModeID mode, IOInde
         IOLockLock(fModeLock);
         if (fJoined && fDisp) {
             monitor = true;
-            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) {
-                width = p->width;
-                height = p->height;
-                rowBytes = arcxe_display_row_bytes(p->width);
+            uint32_t fbW = 0, fbH = 0;
+            if (anyMode(mode, nullptr, &fbW, &fbH, nullptr)) {
+                width = fbW;
+                height = fbH;
+                rowBytes = arcxe_display_row_bytes(fbW);
                 found = true;
             }
         }
@@ -1911,13 +2013,14 @@ IOReturn ArcXeIntelFramebuffer::getPixelInformation(IODisplayModeID mode, IOInde
 IOReturn ArcXeIntelFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info)
 {
     if (!info) return kIOReturnUnsupportedMode;
-    bool monitor = false, found = false;
+    bool monitor = false, found = false, scaled = false;
     ArcXeDisplayMode m {};
+    uint32_t fbW = 0, fbH = 0;
     if (fModeLock) {
         IOLockLock(fModeLock);
         if (fJoined && fDisp) {
             monitor = true;
-            if (const ArcXeDisplayMode *p = monitorMode(mode, nullptr)) { m = *p; found = true; }
+            if (const ArcXeDisplayMode *p = anyMode(mode, nullptr, &fbW, &fbH, &scaled)) { m = *p; found = true; }
         }
         IOLockUnlock(fModeLock);
     }
@@ -1945,7 +2048,150 @@ IOReturn ArcXeIntelFramebuffer::getTimingInfoForDisplayMode(IODisplayModeID mode
     t->horizontalSyncConfig = (m.flags & ARCXE_MODE_PHSYNC) ? kIOSyncPositivePolarity : 0;
     t->verticalSyncConfig = (m.flags & ARCXE_MODE_PVSYNC) ? kIOSyncPositivePolarity : 0;
     t->numLinks = 1;
+    // The scaling fields mean something in every timing of a framebuffer that has a scaler: 0 and 0 for one of the
+    // monitor's own modes, which is not scaled. macOS takes only a mode whose timing says so as the base of the
+    // scaled modes it installs (CoreDisplay's IOFBBuildModeList: without the flag its log has "scaleBase = 0 x 0"
+    // and no scaled mode is ever asked about; seen on macOS 26.7.3).
+    if (fScalerOn) info->flags |= kIOScalingInfoValid;
+    if (scaled) {
+        // (the timing macOS installed, said back: the monitor's timing with the framebuffer's size)
+        t->horizontalScaled = fbW;
+        t->verticalScaled = fbH;
+        t->__reservedA[0] = (UInt32)mode;
+    }
     return kIOReturnSuccess;
+}
+
+// --- Scaled modes (0.11.0; arcxefb_modes.h) --------------------------------------------------------------------------
+
+// The fields of a timing this driver goes by, out of what macOS passes: a mode description (which holds a timing) or
+// a bare timing. The timing's display mode number is its first reserved word (IOGraphics' detailedTimingModeID).
+bool ArcXeIntelFramebuffer::timingOf(const void *description, IOByteCount size, arcxefb_timing *out)
+{
+    const IODetailedTimingInformationV2 *t = nullptr;
+    if (!description || !out) return false;
+    if (size == sizeof(IOFBDisplayModeDescription)) {
+        const IOFBDisplayModeDescription *d = (const IOFBDisplayModeDescription *)description;
+        if (!(d->timingInfo.flags & kIODetailedTimingValid)) return false;
+        t = &d->timingInfo.detailedInfo.v2;
+    } else if (size >= sizeof(IODetailedTimingInformationV2)) {
+        t = (const IODetailedTimingInformationV2 *)description;
+    } else {
+        return false;
+    }
+    bzero(out, sizeof(*out));
+    out->id = t->__reservedA[0];
+    out->clockHz = t->pixelClock;
+    out->hActive = t->horizontalActive;
+    out->hBlanking = t->horizontalBlanking;
+    out->vActive = t->verticalActive;
+    out->vBlanking = t->verticalBlanking;
+    out->scaledWidth = t->horizontalScaled;
+    out->scaledHeight = t->verticalScaled;
+    out->scalerFlags = t->scalerFlags;
+    out->hInset = t->horizontalScaledInset;
+    out->vInset = t->verticalScaledInset;
+    return true;
+}
+
+// macOS asks: can this timing be shown? Yes for one of the monitor's modes with a framebuffer of another size that
+// ArcXe's scaler fits to it; no for everything else (the monitor's own modes are this framebuffer's list already,
+// and no other timing is programmed here).
+IOReturn ArcXeIntelFramebuffer::validateDetailedTiming(void *description, IOByteCount descripSize)
+{
+    arcxefb_timing t;
+    if (!timingOf(description, descripSize, &t) || !fModeLock) return kIOReturnUnsupported;
+    const char *why = "no monitor's modes";
+    uint32_t index = 0, milliHz = 0, mmW = 0, mmH = 0;
+    IOLockLock(fModeLock);
+    if (fJoined && fDisp && fOnline && !fNext) {
+        why = arcxefb_timing_check(fDisp, &t, &index);
+        if (!why) {
+            milliHz = fDisp->modes[index - 1].refreshMilliHz;
+            mmW = fDisp->widthMm;
+            mmH = fDisp->heightMm;
+        }
+    }
+    if (why) fScaledAskedNo++; else fScaledAskedYes++;
+    IOLockUnlock(fModeLock);
+    if (why) return kIOReturnUnsupportedMode;
+    // What the mode would be, said back in the description: macOS takes the mode's size and depths from what the
+    // framebuffer returns here, not from the timing it sent (CoreDisplay's IOFBDriverPreflight copies nominalWidth,
+    // nominalHeight and maxDepthIndex out of the answer; a framebuffer that leaves them as they came installs
+    // modes of no size, which are dropped again. Apple's IONDRVFramebuffer fills them the same way).
+    if (descripSize == sizeof(IOFBDisplayModeDescription)) {
+        IOFBDisplayModeDescription *d = (IOFBDisplayModeDescription *)description;
+        d->info.nominalWidth = t.scaledWidth;
+        d->info.nominalHeight = t.scaledHeight;
+        d->info.refreshRate = (IOFixed1616)arcxefb_refresh_fixed(milliHz);
+        d->info.maxDepthIndex = 0;
+        d->info.imageWidth = (UInt16)(mmW > 0xffff ? 0 : mmW);
+        d->info.imageHeight = (UInt16)(mmH > 0xffff ? 0 : mmH);
+    }
+    return kIOReturnSuccess;
+}
+
+// macOS hands over the timings it installed (all of them, each time: the list replaces the one before; nullptr or an
+// empty list: none). The scaled ones this driver takes are modes of the framebuffer from here.
+IOReturn ArcXeIntelFramebuffer::setDetailedTimings(OSArray *array)
+{
+    if (!fModeLock) return kIOReturnUnsupported;
+    const uint32_t count = array ? array->getCount() : 0;
+    arcxefb_timing *t = count ? (arcxefb_timing *)IOMalloc(sizeof(arcxefb_timing) * count) : nullptr;
+    uint32_t n = 0;
+    if (count && !t) return kIOReturnNoMemory;
+    for (uint32_t i = 0; i < count; i++) {
+        OSData *data = OSDynamicCast(OSData, array->getObject(i));
+        if (data && timingOf(data->getBytesNoCopy(), data->getLength(), &t[n])) n++;
+    }
+    IOLockLock(fModeLock);
+    // (the scaled mode that is lit stays in the table whatever the new list says: the framebuffer has its size
+    // until the next mode set, and what is said of the current mode must go on being that size)
+    arcxefb_scaled_mode lit {};
+    const arcxefb_scaled_mode *was = fCurScaled ? arcxefb_scaled_by_id(&fScaled, fCurScaled) : nullptr;
+    if (was) lit = *was;
+    uint32_t taken = arcxefb_scaled_install(&fScaled, fJoined ? fDisp : nullptr, t, n);
+    if (fCurScaled && !arcxefb_scaled_by_id(&fScaled, fCurScaled)) {
+        if (was && fScaled.n == ARCXEFB_SCALED_MAX) fScaled.n--;
+        if (was) { fScaled.m[fScaled.n++] = lit; taken = fScaled.n; }
+        else fCurScaled = 0;
+    }
+    const uint32_t yes = fScaledAskedYes, no = fScaledAskedNo;
+    char most[48] = "";
+    uint32_t mw = 0, mh = 0;
+    for (uint32_t k = 0; k < fScaled.n; k++)
+        if ((uint64_t)fScaled.m[k].width * fScaled.m[k].height > (uint64_t)mw * mh) { mw = fScaled.m[k].width; mh = fScaled.m[k].height; }
+    if (mw) snprintf(most, sizeof(most), ", the largest %ux%u", mw, mh);
+    IOLockUnlock(fModeLock);
+    if (t) IOFree(t, sizeof(arcxefb_timing) * count);
+    setProperty("ArcXeFBScaledModes", (unsigned long long)taken, 32);
+    FBLOG("%smacOS installed %u timing(s): %u scaled mode(s) taken%s (asked about so far: %u taken, %u not)", tag(), count,
+          taken, most, yes, no);
+    return kIOReturnSuccess;
+}
+
+// What the scaler takes, said to macOS (IOFBScalerInfo), once this framebuffer has a monitor's modes: the largest
+// framebuffer its screen's memory holds, scaled down or up to the monitor's mode. Without it macOS installs no scaled
+// modes, as before 0.11.0 (boot argument arcxefbscale=0).
+void ArcXeIntelFramebuffer::publishScaler()
+{
+    uint32_t w = 0, h = 0;
+    IOLockLock(fModeLock);
+    if (fJoined && fDisp && fScalerOn) arcxefb_scaler_most(fDisp, &w, &h);
+    IOLockUnlock(fModeLock);
+    if (!w || !h) {
+        removeProperty(kIOFBScalerInfoKey);
+        return;
+    }
+    IODisplayScalerInformation info;
+    bzero(&info, sizeof(info));
+    info.scalerFeatures = kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels;
+    info.maxHorizontalPixels = w;
+    info.maxVerticalPixels = h;
+    if (OSData *data = OSData::withBytes(&info, sizeof(info))) {
+        setProperty(kIOFBScalerInfoKey, data);
+        data->release();
+    }
 }
 
 IOReturn ArcXeIntelFramebuffer::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,

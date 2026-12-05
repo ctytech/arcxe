@@ -24,7 +24,7 @@
 
 #define D(os) (&(os)->disp)
 
-static const unsigned int model_pipes[MOCK_PIPES] = { 0, 2, 3 };    /* pipe A, pipe C, pipe D */
+static const unsigned int model_pipes[MOCK_PIPES] = { 0, 2, 3, 1 };     /* pipe A, pipe C, pipe D, pipe B */
 
 static void violation(struct xe_os *os, const char *what)
 {
@@ -439,8 +439,18 @@ static bool hdmi_signal(struct xe_os *os, const struct mock_sink *k)
         !(mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(t)) & XD_TRANS_DDI_FUNC_ENABLE) ||
         XD_TRANS_CLK_SEL_OF(mock_peek32(os, XD_TRANS_CLK_SEL(t))) != pd->phy)
         return false;
-    if (k->scdc_tmds_config & 0x3)
-        return false;                       /* (it expects scrambled TMDS at a 1/40 clock ratio, which is not sent) */
+    {
+        /* HDMI 2.0: the monitor must have been told what the transcoder does (scrambled or not, the clock lane at a
+         * tenth or a fortieth of the bit rate); above 340 MHz there is only scrambled TMDS at a fortieth, and DVI
+         * mode is never scrambled */
+        const u32 func = mock_peek32(os, XD_TRANS_DDI_FUNC_CTL(t));
+        const bool scr = func & XD_TRANS_DDI_HDMI_SCRAMBLING, high = func & XD_TRANS_DDI_HIGH_TMDS_CHAR_RATE;
+
+        if (!!(k->scdc_tmds_config & 0x1) != scr || !!(k->scdc_tmds_config & 0x2) != high)
+            return false;
+        if ((pll_clock(os, pd->phy) > 340000) != high || (high && !scr) || (scr && XD_TRANS_DDI_MODE_OF(func) != 0))
+            return false;
+    }
     for (ln = 0; ln < 4; ln++)
         if (mock_peek32(os, XD_SNPS_PHY_TX_EQ(ln, pd->phy)) != (XD_SNPS_PHY_TX_EQ_MAIN(trans[k->hdmi_level].vswing) |
             XD_SNPS_PHY_TX_EQ_PRE(trans[k->hdmi_level].pre) | XD_SNPS_PHY_TX_EQ_POST(trans[k->hdmi_level].post)))
@@ -458,13 +468,26 @@ bool mock_display_hdmi_signal(struct xe_os *os, unsigned int sink)
     return on;
 }
 
+/* Whether a TMDS clock reaches the monitor at all: the port's buffer is on and its PLL runs. A monitor says "clock
+ * detected" of that alone, also of a stream it cannot read (seen on a card: a monitor that had forgotten what it
+ * was told said status 01). */
+static bool hdmi_clock(struct xe_os *os, const struct mock_sink *k)
+{
+    const struct xe_port_desc *pd = k->hdmi ? desc_by_ddi(k->sink_ddi) : NULL;
+
+    return pd && (mock_peek32(os, XD_DDI_BUF_CTL(pd->ddi)) & XD_DDI_BUF_CTL_ENABLE) && ddi_well(os, pd->ddi) &&
+           pll_locked(os, pd->phy) && pll_clock(os, pd->phy);
+}
+
 /* A byte of an HDMI monitor's status registers (SCDC): Status_Flags_0 says what it locked to, TMDS_Config what it
  * was told; the rest read 0. */
 static u8 scdc_reg(struct xe_os *os, const struct mock_sink *k, u32 reg)
 {
     if (reg == 0x20)
         return k->scdc_tmds_config;
-    return reg == 0x40 && hdmi_signal(os, k) ? 0x0f : 0;
+    if (reg == 0x21)                        /* Scrambler_Status: it is unscrambling what it gets */
+        return hdmi_signal(os, k) && (k->scdc_tmds_config & 0x1) ? 0x01 : 0;
+    return reg != 0x40 ? 0 : hdmi_signal(os, k) ? 0x0f : hdmi_clock(os, k) ? 0x01 : 0;
 }
 
 /*
@@ -1032,6 +1055,19 @@ bool mock_display_write(struct xe_os *os, u32 off, u32 value)
                 violation(os, "a port's buffer enabled before its PLL locked");
             if (pd && !ddi_well(os, pd->ddi))
                 violation(os, "a port's buffer enabled without its lanes' power");
+            /* (an HDMI monitor that wakes with the clock and forgets what it was told over its status registers) */
+            {
+                unsigned int s;
+
+                for (s = 0; s < MOCK_SINKS; s++) {
+                    struct mock_sink *k = &D(os)->sink[s];
+
+                    if (k->hdmi && k->sink_ddi == (int)ddi && k->scdc_forgets) {
+                        k->scdc_forgets--;
+                        k->scdc_tmds_config = 0;
+                    }
+                }
+            }
         }
     }
     return false;
@@ -1131,6 +1167,7 @@ void mock_display_unplug(struct xe_os *os, unsigned int sink)
     k->sink_ddi = k->sink_aux = -1;
     k->trained = false;
     k->lose_link = false;
+    k->scdc_tmds_config = 0;
     memset(k->dpcd + 0x100, 0, sizeof(k->dpcd) - 0x100);
 }
 

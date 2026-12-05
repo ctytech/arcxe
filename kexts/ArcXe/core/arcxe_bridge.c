@@ -73,6 +73,8 @@ void arcxe_core_set_options(void *core, const struct ArcXeOptions *opt)
         .display_place_offset = opt->displayPlaceOffset,
         .display_place_bytes = opt->displayPlaceBytes,
         .display_force_ports = opt->displayForcePorts,
+        .display_heads = opt->displayHeads,
+        .display_place_each = opt->displayPlaceEach,
     };
 
     xe_device_set_options(core, &o);
@@ -1018,6 +1020,7 @@ void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDispl
     out->hdmi = h->active && h->hdmi;
     out->hdmiLevel = h->hdmi_level;
     out->hdmiMode = h->active && h->hdmi && h->hdmi_mode;
+    out->hdmiScrambled = h->active && h->hdmi && h->hdmi_scrambling ? (h->hdmi_high_ratio ? 2 : 1) : 0;
     for (i = 0; i < 6; i++)
         out->avi[i] = h->avi[4 + i];
     out->scdcStatus = h->hdmi ? h->link.status[0] : 0;
@@ -1068,6 +1071,8 @@ void arcxe_core_display_hotplug_look(void *core, struct ArcXeHotplugPins *out)
     out->live = hpd.live;
     out->longPulse = hpd.pulse_long;
     out->shortPulse = hpd.pulse_short;
+    out->pins = hpd.pins;
+    out->ddc = hpd.ddc;
     out->controlDdi = hpd.ctl_ddi;
     out->controlTc = hpd.ctl_tc;
     {
@@ -1110,6 +1115,13 @@ uint32_t arcxe_core_display_heads_lit(const void *core)
         if (xe->display.head[i].active)
             lit |= 1u << i;
     return lit;
+}
+
+void arcxe_core_display_scaler_limits(uint32_t *maxWidth, uint32_t *maxHeight, uint32_t *maxRateKHz)
+{
+    *maxWidth = XE_SCALER_MAX_WIDTH;
+    *maxHeight = XE_SCALER_MAX_HEIGHT;
+    *maxRateKHz = xe_display_max_pixel_rate();
 }
 
 uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on)

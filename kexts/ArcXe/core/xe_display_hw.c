@@ -98,6 +98,12 @@ u32 xe_display_cdclk_for(u32 pixel_rate_khz, u16 *waveform)
     return 0;
 }
 
+/* The highest pixel rate a pipe may have, kHz: twice the fastest core clock. */
+u32 xe_display_max_pixel_rate(void)
+{
+    return 2 * dg2_cdclk_table[ARRAY_SIZE(dg2_cdclk_table) - 1].cdclk;
+}
+
 static unsigned int popcount16(u32 v)
 {
     unsigned int n = 0;
@@ -242,8 +248,8 @@ int xe_display_dbuf_slices(struct xe_device *xe, u32 mask)
     return ret;
 }
 
-/* Which ports' hot-plug pins say something is plugged in: a bit per enum xe_port_id. */
-u32 xe_display_hpd_live(struct xe_device *xe)
+/* Where the hot-plug pins themselves are: a bit per enum xe_port_id. */
+static u32 hpd_pins(struct xe_device *xe)
 {
     const u32 isr = rd(xe, XD_SDEISR);
     u32 live = 0;
@@ -256,7 +262,64 @@ u32 xe_display_hpd_live(struct xe_device *xe)
         if (isr & (pd->hpd_ddi == 0xff ? XD_SDE_TC_HOTPLUG_DG2(0) : XD_SDE_DDI_HOTPLUG(pd->hpd_ddi)))
             live |= 1u << p;
     }
-    return live | (xe->display.hpd_force & ((1u << XE_PORT_COUNT) - 1));
+    return live;
+}
+
+/*
+ * Which ports have something plugged in: a bit per enum xe_port_id. A port's hot-plug pin; a port whose pin is
+ * taken as up by hand (hpd_force); and an HDMI port whose pin is down while a monitor answers on its DDC pins
+ * (ddc_seen, kept up to date by xe_display_ddc_probe and by every look).
+ */
+u32 xe_display_hpd_live(struct xe_device *xe)
+{
+    const u32 pins = hpd_pins(xe);
+
+    /* (where the pins were when anybody last looked: a look that finds one down that was up asks its DDC pins at
+     * once, xe_display_hpd_look) */
+    xe->display.ddc_pins_were = pins;
+    return pins | ((xe->display.hpd_force | xe->display.ddc_seen) & ((1u << XE_PORT_COUNT) - 1));
+}
+
+/* An HDMI-only port with DDC pins this card has: one whose monitor can be asked whether it is there. */
+static bool ddc_port(const struct xe_display *d, unsigned int p)
+{
+    const struct xe_vbt_port *v = &d->ports[p].vbt;
+
+    return v->present && v->hdmi && !v->dp && xe_gmbus_pin_valid(v->ddc_pin);
+}
+
+/*
+ * HDMI hot-plug where the pin does not tell (ArcXe 0.30.0). An HDMI monitor's pin is the monitor's to raise, through
+ * the cable and the board's level shifter, and on the A750 this was written with two monitors never raised port C's
+ * while their DDC pins answered and a head lit on the port reached them. Linux reads an HDMI port only while its pin
+ * is up and leaves such a monitor to the user (video=...:e). This driver also asks the DDC pins: one byte of the
+ * EDID's address (0x50), which a monitor's EEPROM answers from the port's own 5 V whether the monitor is on or not,
+ * and which nothing answers on an empty connector (the controller sees no acknowledge and says so at once).
+ *
+ * Asked here for one port now (detection), and by a look (xe_display_hpd_look) once a second while the pin is down,
+ * and at once when the pin has just gone down. One missed answer is not a monitor gone: two in a row are.
+ */
+#define XE_DDC_PROBE_LOOKS  4u          /* looks between two probes of a port whose pin is down: a second */
+#define XE_DDC_GONE_PROBES  2u
+
+bool xe_display_ddc_probe(struct xe_device *xe, unsigned int p)
+{
+    struct xe_display *d = &xe->display;
+    u8 byte = 0;
+
+    if (p >= XE_PORT_COUNT || !d->hw_ready || !ddc_port(d, p))
+        return false;
+    d->ddc_probes++;
+    if (!xe_gmbus_read(xe, d->ports[p].vbt.ddc_pin, XE_DDC_ADDR, 0, &byte, 1)) {
+        d->ddc_seen |= 1u << p;
+        d->ddc_miss[p] = 0;
+        return true;
+    }
+    if (d->ddc_miss[p] < 255)
+        d->ddc_miss[p]++;
+    if (d->ddc_miss[p] >= XE_DDC_GONE_PROBES)
+        d->ddc_seen &= ~(1u << p);
+    return (d->ddc_seen >> p) & 1;
 }
 
 /*
@@ -268,9 +331,10 @@ u32 xe_display_hpd_live(struct xe_device *xe)
  */
 bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out)
 {
-    const struct xe_display *d = &xe->display;
-    u32 ddi, tc, live, ddi_seen = 0, tc_seen = 0;
-    unsigned int p;
+    struct xe_display *d = &xe->display;
+    u32 ddi, tc, live, pins, ddi_seen = 0, tc_seen = 0, check = 0;
+    unsigned int p, i;
+    bool due;
 
     memset(out, 0, sizeof(*out));
     if (!d->hw_ready)
@@ -280,7 +344,34 @@ bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out)
     /* A card that is not on the bus reads all ones: that is no look, least of all "every pin is low". */
     if (ddi == ~0u || tc == ~0u || rd(xe, XD_SDEISR) == ~0u)
         return false;
-    live = xe_display_hpd_live(xe);
+    /*
+     * The HDMI ports whose pin is down (xe_display_ddc_probe): asked over their DDC pins once a second, and at once
+     * when the pin was up at the look before. A port whose pin is up is not asked, and what was known of it by DDC
+     * is forgotten. Every other second a head that sends scrambled TMDS has its monitor's setting looked at, as a
+     * pulse on the pin would have it looked at (a monitor that wakes late, or loses power for a moment, forgets
+     * the setting and need not pulse its pin): `check` is reported as short pulses.
+     */
+    pins = hpd_pins(xe);
+    due = ++d->ddc_looks % XE_DDC_PROBE_LOOKS == 0;
+    for (p = 0; p < XE_PORT_COUNT; p++) {
+        if (d->ddc_looks % (2 * XE_DDC_PROBE_LOOKS) == 0)
+            for (i = 0; i < XE_DISPLAY_HEADS; i++)
+                if (d->head[i].active && d->head[i].port == p && d->head[i].hdmi_scrambling)
+                    check |= 1u << p;
+        if (!ddc_port(d, p) || ((d->hpd_force >> p) & 1))
+            continue;
+        if ((pins >> p) & 1) {
+            d->ddc_seen &= ~(1u << p);
+            d->ddc_miss[p] = 0;
+            continue;
+        }
+        if (due || ((d->ddc_pins_were >> p) & 1))
+            (void)xe_display_ddc_probe(xe, p);
+    }
+    d->ddc_pins_were = pins;
+    live = pins | ((d->hpd_force | d->ddc_seen) & ((1u << XE_PORT_COUNT) - 1));
+    out->pins = pins;
+    out->ddc = d->ddc_seen;
     out->ctl_ddi = ddi;
     out->ctl_tc = tc;
     for (p = 0; p < XE_PORT_COUNT; p++) {
@@ -300,7 +391,7 @@ bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out)
             out->live |= 1u << p;
         if (reg & long_bit)
             out->pulse_long |= 1u << p;
-        if (reg & short_bit)
+        if ((reg & short_bit) || ((check >> p) & 1))
             out->pulse_short |= 1u << p;
     }
     if (ddi_seen)

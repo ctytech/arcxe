@@ -7,7 +7,8 @@
 //   arcxe-modes                      list the displays and their modes (the current one marked)
 //   arcxe-modes set <w> <h> [<hz>]   set the first display's mode of that size (and refresh rate), for this
 //                                    login session only
-//   arcxe-modes id <mode id>         set the mode with that IOKit display mode number (as listed)
+//   arcxe-modes id <mode id> [hidpi] set the mode with that IOKit display mode number (as listed); with "hidpi" the
+//                                    one of that number that is drawn at twice its size in points
 //   arcxe-modes -d <n> ...           the n-th display instead of the first (from 0)
 //
 // Build (on any Mac, for the Intel machine):
@@ -100,12 +101,16 @@ int main(int argc, char **argv)
     CGDisplayModeRef pick = NULL;
 
     if (!strcmp(argv[a], "id") && a + 1 < argc) {
-        const int32_t id = (int32_t)strtol(argv[a + 1], NULL, 0);
+        // (a number from 0x80000000 on is a scaled mode macOS installed; "hidpi": the mode of that number that is
+        // drawn at twice its size in points, where macOS has one)
+        const uint32_t id = (uint32_t)strtoul(argv[a + 1], NULL, 0);
+        const int hidpi = a + 2 < argc && !strcmp(argv[a + 2], "hidpi");
 
         for (CFIndex i = 0; i < n && !pick; i++) {
             CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
 
-            if (CGDisplayModeGetIODisplayModeID(m) == id) pick = m;
+            if ((uint32_t)CGDisplayModeGetIODisplayModeID(m) == id &&
+                (CGDisplayModeGetPixelWidth(m) != CGDisplayModeGetWidth(m)) == (hidpi != 0)) pick = m;
         }
     } else if (!strcmp(argv[a], "set") && a + 2 < argc) {
         const size_t w = strtoul(argv[a + 1], NULL, 0), h = strtoul(argv[a + 2], NULL, 0);

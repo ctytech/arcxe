@@ -155,9 +155,9 @@ struct mock_gsc {
     const char *first_violation;
 };
 
-/* The display engine and up to three monitors, DisplayPort or HDMI (mock_display.c). */
-#define MOCK_SINKS  3
-#define MOCK_PIPES  3               /* the pipes that are modelled: A, C and D, the driver's three heads */
+/* The display engine and up to four monitors, DisplayPort or HDMI (mock_display.c). */
+#define MOCK_SINKS  4
+#define MOCK_PIPES  4               /* the pipes that are modelled, in the order of the driver's heads: A, C, D, B */
 
 struct mock_sink {
     int  sink_ddi, sink_aux;        /* the port (its DDI index) the monitor is on, -1: none; its AUX channel */
@@ -168,8 +168,10 @@ struct mock_sink {
     bool hpd_low;                   /* its pin stays down while it is plugged in (its DDC still answers) */
     bool ddc_deaf;                  /* its DDC pins do not answer */
     bool scdc;                      /* it answers at the status registers' address (0x54) */
-    u8   scdc_tmds_config;          /* SCDC 0x20 as it stands: a monitor left scrambling (0x3) sees no unscrambled TMDS */
+    u8   scdc_tmds_config;          /* SCDC 0x20 as it stands (bit 0 scrambling, bit 1 the 1/40 clock ratio): a monitor
+                                       sees a picture only when it was told what the port sends */
     u32  scdc_writes;
+    u32  scdc_forgets;              /* it forgets that setting this many times when its port starts sending (it wakes) */
     u32  hdmi_locks;                /* looks at which it had a picture (the model counts them, mock_display_hdmi_signal) */
     const u8 *edid;
     u32  edid_len;

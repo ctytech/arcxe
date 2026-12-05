@@ -36,7 +36,7 @@
 #include <string.h>
 
 #define ARCXE_HOTPLUG_PORTS         5
-#define ARCXE_HOTPLUG_HEADS         3           /* as ArcXe has (ArcXe.cpp checks) */
+#define ARCXE_HOTPLUG_HEADS         4           /* as ArcXe has (ArcXe.cpp checks) */
 #define ARCXE_HOTPLUG_LOOK_MS       250u
 #define ARCXE_HOTPLUG_GONE_LOOKS    4u          /* a second: monitors take their pin away for less to be read anew */
 #define ARCXE_HOTPLUG_COME_LOOKS    2u

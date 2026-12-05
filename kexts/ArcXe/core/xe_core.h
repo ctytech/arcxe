@@ -1233,6 +1233,9 @@ struct xe_options {
      * framebuffer driver can be told where a second monitor's screen will be before the card is touched (0: none) */
     u64 display_place_offset, display_place_bytes;
     u32 display_force_ports;        /* ports whose hot-plug pin is taken as up (xe_display.hpd_force) */
+    u64 display_place_each;         /* how much of display_place_bytes is one head's (0: XE_HEAD_PLACE_BYTES) */
+    u32 display_heads;              /* how many heads the configuration may light (4: pipe A has one slice of the data
+                                       buffer from the start, so that pipe B can come beside it; xe_display.split_ab) */
 };
 
 struct xe_device {

@@ -90,7 +90,7 @@ static inline void arcxe_wr64(void *p, size_t off, uint64_t v) { memcpy((uint8_t
 #define ARCXE_AGDC_FORMAT_BGRA      0x10000u    /* a plane record's format bit that user space takes for BGRA */
 #define ARCXE_AGDC_NAME             "ArcXe"
 
-#define ARCXE_AGDC_EXTRA_FBS        2u          /* framebuffers beside the first: a second and a third monitor's */
+#define ARCXE_AGDC_EXTRA_FBS        3u          /* framebuffers beside the first: a second, third and fourth monitor's */
 
 struct arcxe_agdc {
     uint32_t vendor, device;        /* the card's PCI IDs */
@@ -99,10 +99,11 @@ struct arcxe_agdc {
      * pointers to the registry entries themselves (Apple's base class turns them into registry IDs before the
      * answer leaves the kernel). The model puts tokens here. 0: there is no framebuffer, and the object is not made. */
     uint64_t pci_object, fb_object;
-    /* Further framebuffers (a second and a third monitor's: ArcXeFB's heads 1 and 2), each 0 where there is none,
+    /* Further framebuffers (a second, third and fourth monitor's: ArcXeFB's heads 1 to 3), each 0 where there is none,
      * and none after one that is 0. extra[0] is the second entry of attribute 0x980's list, and so framebuffer 1 to
      * the two attributes that are asked for a framebuffer by its place in that list (0x921, 0x711) and pipe 1 to
-     * the pipe's clients (arcxe_pipe_set_index); extra[1] the third, framebuffer 2 and pipe 2. The mode of each:
+     * the pipe's clients (arcxe_pipe_set_index); extra[1] the third, framebuffer 2 and pipe 2; extra[2] the fourth.
+     * The mode of each:
      * what its monitor is lit at, and until it is lit the first framebuffer's (an end point must have a size). */
     struct {
         uint64_t object;
@@ -126,7 +127,7 @@ static inline void arcxe_agdc_init(struct arcxe_agdc *a, uint32_t vendor, uint32
     a->fb_object = fb_object;
 }
 
-/* A further framebuffer beside the first, at place `fb` of the list (1 or 2; see struct arcxe_agdc). */
+/* A further framebuffer beside the first, at place `fb` of the list (1 to 3; see struct arcxe_agdc). */
 static inline void arcxe_agdc_extra(struct arcxe_agdc *a, uint32_t fb, uint64_t object, uint32_t width, uint32_t height)
 {
     if (fb < 1 || fb > ARCXE_AGDC_EXTRA_FBS)
@@ -196,7 +197,7 @@ static inline uint32_t arcxe_agdc_attribute(struct arcxe_agdc *a, uint32_t attr,
         {
             /* four masks with one bit for each framebuffer, from bit 1 up; five counts; the device; the
              * framebuffers. (With two framebuffers every count is 2, as with one every count is 1: Apple's
-             * smallest object has one, and what each of the five counts apart was not decoded. Three: 3.) */
+             * smallest object has one, and what each of the five counts apart was not decoded. Three: 3. Four: 4.) */
             const uint32_t n = arcxe_agdc_fbs(a);
             const uint64_t mask = ((1ull << (n + 1)) - 1) & ~1ull;
             uint32_t i;
@@ -528,7 +529,7 @@ static inline void arcxe_pipe_marks_drop(struct arcxe_pipe_marks *t, uint64_t ow
  * the next mark gets a no, and the frame after that is copied as before.
  * ------------------------------------------------------------------------------------------------------------- */
 
-#define ARCXE_PIPE_SCANOUTS         16          /* the core's slots (arcxe_bridge.h, ARCXE_SCANOUT_SLOTS) */
+#define ARCXE_PIPE_SCANOUTS         24          /* the core's slots (arcxe_bridge.h, ARCXE_SCANOUT_SLOTS) */
 
 struct arcxe_pipe_scanout {
     uint64_t owner;                 /* whose (the process); 0: free */

@@ -284,7 +284,7 @@ static void test_pipe_agdc(void)
         arcxe_agdc_extra(&b, 2, third, 1920, 1080);
         CHECK(arcxe_agdc_fbs(&b) == 1);                             /* (no second: the third is not counted) */
         arcxe_agdc_extra(&b, 1, second, 0, 0);
-        arcxe_agdc_extra(&b, 3, second, 0, 0);                      /* (no fourth place: nothing) */
+        arcxe_agdc_extra(&b, 4, second, 0, 0);                      /* (no fifth place: nothing) */
         CHECK(arcxe_agdc_valid(&b) && arcxe_agdc_fbs(&b) == 3);
         memset(out, 0xa5, sizeof(out));
         size = ARCXE_AGDC_FBS_BYTES;
@@ -312,6 +312,31 @@ static void test_pipe_agdc(void)
             c.pipes = arcxe_agdc_fbs(&b);
             CHECK(arcxe_pipe_set_index(&c, 2, &id) == ARCXE_KIO_OK && c.index == 2 && id == 0);
             CHECK(arcxe_pipe_set_index(&c, 3, &id) == ARCXE_KIO_BAD_ARGUMENT && c.index == 2);
+        }
+        /* a fourth (a fourth monitor's, 0.30.0): the fourth entry, framebuffer 3 and pipe 3 */
+        {
+            const uint64_t fourth = os->pipe_fb_object + 0x3000;
+            struct arcxe_pipe_client c;
+            uint64_t id = 9;
+
+            arcxe_agdc_extra(&b, 3, fourth, 3840, 2160);
+            CHECK(arcxe_agdc_valid(&b) && arcxe_agdc_fbs(&b) == 4);
+            memset(out, 0xa5, sizeof(out));
+            size = ARCXE_AGDC_FBS_BYTES;
+            CHECK(arcxe_agdc_attribute(&b, 0x980, NULL, 0, out, &size) == ARCXE_KIO_OK);
+            CHECK(arcxe_rd64(out, 0) == 30 && arcxe_rd64(out, 0x18) == 30 && arcxe_rd32(out, 0x20) == 4 && arcxe_rd32(out, 0x30) == 4);
+            CHECK(arcxe_rd64(out, 0x4c) == third && arcxe_rd64(out, 0x54) == fourth && pipe_all(out, 0x5c, 0xdc, 0));
+            memset(in, 0, sizeof(in));
+            arcxe_wr32(in, 0, 3);
+            size = ARCXE_AGDC_ENDPOINT_BYTES;
+            CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_OK);
+            CHECK(arcxe_rd32(out, 0x44) == 3840 && arcxe_rd32(out, 0x54) == 2160);
+            arcxe_wr32(in, 0, 4);
+            CHECK(arcxe_agdc_attribute(&b, 0x921, in, ARCXE_AGDC_ENDPOINT_BYTES, out, &size) == ARCXE_KIO_UNSUPPORTED);
+            arcxe_pipe_client_init(&c, 7);
+            c.pipes = arcxe_agdc_fbs(&b);
+            CHECK(arcxe_pipe_set_index(&c, 3, &id) == ARCXE_KIO_OK && c.index == 3 && id == 0);
+            CHECK(arcxe_pipe_set_index(&c, 4, &id) == ARCXE_KIO_BAD_ARGUMENT && c.index == 3);
         }
     }
     mock_destroy(os);

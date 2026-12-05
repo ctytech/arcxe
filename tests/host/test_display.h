@@ -987,7 +987,17 @@ static void test_display_two_heads(void)
         /* (what the kexts and the memory manager both compute for a firmware's framebuffer) */
         CHECK(xe_ttm_vram_mgr_boot_fb_end(&xe.pipe[0]) == xe.pipe[0].lmem_offset +
               arcxe_display_boot_fb_keep((u64)xe.pipe[0].stride_bytes * xe.pipe[0].plane_h));
-        CHECK(arcxe_display_boot_fb_keep(10240ull * 1440) == 32 * (u64)SZ_1M && arcxe_display_boot_fb_keep(1) == 18 * (u64)SZ_1M);
+        CHECK(arcxe_display_boot_fb_keep(10240ull * 1440) == 32 * (u64)SZ_1M && arcxe_display_boot_fb_keep(1) == 32 * (u64)SZ_1M);
+        CHECK(arcxe_display_boot_fb_keep(7680ull * 1080) == 32 * (u64)SZ_1M && arcxe_display_boot_fb_keep(15360ull * 2160) == 48 * (u64)SZ_1M);
+        /* a further screen's memory: 32 MiB on a BAR of 256 MiB, 64 on a large one or by the config's word, and all
+         * screens together within half of the BAR */
+        CHECK(arcxe_display_place_each(256ull << 20, 4, 0, 32ull << 20) == 32ull << 20);
+        CHECK(arcxe_display_place_each(8ull << 30, 4, 0, 32ull << 20) == 64ull << 20);
+        CHECK(arcxe_display_place_each(256ull << 20, 2, 64, 32ull << 20) == 64ull << 20);
+        CHECK(arcxe_display_place_each(256ull << 20, 4, 64, 32ull << 20) == 32ull << 20);
+        CHECK(arcxe_display_place_each(8ull << 30, 4, 33, 32ull << 20) == 32ull << 20);
+        CHECK(arcxe_display_place_each(8ull << 30, 4, 500, 32ull << 20) == 64ull << 20);
+        CHECK(arcxe_display_place_each(8ull << 30, 4, 48, 32ull << 20) == 48ull << 20);
         mock_poke32(os, 0x70008, 0);                            /* (no firmware's pipe is running from here) */
         mock_poke32(os, 0x70180, 0);
         mock_display_set_vbt(os, vbt, disp_make_vbt(vbt, true, 249));

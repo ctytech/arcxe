@@ -1563,8 +1563,8 @@ a passive adapter on one is not looked for).
   Linux's file and each checked by Linux's own formula for the clock a setting gives). The 2560 x 1440 at 60 Hz
   of a reduced-blanking timing (241.5 MHz), 1080p (148.5), 720p, 480p and 640 x 480 are among them; a 2560 x
   1440 at 60.000 Hz of 241.7 MHz, say, is not, and such a mode is not offered to macOS.
-  The highest is also this driver's own: no TMDS clock above 340 MHz, which would need HDMI 2.0's scrambling,
-  switched on in the monitor over its status registers. Not done.
+  Until ArcXe 0.30.0 the highest was also this driver's own: no TMDS clock above 340 MHz. Since 0.30.0 a clock
+  that is not in the table is computed, and a clock above 340 MHz is scrambled (below: "HDMI 2.0").
 - *HDMI mode to an HDMI monitor, DVI mode to a DVI one.* To a monitor with HDMI's vendor block the transcoder
   sends HDMI, as Linux does: the general control packet (empty: nothing to say at 8 bits a colour) and an AVI
   infoframe (`xe_hdmi_avi_infoframe`, after `drm_hdmi_avi_infoframe_from_display_mode`): RGB, the mode's CTA
@@ -1573,7 +1573,7 @@ a passive adapter on one is not looked for).
   mode's default anyway (an IT timing, 640 x 480); otherwise Q stays "default", as CTA-861 requires. Without an
   infoframe some monitors guess the range anew all the time. To a DVI monitor (no HDMI block), or by hand
   (`dvi` in the sysctl), DVI mode: TMDS with no data islands at all. No audio, no deep colour (8 bits a colour
-  only: deeper would be a faster TMDS clock), no scrambling.
+  only: deeper would be a faster TMDS clock).
 - *Lit in Linux's order for HDMI*, which is not DisplayPort's (`light()` in `core/xe_display.c`;
   `intel_ddi_pre_enable_hdmi`, `intel_enable_ddi_hdmi`): the PLL at the mode's clock, the port's lane power, the
   transcoder's clock from the port's PHY, every data island off and then the ones this monitor gets written
@@ -1597,6 +1597,8 @@ a passive adapter on one is not looked for).
   the same for one port. On the A750 this was written with, port C's pin (SDEISR bit 18) has never been seen up,
   with two different HDMI monitors on it, while its DDC pins answer and a head lit on it reaches the monitor: that PC
   runs with `display-force-port=3`. A forced port's monitor is taken as gone only when its EDID stops answering.
+  Since ArcXe 0.30.0 no port has to be named: an HDMI port whose pin is down is asked over its DDC pins (below:
+  "An HDMI monitor found over DDC").
 
 **A third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0; config `display-heads=3`).** A third head, a third framebuffer,
 a third screen for the display pipe, each the second's done once more.
@@ -1622,6 +1624,131 @@ a third screen for the display pipe, each the second's done once more.
 - *The rest is the second head's, with a head number*: `displayLightHead`, `displayJoin`, `screenAttachHead`,
   hot-plug's heads (a further head's first monitor comes as at boot), flips and the cursor plane on pipe D,
   `ArcXeDisplayThird` in the registry, `head=2` (or `third`) in the sysctl.
+
+**HDMI 2.0: above 340 MHz, and any clock (ArcXe 0.30.0).** What kept an HDMI monitor at 4K and 30 Hz.
+
+- *Above 340 MHz the stream is scrambled and the clock lane runs at a fortieth of the bit rate*, and the monitor
+  must be told both before the port sends (`light()` in `core/xe_display.c`, after Linux's
+  `intel_hdmi_handle_sink_scrambling`): SCDC register 0x20 over the port's DDC pins (scrambling on, the 1/40
+  ratio), then the transcoder's DDI function with `HDMI_SCRAMBLING` and `HIGH_TMDS_CHAR_RATE`, then the port's
+  buffer. A mode is offered above 340 MHz only to a monitor whose EDID has HDMI Forum's block with a limit above
+  it and status registers (`xe_hdmi_max_tmds`), and never above the 600 MHz this port sends
+  (`XE_HDMI_SOURCE_MAX_TMDS`). At or below 340 MHz nothing is scrambled, as Linux does for a monitor that does
+  not ask for it. DVI by hand is refused above 340 MHz.
+- *A monitor that was asleep forgets what it was told.* The first scrambled mode set of a sleeping 4K monitor
+  left it with a picture it could not read: its status said the clock was seen, its register 0x20 read zero. So
+  after the buffer is on the register is read back (after 50 ms, then three times 100 ms apart); a monitor that
+  does not have what it was told is told again with the buffer off for the time of the telling
+  (`scdc_retold` counts it). Afterwards a head that scrambles is looked at every two seconds as a short pulse
+  on its pin would have it looked at (`xe_display_hpd_look`), and `xe_display_link_check` finds a monitor whose
+  register has gone back to zero while it says it sees the clock: the head is set again, as a DisplayPort link
+  that was lost is trained again. A monitor that sees no clock is asleep or shows another input; a mode set would
+  tell it nothing, so it is left, and what it says is logged once, not every two seconds.
+  Linux does the same on a hot-plug pulse (`intel_hdmi_reset_link`).
+- *The clock is computed where the table has none* (`xe_hdmi_pll_compute` in `core/xe_hdmi.c`, after the
+  computation later Linux has in `intel_snps_hdmi_pll.c`). The table's 44 settings are used as they are; any
+  other clock from 25 to 600 MHz gets its dividers by the same search (the PLL's oscillator between 2.5 and 5
+  GHz, a 16-bit fraction of the 100 MHz reference) and its charge-pump words from the curves Linux gives. Linux's
+  arithmetic for those words, copied as it stands, does not give its own table's values (a negative slope read
+  as unsigned, a factor that rounds to zero); evaluated in integers in the order the curves are defined, it gives
+  39 of the 44 table settings word for word and for every whole kHz from 25 to 600 MHz the exact clock by
+  Linux's own formula for what a setting runs at (`tests/host/test_hdmi.h` checks both). So a mode such as
+  2560 x 1440 at 60.000 Hz (241.7 MHz) is offered now, and 3840 x 2160 at 60 Hz in both of its timings (594 and
+  533.25 MHz).
+- *The mode's number.* The AVI infoframe names CTA's numbers above 64 only to an HDMI 2.0 monitor (4K at 50 and
+  60 Hz are 96 and 97); `xe_edid.c` knows the numbers 17, 32 to 34, 64 and 93 to 97 beside the earlier ones.
+- *Checked as before, and by the monitor's word*: the scrambler's status (SCDC 0x21) is read with the lock bits
+  and reported (`check` says "HDMI 2.0 (scrambled, clock ratio 1/40)").
+
+**An HDMI monitor found over DDC (ArcXe 0.30.0).** A port C whose pin stays low needed `display-force-port=3`,
+and its monitor could not come or go while macOS ran. An HDMI monitor answers at address 0x50 of its DDC pins
+whether or not the pin is up, so the pins' word has a second source (`xe_display_ddc_probe`,
+`xe_display_hpd_live` in `core/xe_display_hw.c`): at boot, at every `detect`, and with hot-plug once a second,
+each HDMI port of the board's table whose pin is down is asked for one byte; an answer makes the port "live" as
+its pin would, and two looks without an answer (or at once, where the pin has just dropped) take that back. The
+decisions are the ones the pins had (`arcxe_hotplug.h`): gone, come, read anew. A port whose pin works costs
+nothing. `ArcXeHotplug` in the registry says what the pins themselves say and what was found over DDC. DisplayPort ports
+are not asked: their pins work, and an AUX transaction to nobody takes its time-outs.
+
+**A fourth monitor (ArcXe 0.30.0, ArcXeFB 0.11.0; config `display-heads=4`).** The card has four pipes and the
+A750 four connectors; the fourth head is the one pipe that was left, B.
+
+- *Pipe B shares slices 1 and 2 of the data buffer with pipe A*, which had both. A pipe's share is not changed
+  under its running picture, so the first head has slice 1 alone from its first mode set where four heads are
+  configured (`xe_display.split_ab`, `head_ddb`), and the fourth has slice 2. Without `display-heads=4` the
+  first head keeps both, and a fourth head lit by hand is refused beside it until the first was switched off
+  once.
+- *The core clock carries the fastest of four pipes* (at least half the fastest pixel rate, at most 652.8 MHz),
+  and a head's mode is refused where it would need more: four monitors of which one runs 4K at 60 Hz is within it.
+- *Its framebuffer, screen and plane are the third's done once more*: `ARCXE_AGDC_EXTRA_FBS` is 3, the AGDC
+  object names four framebuffers, the display pipe has four screens and 24 scanout slots, the hot-plug decisions
+  four heads; `ArcXeDisplayFourth` in the registry, `head=3` (or `fourth`) in the sysctl.
+- *Where the screens are.* Each further head's screen is 32 MiB of the memory the processor reaches, enough for
+  3840 x 2160. On a card whose BAR 2 is 256 MiB (the test PC's: no resizable BAR) four screens are half of it,
+  so that is where it stays; with 1 GiB or more of BAR, or `display-place-mb=<32..64>`, each is up to 64 MiB
+  (5120 x 2880) as long as all of them stay within half the BAR (`arcxe_display_place_each`). The first head's
+  place is at least 32 MiB now, whatever the firmware's picture took.
+
+**Scaled and HiDPI modes (ArcXeFB 0.11.0, ArcXe 0.30.0).** macOS draws a "looks like 1504 x 846" desktop into a
+3008 x 1692 framebuffer and has the display engine scale that to the panel's 3840 x 2160. The pipe's scaler did
+this already for the sysctl (`fb=WxH`); what was missing was telling macOS.
+
+- *Who makes the modes.* Not the driver. CoreDisplay (which carries what IOGraphics' user library did) makes the
+  list of scaled sizes from its own tables, and installs each as a detailed timing in the framebuffer, if four
+  things hold, each found by its absence: the framebuffer publishes `IOFBScalerInfo` (the scaler's largest
+  source and what it can do: `publishScaler`); every mode's timing says `kIOScalingInfoValid`; the framebuffer's
+  `validateDetailedTiming` accepts the timing **and fills in the description it was handed** (nominal size,
+  refresh rate, depth: without them CoreDisplay's log says "scaleBase = 0 x 0" and drops the mode); and
+  `setDetailedTimings` takes the list. A scaled timing is the monitor's own timing with `horizontalScaled` and
+  `verticalScaled` set to the framebuffer's size, and its mode number, 0x80000000 and up, is macOS's own
+  (`__reservedA[0]`).
+- *What ArcXeFB accepts* (`arcxefb_modes.h`: `arcxefb_timing_check`, `arcxefb_scaled_check`, the core's rules):
+  only a timing that is one of the monitor's modes, with a framebuffer the scaler can read (at most 5120 x 4320,
+  shrunk by less than three in each direction), that fits the head's screen memory, at a pixel rate the core
+  clock carries when the pipe reads the larger picture. Up to 256 timings a head are kept (macOS installed 30
+  to 86 on the four monitors here).
+- *Setting one* is the mode set there was with a framebuffer size beside it (`ArcXeDisplaySetMode.fbWidth`,
+  `fbHeight`; link version 4): the plane reads the framebuffer, the pipe's scaler 1 fills the panel. Flips and
+  the cursor plane go on as for any mode.
+- *Which monitors get HiDPI sizes is macOS's choice.* It makes the doubled ("Retina") sizes by itself for a
+  monitor it takes as dense, here the 4K one; for a 2560 x 1440 or 1920 x 1080 monitor it makes none, as on
+  Apple's own cards, unless a display override in `/Library/Displays` lists `scale-resolutions` for it, which
+  this driver now carries out. `arcxefbscale=0` among the boot arguments takes the scaler away from macOS.
+
+**Leaving mirroring: a fault in WindowServer's cursor manager (macOS 26.7.3; found 2026-12-05).** With the 4K
+HDMI monitor connected macOS mirrors all four displays at every login (the monitor's EDID has a CTA block, so it
+counts as a television). Taking them out of mirroring one display at a time ended WindowServer in 9 of 32 starts
+of the PC, always in the first such series after a start and never in some 370 rearrangements after it. The
+crash reports differ (a release in a ColorSync dictionary's dealloc, in the dealloc of this project's command
+buffer's `NSMapTable`, a message to an element of its `NSMutableSet`), but all are the same thing: a block that
+`calloc` handed out as zeroed and that was not.
+
+- *Why a block from `calloc` is not zero.* This macOS's allocator zeroes a small block when it is freed and
+  `calloc` relies on that. Whoever writes into a block after freeing it leaves bytes that the next `calloc` of that
+  size hands to someone else as zeroes (`calloc-after-free.c` in the readings shows it in twenty lines). A
+  collection that keeps object pointers in such a block then releases the stray words when it is emptied.
+- *Who writes.* `WS::Displays::CDCursorManager::rebuild_displays()` in SkyLight, run on every display
+  reconfiguration. It empties a vector of mirror sets (64 bytes each: the master's id, its bounds, a vector of
+  the ids that mirror it) and fills it again; for each master it remembers, in a map, a pointer to the element
+  it just appended; then, for each display that mirrors, it appends that display's id through the remembered
+  pointer. When a later master's append makes the vector grow, the earlier pointers point into the freed old
+  buffer, and the ids' vector (three pointers) is written there. The vector keeps its capacity when it is
+  emptied, so this happens only while it still grows: after a start with every display in one set (capacity
+  one), the first arrangement with two or three sets of which an earlier one is mirrored by somebody. The freed
+  buffer is 64 or 128 bytes; the stray pointers lie at 0x28 or 0x68 in it and point at a live four-byte block
+  that holds a display's id, which is why every report faults on that id taken for a class pointer.
+- *How it was found.* `lldb` on WindowServer over SSH (the PC's SIP allows it), allocation logging switched on
+  in the running process (`turn_on_stack_logging`), and at the crash the history of the collection's blocks
+  (`malloc_history`): the table and its arrays were this project's, freshly from `calloc`, and the block before
+  had been the cursor manager's old buffer. The scripts (`dbg.sh`, `dbg.py`), a dump, the three histories and the
+  function's disassembly are in `out/readings/display-outputs-2026-12-05/`. Zombie objects switched on in the
+  running process did not help (RunningBoard's XPC decoding fails under them).
+- *What avoids it.* Leaving mirroring in one change: every display becomes its own set while nobody mirrors,
+  the vector grows to its full size with nothing written through the pointers, and no later arrangement of as
+  many displays makes it grow again. `arcxe-displays unmirror all` (`tools/arcxe-displays.c`) does that: 14 of
+  14 starts, each followed by three displays mirrored and taken out again one at a time, went on. Nothing in
+  the driver can keep WindowServer from the fault, and nothing in the driver or the Metal bundle is part of it;
+  a review of the bundle's shared state for a missing lock, done before the cause was known, found none.
 
 **Tests** (`tests/host/test_display.h`, model in `tests/host/mock_display.c`). The model has the display
 engine's registers behave (wells that come up, PLLs that lock, the flash, hot-plug pins) and a monitor behind an

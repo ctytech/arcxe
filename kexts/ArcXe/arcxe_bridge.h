@@ -151,6 +151,11 @@ struct ArcXeOptions {
     uint64_t displayPlaceOffset, displayPlaceBytes;
     /* ports whose hot-plug pin is taken as up from the start, a bit per port (config display-force-port=) */
     uint32_t displayForcePorts;
+    /* how many heads may be lit (config display-heads=): with 4 the first head leaves half of the data buffer it
+     * shares with the fourth free from its first mode set on */
+    uint32_t displayHeads;
+    /* how much of displayPlaceBytes is one further head's (arcxe_display_place_each); 0: ARCXE_SECOND_PLACE_BYTES */
+    uint64_t displayPlaceEach;
 };
 
 size_t arcxe_core_size(void);
@@ -274,6 +279,7 @@ struct ArcXeDisplayState {
     /* HDMI (ArcXe 0.23.0): the head drives TMDS, not DisplayPort (linkRate is then the TMDS clock, lanes 0) */
     uint32_t hdmi, hdmiLevel, scdcStatus;
     uint32_t hdmiMode;              /* ... in HDMI mode with an AVI infoframe (else DVI); avi: its PB0 to PB5 */
+    uint32_t hdmiScrambled;         /* ... 1: scrambled (HDMI 2.0); 2: and the clock lane at 1/40 (above 340 MHz) */
     uint8_t  avi[6];
     uint32_t gmbusTransfers, gmbusNaks, gmbusTimeouts, hpdIsr;
     /* the monitor's (below): on an HDMI port; an HDMI monitor (else DVI); the TMDS clock it may be sent, kHz */
@@ -285,9 +291,9 @@ struct ArcXeDisplayState {
 };
 
 /* How many outputs this driver lights at once (core/xe_display.h): head 0 is the one a firmware's picture is on,
- * head 1 a second monitor (pipe C), head 2 a third (pipe D, ArcXe 0.23.0). Every call below that lights, checks or
- * describes something names its head. */
-#define ARCXE_DISPLAY_HEADS     3
+ * head 1 a second monitor (pipe C), head 2 a third (pipe D, ArcXe 0.23.0), head 3 a fourth (pipe B, 0.30.0). Every
+ * call below that lights, checks or describes something names its head. */
+#define ARCXE_DISPLAY_HEADS     4
 
 int  arcxe_core_display_up(void *core);                 /* the engine, then a look at every port: monitors found */
 int  arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req);
@@ -297,6 +303,8 @@ void arcxe_core_display_off(void *core);                /* every head, and any p
 void arcxe_core_display_head_off(void *core, uint32_t head);
 void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDisplayState *out);
 const char *arcxe_core_display_port_name(uint32_t port);
+/* What the pipe's scaler takes (core/xe_display.c): the largest framebuffer, and the highest pixel rate, kHz. */
+void arcxe_core_display_scaler_limits(uint32_t *maxWidth, uint32_t *maxHeight, uint32_t *maxRateKHz);
 /* The EDID of the monitor on a port as it was read at the last detection: how many bytes were copied (0: none). */
 uint32_t arcxe_core_display_edid(const void *core, uint32_t port, uint8_t *out, uint32_t cap);
 /* What a framebuffer of this size takes in video memory, and its row length (core/xe_display.c). */
@@ -320,7 +328,9 @@ int  arcxe_core_display_place(void *core, uint32_t head, uint64_t bytes, uint64_
  */
 struct ArcXeHotplugPins {
     uint32_t ready;                 /* the display engine is up: the rest means something */
-    uint32_t live;                  /* the pin says something is plugged in now */
+    uint32_t live;                  /* something is plugged in now: the pin says so, or a monitor answers on an HDMI
+                                       port's DDC pins while its pin is down, or the port is forced by hand */
+    uint32_t pins, ddc;             /* ... the pins alone; and the ports taken as plugged in by their DDC pins */
     uint32_t longPulse, shortPulse; /* pulses the card latched since the last look */
     uint32_t controlDdi, controlTc; /* the two hot-plug control registers as read */
     uint32_t hdmiPorts;             /* ports the configuration table calls HDMI only (taken last by hot-plug) */
@@ -402,7 +412,7 @@ uint32_t arcxe_core_display_force_port(void *core, uint32_t port, int on);
  * head's own framebuffer, and shows that buffer from the next vertical blank on. All of it in the core, like every
  * call here.
  */
-#define ARCXE_SCANOUT_SLOTS     16
+#define ARCXE_SCANOUT_SLOTS     24
 /* The buffer `task` has mapped at `gpuAddress` in an address space of its own: the slot (0 and up), or a negative
  * errno (-EINVAL: no such buffer, or not one a plane can show; -ENOSPC: every slot is in use; -ENODEV: no display). */
 int  arcxe_core_scanout_pin(void *core, void *task, uint64_t gpuAddress, uint32_t width, uint32_t height, uint32_t rowBytes);
@@ -457,23 +467,53 @@ int arcxe_core_display_boot_place(const void *core, uint64_t *vramOffset, uint64
  */
 #define ARCXEFB_FN_DISPLAY              "ArcXeFBDisplay"
 #define ARCXE_FN_DISPLAY_SET_MODE       "ArcXeDisplaySetMode"
-#define ARCXE_DISPLAY_LINK_VERSION      3u      /* 2: both structures name their head (ArcXe 0.19.0); 3: and which
-                                                   of the head's monitors they speak of (0.20.0, hot-plug) */
+#define ARCXE_DISPLAY_LINK_VERSION      4u      /* 2: both structures name their head (ArcXe 0.19.0); 3: and which
+                                                   of the head's monitors they speak of (0.20.0, hot-plug); 4: a mode
+                                                   may be set with a framebuffer of another size, which the pipe's
+                                                   scaler fits (0.30.0, scaled modes) */
 #define ARCXE_EDID_MAX                  512u
+
+/* A monitor's screen: this much video memory at least, for every mode's framebuffer (3840 x 2160 fits, which is
+ * also the framebuffer of the HiDPI desktop of 1920 x 1080 on a monitor of fewer pixels); and at most (5120 x 2880,
+ * the HiDPI desktop of 2560 x 1440). */
+#define ARCXE_SECOND_PLACE_BYTES        (32ull << 20)
+#define ARCXE_PLACE_BYTES_MOST          (64ull << 20)
 
 /*
  * How much video memory is kept out of use from a firmware's framebuffer's first byte: its rows rounded up to
- * 2 MiB, and 16 MiB more. One formula for the core's memory manager (xe_ttm_vram_mgr_boot_fb_end) and for ArcXe,
- * which puts the second monitor's screen right behind it before the card has been asked anything.
+ * 2 MiB, and 16 MiB more; since ArcXe 0.30.0 at least what every other screen has (ARCXE_SECOND_PLACE_BYTES), so
+ * that the first monitor's scaled modes are not fewer than the others'. One formula for the core's memory manager
+ * (xe_ttm_vram_mgr_boot_fb_end) and for ArcXe, which puts the second monitor's screen right behind it before the
+ * card has been asked anything.
  */
 static inline uint64_t arcxe_display_boot_fb_keep(uint64_t bytes)
 {
-    return ((bytes + 0x1fffffull) & ~0x1fffffull) + (16ull << 20);
+    const uint64_t keep = ((bytes + 0x1fffffull) & ~0x1fffffull) + (16ull << 20);
+
+    return keep < ARCXE_SECOND_PLACE_BYTES ? ARCXE_SECOND_PLACE_BYTES : keep;
 }
 
-/* A further monitor's screen (the second's, the third's): this much video memory each, for every mode's framebuffer
- * (3840 x 2160 fits). The third's is right behind the second's. */
-#define ARCXE_SECOND_PLACE_BYTES        (32ull << 20)
+/*
+ * How much video memory each further monitor's screen is given (the second's, the third's, the fourth's; each is
+ * right behind the one before). The screens live in the part of video memory the CPU reaches (BAR 2), which is also
+ * where the card's page tables and the buffers programs map are: on a card whose BAR 2 is the usual 256 MiB that is
+ * ARCXE_SECOND_PLACE_BYTES each, and all screens together never more than half of the BAR. Where the firmware has
+ * made BAR 2 large (resizable BAR: 1 GiB and more) it is ARCXE_PLACE_BYTES_MOST. `configMb`: the config's own word
+ * (display-place-mb=), 0: none.
+ */
+static inline uint64_t arcxe_display_place_each(uint64_t barBytes, uint32_t heads, uint32_t configMb, uint64_t firstKeep)
+{
+    uint64_t each = configMb ? (uint64_t)configMb << 20 : barBytes >= (1ull << 30) ? ARCXE_PLACE_BYTES_MOST : ARCXE_SECOND_PLACE_BYTES;
+
+    each &= ~((2ull << 20) - 1);
+    if (each < ARCXE_SECOND_PLACE_BYTES)
+        each = ARCXE_SECOND_PLACE_BYTES;
+    if (each > ARCXE_PLACE_BYTES_MOST)
+        each = ARCXE_PLACE_BYTES_MOST;
+    if (heads > 1 && firstKeep + (uint64_t)(heads - 1) * each > barBytes / 2)
+        each = ARCXE_SECOND_PLACE_BYTES;
+    return each;
+}
 
 /* A framebuffer's row length for a width: a multiple of 64 bytes, the plane's unit. Both kexts and the core
  * (xe_display_fb_bytes) must say the same; the host tests hold them to it. */
@@ -502,6 +542,14 @@ struct ArcXeFBDisplay {
     /* Which word about this head this is, from 1: one more each time a monitor is plugged in again. A mode is
      * asked for by its place in a monitor's list; the framebuffer says with this number whose list it means. */
     uint32_t sequence;
+    /*
+     * Scaled modes (ArcXe 0.30.0, ArcXeFB 0.11.0): what the pipe's scaler takes, so that the framebuffer driver can
+     * say which framebuffers of another size than a mode it can show on that mode (arcxefb_modes.h,
+     * arcxefb_scaled_check, which the host tests hold to the core's own answer). The largest framebuffer, and the
+     * pixel rate the core clock carries (a framebuffer scaled down is read faster than the mode's clock). All 0:
+     * no scaled modes.
+     */
+    uint32_t scalerMaxWidth, scalerMaxHeight, scalerMaxRateKHz;
 };
 
 struct ArcXeDisplaySetMode {
@@ -510,6 +558,8 @@ struct ArcXeDisplaySetMode {
     uint32_t modeIndex;             /* in: the mode wanted, from 1 */
     struct ArcXeScreen screen;      /* out (all zero: nothing was touched and the screen is as it was) */
     uint32_t sequence;              /* in: the ArcXeFBDisplay.sequence of the list modeIndex is a place in */
+    uint32_t fbWidth, fbHeight;     /* in: the framebuffer's size; 0: the mode's own. Another size is fitted to the
+                                       mode by the pipe's scaler, its shape kept */
 };
 
 /*
@@ -538,18 +588,19 @@ struct ArcXeDisplaySetMode {
  * A third monitor (ArcXe 0.23.0, ArcXeFB 0.9.0; config display-heads=3): the same request again, version 2, naming
  * head 2, for a third framebuffer whose screen is the next ARCXE_SECOND_PLACE_BYTES of BAR 2. Version 1 (head 1, the
  * field `head` reserved and 0) is still what is asked for the second, so that a pair of kexts that do not match
- * still gives a second monitor; head 2 is asked for only once head 1's framebuffer was made.
+ * still gives a second monitor; head 2 is asked for only once head 1's framebuffer was made. A fourth monitor
+ * (ArcXe 0.30.0, ArcXeFB 0.11.0; config display-heads=4): version 2 again, naming head 3, once head 2's was made.
  */
 #define ARCXEFB_FN_SECOND_HEAD          "ArcXeFBSecondHead"
 #define ARCXEFB_SECOND_HEAD_VERSION     2u
 struct ArcXeFBSecondHead {
     uint32_t version;               /* in: 1 (head 1) or ARCXEFB_SECOND_HEAD_VERSION */
-    uint32_t head;                  /* in, version 2: which head, 1 or 2 (version 1: reserved, 0, and the head is 1) */
+    uint32_t head;                  /* in, version 2: which head, 1 to 3 (version 1: reserved, 0, and the head is 1) */
     uint64_t physical;              /* in: that monitor's screen, a CPU physical address in the card's BAR 2 */
     uint64_t capacity;              /* in: bytes there for any mode's framebuffer */
     void *framebuffer;              /* out: the head's framebuffer (an IOService), not retained */
 };
-#define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0, 1 or 2 */
+#define ARCXEFB_PROP_HEAD               "ArcXeFBHead"               /* number, 32 bits: 0 to 3 */
 
 /*
  * Hot-plug (ArcXe 0.20.0, ArcXeFB 0.7.0; config display-hotplug=1).

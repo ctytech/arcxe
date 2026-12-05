@@ -2,12 +2,12 @@
 /*
  * Mode setting: the card's display engine, driven by this driver instead of adopted from a firmware.
  *
- * What is here is a head, three times: a pipe and its transcoder, one output, the pipe's primary plane on a linear
+ * What is here is a head, four times: a pipe and its transcoder, one output, the pipe's primary plane on a linear
  * XRGB8888 framebuffer in video memory, and pipe scaler 1 when the framebuffer is not the mode's size. Head 0 is
- * pipe A, head 1 pipe C, head 2 pipe D (why not B: xe_display.c). The output is DisplayPort (single stream, 8b/10b,
- * up to HBR3) or, since ArcXe 0.23.0, HDMI on a port the configuration table calls HDMI only (TMDS up to 340 MHz,
- * at the pixel clocks Linux has PLL settings for, 8 bits a colour: HDMI mode with an AVI infoframe to an HDMI
- * monitor, DVI mode to a DVI one; no audio, no scrambling, no deep colour). Since
+ * pipe A, head 1 pipe C, head 2 pipe D, head 3 pipe B (why B is last: xe_display.c). The output is DisplayPort
+ * (single stream, 8b/10b, up to HBR3) or, since ArcXe 0.23.0, HDMI on a port the configuration table calls HDMI
+ * only (8 bits a colour: HDMI mode with an AVI infoframe to an HDMI monitor, DVI mode to a DVI one; since 0.30.0 at
+ * any TMDS clock from 25 to 600 MHz, above 340 MHz with HDMI 2.0's scrambling; no audio, no deep colour). Since
  * ArcXe 0.22.0 also the pipe's cursor plane, and the primary plane pointed at a client's buffer instead of the
  * head's own framebuffer ("scanouts", below). No DSC, no MST, no power saving.
  *
@@ -364,6 +364,11 @@ static inline u32 xe_mode_refresh_mhz(const struct xe_mode *m)
     return px ? (u32)(((u64)m->clock * 1000000ull + px / 2) / px) : 0;
 }
 
+/* What pipe scaler 1 takes of a framebuffer that is not the mode's size (xe_display_modeset): this wide and high at
+ * most, shrunk by less than three each way. */
+#define XE_SCALER_MAX_WIDTH     5120u
+#define XE_SCALER_MAX_HEIGHT    4320u
+
 #define XE_EDID_BLOCK       128
 #define XE_EDID_MAX_BLOCKS  4
 #define XE_MAX_MODES        32
@@ -375,7 +380,10 @@ struct xe_edid_info {
     u8  bpc;                    /* bits a colour the panel says it takes (0: it does not say) */
     u8  extensions;             /* blocks the base block announces */
     bool hdmi;                  /* a CTA extension with HDMI's vendor block: an HDMI monitor, not a DVI one */
+    bool hdmi2;                 /* ... and HDMI Forum's block: an HDMI 2.0 monitor */
     bool scdc;                  /* HDMI Forum's block says the monitor has the status registers (SCDC) */
+    bool scramble;              /* ... and can be sent scrambled TMDS (that block names a highest TMDS rate) */
+    bool scramble_low;          /* ... at 340 MHz and below as well (LTE_340Mcsc_scramble) */
     bool rgb_qs;                /* its video capability block: the RGB range can be chosen by the AVI infoframe's Q */
     u32 max_tmds;               /* kHz of TMDS clock the HDMI blocks allow, 0: they do not say */
     struct xe_mode modes[XE_MAX_MODES];
@@ -407,10 +415,10 @@ struct xe_vbt_port {
 int  xe_vbt_parse(const u8 *vbt, size_t len, struct xe_vbt_port ports[XE_PORT_COUNT], char *why, size_t why_len);
 
 /* --- HDMI ------------------------------------------------------------------------------------------------------ */
-/* A TMDS clock this driver can put on an HDMI port: one of the PLL's settings, up to what needs no scrambling. */
+/* A TMDS clock this driver can put on an HDMI port (at 8 bits a colour the TMDS clock is the pixel clock). */
 #define XE_HDMI_MIN_TMDS        25000u
-#define XE_HDMI_MAX_TMDS        340000u         /* above: HDMI 2.0's scrambling and the SCDC, not done */
-#define XE_HDMI_SOURCE_MAX_TMDS 594000u         /* what the port could do (intel_hdmi_source_max_tmds_clock) */
+#define XE_HDMI_SCRAMBLE_ABOVE  340000u         /* above: HDMI 2.0, scrambled, the TMDS clock a fortieth of the bit rate */
+#define XE_HDMI_SOURCE_MAX_TMDS 600000u         /* what the port does (intel_hdmi_source_max_tmds_clock, display 13) */
 
 /* One setting of a Synopsys PHY's PLL (MPLLB): the register words Linux's tables give, and the clock, kHz. */
 struct xe_mpllb_state {
@@ -421,7 +429,10 @@ struct xe_mpllb_state {
 /* xe_hdmi.c */
 const struct xe_mpllb_state *xe_hdmi_pll_state(u32 clock);
 unsigned int xe_hdmi_pll_states(const struct xe_mpllb_state **states);
+void xe_hdmi_pll_compute(u32 clock, struct xe_mpllb_state *out);
+bool xe_hdmi_pll(u32 clock, struct xe_mpllb_state *out);
 u32  xe_mpllb_clock(const struct xe_mpllb_state *s);
+bool xe_hdmi_scrambled(const struct xe_vbt_port *vbt, const struct xe_edid_info *info, u32 clock);
 u32  xe_hdmi_max_tmds(const struct xe_vbt_port *vbt, const struct xe_edid_info *info);
 bool xe_hdmi_clock_ok(const struct xe_vbt_port *vbt, const struct xe_edid_info *info, u32 clock);
 unsigned int xe_hdmi_level(const struct xe_vbt_port *vbt);
@@ -472,6 +483,8 @@ struct xe_display_port {
  */
 struct xe_display_hpd {
     u32 live, pulse_long, pulse_short;
+    u32 pins;                   /* the pins alone: `live` without the ports taken as up by hand or found over DDC */
+    u32 ddc;                    /* HDMI ports whose pin is down and whose monitor answers on the DDC pins */
     u32 ctl_ddi, ctl_tc;        /* the two control registers as they were read, for the report */
 };
 
@@ -495,7 +508,8 @@ struct xe_display_wm {
  * place of its own in the global GTT, from the pin to the unpin. The places are a fixed few ranges that are given
  * out again: the global GTT's allocator gives nothing back.
  */
-#define XE_SCANOUT_SLOTS        16              /* (a display's surfaces are four at a time, seen on macOS 26.7.3) */
+#define XE_SCANOUT_SLOTS        24              /* (a display's surfaces are four at a time, seen on macOS 26.7.3:
+                                                   four displays' and some to spare; 16 until ArcXe 0.30.0) */
 #define XE_SCANOUT_SLOT_BYTES   (64u << 20)     /* 5120 x 2880 x 4 fits, as a head's own framebuffer */
 
 struct xe_bo;
@@ -531,9 +545,9 @@ struct xe_display_cursor {
 
 /*
  * A head: one pipe with its transcoder, lighting one port. Which pipe a head is never changes (xe_display.c,
- * head_pipes): head 0 is pipe A, head 1 is pipe C, head 2 is pipe D.
+ * head_pipes): head 0 is pipe A, head 1 is pipe C, head 2 is pipe D, head 3 is pipe B.
  */
-#define XE_DISPLAY_HEADS    3
+#define XE_DISPLAY_HEADS    4
 
 struct xe_display_head {
     bool active;
@@ -542,12 +556,20 @@ struct xe_display_head {
     u8   bpc;                   /* 8 or 10 */
     bool hdmi;                  /* the port sends TMDS, not DisplayPort: there is no link */
     bool hdmi_mode;             /* ... in HDMI mode, with an AVI infoframe and the general control packet (else DVI) */
+    bool hdmi_scrambling;       /* ... scrambled (HDMI 2.0), which the monitor was told over its status registers */
+    bool hdmi_high_ratio;       /* ... with the TMDS clock a fortieth of the bit rate (a TMDS rate above 340 MHz) */
+    u8 scdc_said;               /* 1 + the SCDC status flags the log last had of this head's monitor (0: none yet):
+                                   a scrambled head is checked every other second, and says a status once */
     u8   hdmi_level;            /* the transmitter table's row it was lit with */
     u8   avi[XE_HDMI_AVI_BYTES];    /* the AVI infoframe sent (HDMI mode) */
     struct xe_mode mode;
     struct xe_dp_link link;
     struct xe_display_fb fb;
     struct xe_display_wm wm;
+    /* the head's blocks of its memory bus's data buffer, [start, start + count), and the slices that are powered
+     * for them, as the mode set that lit it found them (xe_display.c, head_ddb) */
+    u16  ddb_start, ddb_count;
+    u8   slices;
     bool scaled;                /* the framebuffer is not the mode's size: pipe scaler 1 fits it */
     u32  data_m, data_n, link_m, link_n;
 
@@ -591,10 +613,18 @@ struct xe_display {
     /* counts, for the report */
     u32  modesets, modeset_failures, aux_transfers, aux_retries, aux_failures, train_failures;
     u32  gmbus_transfers, gmbus_naks, gmbus_timeouts;
+    u32  scdc_retold;           /* a monitor told again that its TMDS is scrambled, having forgotten it as it woke */
     u32  hpd_isr;               /* SDEISR as the pins were last looked at (every pin, the table's ports or not) */
     u32  hpd_force;             /* ports whose pin is taken as up whatever it says (by hand: a monitor whose pin stays
                                    down, as Linux's connector forced "on"); a bit per enum xe_port_id */
+    /* HDMI ports whose pin is down while a monitor answers on their DDC pins (xe_display_ddc_probe), a bit per
+     * enum xe_port_id; probes in a row a port did not answer; the pins when last read; looks and probes made */
+    u32  ddc_seen, ddc_pins_were, ddc_looks, ddc_probes;
+    u8   ddc_miss[XE_PORT_COUNT];
     u32  cdclk_live_changes;    /* the core clock raised while another head's pipe ran */
+    bool split_ab;              /* pipe A has slice 1 of the data buffer alone, so that pipe B (head 3) can have slice 2
+                                   beside it: from the start where four heads are configured, else from the first time
+                                   head 3 is lit (xe_display.c) */
     int  last_error;
 };
 
@@ -658,6 +688,7 @@ void xe_display_compute_m_n(u32 bpp, u32 lanes, u32 pixel_clock, u32 link_clock,
                             u32 *link_m, u32 *link_n);
 int  xe_display_compute_wm(const struct xe_mode *mode, u32 fb_width, u32 ddb_blocks, struct xe_display_wm *wm);
 u32  xe_display_cdclk_for(u32 pixel_rate_khz, u16 *waveform);
+u32  xe_display_max_pixel_rate(void);
 /* frames shown where they were drawn (ArcXe 0.22.0) */
 int  xe_display_scanout_check(const struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
 int  xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
@@ -685,6 +716,7 @@ int  xe_display_power_well(struct xe_device *xe, u32 reg, unsigned int idx, bool
 int  xe_display_set_cdclk(struct xe_device *xe, u32 cdclk);
 int  xe_display_dbuf_slices(struct xe_device *xe, u32 mask);
 u32  xe_display_hpd_live(struct xe_device *xe);
+bool xe_display_ddc_probe(struct xe_device *xe, unsigned int port);
 void xe_hex(char *out, const u8 *in, unsigned int n, char sep);
 bool xe_display_hpd_look(struct xe_device *xe, struct xe_display_hpd *out);
 int  xe_display_read_vbt(struct xe_device *xe);

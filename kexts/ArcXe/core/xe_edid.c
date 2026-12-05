@@ -105,9 +105,20 @@ static const struct fixed_mode cta_modes[] = {
     FM(3,  27000,  720,  736,  798,  858,  480,  489,  495,  525, 0),
     FM(4,  74250, 1280, 1390, 1430, 1650,  720,  725,  730,  750, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
     FM(16, 148500, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(17, 27000,  720,  732,  796,  864,  576,  581,  586,  625, 0),
     FM(19, 74250, 1280, 1720, 1760, 1980,  720,  725,  730,  750, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
     FM(31, 148500, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(32, 74250, 1920, 2558, 2602, 2750, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(33, 74250, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(34, 74250, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
     FM(63, 297000, 1920, 2008, 2052, 2200, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(64, 297000, 1920, 2448, 2492, 2640, 1080, 1084, 1089, 1125, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    /* 3840 x 2160 at 24, 25, 30, 50 and 60 Hz (ArcXe 0.30.0; the last two need HDMI 2.0's 594 MHz) */
+    FM(93, 297000, 3840, 5116, 5204, 5500, 2160, 2168, 2178, 2250, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(94, 297000, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(95, 297000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(96, 594000, 3840, 4896, 4984, 5280, 2160, 2168, 2178, 2250, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
+    FM(97, 594000, 3840, 4016, 4104, 4400, 2160, 2168, 2178, 2250, XE_MODE_PHSYNC | XE_MODE_PVSYNC),
 };
 
 /* Established timings (bits of bytes 35 and 36) this driver knows the timings of: 60 Hz only. */
@@ -165,12 +176,17 @@ static void parse_cta(const u8 *ext, struct xe_edid_info *out)
                 out->hdmi = true;
                 if (len >= 7 && ext[i + 7] && !out->max_tmds)
                     out->max_tmds = ext[i + 7] * 5000u;
-            } else if (oui == 0xc45dd8 && len >= 6) {   /* HDMI Forum's: the limit above 340 MHz, SCDC */
+            } else if (oui == 0xc45dd8 && len >= 6) {   /* HDMI Forum's: the limit above 340 MHz, SCDC, scrambling */
                 const u32 max = ext[i + 5] * 5000u;
 
+                out->hdmi2 = true;
                 if (max > 340000)
                     out->max_tmds = max;
                 out->scdc = ext[i + 6] & 0x80;
+                /* (a monitor with the status registers that names a highest rate takes scrambled TMDS; some also
+                 * at 340 MHz and below: LTE_340Mcsc_scramble) */
+                out->scramble = out->scdc && max;
+                out->scramble_low = out->scramble && (ext[i + 6] & 0x08);
             }
         } else if (tag == 7 && len >= 2 && ext[i + 1] == 0) {     /* video capability block (extended tag 0) */
             out->rgb_qs = ext[i + 2] & 0x40;                    /* QS (drm_parse_vcdb, EDID_CEA_VCDB_QS) */

@@ -25,7 +25,24 @@ short version. A release is numbered after its kext (ArcXe), except 0.21.1, whos
 
 ## Not released yet
 
-Nothing on `main` since 0.29.0.
+On branch `display-outputs`, not on `main`: ArcXe 0.30.0 and ArcXeFB 0.11.0 (the two go together: the link between
+them is version 4). The Metal bundle is 0.29.0's.
+
+- **A fourth monitor** (`display-heads=4`): a head on pipe B, so every connector of an A750 is lit at once.
+- **HDMI 2.0**: TMDS up to 600 MHz, scrambled above 340 MHz (3840 x 2160 at 60 Hz), and a PLL setting computed
+  for any pixel clock, not only Linux's 44.
+- **An HDMI monitor found without its hot-plug pin**: a port whose pin stays low is asked over its DDC pins, at
+  boot and once a second with `display-hotplug=1`. `display-force-port=` is no longer needed for it.
+- **Scaled and HiDPI modes**: macOS installs its scaled sizes and the pipe's scaler shows them (the "looks like"
+  sizes of a 4K monitor).
+- New config line `display-place-mb=<32..64>`. Each further monitor's screen is 32 MiB (3840 x 2160) unless the
+  card's BAR 2 has room for more.
+- Run on one PC with three DisplayPort monitors and one 4K HDMI monitor, for minutes, and judged by what the card
+  and the monitor report; nobody has looked at the screens yet.
+- Known, and not the driver's: with a monitor that calls itself a television macOS mirrors all displays, and
+  taking them out of mirroring one at a time can end WindowServer the first time after a start (a fault in
+  WindowServer's cursor manager, macOS 26.7.3). `tools/arcxe-displays unmirror all` takes them out in one step,
+  which does not meet it.
 
 ## 0.29.0
 
