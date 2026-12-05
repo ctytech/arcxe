@@ -918,7 +918,7 @@ In the order they depend on each other:
    still a boot. An IOAcceleratorFamily2 implementation is still large and unnecessary for a copying-pipe
    desktop. (Since release 0.22.0 the pipe need not copy: on a head the driver itself lit, `display-flip=1`
    has it point the display's plane at the image a frame was drawn into, item 7 (e).
-   It copies as installed, and always in a virtual machine.) **Since 2026-12-05 (ArcXe 0.29.0, not released) the
+   It copies as installed, and always in a virtual machine.) **Since release 0.29.0 (2026-12-05) the
    desktop's compositor is told GPU family Metal3**, as every program is, and Core Animation draws with its
    functions for halves ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 9, "The desktop on Metal 3";
    `desktop-family=1` in the config is the way back). What that leaves: somebody looking at the picture and

@@ -35,7 +35,7 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 |---|---|---|---|
 | **The card**: GuC firmware, the render and copy engines, video memory, interrupts, Intel's workarounds, frequency control; 45 self-test stages at each start | 0.16.0 | `--desktop` | the A750, in a virtual machine and on a PC |
 | **Vulkan**: Mesa's Intel driver (ANV) on the kext, without a window system | 0.16.0 | `--desktop` | 252,646 of Khronos's conformance tests: 170,626 pass, 82,017 not supported, 3 do not pass (none through this driver's doing) |
-| **Metal**: GPU families Mac2 and, not yet in a release, Metal3; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it | 0.16.0 | `--desktop` | results compared with an Apple GPU's |
+| **Metal**: GPU families Mac2 and, since 0.29.0, Metal3; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it | 0.16.0 | `--desktop` | results compared with an Apple GPU's |
 | **The desktop**: WindowServer composites on the card | 0.16.0 | `--desktop` and the [boot arguments](#requirements) | a virtual machine, about an hour; a PC at 2560 x 1440, minutes |
 | **Programs on a list**: Chrome draws pages, WebGL and WebGPU | 0.19.0 | `--apps` | Google Chrome 158 |
 | **Every program** | 0.21.0 | `--apps --all` | a desktop session and 38 of macOS's applications, minutes each |
@@ -47,8 +47,8 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
 | **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded, H.264 and H.265 encoded, for a program that has a Metal device | not released yet: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 32 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways; Google Chrome 158 playing the clips, encoding with WebCodecs, in a call; minutes |
-| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.27.0 and (the HuC firmware: H.265 decode, bit rates) 0.28.0, not released yet | `--video` (`media=1`), and a Mesa built with the codecs | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
+| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded, H.264 and H.265 encoded, for a program that has a Metal device | in the repository, not in a release's archive: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 32 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways; Google Chrome 158 playing the clips, encoding with WebCodecs, in a call; minutes |
+| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). The release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
 ([CHANGELOG.md](CHANGELOG.md)).
@@ -82,10 +82,10 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
 - Display sleep does not switch the monitors off.
 
 **Metal and programs**
-- GPU family Mac2 and no more in the releases so far: programs that ask for Metal 3 (mesh shaders, ray tracing, most
-  games) get a "no", and tessellation is not there. **In the repository since 2026-12-05, not released**: GPU family
-  Metal3, with tessellation, mesh shaders, ray tracing, function tables, binary archives and fast resource loading
-  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#metal-3) has what of each is there and what is not). Still missing
+- GPU family Metal3 since 0.29.0, with tessellation, mesh shaders, ray tracing, function tables, binary archives
+  and fast resource loading; not all of each
+  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#metal-3) has what of each is there and what is not), and no program
+  that asks for Metal 3 by name has been run. Releases before it say Mac2 and have no tessellation. Still missing
   of what Mac2 names: an indirect command buffer that a shader fills on the card. A program that uses what is
   missing is told so at the call.
 - A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
@@ -134,11 +134,10 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   anything**.
 - Safari and every program that shows web pages through WebKit stay off the card unless the bundle is installed
   with `--webkit`; that has been tried with one test program's web view, for seconds, not with Safari itself.
-- In the releases so far WindowServer is told GPU family Common1. **In the repository since 2026-12-05, not
-  released** (ArcXe 0.29.0 and its Metal bundle): it is told Metal3 like every program, Core Animation then draws
-  with its functions for halves, as on an Intel Mac, and `desktop-family=1` in `/Library/ArcXe/config` is the way
-  back ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#the-desktop-on-metal-3)). Run on one PC for minutes; its owner
-  looked at the desktop and found it right.
+- Since 0.29.0 WindowServer is told GPU family Metal3 like every program (Common1 before): Core Animation then
+  draws with its functions for halves, as on an Intel Mac, and `desktop-family=1` in `/Library/ArcXe/config` is
+  the way back ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#the-desktop-on-metal-3)). Run on one PC for minutes;
+  its owner looked at the desktop of one such boot and found it right.
 
 **Sleep**
 - It has run on one PC, for a handful of sleeps of up to three minutes. Not done or not tried: hibernation; a sleep
@@ -410,7 +409,7 @@ adapter's in a virtual machine. It can also light monitors itself. Every line be
 | `display-hotplug=1` | Monitors may be unplugged and plugged in while macOS runs | `display-modes=1` | 0.20.0 |
 | `display-flip=1` | No copies: the display shows the image a frame was drawn into, and the pointer is on the cursor plane | `display-takeover=1`, `desktop=1` | 0.22.0 |
 | `display-force-port=<n>` | Port n's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up, for a monitor whose pin never rises | `display=1` | 0.24.0 |
-| `desktop-family=1` or `2` | The desktop's compositor is told its Metal device is of GPU family Common1 alone (1) or up to Mac2 (2), as before 0.29.0, instead of Metal3. For telling whether a fault of the desktop's picture comes with the family | `desktop=1` | 0.29.0, not released yet |
+| `desktop-family=1` or `2` | The desktop's compositor is told its Metal device is of GPU family Common1 alone (1) or up to Mac2 (2), as before 0.29.0, instead of Metal3. For telling whether a fault of the desktop's picture comes with the family | `desktop=1` | 0.29.0 |
 | `display-mirror=1` | In a virtual machine: the emulated console's screen is copied to the card's output | `display=1` | 0.18.0 |
 
 For one monitor on a PC whose firmware lights the card:

@@ -35,7 +35,8 @@ mkdir -p "$D/out/kexts" "$D/out/metal" "$D/package" "$D/tools" || die "cannot st
 # (ditto keeps the bundle's signature and leaves resource forks and ._ files behind)
 ditto --norsrc "$KEXTS/ArcXe.kext" "$D/out/kexts/ArcXe.kext" && ditto --norsrc "$KEXTS/ArcXeFB.kext" "$D/out/kexts/ArcXeFB.kext" || die "cannot copy the kexts"
 ditto --norsrc "$BUNDLE" "$D/out/metal/ArcXeMTLDriver.bundle" || die "cannot copy the bundle"
-for f in install.sh install_metal.sh uninstall.sh fw_fetch.sh fw_pins.txt; do cp "$ROOT/package/$f" "$D/package/" || die "no package/$f"; done
+# (huc_fetch.sh: install.sh --video calls it for the HuC firmware, ArcXe 0.28.0)
+for f in install.sh install_metal.sh uninstall.sh fw_fetch.sh huc_fetch.sh fw_pins.txt; do cp "$ROOT/package/$f" "$D/package/" || die "no package/$f"; done
 cp "$ROOT/tools/arcxe-report.sh" "$ROOT/tools/arcxe-soak.sh" "$D/tools/" || die "no tools"
 cp "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/NOTICE" "$D/" || die "no README, LICENSE or NOTICE"
 cp -R "$ROOT/licenses" "$D/licenses" || die "no licenses"

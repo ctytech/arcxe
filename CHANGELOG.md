@@ -3,11 +3,12 @@
 Every release is a pre-release: an experimental development build for x86_64 macOS 26, with both kexts, the Metal
 driver bundle and the install scripts in one archive. Each release's notes on
 [GitHub](https://github.com/ctytech/arcxe/releases) say what was checked for it and what was not; this page is the
-short version. A release is numbered after its kext (ArcXe), except 0.21.1, whose kexts are 0.21.0's. ArcXe 0.17.0
-and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
+short version. A release is numbered after its kext (ArcXe), except 0.21.1, whose kexts are 0.21.0's. ArcXe 0.17.0,
+0.23.0, 0.27.0 and 0.28.0 had no release of their own: they came out in 0.18.0, 0.24.0 and 0.29.0.
 
 | Release | Date | ArcXe | ArcXeFB | Metal bundle | What is new |
 |---|---|---|---|---|---|
+| [0.29.0](#0290) | 2026-12-05 | 0.29.0 | 0.10.0 (0.24.0's) | new, with new builds of Mesa and the translator | GPU family Metal3, for programs and for the desktop's compositor; the card's video engines (`--video`) |
 | [0.26.0](#0260) | 2026-12-04 | 0.26.0 | 0.10.0 (0.24.0's) | new, with a new build of the translator | A draw, a buffer and a readback cost less; Linux's low-latency hint (`low-latency=`) |
 | [0.25.0](#0250) | 2026-12-02 | 0.25.0 | 0.10.0 (0.24.0's) | new, with a new Mesa build | WebKit's GPU process on the card (`--webkit`) |
 | [0.24.0](#0240) | 2026-12-02 | 0.24.0 | 0.10.0 | new (a fix) | HDMI, a third monitor, system sleep and wake |
@@ -24,10 +25,20 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-ArcXe 0.29.0 (ArcXeFB unchanged; 0.27.0 and 0.28.0 had no release of their own), a change to Mesa's patch, an
-installer switch, a second firmware file, and a video decoder for VideoToolbox that a Metal bundle can be built
-with. Off unless asked for. And, in a Metal bundle built from the repository, GPU family Metal3 (no kext change
-for programs): that one is there for every program that gets a device, and for the desktop's compositor.
+Nothing on `main` since 0.29.0.
+
+## 0.29.0
+
+[Release](https://github.com/ctytech/arcxe/releases/tag/v0.29.0), 2026-12-05. ArcXe 0.29.0 (0.27.0 and 0.28.0 had
+no release of their own), ArcXeFB 0.10.0 (as in 0.24.0), a new Metal bundle with new builds of Mesa's driver and
+of the shader translator, an installer switch and a second firmware file. The video engines are off unless asked
+for. GPU family Metal3 is there for every program that gets a device, and for the desktop's compositor.
+
+What the release's bundle holds of the video work, and what it does not: its Mesa is built with the codecs Mesa
+builds by default, so with `--video` a program that loads the driver itself has AV1 decoded on the card. H.264
+and H.265, and every encoder (ffmpeg's AV1 encoder needs an extension Mesa offers only where H.264 or H.265 are
+built in), take a Mesa built with `ANV_VIDEO_CODECS=all`, and macOS's own decoding and encoding through
+VideoToolbox a bundle built with `VIDEO=`: both from the repository, neither in the archive.
 
 - **The desktop on Metal 3** (2026-12-05; ArcXe 0.29.0, the Metal bundle, the translator). WindowServer's device
   answers GPU family Metal3 as every program's does; it answered Common1 alone before. Core Animation's renderer

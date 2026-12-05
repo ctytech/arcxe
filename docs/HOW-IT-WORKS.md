@@ -6541,7 +6541,7 @@ what the card pays for drawing into a linear image instead of a tiled one.
 
 ### The desktop on Metal 3
 
-ArcXe 0.29.0 and the Metal bundle of the same source, 2026-12-05. *(Not released; run on one PC, macOS 26.7.3.)*
+ArcXe 0.29.0 and the Metal bundle of the same source, 2026-12-05. *(Released as 0.29.0; run on one PC, macOS 26.7.3.)*
 WindowServer's device answers `supportsFamily:` as every program's does, up to Metal3; until then it answered
 Common1 alone ([section 8, "What the device says of itself"](#what-the-device-says-of-itself)).
 

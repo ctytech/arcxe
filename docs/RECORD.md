@@ -976,6 +976,18 @@ readings are in `out/readings/ws-metal3-2026-12-05` of the development machine.
   checks, compositor 225, server 174, layer 252, frameworks 39, broad 14, lost 34, none failed; the fixed load
   18.31 s (first round), 6.08 and 6.05 s for 770, 879 and 860 frames. The translator: 2,294 library tests and its
   four files' eight.
+- **Release 0.29.0's bytes** (kexts as above; a bundle with Mesa built anew from this source with Mesa's default
+  codecs, without the VideoToolbox part; four restarts, one of them without `media=1`): `--all` 3,109 checks,
+  compositor 225, server 174 (140 s the first time with the new Mesa, which compiles everything anew), layer
+  252, frameworks 39, broad 14, lost 34, none failed; inside WebKit's GPU profile 3,089 of which 3 fail, the test
+  program's own writes of a file, which that profile refuses; WebKit's web view 19; Chrome's WebGL, WebGPU,
+  canvas and control-flow pages as before; `arcxe-client` 59, and of its 72 for Mesa's calls one fails where the
+  desktop's programs hold the video memory the CPU reaches at its reserve, so that the test's mapped buffers go
+  to system memory (the rule of 0.21.0) and the count it watches does not rise. With `media=1` an ffmpeg built
+  with Vulkan decodes the two AV1 clips on the card through the release's Mesa, every frame as software does;
+  H.264 and H.265 are not offered by it, and ffmpeg's AV1 encoder refuses it (no `VK_KHR_video_maintenance1`,
+  which Mesa offers only with H.264 or H.265 built in). A sleep of 154 s and a wake; the fixed load 6.06 and
+  6.10 s.
 - **What Core Animation compiles** in the compositor part: 82 functions with either answer; 67 named `...Xh...`
   and 11 `..._lph` with Metal3, 59 `...Xc...` and 11 `..._lpf` with Common1; none refused.
 - **The desktop**: twelve applications, Mission Control, Launchpad, the test program's window with its script in
