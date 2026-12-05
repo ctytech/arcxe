@@ -25,7 +25,7 @@ short version. A release is numbered after its kext (ArcXe), except 0.21.1, whos
 
 ## Not released yet
 
-On branch `display-outputs`, not on `main`: ArcXe 0.30.0 and ArcXeFB 0.11.0 (the two go together: the link between
+On `main`, in no release: ArcXe 0.30.0 and ArcXeFB 0.11.0 (the two go together: the link between
 them is version 4). The Metal bundle is 0.29.0's.
 
 - **A fourth monitor** (`display-heads=4`): a head on pipe B, so every connector of an A750 is lit at once.
