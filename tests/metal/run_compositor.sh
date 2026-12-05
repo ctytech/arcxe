@@ -7,7 +7,8 @@
 # test program's own. The accelerator service is published only while the part runs; the driver's memory and the
 # desktop's processes are looked at before and after, and WindowServer's process ID while it runs. The part runs a
 # second time in a store of its own that starts empty and holds what one small case put there (what the regression of
-# stage 19 met: Core Animation drawing with its generic shader while it makes the cases' own pipelines).
+# stage 19 met: Core Animation drawing with its generic shader while it makes the cases' own pipelines), and a third
+# time with the device answering GPU family Common1 alone, as WindowServer's did until 2026-12-05.
 #
 # Usage: tests/metal/run_compositor.sh <arcxe-metal> <arcxe-client> <record> [seconds] [debug bundle]
 #   <arcxe-metal>    tools/arcxe-metal.m, built (out/metal/arcxe-metal: the name is on the allow list)
@@ -114,6 +115,18 @@ grep -E '^  settle ' "$T/s-comp.out" | sed 's/^ */       /'
 # that is cold for the cases)
 if [ -s "$REC" ] && [ "$(shasum -a 256 < "$REC" | cut -d' ' -f1)" = "$(cat "$T/s-comp.sum")" ]; then good "its pictures are the first run's, byte for byte (the two records' SHA-256)"
 else bad "its pictures are not the first run's (the SHA-256 of $REC and of the second run's record differ; record the second run and compare them with tests/metal/compare.py)"; fi
+
+# What WindowServer was told until 2026-12-05, and is told again with desktop-family=1 in the kext's config: GPU
+# family Common1 alone, with which Core Animation draws with its functions for floats (...Xc...) where it draws a
+# device of family Mac2 with those for halves (...Xh...; the two runs above). The part once more with that answer,
+# through the loader, no record: the way back has to stay one.
+say "--- the part with the answer of before (ARCXE_METAL_FAMILY=common1: Core Animation's functions for floats)"
+publish "$W"
+ARCXE_METAL_FAMILY=common1 "$M" --only compositor > "$T/c1-comp.out" 2>&1
+unpublish
+[ "$(pgrep -x WindowServer | head -1)" = "$ws0" ] || bad "WindowServer is another process than before ($ws0)"
+if grep -q 'families: Common1 1 Common2 0 Common3 0 Mac2 0 Metal3 0' "$T/c1-comp.out"; then good "the device answered Common1 alone"; else bad "the device did not answer Common1 alone: $(grep 'families:' "$T/c1-comp.out")"; fi
+if passed "$T/c1-comp.out"; then good "the part: $(summary "$T/c1-comp.out")"; else bad "the part: $(summary "$T/c1-comp.out")"; grep -E '^ +FAIL ' "$T/c1-comp.out" | cut -c1-300 | sed 's/^ */       /'; fi
 
 if [ -n "$DEBUG" ]; then
     say "--- with Mesa's assertions on (the development path: $DEBUG)"

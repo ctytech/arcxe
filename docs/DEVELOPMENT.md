@@ -393,7 +393,8 @@ and `ARCXE_METAL_VK_ERRORS=1` in the browser's environment makes the driver log 
 Two more switches of the driver's are for telling causes apart: `ARCXE_METAL_LENIENT=0` gives a listed program
 nil and an error for a pipeline state the driver cannot make, as the test program gets, instead of a state that
 draws nothing (a browser then loses its context, which is how such a shader is found); and
-`ARCXE_METAL_FAMILY=common1` makes the device say the GPU family it said before, with which ANGLE does not start.
+`ARCXE_METAL_FAMILY=common1` makes the device say the GPU family it said before, with which ANGLE does not start
+(for WindowServer, which has no environment to set: `desktop-family=1` in the config).
 `out/metal/arcxe-xlate <translator> <file.metal> <dir>` translates a shader on this Mac without the card; the
 Metal source ANGLE makes of a GLSL shader is what WebGL's `WEBGL_debug_shaders` extension returns. What ANGLE
 hands the driver, already compiled, is what the driver's dump writes (`chrome.sh user@machine root-nosandbox 12
@@ -701,6 +702,7 @@ tools/arcxe-report.sh
 | `display-force-port=<n>` | That port's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up whatever it says, so that a monitor whose pin never comes up is read and lit (Linux's `video=<connector>:e`) |
 | `display-hotplug=1` | With `display-modes=1`: once ArcXeFB has the monitor's modes, the hot-plug pins are looked at four times a second (`kexts/ArcXe/arcxe_hotplug.h`). A monitor unplugged: its head goes dark and macOS is told the display is disconnected, except for the last display macOS has, which is never taken away. A monitor plugged in on a port no head shows: a head that shows nothing lights it and macOS is told a display is connected. No display interrupt is taken |
 | `display-flip=1` | With `display-takeover=1` and `desktop=1`: a frame the desktop's compositor drew on the card is shown where it was drawn (the head's plane is pointed at it instead of the frame being copied), and the pointer is on the card's cursor plane. A head this driver did not light, or a surface that is not the screen's size, is copied as before |
+| `desktop-family=<n>` | 0.29.0, with `desktop=1`: the GPU family the desktop's compositor is told its Metal device is of. 3, or no line: Metal3, as every program is told. 2: up to Mac2. 1: Common1 alone, the answer until 0.29.0, with which Core Animation draws with its functions for floats. Nothing in the kernel depends on it: the number is the entry `DesktopFamily` of the registry property `ArcXePipe`, which the Metal driver in WindowServer reads (`metal/driver/axm_pipe.h`); `tools/arcxe-report.sh` prints the answer WindowServer's device gives |
 | boot-arg `-arcxeoff` | The kexts do not attach to the card at all |
 | boot-arg `arcxefb=1` | `ArcXeFB.kext` (installed with `--with-fb`) takes the display the firmware lit on the card; with WhateverGreen loaded it also needs `gfxrst=4` |
 | boot-arg `arcxefb=2` | The same, and a boot console that lies on another display adapter is taken too (0.3.0: the card in a virtual machine, the console on the emulated adapter), with that adapter held so that Apple's firmware framebuffer does not also drive it |
@@ -877,9 +879,14 @@ In the order they depend on each other:
    a primitive's layer, viewport and "culled" among it; instance descriptors written by the card; patches drawn
    with their arguments in a buffer; dynamic libraries; rasterization rate maps, vertex amplification, counters,
    sparse textures); an indirect command buffer that a function fills on the card;
-   **what programs find**: the translator cannot yet translate Core Animation's `Tc33Xh_Isrc`, which is why
-   WindowServer is still told Common1, and each new program brings shaders nobody here wrote (one that does
-   not translate draws nothing in a listed program, and says so); **every program** (since 2026-11-30 the list
+   **what programs find**: each new program brings shaders nobody here wrote (one that does
+   not translate draws nothing in a listed program, and says so; Core Animation's `Tc33Xh_Isrc` was one, and
+   kept WindowServer on Common1 until 2026-12-05); **what Metal's base class says for the device since it
+   claims Mac2**: 62 yes-or-no properties that are not public and that the driver did not answer itself became
+   yes; gone through on 2026-12-05, 16 are answered no by the driver since, 16 have a test (one of them,
+   `min_lod_clamp()`, after a fix in the translator), two are Core
+   Animation's SIMD questions, and 28 are open, each with what would settle it
+   ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 9, "The desktop on Metal 3"); **every program** (since 2026-11-30 the list
    may say so, and a session and 38 applications ran so for minutes: [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section
    8, "Every program on the card"): somebody working in those programs and looking at them, for hours; what
    AvatarKit still misses (an sRGB texture written by a kernel, which needs the function to
@@ -911,7 +918,12 @@ In the order they depend on each other:
    still a boot. An IOAcceleratorFamily2 implementation is still large and unnecessary for a copying-pipe
    desktop. (Since release 0.22.0 the pipe need not copy: on a head the driver itself lit, `display-flip=1`
    has it point the display's plane at the image a frame was drawn into, item 7 (e).
-   It copies as installed, and always in a virtual machine.)
+   It copies as installed, and always in a virtual machine.) **Since 2026-12-05 (ArcXe 0.29.0, not released) the
+   desktop's compositor is told GPU family Metal3**, as every program is, and Core Animation draws with its
+   functions for halves ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 9, "The desktop on Metal 3";
+   `desktop-family=1` in the config is the way back). What that leaves: somebody looking at the picture and
+   working on it for hours, more than one monitor, the virtual machine, the pipe part of the test program with
+   the answer, and what SkyLight decides by among the properties Metal's base class answers for a device of Mac2.
 7. **Display.** `ArcXeFB` adopts a picture somebody else lit (the firmware's on a PC, the emulated adapter's in
    a virtual machine). Since 0.17.0 the driver can light the card's own DisplayPort
    output itself ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 3a), and since 0.18.0, on a PC, under the desktop:

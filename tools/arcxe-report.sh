@@ -81,6 +81,10 @@ desktop() {
     fi
     bootset=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet="' 2>/dev/null | sed -n 's/.*\(BootSet=[A-Za-z]*\).*/\1/p' | tail -1)
     echo "  WindowServer: ${bootset:-no BootSet line found} (BootSet=M: composites with Metal; BootSet=S: in software)"
+    # (the Metal driver in WindowServer says once which GPU family its device answers: Metal3 unless the config's
+    # desktop-family= names an older answer; a bundle from before 2026-12-05 says nothing and answers Common1)
+    v=$(log show --last boot --style compact --predicate 'process == "WindowServer" AND eventMessage CONTAINS "ArcXeMTL: WindowServer" AND eventMessage CONTAINS "GPU family"' 2>/dev/null | sed -n 's/.*ArcXeMTL: \(WindowServer.*\)$/\1/p' | tail -1)
+    [ -n "$v" ] && echo "  $v"
     if [ $n -eq 0 ]; then echo "  nothing found in the way"; else echo "  $n thing(s) in the way. Boot arguments are OpenCore's (NVRAM > Add > 7C436110-AB2A-4BBB-A880-FE41995C9F82 > boot-args, and boot-args listed under NVRAM > Delete of the same GUID, or OpenCore keeps the stored value); restart after changing them"; fi
 }
 # Programs on the card (README.md, "Programs on the card"): who may open it, who is on the list, who has it open.

@@ -1175,6 +1175,100 @@ impl Emitter {
         Ok(true)
     }
 
+    // ArcXe (2026-12-05): a vector read from the first bytes of an aggregate whose first member is a wider vector
+    // of another element type. Core Animation's functions for a device that has halves read a colour matrix this
+    // way: a union's first member is { float4, half4, ... } and the matrix's first row is a half4 loaded through
+    // the union's address (function Tc33Xh_Isrc: "cannot reinterpret load ... with non-bitcastable pointee").
+    // The leading lanes that cover the result's bits are taken from the member and their bits read as the result:
+    // a vector cast keeps the order of memory, lower lanes in the lower bits. WAS: refused.
+    pub(in crate::native::emitter) fn emit_first_vector_aggregate_leading_lanes_load(
+        &mut self,
+        result: Word,
+        pointee: &LlType,
+        result_ty: &LlType,
+        ptr_value: &TypedValue,
+        ptr: Word,
+        instructions: &mut Vec<Instruction>,
+    ) -> Result<bool, String> {
+        if !matches!(pointee, LlType::Array(_, _) | LlType::Struct(_)) {
+            return Ok(false);
+        }
+        let Some((vector_ty, access_path)) = leading_vector_store_target(pointee) else {
+            return Ok(false);
+        };
+        let (LlType::Vector(v_elem, v_lanes), LlType::Vector(..)) = (&vector_ty, result_ty) else {
+            return Ok(false);
+        };
+        let (Some(elem_bits), Some(result_bits)) = (bitcast_width(v_elem), bitcast_width(result_ty))
+        else {
+            return Ok(false);
+        };
+        if elem_bits == 0 || result_bits == 0 || result_bits % elem_bits != 0 {
+            return Ok(false);
+        }
+        let lanes = result_bits / elem_bits;
+        if lanes >= *v_lanes {
+            return Ok(false);
+        }
+
+        let storage = match self.resolve_type(&ptr_value.ty)? {
+            LlType::Ptr(addrspace) => self.pointer_storage_for(&ptr_value.value, addrspace)?,
+            other => {
+                return Err(format!(
+                    "native emitter: load pointer is not a pointer: {other:?}"
+                ))
+            }
+        };
+        let vector_ptr_ty = self.ptr_type_id(storage, &vector_ty)?;
+        let vector_ptr = self.fresh();
+        let mut ops = vec![Operand::IdRef(ptr)];
+        for idx in access_path {
+            ops.push(Operand::IdRef(self.const_uint(idx)?));
+        }
+        instructions.push(Self::inst(
+            Op::InBoundsAccessChain,
+            Some(vector_ptr_ty),
+            Some(vector_ptr),
+            ops,
+        ));
+        let vector_type = self.type_id(&vector_ty)?;
+        let loaded = self.fresh();
+        instructions.push(Self::inst(
+            Op::Load,
+            Some(vector_type),
+            Some(loaded),
+            vec![Operand::IdRef(vector_ptr)],
+        ));
+        let leading = self.fresh();
+        if lanes == 1 {
+            let elem_type = self.type_id(v_elem)?;
+            instructions.push(Self::inst(
+                Op::CompositeExtract,
+                Some(elem_type),
+                Some(leading),
+                vec![Operand::IdRef(loaded), Operand::LiteralBit32(0)],
+            ));
+        } else {
+            let leading_type = self.type_id(&LlType::Vector(v_elem.clone(), lanes))?;
+            let mut ops = vec![Operand::IdRef(loaded), Operand::IdRef(loaded)];
+            ops.extend((0..lanes).map(Operand::LiteralBit32));
+            instructions.push(Self::inst(
+                Op::VectorShuffle,
+                Some(leading_type),
+                Some(leading),
+                ops,
+            ));
+        }
+        let result_type = self.type_id(result_ty)?;
+        instructions.push(Self::inst(
+            Op::Bitcast,
+            Some(result_type),
+            Some(result),
+            vec![Operand::IdRef(leading)],
+        ));
+        Ok(true)
+    }
+
     pub(in crate::native::emitter) fn emit_first_scalar_aggregate_reinterpret_load(
         &mut self,
         result: Word,

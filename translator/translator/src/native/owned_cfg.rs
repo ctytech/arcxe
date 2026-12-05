@@ -3644,6 +3644,37 @@ fn owned_sample_operation_error(
         ) if *mask == (spirv::ImageOperands::BIAS | spirv::ImageOperands::CONST_OFFSET) => {
             lod_valid(*bias) && offset_valid(*offset)
         }
+        // ArcXe (2026-12-05): min_lod_clamp() on a sample whose level the card computes from the coordinate's
+        // derivatives: MinLod alone, behind a bias, behind an offset, behind both (passes/air_calls/images/
+        // sample_depth.rs, push_image_sample_min_lod). WAS: MinLod behind gradients only.
+        (
+            Op::ImageSampleImplicitLod,
+            Some([Operand::ImageOperands(spirv::ImageOperands::MIN_LOD), Operand::IdRef(min_lod)]),
+        ) => lod_valid(*min_lod),
+        (
+            Op::ImageSampleImplicitLod,
+            Some([Operand::ImageOperands(mask), Operand::IdRef(bias), Operand::IdRef(min_lod)]),
+        ) if *mask == (spirv::ImageOperands::BIAS | spirv::ImageOperands::MIN_LOD) => {
+            lod_valid(*bias) && lod_valid(*min_lod)
+        }
+        (
+            Op::ImageSampleImplicitLod,
+            Some([Operand::ImageOperands(mask), Operand::IdRef(offset), Operand::IdRef(min_lod)]),
+        ) if *mask == (spirv::ImageOperands::CONST_OFFSET | spirv::ImageOperands::MIN_LOD) => {
+            offset_valid(*offset) && lod_valid(*min_lod)
+        }
+        (
+            Op::ImageSampleImplicitLod,
+            Some(
+                [Operand::ImageOperands(mask), Operand::IdRef(bias), Operand::IdRef(offset), Operand::IdRef(min_lod)],
+            ),
+        ) if *mask
+            == (spirv::ImageOperands::BIAS
+                | spirv::ImageOperands::CONST_OFFSET
+                | spirv::ImageOperands::MIN_LOD) =>
+        {
+            lod_valid(*bias) && offset_valid(*offset) && lod_valid(*min_lod)
+        }
         (
             Op::ImageSampleExplicitLod,
             Some([Operand::ImageOperands(spirv::ImageOperands::LOD), Operand::IdRef(lod)]),

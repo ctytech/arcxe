@@ -2535,6 +2535,19 @@ impl Emitter {
                 {
                     return Ok(());
                 }
+                // ArcXe (2026-12-05): the last way for an aggregate, tried when every other was not taken
+                if bitcast_width(&pointee).is_none()
+                    && self.emit_first_vector_aggregate_leading_lanes_load(
+                        result,
+                        &pointee,
+                        &result_ty,
+                        &load.ptr,
+                        ptr,
+                        instructions,
+                    )?
+                {
+                    return Ok(());
+                }
                 let pointee_bits = bitcast_width(&pointee).ok_or_else(|| {
                     format!(
                         "native emitter: cannot reinterpret load `{name}` from {:?} with non-bitcastable pointee {pointee:?} to {result_ty:?}",

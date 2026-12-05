@@ -225,10 +225,7 @@ pub(in crate::passes) fn lower_sample(
                     return Ok(out);
                 }
             }
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
-            };
+            let lod = find_sample_fetch_lod(ctx, arrayed, args, &mut out)?;
             if pixel_linear {
                 let color = lower_pixel_linear_sample(
                     ctx,
@@ -302,10 +299,7 @@ pub(in crate::passes) fn lower_sample(
         .filter(|state| state.uses_bicubic_filter())
     {
         if comp == crate::passes::ImageComp::Float && matches!(dim, Dim::Dim1D | Dim::Dim2D) {
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
-            };
+            let lod = find_sample_fetch_lod(ctx, arrayed, args, &mut out)?;
             let color = lower_pixel_bicubic_sample(
                 ctx,
                 sampler_state,
@@ -334,10 +328,7 @@ pub(in crate::passes) fn lower_sample(
     }
     if is_int_tex {
         if let Some(sampler_state) = ctx.sampler_states.get(&samp).copied() {
-            let lod = match find_sample_lod(ctx, arrayed, args, &mut out) {
-                Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-                None => ctx.const_uint(0),
-            };
+            let lod = find_sample_fetch_lod(ctx, arrayed, args, &mut out)?;
             let fetch = build_normalized_nearest_fetch_coord(
                 ctx,
                 sampler_state,
@@ -390,24 +381,13 @@ pub(in crate::passes) fn lower_sample(
         _ => spatial.unwrap_or(0),
     };
     let grad3 = sample_gradient_pair(ctx, name, arrayed, args, gradient_lanes)?;
-    let min_lod = grad3.and_then(|(_, _, clamp)| clamp);
     let grad = grad3.map(|(dx, dy, _)| (dx, dy));
-    if min_lod.is_some() {
-        let has = ctx.module.capabilities.iter().any(|inst| {
-            matches!(
-                inst.operands.first(),
-                Some(Operand::Capability(spirv::Capability::MinLod))
-            )
-        });
-        if !has {
-            ctx.module.capabilities.push(Instruction::new(
-                Op::Capability,
-                None,
-                None,
-                vec![Operand::Capability(spirv::Capability::MinLod)],
-            ));
-        }
-    }
+    // ArcXe (2026-12-05): the clamp of a sample without gradients too (sample_depth.rs, find_sample_min_lod); the
+    // capability is declared where the operand is written. WAS: the clamp of a sample with gradients alone.
+    let min_lod = match grad3 {
+        Some((_, _, clamp)) => clamp,
+        None => find_sample_min_lod(ctx, arrayed, args, &mut out),
+    };
     let level = if grad.is_some() {
         None
     } else {

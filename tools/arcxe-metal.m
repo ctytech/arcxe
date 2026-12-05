@@ -786,14 +786,13 @@ int main(int argc, char **argv)
         return 2;
     /*
      * The parts that play WindowServer's part (Core Animation's renderer on a desktop's layer trees, what a
-     * compositor asks beyond it, the display pipe) are told what WindowServer is told: GPU family Common1 and no
-     * other (metal/driver/AXMDevice.m, supportsFamily:). Core Animation chooses other functions for a device of
-     * family Mac2, one of which the translator cannot translate yet (Tc33Xh_Isrc: a load of half4 through a
-     * pointer to a struct of other types), and its renderer ends the process when a pipeline state is refused.
-     * ARCXE_METAL_FAMILY=mac2 in the environment runs them with the answer every other process gets.
+     * compositor asks beyond it, the display pipe) are told what WindowServer is told, which since 2026-12-05 is
+     * what every program is told: GPU family Metal3 (metal/driver/AXMDevice.m, axm_family_claim). Until then both
+     * were told Common1 alone, and this place set ARCXE_METAL_FAMILY=common1 for the three parts. Core Animation
+     * draws a device of family Mac2 with other functions (...Xh...: a layer's values in halves); the answer of
+     * before, and with it the functions of before (...Xc...), is ARCXE_METAL_FAMILY=common1 in the environment,
+     * with which tests/metal/run_compositor.sh runs the compositor part once more.
      */
-    if (part == PART_COMPOSITOR || part == PART_SERVER || part == PART_PIPE)
-        setenv("ARCXE_METAL_FAMILY", "common1", 0);
     const double t0 = now_ms();
     if (g_window.view) {
         @autoreleasepool {

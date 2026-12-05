@@ -22,6 +22,14 @@
 #include <stdint.h>
 
 void axm_pipe_setup(void);                          /* once, when the device is made */
+/*
+ * The GPU family the kext's config names for the desktop's compositor (desktop-family=, ArcXe 0.29.0; the entry
+ * DesktopFamily of the property ArcXePipe): 1 Common1 alone, 2 up to Mac2, 3 Metal3 too; 0 when the config names
+ * none, the kext is older, or the process is not WindowServer. WindowServer has no environment anybody can set,
+ * so this is how its device is made to answer as it did before 2026-12-05 (metal/driver/AXMDevice.m,
+ * axm_family_claim). Read in axm_pipe_setup.
+ */
+int  axm_pipe_desktop_family(void);
 bool axm_pipe_on(void);                             /* marks are made */
 void axm_pipe_mark(uint32_t surface_id, bool busy); /* busy: the card is to write it; else: its memory holds the frame */
 

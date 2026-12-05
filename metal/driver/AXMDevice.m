@@ -482,8 +482,18 @@ static void axm_watch_properties(Class cls)
  * device says of itself") with what answers each: those that are there with their tests, and those that are not
  * yet (the calls answer nil and say so in the log, as every call does that is not in this driver).
  * ARCXE_METAL_FAMILY=common1 in a process's environment gives the answer of before (Common1 alone), and
- * ARCXE_METAL_NO_FAMILY=1 no family at all, so that what a program does differently can be seen. WindowServer
- * is still told Common1 alone (below).
+ * ARCXE_METAL_NO_FAMILY=1 no family at all, so that what a program does differently can be seen.
+ *
+ * WindowServer is told what every program is told, since 2026-12-05: Metal3. Until then it was told Common1
+ * alone, because Core Animation's renderer chooses other functions for a device of family Mac2 (a struct of
+ * halves for a layer's values: the functions named ...Xh... instead of ...Xc...), one of which the translator
+ * refused (Tc33Xh_Isrc: a half4 read from a union whose first member begins with a float4), and the renderer
+ * ends the process when a pipeline state is refused. The translator reads such a load now (NOTICE), the test
+ * program's compositor, server and pipe parts run with the answer, and a desktop was started and used with it
+ * (docs/HOW-IT-WORKS.md, section 9, "The desktop on Metal 3"). WindowServer has no environment anybody can set:
+ * desktop-family=1 (Common1 alone) or =2 (up to Mac2) in the kext's config gives its device the older answers
+ * at the next boot (axm_pipe.h, axm_pipe_desktop_family; ArcXe 0.29.0), and it says in the system log, once,
+ * which answer it gives.
  *
  * Metal's own base class does not answer its private yes-or-no properties from this method: they come from an
  * object it makes when the loader adds the device (initFeatureQueries), out of the device's featureProfile.
@@ -498,13 +508,18 @@ static int axm_family_claim(void)
 
     if (atomic_load(&claim) < 0) {
         const char *only = getenv("ARCXE_METAL_FAMILY"), *name = getprogname();
-        /* (WindowServer is told what it was told when its compositor was brought up on this driver, Common1:
-         * everything about the desktop was seen with that answer and nothing with another. ARCXE_METAL_FAMILY=mac2
-         * or =metal3 in its environment is the way to try.) */
         const bool compositor = name && !strcmp(name, "WindowServer");
+        /* (the kext's config may name the desktop's: only WindowServer is given a number, and only 1 to 3) */
+        const int desktop = axm_pipe_desktop_family();
+        const int says = getenv("ARCXE_METAL_NO_FAMILY") ? 0 : only && !strcmp(only, "common1") ? 1 :
+                         only && !strcmp(only, "mac2") ? 2 : only && !strcmp(only, "metal3") ? 3 : desktop ? desktop : 3;
+        int none = -1;
 
-        atomic_store(&claim, getenv("ARCXE_METAL_NO_FAMILY") ? 0 : only && !strcmp(only, "common1") ? 1 :
-                             only && !strcmp(only, "mac2") ? 2 : only && !strcmp(only, "metal3") ? 3 : compositor ? 1 : 3);
+        /* (said once by the thread that decided: what a WindowServer was told cannot be asked of it afterwards) */
+        if (atomic_compare_exchange_strong(&claim, &none, says) && compositor)
+            os_log(OS_LOG_DEFAULT, "ArcXeMTL: WindowServer's device answers GPU family %{public}s (%{public}s)",
+                   says >= 3 ? "Metal3" : says == 2 ? "Mac2" : says == 1 ? "Common1" : "none",
+                   desktop ? "desktop-family in the kext's config" : "the driver's own answer");
     }
     return atomic_load(&claim);
 }
@@ -686,6 +701,48 @@ AXM_YES(supportsSRGBwrites)                         /* texture.format.*_sRGB (re
 AXM_YES(supportsBGR10A2)                            /* gaps.format.BGR10A2Unorm */
 AXM_YES(supportsInt64)                              /* compute.arith (64-bit integers) */
 #undef AXM_YES
+/*
+ * One that Metal's base class answers "yes" for a device of family Mac2 and that is "no" here: a texture whose
+ * pixels are a program's own memory, with no copy (newTiledTextureWithBytesNoCopy:..., not public). This card
+ * reads no memory of a program's: every texture is the card's own, filled by a copy. Core Animation's renderer
+ * asks before it makes a texture of a picture it holds on the CPU (CA::OGL::MetalContext::copy_image_to_texture,
+ * read in QuartzCore of macOS 26.7.3): with a yes it asked for such a texture for every picture, was answered nil
+ * and wrote an error into the system log each time (81 in the first minutes of a desktop that was told Mac2,
+ * 2026-12-05); with a no it asks for a linear texture on a buffer, which is refused on purpose (AXMResources.m),
+ * and fills a texture of its own, as it did when WindowServer was told Common1 alone.
+ */
+- (BOOL)supportsBufferlessClientStorageTexture { return NO; }
+/*
+ * Sixteen more of that kind (seventeen until min_lod_clamp() was carried by the translator, below): "yes" from Metal's base class for a device of family Mac2, to every program since the
+ * claim (2026-11-29), and each the name of something this driver has not. A program that took the yes was given nil,
+ * a refused descriptor or nothing drawn at the call; it is told before it asks now. What a property stands for is
+ * Apple's own line for it (Metal's binary has a table of them: "RGB9E5 & RG11B10 vertex fetch" for
+ * supportsExtendedVertexFormats). Metal itself checks descriptors by three of these, and CoreRE (RealityKit's
+ * engine) and ParavirtualizedGraphics each ask three. The other properties the claim turned to "yes", those a test
+ * covers and those still open, are in docs/HOW-IT-WORKS.md, section 9, "The desktop on Metal 3".
+ */
+#define AXM_NO(property) - (BOOL)property { return NO; }
+AXM_NO(supportsDynamicAttributeStride)              /* a stride given with the draw is not taken: the layout's is used (AXMCommands.m) */
+AXM_NO(supportsExtendedVertexFormats)               /* FloatRG11B10 and FloatRGB9E5 are not among the vertex formats of axm_formats.h */
+AXM_NO(supportsForceSeamsOnCubemaps)                /* a sampler descriptor's wish for seams is not read: the card filters across a cube's edges */
+AXM_NO(supportsGPUStatistics)                       /* nothing of the card's work is counted for a program: no counters, no statistics of a command buffer */
+AXM_NO(supportsHeapAccelerationStructureAllocation) /* a heap places buffers and textures (AXMResources.m), no acceleration structures */
+AXM_NO(supportsIndirectStageInRegion)               /* setStageInRegionWithIndirectBuffer:indirectBufferOffset: is not in this driver */
+AXM_NO(supportsIndirectTessellation)                /* patches drawn with their arguments in a buffer draw nothing (AXMCommands.m) */
+AXM_NO(supportsPerformanceStateAssertion)           /* newPerformanceStateAssertion:error: is _MTLDevice's own, which answers nil and an error */
+AXM_NO(supportsRayTracingBuffersFromTables)         /* no intersection function tables, so no buffers of theirs */
+AXM_NO(supportsRayTracingCurves)                    /* a geometry of curves is refused with the reason (AXMAccel.m) */
+AXM_NO(supportsRayTracingIndirectInstanceAccelerationStructureBuild)    /* that descriptor is refused: the processor writes the instances' records */
+AXM_NO(supportsRayTracingMultiLevelInstancing)      /* an instance names a primitive structure: Vulkan's structures have two levels */
+AXM_NO(supportsRayTracingPerPrimitiveData)          /* a geometry's primitive data buffer is not read */
+AXM_NO(supportsSharedTextureHandles)                /* newSharedTextureWithDescriptor: and newSharedTextureWithHandle: answer nil */
+AXM_NO(supportsStatefulDynamicLibraries)            /* no dynamic libraries of any kind (supportsDynamicLibraries, above) */
+AXM_NO(supportsTexture2DMultisampleArray)           /* MTLTextureType2DMultisampleArray is refused when a texture is made (AXMResources.m) */
+#undef AXM_NO
+/* (A sample's min_lod_clamp(): the translator carries it on every sample since 2026-12-05, as SPIR-V's MinLod operand
+ * where the card computes the level, which needs the card's shaderResourceMinLod; texture.mip_min_lod. It had been
+ * one of the noes above for some hours, when only a sample with gradients kept its clamp.) */
+- (BOOL)supportsShaderMinLODClamp { return axm_vk_info()->features.shaderResourceMinLod; }
 
 /* The positions of the samples in a pixel: Vulkan's standard ones, which the card says it uses. In Metal's
  * terms: the origin at a pixel's top left, 0 to 1. */

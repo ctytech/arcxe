@@ -41,6 +41,13 @@
 //   pc-gucrc=1         level 8: also hand RC6 to the GuC, as Linux does (default: RC6 is left as it was found)
 //   low-latency=<n>    1 (default): a client's queue made with Linux's low-latency hint is one the GuC answers
 //                      with a high frequency at once; 2: every client's queue is; 0: none is (0.26.0)
+//   desktop-family=N   with desktop=1 (0.29.0): the GPU family the desktop's compositor is told its Metal device is
+//                      of. Nothing of the kernel's depends on it: the number is handed to the Metal driver in
+//                      WindowServer, which has no environment anybody could set (the entry DesktopFamily of the
+//                      registry property ArcXePipe; metal/driver/axm_pipe.h). 3: Metal3, which is also what the
+//                      Metal driver answers when no number is given; 2: up to Mac2; 1: Common1 alone, the answer
+//                      WindowServer got until 2026-12-05, with which Core Animation draws with its functions for
+//                      floats instead of those for halves. Any other number is no number. Read at boot
 //   guc-regset-linux=1 level 8: give the GuC exactly Linux xe's save/restore list, without the whitelist slots and
 //                      MOCS registers
 //   media=1            0.27.0: after level 8's stages, the video engines (the decoders, which also encode, and the
@@ -203,7 +210,7 @@
 #include "arcxe_agdc_class.h"
 #include "../ArcXeFB/arcxefb_geom.h"       // where a console may lie (plain C, shared with ArcXeFB and the host tests)
 
-#define ARCXE_VERSION "0.28.0"
+#define ARCXE_VERSION "0.29.0"
 #define ARCXE_WAKE_QUIET_MS 10000u      // no hot-plug look for this long after a wake: the monitors wake at their pace
 
 extern "C" kern_return_t _start(kmod_info_t *ki, void *d);
@@ -577,6 +584,7 @@ private:
     // Frames shown where they were drawn (0.22.0, config display-flip=1; arcxe_pipe.h "scanouts"). The table is
     // under fPipeLock; the core's slots it names are pinned and let go of inside the core, without that lock.
     bool fFlipCfg = false;                          // config: display-flip=1
+    uint32_t fDesktopFamily = 0;                    // config: desktop-family=1..3 (0.29.0); 0: none named
     arcxe_pipe_scanouts fScanouts {};
     arcxe_pipe_shown fPipeShown {};                 // the surfaces the pipe was handed for the screen (fPipeLock)
     uint32_t fFlipAnswers[3] = {};                  // marks answered: copy it, it will be flipped, name its buffer (fPipeLock)
@@ -1410,6 +1418,7 @@ void ArcXe::bringUp()
     int desktop = 0, displayCfg = 0, displayMirror = 0, displayTakeover = 0, displayModes = 0, displayHeads = 1;
     int displayHotplug = 0;
     int displayFlip = 0;
+    int desktopFamily = 0;
     int displayForcePort = 0;                       // display-force-port=<1..5>: that port's pin taken as up
     ArcXeDisplayRequest displayReq = {};
     displayReq.port = -1;
@@ -1510,6 +1519,7 @@ void ArcXe::bringUp()
             displayHeads = arcxe_config_int(text, len, "display-heads=", 1);
             displayHotplug = arcxe_config_int(text, len, "display-hotplug=", 0);
             displayFlip = arcxe_config_int(text, len, "display-flip=", 0);
+            desktopFamily = arcxe_config_int(text, len, "desktop-family=", 0);
             displayForcePort = arcxe_config_int(text, len, "display-force-port=", 0);
             if (!manual && (metalAtBoot >= 0 || windowServerAtBoot >= 0 || pipeAtBoot >= 0)) {
                 len = arcxe_config_without(text, len, "metal-at-boot=");
@@ -1591,6 +1601,7 @@ void ArcXe::bringUp()
     fDisplayHeadsCfg = displayHeads;
     fHotplugCfg = !manual ? displayHotplug == 1 : fHotplugCfg;
     fFlipCfg = !manual ? displayFlip == 1 : fFlipCfg;
+    fDesktopFamily = !manual ? (desktopFamily >= 1 && desktopFamily <= 3 ? (uint32_t)desktopFamily : 0) : fDesktopFamily;
     if (!manual && displayHeads >= 2) {
         const bool willRun = fLevel >= 4 && autoRun && (unfinished < ARCXE_GUARD_LIMIT || fNoGuard);
         const char *whyNot = displayHeads > ARCXE_DISPLAY_HEADS ? "this driver has three heads" :
@@ -5170,6 +5181,8 @@ void ArcXe::pipeReport()
         // neither flipped nor copied, how many flips the plane was not seen to take; the scanouts named and held;
         // what the marks were answered; and each head's plane and cursor plane as the core has them.
         dict->setObject("FlipConfigured", fFlipCfg ? kOSBooleanTrue : kOSBooleanFalse);
+        // (config desktop-family=: what WindowServer's Metal driver is to answer of GPU families; absent: its own answer)
+        if (fDesktopFamily) setNumber(dict, "DesktopFamily", fDesktopFamily, 32);
         if (fFlipCfg) {
             uint32_t named = 0;
             for (unsigned i = 0; i < ARCXE_PIPE_SCANOUTS; i++) named += scanouts.s[i].owner != 0;

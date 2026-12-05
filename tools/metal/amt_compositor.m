@@ -72,6 +72,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#import <objc/message.h>
 
 extern char **environ;
 
@@ -2103,6 +2104,36 @@ static void case_client(struct amt *t)
 
 /* On the card each case's tree is drawn once before, its first frame and until Core Animation has its pipelines, and
  * nothing of it is checked or recorded; then the case runs with a tree of its own (g_scout says why). */
+/*
+ * What the device says to a compositor, on the card (a device of Apple's is of Apple's families). WindowServer's
+ * device answers as every program's does since 2026-12-05 (metal/driver/AXMDevice.m, axm_family_claim), and this
+ * part plays WindowServer's: with no family named in the environment that is Metal3; ARCXE_METAL_FAMILY=common1 is
+ * the answer of before, which desktop-family=1 in the kext's config gives WindowServer. Core Animation's renderer
+ * decides by the answer, by the vendor's name and by a property that is not public (CA::OGL::new_metal_context and
+ * CA::OGL::MetalContext::copy_image_to_texture, read in QuartzCore of macOS 26.7.3):
+ *   - a vendor "intel" and GPU family Mac2: a layer's values are halves (its functions ...Xh...), else floats
+ *     (...Xc...); every case below is then drawn with the one set or the other;
+ *   - supportsBufferlessClientStorageTexture: with a yes, a texture on a picture's own memory is asked for for
+ *     every picture. The driver has none and says no; Metal's base class would say yes for a device of Mac2.
+ */
+static void case_says(struct amt *t)
+{
+    const char *family = getenv("ARCXE_METAL_FAMILY");
+    const SEL client_storage = NSSelectorFromString(@"supportsBufferlessClientStorageTexture");
+    id<MTLDevice> d = t->dev;
+
+    if (t->ref)
+        return;
+    if (!family && !getenv("ARCXE_METAL_NO_FAMILY"))
+        CHECK([d supportsFamily:MTLGPUFamilyMetal3] && [d supportsFamily:MTLGPUFamilyMac2],
+              "says: a compositor's device is of GPU family Metal3 when the environment names no family");
+    else if (family && !strcmp(family, "common1"))
+        CHECK([d supportsFamily:MTLGPUFamilyCommon1] && ![d supportsFamily:MTLGPUFamilyMac2] && ![d supportsFamily:MTLGPUFamilyMetal3],
+              "says: with ARCXE_METAL_FAMILY=common1 a compositor's device is of Common1 alone");
+    CHECK([(id)d respondsToSelector:client_storage] && !((BOOL (*)(id, SEL))objc_msgSend)(d, client_storage),
+          "says: the device has no texture on a program's own memory, whatever family it says (supportsBufferlessClientStorageTexture)");
+}
+
 #define CASE(name, call) \
     do { \
         if (scout && amt_want(name)) { \
@@ -2130,6 +2161,7 @@ bool amt_part_compositor(struct amt *t)
     unlink(absent);
     setenv("ARCXE_METAL_ABSENT", absent, 1);
 
+    RUN("says", case_says(t));
     CASE("orientation", case_orientation(t));
     CASE("opaque", case_opaque(t));
     CASE("translucent", case_translucent(t));

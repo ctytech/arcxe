@@ -134,8 +134,11 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   anything**.
 - Safari and every program that shows web pages through WebKit stay off the card unless the bundle is installed
   with `--webkit`; that has been tried with one test program's web view, for seconds, not with Safari itself.
-- WindowServer is still told GPU family Common1: Core Animation chooses other shaders for Mac2, one of which the
-  shader translator cannot translate yet.
+- In the releases so far WindowServer is told GPU family Common1. **In the repository since 2026-12-05, not
+  released** (ArcXe 0.29.0 and its Metal bundle): it is told Metal3 like every program, Core Animation then draws
+  with its functions for halves, as on an Intel Mac, and `desktop-family=1` in `/Library/ArcXe/config` is the way
+  back ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#the-desktop-on-metal-3)). Run on one PC for minutes; its owner
+  looked at the desktop and found it right.
 
 **Sleep**
 - It has run on one PC, for a handful of sleeps of up to three minutes. Not done or not tried: hibernation; a sleep
@@ -407,6 +410,7 @@ adapter's in a virtual machine. It can also light monitors itself. Every line be
 | `display-hotplug=1` | Monitors may be unplugged and plugged in while macOS runs | `display-modes=1` | 0.20.0 |
 | `display-flip=1` | No copies: the display shows the image a frame was drawn into, and the pointer is on the cursor plane | `display-takeover=1`, `desktop=1` | 0.22.0 |
 | `display-force-port=<n>` | Port n's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up, for a monitor whose pin never rises | `display=1` | 0.24.0 |
+| `desktop-family=1` or `2` | The desktop's compositor is told its Metal device is of GPU family Common1 alone (1) or up to Mac2 (2), as before 0.29.0, instead of Metal3. For telling whether a fault of the desktop's picture comes with the family | `desktop=1` | 0.29.0, not released yet |
 | `display-mirror=1` | In a virtual machine: the emulated console's screen is copied to the card's output | `display=1` | 0.18.0 |
 
 For one monitor on a PC whose firmware lights the card:

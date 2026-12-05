@@ -27,6 +27,9 @@ static struct {
     _Atomic bool flips;             /* the kext shows frames where they were drawn, and this process's are the pipe's */
 } pipe_marks = { .lock = OS_UNFAIR_LOCK_INIT };
 
+/* what the kext's config says the desktop's compositor is told of GPU families (axm_pipe.h); 0: nothing */
+static _Atomic int pipe_desktop_family;
+
 void axm_pipe_setup(void)
 {
     const char *off = getenv("ARCXE_METAL_PIPE_MARKS");
@@ -54,6 +57,13 @@ void axm_pipe_setup(void)
     if (state && CFGetTypeID(state) == CFDictionaryGetTypeID()) {
         /* MarksAllowed: the test's pipe or the boot session's; ClientsAllowed alone from older kexts */
         CFTypeRef marks = CFDictionaryGetValue(state, CFSTR("MarksAllowed"));
+        /* (config desktop-family=: the GPU family the desktop's compositor is told; a kext before 0.29.0 names none) */
+        CFTypeRef family = CFDictionaryGetValue(state, CFSTR("DesktopFamily"));
+        int32_t told = 0;
+
+        if (compositor && family && CFGetTypeID(family) == CFNumberGetTypeID() &&
+            CFNumberGetValue((CFNumberRef)family, kCFNumberSInt32Type, &told) && told >= 1 && told <= 3)
+            atomic_store(&pipe_desktop_family, told);
         allowed = marks ? marks == kCFBooleanTrue : CFDictionaryGetValue(state, CFSTR("ClientsAllowed")) == kCFBooleanTrue;
         /* (config display-flip=1) */
         flips = CFDictionaryGetValue(state, CFSTR("FlipConfigured")) == kCFBooleanTrue;
@@ -102,6 +112,11 @@ void axm_pipe_setup(void)
     os_unfair_lock_unlock(&pipe_marks.lock);
     if (service)
         IOObjectRelease(service);
+}
+
+int axm_pipe_desktop_family(void)
+{
+    return atomic_load(&pipe_desktop_family);
 }
 
 bool axm_pipe_on(void)

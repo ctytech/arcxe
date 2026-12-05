@@ -50,10 +50,7 @@ pub(in crate::passes) fn lower_sample_depth(
         .copied()
         .filter(|state| state.uses_pixel_coordinates());
     let color = if let Some(state) = pixel_state {
-        let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
-            Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-            None => ctx.const_uint(0),
-        };
+        let lod = find_sample_fetch_lod(ctx, arrayed, &sample_args, &mut out)?;
         if state.uses_linear_filter() && matches!(dim, Dim::Dim1D | Dim::Dim2D | Dim::Dim3D) {
             lower_pixel_linear_sample(
                 ctx,
@@ -128,6 +125,7 @@ pub(in crate::passes) fn lower_sample_depth(
             coord
         };
         let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        let min_lod = find_sample_min_lod(ctx, arrayed, &sample_args, &mut out);
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -155,7 +153,7 @@ pub(in crate::passes) fn lower_sample_depth(
                 &mut out,
             )?;
         }
-        push_image_sample(
+        push_image_sample_min_lod(
             ctx,
             &mut out,
             v4,
@@ -166,6 +164,7 @@ pub(in crate::passes) fn lower_sample_depth(
             false,
             const_offset,
             None,
+            min_lod,
         );
         color
     };
@@ -281,10 +280,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
     sample_args.extend_from_slice(trailing);
     let hw_dref = sampler_state.is_none();
     let color = if let Some(state) = sampler_state.filter(|state| state.uses_pixel_coordinates()) {
-        let lod = match find_sample_lod(ctx, arrayed, &sample_args, &mut out) {
-            Some(lod) => sample_lod_to_fetch_lod(ctx, lod, &mut out)?,
-            None => ctx.const_uint(0),
-        };
+        let lod = find_sample_fetch_lod(ctx, arrayed, &sample_args, &mut out)?;
         if state.uses_linear_filter() && matches!(dim, Dim::Dim2D | Dim::Dim3D) {
             lower_pixel_linear_sample(
                 ctx,
@@ -347,6 +343,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
             vec![Operand::IdRef(img), Operand::IdRef(valid_sampler)],
         ));
         let level = find_sample_level(ctx, arrayed, &sample_args, &mut out);
+        let min_lod = find_sample_min_lod(ctx, arrayed, &sample_args, &mut out);
         let spatial = sample_spatial_dims(dim);
         let (const_offset, dynamic_offset) = match spatial {
             Some(spatial) => {
@@ -385,9 +382,10 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 reference,
                 level,
                 const_offset,
+                min_lod,
             );
         } else {
-            push_image_sample(
+            push_image_sample_min_lod(
                 ctx,
                 &mut out,
                 v4,
@@ -398,6 +396,7 @@ pub(in crate::passes) fn lower_sample_compare_depth(
                 false,
                 const_offset,
                 None,
+                min_lod,
             );
         }
         color
@@ -512,6 +511,102 @@ pub(in crate::passes) fn find_sample_level(
     }
 }
 
+// ArcXe (2026-12-05): a sample's min_lod_clamp(), where the call gives no gradients. Apple's compiler writes it as
+// the float behind the level or bias (..., i1 <a level, not a bias>, float <level or bias>, float <clamp>, i32
+// <access>), 0 when the function names none. Only a sample with gradients had it read (sample.rs,
+// sample_gradient_pair): on every other sample it was left out and nothing was said, so the function read levels it
+// had asked not to. The clamp as a 32-bit float, or None when there is none or it is the constant 0.
+pub(in crate::passes) fn find_sample_min_lod(
+    ctx: &mut Ctx,
+    arrayed: bool,
+    args: &[Word],
+    out: &mut Vec<Instruction>,
+) -> Option<Word> {
+    let start = if arrayed { 4 } else { 3 };
+    let rest = args.get(start..)?;
+    let (offset, _) = rest
+        .iter()
+        .enumerate()
+        .find(|(_, arg)| scalar_float_width(ctx, **arg).is_some())?;
+    // (the level's own flag stands before it: a call with gradients has its clamp behind two vectors, and is not this)
+    sample_level_flag(ctx, args, start + offset)?;
+    let &clamp = args.get(start + offset + 1)?;
+    scalar_float_width(ctx, clamp)?;
+    if float_operand_is_constant_zero(ctx, clamp) {
+        return None;
+    }
+    sample_lod_as_f32(ctx, clamp, out)
+}
+
+// ArcXe (2026-12-05): the level a sample reads when the level is given and a clamp too: the greater of the two.
+// (SPIR-V's MinLod operand goes with a level the card computes, from derivatives or from gradients, and with no
+// other.)
+pub(in crate::passes) fn sample_lod_at_least(
+    ctx: &mut Ctx,
+    lod: Word,
+    min_lod: Word,
+    out: &mut Vec<Instruction>,
+) -> Word {
+    let below = ctx.module.fresh_id();
+    let clamped = ctx.module.fresh_id();
+    out.push(Instruction::new(
+        Op::FOrdLessThan,
+        Some(ctx.ty_bool()),
+        Some(below),
+        vec![Operand::IdRef(lod), Operand::IdRef(min_lod)],
+    ));
+    out.push(Instruction::new(
+        Op::Select,
+        Some(ctx.ty_float()),
+        Some(clamped),
+        vec![
+            Operand::IdRef(below),
+            Operand::IdRef(min_lod),
+            Operand::IdRef(lod),
+        ],
+    ));
+    clamped
+}
+
+// ArcXe (2026-12-05): the level of a sample that is made of fetches (a sampler with coordinates in pixels, a bicubic
+// filter, an integer texture): the level the call gives, or 0, and not below its min_lod_clamp(). WAS: at each of
+// the five places, the level or 0.
+pub(in crate::passes) fn find_sample_fetch_lod(
+    ctx: &mut Ctx,
+    arrayed: bool,
+    args: &[Word],
+    out: &mut Vec<Instruction>,
+) -> Result<Word, String> {
+    let lod = find_sample_lod(ctx, arrayed, args, out);
+    let min_lod = find_sample_min_lod(ctx, arrayed, args, out);
+    match (lod, min_lod) {
+        (Some(lod), Some(min_lod)) => {
+            let lod = sample_lod_at_least(ctx, lod, min_lod, out);
+            sample_lod_to_fetch_lod(ctx, lod, out)
+        }
+        (Some(lod), None) | (None, Some(lod)) => sample_lod_to_fetch_lod(ctx, lod, out),
+        (None, None) => Ok(ctx.const_uint(0)),
+    }
+}
+
+// ArcXe (2026-12-05): a module that gives a sample the MinLod operand says so (Vulkan: shaderResourceMinLod).
+fn declare_min_lod(ctx: &mut Ctx) {
+    let has = ctx.module.capabilities.iter().any(|inst| {
+        matches!(
+            inst.operands.first(),
+            Some(Operand::Capability(spirv::Capability::MinLod))
+        )
+    });
+    if !has {
+        ctx.module.capabilities.push(Instruction::new(
+            Op::Capability,
+            None,
+            None,
+            vec![Operand::Capability(spirv::Capability::MinLod)],
+        ));
+    }
+}
+
 pub(in crate::passes) fn find_sample_lod(
     ctx: &mut Ctx,
     arrayed: bool,
@@ -570,33 +665,8 @@ pub(in crate::passes) fn sample_spatial_dims(dim: Dim) -> Option<usize> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(in crate::passes) fn push_image_sample(
-    ctx: &mut Ctx,
-    out: &mut Vec<Instruction>,
-    result_ty: Word,
-    result: Word,
-    sampled_image: Word,
-    coord: Word,
-    level: Option<SampleLevel>,
-    force_lod0: bool,
-    const_offset: Option<Word>,
-    grad: Option<(Word, Word)>,
-) {
-    push_image_sample_min_lod(
-        ctx,
-        out,
-        result_ty,
-        result,
-        sampled_image,
-        coord,
-        level,
-        force_lod0,
-        const_offset,
-        grad,
-        None,
-    )
-}
+// ArcXe (2026-12-05): push_image_sample, which was push_image_sample_min_lod with no clamp, stood here; its two
+// callers give their clamp now, and nothing else called it.
 #[allow(clippy::too_many_arguments)]
 pub(in crate::passes) fn push_image_sample_dref(
     ctx: &mut Ctx,
@@ -608,11 +678,20 @@ pub(in crate::passes) fn push_image_sample_dref(
     dref: Word,
     level: Option<SampleLevel>,
     const_offset: Option<Word>,
+    min_lod: Option<Word>,
 ) {
     let lod = match level {
         Some(SampleLevel::Explicit(lod)) => Some(lod),
         _ => (!matches!(ctx.stage, Stage::Fragment)).then(|| ctx.const_float(0.0)),
     };
+    // ArcXe (2026-12-05): min_lod_clamp(), as in push_image_sample_min_lod below
+    let (lod, min_lod) = match (lod, min_lod) {
+        (Some(lod), Some(min_lod)) => (Some(sample_lod_at_least(ctx, lod, min_lod, out)), None),
+        other => other,
+    };
+    if min_lod.is_some() {
+        declare_min_lod(ctx);
+    }
     let bias = match level {
         Some(SampleLevel::Bias(bias)) if lod.is_none() => Some(bias),
         _ => None,
@@ -632,6 +711,9 @@ pub(in crate::passes) fn push_image_sample_dref(
     if const_offset.is_some() {
         image_operands |= spirv::ImageOperands::CONST_OFFSET;
     }
+    if min_lod.is_some() {
+        image_operands |= spirv::ImageOperands::MIN_LOD;
+    }
     if !image_operands.is_empty() {
         operands.push(Operand::ImageOperands(image_operands));
         if let Some(bias) = bias {
@@ -642,6 +724,9 @@ pub(in crate::passes) fn push_image_sample_dref(
         }
         if let Some(offset) = const_offset {
             operands.push(Operand::IdRef(offset));
+        }
+        if let Some(min_lod) = min_lod {
+            operands.push(Operand::IdRef(min_lod));
         }
     }
     out.push(Instruction::new(
@@ -679,6 +764,16 @@ pub(in crate::passes) fn push_image_sample_min_lod(
             }
         }
     };
+    // ArcXe (2026-12-05): min_lod_clamp(). Where the card computes the level (from the derivatives of a fragment's
+    // coordinate, or from gradients) the clamp is the instruction's MinLod operand; where the level is given, here
+    // or by the call, the level is the greater of the two, since that operand may not stand beside a level.
+    let (lod, min_lod) = match (lod, min_lod) {
+        (Some(lod), Some(min_lod)) => (Some(sample_lod_at_least(ctx, lod, min_lod, out)), None),
+        other => other,
+    };
+    if min_lod.is_some() {
+        declare_min_lod(ctx);
+    }
     let bias = match level {
         Some(SampleLevel::Bias(bias)) if lod.is_none() && grad.is_none() => Some(bias),
         _ => None,

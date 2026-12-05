@@ -3399,20 +3399,24 @@ is missing is told so at the call, in the log, as with everything this driver ha
 work on the Metal driver, and came with Metal 3: the translator turns a post-tessellation vertex function into a
 tessellation evaluation stage, and the driver makes the two stages before it.)
 
-**WindowServer is still told Common1 alone.** Everything about the desktop was seen with that answer. Core
-Animation's renderer chooses other functions for a device of family Mac2: with the claim, the test program's
-compositor part ended in `CA::OGL::MetalContext::create_pipeline_state`, which ends the process when a pipeline
-state is refused; the function was `Tc33Xh_Isrc`, which the translator cannot translate ("cannot reinterpret
-load ... to Vector(Half, 4)": a half4 read through a pointer to a struct of other types). Until that is fixed
-in the translator and the compositor part has run with the claim, WindowServer, and the three parts of the test
-program that play its part (compositor, server, pipe), keep the old answer. `ARCXE_METAL_FAMILY=common1` in a
-process's environment gives any process that answer, `ARCXE_METAL_FAMILY=mac2` gives WindowServer the one of
-2026-11-29 (and any other process the answers of before Metal 3), `ARCXE_METAL_FAMILY=metal3` gives it today's,
-and `ARCXE_METAL_NO_FAMILY=1` makes the device answer no to Common1 as well, so that what a program does
-differently can be seen.
+**WindowServer is told the same since 2026-12-05.** Until then it was told Common1 alone: everything about the
+desktop had been seen with that answer, and Core Animation's renderer chooses other functions for a device of
+family Mac2. With the claim, the test program's compositor part ended in
+`CA::OGL::MetalContext::create_pipeline_state`, which ends the process when a pipeline state is refused; the
+function was `Tc33Xh_Isrc`, which the translator could not translate ("cannot reinterpret load ... to
+Vector(Half, 4)": a half4 read through a pointer to a struct of other types). The translator reads that load now,
+the three parts of the test program that play WindowServer's part (compositor, server, pipe) are told what every
+program is told, and a desktop was started and used with the answer:
+[section 9, "The desktop on Metal 3"](#the-desktop-on-metal-3). `ARCXE_METAL_FAMILY=common1` in a process's
+environment gives any process the answer of before, `ARCXE_METAL_FAMILY=mac2` the one of 2026-11-29,
+`ARCXE_METAL_FAMILY=metal3` today's, and `ARCXE_METAL_NO_FAMILY=1` makes the device answer no to Common1 as
+well, so that what a program does differently can be seen. WindowServer has no environment anybody can set:
+`desktop-family=1` (or `=2`) in the kext's config gives its device the older answers at the next boot.
 
-**What the claim changes, measured.** Nothing in the device's other answers, and nothing in what Apple's
-frameworks draw:
+**What the claim of Common1 changes, measured.** Nothing in the device's other answers, and nothing in what
+Apple's frameworks draw. (That is Common1 against no family. The claim of Mac2 does change what Metal's base class
+answers, 62 of its 260 yes-or-no properties on macOS 26.7.3: measured on 2026-12-05,
+[section 9, "The desktop on Metal 3"](#the-desktop-on-metal-3).)
 
 - *Metal's base class.* `_MTLDevice` has some 260 yes-or-no properties that are not public
   (`supportsTextureSwizzle`, `supportsMSAADepthResolve`, ...). They do not come from `supportsFamily:`:
@@ -5363,11 +5367,11 @@ on the device.
 | `isHeadless` | SkyLight, once at start: NO from any device makes Metal compositing possible | answers YES, on purpose; NO only to the test program asking for itself | server.headless |
 | `acceleratorPort`, `registryID` | SkyLight (match with the display's accelerator), CoreDisplay, Core Animation | yes | |
 | `isLowPower`, `isRemovable`, `peerGroupID`, `name` ("Intel" is looked for by SkyLight and by Metal Performance Shaders), `vendorName` ("intel" is looked for by Core Animation) | all three | yes; `vendorName` is "Intel" (Metal's base class says "Apple") | yes |
-| `supportsFamily:` | Core Animation only: Apple1 to 5, 7, 9 and Mac2; SkyLight and CoreDisplay ask no family | no to each of these; Core Animation takes that for "few features", not for a refusal | yes |
+| `supportsFamily:` | Core Animation only: Apple1 to 5, 7, 9 and Mac2; SkyLight and CoreDisplay ask no family | no to each of the Apple families; Core Animation takes that for "few features", not for a refusal. Mac2: no until 2026-12-05, yes since, and with the vendor's name that makes Core Animation hold a layer's values in halves ([below](#the-desktop-on-metal-3)) | yes |
 | `supportPriorityBand`, `compilerPropagatesThreadPriority:` | SkyLight, CoreDisplay | the first answers NO (only Apple's own device class has it; SkyLight keeps the answer and nothing was found that reads it), the second is Metal's base class, which does nothing | server.small |
 | **Limits and yes-or-no properties** | | | |
 | `maxTextureWidth2D`, `maxTextureHeight2D`, `maxColorAttachments`, `maxFragmentTextures`, `maxFragmentSamplers`, `minConstantBufferAlignmentBytes`, `iosurfaceReadOnlyTextureAlignmentBytes`, `requiredLinearTextureBytesPerRowForDescriptor:` | Core Animation at start, SkyLight | Metal's base class, from the driver's limits | yes |
-| `isFramebufferReadSupported`, `supportsMemorylessRenderTargets`, `supportsRasterOrderGroups`, `supportsTileShaders`, `supportsSIMDGroup` and its two companions, `supportsNativeHardwareFP16`, `supportsYCBCRFormats12`, `supportsYCBCRPackedFormats12`, `supportsExtendedXR10Formats`, `supportsLossyCompression`, `supportsBufferlessClientStorageTexture` | Core Animation; SkyLight the YCbCr and memoryless ones | all answered no (Metal's base class, for a device of no family above Common1): each no selects Core Animation's other way | yes |
+| `isFramebufferReadSupported`, `supportsMemorylessRenderTargets`, `supportsRasterOrderGroups`, `supportsTileShaders`, `supportsSIMDGroup` and its two companions, `supportsNativeHardwareFP16`, `supportsYCBCRFormats12`, `supportsYCBCRPackedFormats12`, `supportsExtendedXR10Formats`, `supportsLossyCompression`, `supportsBufferlessClientStorageTexture` | Core Animation; SkyLight the YCbCr and memoryless ones | all answered no (Metal's base class, for a device of no family above Common1): each no selects Core Animation's other way. For a device of Mac2 the base class says yes to `supportsSIMDGroup`, `supportsSIMDReduction` and `supportsBufferlessClientStorageTexture`; the last is answered no by the driver itself since 2026-12-05 ([below](#the-desktop-on-metal-3)) | yes |
 | **Making things** | | | |
 | `newCommandQueue`, `commandBuffer`, `enqueue`, `commit`, `commitAndWaitUntilSubmitted`, the two waits, scheduled and completed handlers with the GPU times | all three | yes | yes |
 | `setSubmissionQueue:`, `setCompletionQueue:` (the dispatch queues handlers are to run on), `setGPUPriority:`, `setBackgroundGPUPriority:` | all three, on a queue they make themselves; SkyLight and CoreDisplay send them without asking whether the queue has them | yes | server.queues, and by Core Animation itself in server.ca_queue |
@@ -6534,6 +6538,256 @@ second monitor through a mode change and back, and through an unplug and a replu
 restarts with flips under way; the Metal test program's parts as in section 8. The machine's owner looked at
 both screens, pointer and moving windows included, and found them right. **Not measured**: frames a second, and
 what the card pays for drawing into a linear image instead of a tiled one.
+
+### The desktop on Metal 3
+
+ArcXe 0.29.0 and the Metal bundle of the same source, 2026-12-05. *(Not released; run on one PC, macOS 26.7.3.)*
+WindowServer's device answers `supportsFamily:` as every program's does, up to Metal3; until then it answered
+Common1 alone ([section 8, "What the device says of itself"](#what-the-device-says-of-itself)).
+
+**What Core Animation does with the answer** *(read: QuartzCore of macOS 26.7.3, `CA::OGL::new_metal_context`)*.
+When it makes its Metal context it asks `supportsFamily:` for the Apple families, then decides how it holds a
+layer's values: in halves if the device says `supportsNativeHardwareFP16`, or is of family Apple1, or if its
+`vendorName` in lower case contains "intel" and it says `supportsFamily:` Mac2; in floats otherwise. The last is
+the graphics of an Intel Mac, and this card with the claim. In halves it draws with another set
+of its functions: the same names with `Xh` where the others have `Xc` (`Tc33Xh_Isrc` for `Tc33Xc_Isrc`; the
+struct is `CA::OGL::Metal::Uniform<half>`), and blurs that end in `_lph` for `_lpf`. *(Run:* the test program's
+compositor part with `ARCXE_METAL_DUMP`: 82 functions either way, none shared but the test's own two; with
+Metal3 67 have `Xh` in the name and 11 end in `_lph`, with Common1 59 have `Xc` and 11 end in `_lpf`; the lists
+are `functions-*.txt` in `out/readings/ws-metal3-2026-12-05`.*)* It also asks `supportsRasterOrderGroups`,
+`supportsTileShaders`, `supportsSIMDGroup`, `supportsSIMDShuffleAndFill` and `supportsSIMDReduction` there and
+keeps the answers; what it does with the SIMD answers was not followed (the driver runs a kernel's SIMD group as
+32 threads in step, and every kernel of Core Animation's library but one for tile shaders has SPIR-V).
+
+**The function that was refused.** `Tc33Xh_Isrc` multiplies a colour by a 3 x 3 matrix that lies in a union of
+the buffer's struct. The union's first member is `{ float4, half4, 8 bytes }`, the matrix is three half4 over
+it, and Apple's compiler reads the first row as a half4 loaded through the union's own address: eight bytes that
+are the first two floats of the float4. The translator had ways for a load through an aggregate's first member
+when the sizes agree or the member is narrower, and none for a member that is wider and of another element type.
+It now takes the member's leading lanes that cover the result (two floats for four halves) and casts their bits
+(`OpVectorShuffle`, `OpBitcast`; a cast between vectors keeps the order of memory). The second row, a half4
+loaded through the address of the float4's third float, was read already (each float cast to two halves).
+*The test that fails without the fix*: `translator/translator/tests/arcxe_compositor.rs`, on a function of this
+project's own that Apple's compiler turns into the same three loads (`src/testdata/arcxe_union_rows.metal`).
+`NOTICE` lists the change.
+
+**What Metal's base class says for a device of Mac2** *(run: `answers.m` in the readings folder, through the
+loader on the card, the same driver with `ARCXE_METAL_FAMILY` common1, mac2 and metal3)*. Of the 260 yes-or-no
+properties the device answers, 48 are yes with Common1, 110 with Mac2 and 111 with Metal3
+(`supportsArgumentBuffersTier2`); none differs between Common1 and no family, as measured before. So the base
+class does answer by `supportsFamily:` for Mac2: 62 properties that this driver did not answer itself become
+yes. (The lists were made with the driver's no to `supportsBufferlessClientStorageTexture`, of which below,
+already in it: they hold that one as no, and it is not among the 62.) Core Animation's code names two of the
+62, `supportsSIMDGroup` and `supportsSIMDReduction`, and `supportsBufferlessClientStorageTexture`; CoreDisplay's
+names none *(read: the selectors the two binaries refer to)*. SkyLight's refers to all of them, as to every
+such property, which says nothing; what it decides by was not followed.
+
+**The other 60, one by one** *(2026-12-05; read, and run on the development Mac; the noes then run on the card,
+at the end of this part)*. Less the two SIMD properties the lists hold 60 that the claim of Mac2 turned to yes
+for every program on 2026-11-29, with nothing in the driver behind the answer. (59 was written here at first:
+the no to client storage had been counted among the 62.) Three things were looked up for each:
+
+- *What it stands for.* Metal's binary has a line of plain words for each of its features ("Framebuffer sizes
+  larger than 64 bytes" is `supportsLargeFramebufferConfigs`, "RGB9E5 & RG11B10 vertex fetch" is
+  `supportsExtendedVertexFormats`). The tables below quote it *(read: the strings of Metal of macOS 26.7.3;
+  `feature-names.txt` in the readings folder)*.
+- *Who asks.* Every image of the PC's shared cache was searched for references to the 60 selectors *(run on the
+  PC: `selwho.c` in the readings folder, a program that reads the cache in its own memory; `who-refers.txt`)*.
+  Seventeen images refer to all of them or to all but five: Metal, Apple's five drivers, MetalTools, IOGPU,
+  MTLSimDriver, GPUToolsTransport, and SkyLight, CoreComposite, CoreML, CMImaging, MPSBenchmarkLoop,
+  PhotosensitivityProcessing and PrivateFederatedLearning. That is a device of their own that hands every
+  question on, and says nothing. Beside them eleven of the 60 are named by a framework, which the tables give.
+  Metal itself asks six outside the object that asks every property once when the device is made *(read)*:
+  when it checks a pipeline descriptor (`supportsDynamicAttributeStride`;
+  `supportsRenderPassWithoutRenderTarget`; `supportsTexture2DMultisampleArray`, for a vertex function that
+  names a layer in a pipeline of more than one sample), a texture descriptor
+  (`supportsTexture2DMultisampleArray`), a render pass (`supportsLayeredRendering`) and a dynamic library
+  (`supportsStatefulDynamicLibraries`), and when it sets the compiler's options (`supportsBfloat16Buffers`).
+- *What the driver does.* Its source and the tests of `tools/arcxe-metal`; and, for what is a matter of the
+  shading language, twelve small functions handed to the translator on the development Mac (`probes/` in the
+  readings folder, with `arcxe-xlate`). All twelve translate, which says that the translator has the thing and
+  not that the card runs it; and of one the SPIR-V shows that the thing was left out (the minimum LOD, below).
+
+*Fifteen stay yes, and a test covers each.*
+
+| Property | Apple's line for it | The test |
+|---|---|---|
+| `supportsArgumentBuffers` | "Argument buffers" | argbuf.* (CoreRE and ParavirtualizedGraphics ask) |
+| `supportsArrayOfSamplers` | "Array Of Samplers" | family.sampler_index, argbuf.arrays |
+| `supportsBinaryArchives` | "Binary Archives" | metal3.archive (VectorKit, which draws Maps, asks) |
+| `supportsCMPIndirectCommandBuffers` | "Indirect Command Buffers for compute" | family.icb: dispatches the processor fills. A list that a function fills on the card is refused with the reason ([section 8](#what-the-device-says-of-itself)). Vista asks |
+| `supportsComputeMemoryBarrier` | "Memory barrier in compute" | gaps.indirect_gpu: a dispatch reads what the dispatch before it wrote, in one encoder. The call itself has nothing to do here |
+| `supportsGFXIndirectCommandBuffers` | "Indirect Command Buffers for graphics" | family.icb: draws the processor fills, with the same limit |
+| `supportsIndirectTextures` | "Indirect texture access" | argbuf.render, .kinds, .arrays, .heap |
+| `supportsIndirectWritableTextures` | "access::write on indirect textures" | argbuf.compute.texture, argbuf.tail |
+| `supportsLayeredRendering` | "Layered Rendering" | family.layered (SceneKit, VFX, CoreRE and GPUToolsReplay ask) |
+| `supportsMutableTier1ArgumentBuffers` | "Mutable Tier1 Argument Buffers" | argbuf.late.cpu, argbuf.late.card, taking the line to mean an argument buffer whose bytes change after it was bound |
+| `supportsRenderMemoryBarrier` | "Memory barrier in render" | gaps.target_read |
+| `supportsRenderTextureWrites` | "Writes to textures from vertex and fragment functions" | family.raster_order, for a fragment function. From a vertex function it translates and no test does it |
+| `supportsStencilFeedback` | "Stencil Feedback" | family.stencil_feedback |
+| `supportsTessellation` | "Tessellation" | metal3.tess.* (SceneKit, VFX and GPUToolsReplay ask) |
+| `supportsViewportAndScissorArray` | "Viewport and Scissor Array" | family.viewports |
+
+*Seventeen are answered no by the driver now* (`AXM_NO` in `AXMDevice.m`): each names what the driver has not,
+and a program that took the yes was given nil, a refused descriptor or nothing drawn at the call. (For the
+minimum LOD it was given a wrong picture and no word.)
+
+| Property | Apple's line for it | Why no |
+|---|---|---|
+| `supportsDynamicAttributeStride` | "Dynamic Attribute Stride in vertex fetching" | `setVertexBuffer:offset:attributeStride:atIndex:` says that a stride given with the draw is not there, and uses the layout's. CoreRE and ParavirtualizedGraphics ask |
+| `supportsExtendedVertexFormats` | "RGB9E5 & RG11B10 vertex fetch" | the driver has the 53 vertex formats up to `MTLVertexFormatHalf`; a pipeline with an attribute of another is refused with the reason |
+| `supportsForceSeamsOnCubemaps` | "Force seams on cubemap filtering" | a sampler descriptor's wish for it (not public) is not read, and the card filters across a cube's edges |
+| `supportsGPUStatistics` | "gpu statistics" | the driver's command buffer has none of the base class's calls for them (`setStatEnabled:` and the like), and the device has no counters |
+| `supportsHeapAccelerationStructureAllocation` | "Heap Acceleration Structure Allocation" | a heap places buffers and textures and has no call that makes an acceleration structure |
+| `supportsIndirectStageInRegion` | "Indirect Stage In Region" | `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` is not in the driver |
+| `supportsIndirectTessellation` | "Indirect Tessellation" | the two `drawPatches:` calls with their arguments in a buffer draw nothing and say so ([section 8, "Metal 3"](#metal-3)) |
+| `supportsPerformanceStateAssertion` | "Performance State Assertion" | `newPerformanceStateAssertion:error:` is the base class's own, which answers nil and an error *(read)* |
+| `supportsRayTracingBuffersFromTables` | "Raytracing Buffers from Intersection Function Tables" | no intersection function tables, so no buffers of theirs |
+| `supportsRayTracingCurves` | "Ray tracing curve primitives" | a geometry of curves is refused with the reason |
+| `supportsRayTracingIndirectInstanceAccelerationStructureBuild` | "Ray Tracing Indirect Instance Acceleration Structure Build" | `MTLIndirectInstanceAccelerationStructureDescriptor` is refused: the processor writes the instances' records for the card when the build is encoded |
+| `supportsRayTracingMultiLevelInstancing` | "Ray tracing multi-level instancing" | an instance names a primitive structure: Vulkan's structures have two levels |
+| `supportsRayTracingPerPrimitiveData` | "RayTracing Per Primitive Data" | a geometry's primitive data buffer is not read |
+| `supportsShaderMinLODClamp` | "Shader Min LOD Clamp" | a function's `min_lod_clamp()` reaches the card only on a sample with gradients: on an ordinary sample the translator leaves it out and says nothing (the probe's SPIR-V samples without it), so the function reads levels it asked not to. **Carried since the same evening, and the property is yes again**: "The least level, carried" below |
+| `supportsSharedTextureHandles` | "Shared Texture Handles" | `newSharedTextureWithDescriptor:` and `newSharedTextureWithHandle:` answer nil. CoreRE, ParavirtualizedGraphics, CompositorServices and MetalSerializer ask |
+| `supportsStatefulDynamicLibraries` | (no line of its own was found) | no dynamic libraries of any kind: `supportsDynamicLibraries` is no |
+| `supportsTexture2DMultisampleArray` | "Texture 2D Multisample Array" | `MTLTextureType2DMultisampleArray` is refused when a texture is made. CoreRE and ParavirtualizedGraphics ask |
+
+*Twenty-eight are open*: the answer stays the base class's yes. "Translates" is the probe on the development Mac.
+
+| Property | Apple's line for it | What is known, and what would settle it |
+|---|---|---|
+| `supports3DBCTextures` | "BC-format textures with MTLTextureType3D" | the card is asked when a texture is made, and one it cannot make is refused with the reason; no test makes one |
+| `supportsBfloat16Buffers` | "Bfloat16 Buffer content" | a kernel that reads and writes `bfloat` in a buffer translates; not run on the card |
+| `supportsBinaryLibraries` | "Binary Libraries" | which call it stands for was not found: Apple's code |
+| `supportsConcurrentComputeDispatch` | "Concurrent Compute Dispatch" | `computeCommandEncoderWithDispatchType:` gives the serial encoder, which says so: the dispatches run one after another, one of the orders a concurrent encoder may take. No test asks for one |
+| `supportsDepthClipModeClampExtended` | "DepthClipModeClamp with zMin != 0 or zMax != 1" | Vulkan clamps to the viewport's range, which the card is given; raster.depth_clip clamps in the range 0 to 1 only, and raster's viewport with another range does not clamp |
+| `supportsFastMathInfNaNPropagation` | "Fast Math Inf/NaN Propagation" | what the translator and the card's compiler make of infinities and NaNs in a function compiled with fast math; nothing tests it |
+| `supportsFixedLinePointFillDepthGradient`, `isFixedLinePointFillDepthGradientSupported` | "Fixed line/point fill depth gradient" | the card's own way with the depth bias of triangles drawn as lines or points; raster's depth bias fills its triangles |
+| `supportsFloat16InfNanFiltering` | "Inf/Nan filtering of 16-bit float values" | the card's filter; nothing tests it |
+| `supportsFragmentBufferWrites` | "Writes to buffers from fragment functions" | translates, for a fragment and for a vertex function; no test writes a buffer from either |
+| `supportsInvariantVertexPosition` | "Invariant Vertex Position" | the translator marks the position invariant where the function says so; no test |
+| `supportsLargeFramebufferConfigs` | "Framebuffer sizes larger than 64 bytes" | neither the driver nor Vulkan has such a limit; raster's eight attachments are 31 bytes a pixel together |
+| `supportsMipLevelsSmallerThanBlockSize` | "Mip Levels smaller than Block Size" | Vulkan has such levels; texture.format's BC textures have one level |
+| `supportsOpenCLTextureWriteSwizzles` | "OpenCL Texture Write Swizzles" | what it asks of a driver was not found; nothing but Metal and the seventeen refers to it |
+| `supportsPacked32TextureBufferWrites` | "Packed 32-bit format Texture Buffer Writes" | the card's answer for a texture buffer of RGB10A2, RG11B10 or RGB9E5 that a function writes; apps.texels writes one of 32-bit unsigned integers |
+| `supportsPartialRenderMemoryBarrier` | "Vertex->Vertex,Vertex->Fragment memory barriers in render" | the driver's barrier inside a pass is the same for any stages; gaps.target_read has a fragment function read what one before it drew |
+| `supportsPipelineLibraries` | "Pipeline Libraries" | Metal's base class has the object, which makes its pipeline states through the device's ordinary calls *(read)*; untried |
+| `supportsQuadGroup` | "Support quad_group* attributes in kernel functions" | translates; gaps.simd_groups tests the barrier of a SIMD group and none of the attributes |
+| `supportsQuadReduction` | "Quad Reduction" | translates, in a kernel and in a fragment function; no test |
+| `supportsQuadShufflesAndBroadcast` | "QUAD Shuffles And Broadcast" | translates; no test. MPSCore asks, and the part `broad`, with its 123 results of Metal Performance Shaders, passes with the yes; which of its kernels use it was not followed |
+| `supportsSIMDShufflesAndBroadcast` | "SIMD Shuffles And Broadcast" | as the line above, MPSCore too |
+| `supportsRayTracingExtendedVertexFormats` | "Ray Tracing Extended Vertex Formats and Transformation" | in part: triangles of Float3, Float2, Half2 and Half4 and a geometry's transformation matrix are built, another format is refused with the reason; metal3.ray gives neither a format nor a matrix |
+| `supportsRayTracingGPUTableUpdateBuffers` | "Ray Tracing GPU Table Update Buffers" | what it stands for was not found. A function table here is a buffer of numbers that the processor writes, and tables in argument buffers are not there: Apple's code |
+| `supportsRayTracingICBs` | "Ray tracing from indirect command buffers" | an entry is encoded as the draw or dispatch it is, so what the encoder has bound holds for it; untried |
+| `supportsReadWriteTextureCubeArguments` | "Read-Write Texture Cube Arguments" | translates; compute.tex_rw reads and writes 2D textures. SceneKit and VFX ask |
+| `supportsRelaxedTextureViewRequirements` | "sRGB views without MTLTextureUsagePixelFormatView" | in the driver: a view in the other format of an sRGB pair needs no usage (`AXMResources.m`). texture.view_srgb and blit.t2t.srgb make their textures with the usage; the same without it would be the test |
+| `supportsRenderPassWithoutRenderTarget` | "A Render Pass without a Render Target" | in the driver: a pass without attachments takes `renderTargetWidth` and `renderTargetHeight`; no test |
+| `supportsTextureOutOfBoundsReads` | "Out of Bounds Reads on Textures" | Vulkan defines a read outside an image only with its robust image access. The driver switches on every feature the card's driver says it has, that one among them if it says so; whether it does, and what a function then reads, was not looked at |
+
+**The noes on the card** *(run: the second PC, 2026-12-05, a bundle of this source installed with `--webkit`;
+everything through the loader, first with the bundle of before and then with the new one, within ten minutes,
+and once more after a restart; `after-noes/` in the readings folder)*.
+
+- `answers.m`: 110 yes with `ARCXE_METAL_FAMILY=mac2` and 111 with Metal3 before, 93 and 94 after. The seventeen
+  changed and no other answer did; with Common1 48 both times, the same lines.
+- The test program's parts `caps` (94 checks), `family` (151), `metal3` (173), `compositor` (225), `server`
+  (174), `frameworks` (39) and `broad` (14): none failed, before or after. Each part's record (`--record`, every
+  result's bytes: 350 MB of them for the compositor's part, 9 MB for `broad`'s) is the same file byte for byte
+  before and after, in two runs after. So no framework of those parts took another way for one of the seventeen.
+- The first run with the new bundle took longer (`broad` 55 s for 3.6 s, the compositor's part 17 s for 7 s, the
+  server's 30 s for 15 s) and the second as long as before. That fits a store of compiled functions that begins
+  empty for a new library; it was not looked into.
+- The system log has one line of "not in this driver" from each run, `-[AXMTexture isCompressed]`, asked in
+  `broad`; the run with the bundle of before has it too.
+
+- After a restart: WindowServer took its device (`BootSet=M`, "answers GPU family Metal3 (the driver's own
+  answer)"), with the new library in its memory. The fixed load of above, three rounds: 18.5 s of a processor
+  for 792 frames in the first, with nothing compiled yet, then 6.26 s for 891 and 6.26 s for 902, as with the
+  bundle of before; the window script's 22 checks passed each time and WindowServer stayed the same process.
+  The answers and the seven parts again: the same lists, the same counts, none failed.
+- The system log of that boot, every line of the driver's in any process, against the boot before it: three
+  kinds of line the boot before has not, and each of them is in an earlier boot of the day with the older
+  bundle (Maps asking its archive for `newSpecializedFunctionWithHash:libraryPath:`, the wallpaper's extension
+  drawing with a texture not set, a surface the display pipe shows whose image a plane cannot read). No report
+  of a process that ended.
+
+*Not done.* Nothing that asks one of the seventeen was run (RealityKit, a virtual machine's graphics device, a
+program that shares textures between processes), and nobody looked at the screen of that boot.
+
+*The least level, carried* (the same evening; the translator, one line of the driver, the test program). One of
+the seventeen was no for a defect and not for a thing that is missing: `min_lod_clamp()`, the least level of
+detail a function lets a sample read. Apple's compiler writes it as the float behind a sample's level or bias,
+0 when the function names none; the translator read it behind gradients only, so every other sample lost it and
+nothing said so. It reads it everywhere now. Where the card computes the level, from a fragment's derivatives
+or from gradients, the clamp is the instruction's `MinLod` operand (alone, behind a bias, an offset or both, and
+in a comparison), and the module declares the capability, which is Vulkan's `shaderResourceMinLod`; where the
+level is given, by the call or because the stage has no derivatives, the level is the greater of the two, since
+that operand may not stand beside a level; a sample that the translator makes of fetches (coordinates in pixels,
+a bicubic filter, an integer texture) fetches from that level. *The tests that fail without it*: four in
+`translator/translator/tests/arcxe_min_lod.rs`, on functions of this project's own, and on the card
+`texture.mip_min_lod`, six checks that pass on Apple's M4: a clamp of 0 to 5 on a level of detail of 0 and of 3,
+with an offset, with `bias(1.0)`, with gradients, and in quarters with a linear mip filter. With the translator
+of before five of the six fail on the card (the one with gradients passes). A vertex function that samples with
+a clamp is in the translator's test only: Apple's own compiler makes no pipeline state of one on the M4 ("an
+interrupted connection"). The device answers `supportsShaderMinLODClamp` from the card's feature, which is yes
+on the A750: sixteen noes are left, and sixteen properties with a test. *(Run, 2026-12-05, a bundle installed and
+a restart at 17:19:* 95 yes with Metal3; `--all` 3,109 checks, compositor 225, server 174, layer 252, frameworks
+39, broad 14, lost 34, none failed; the fixed load 6.08 and 6.05 s after its first round; WindowServer the same
+process, `BootSet=M`.*)* Not looked into: whether any function of Apple's frameworks names a clamp other than 0
+(Core Animation's that were read give 0).
+
+**A texture on a picture's own memory.** With `supportsBufferlessClientStorageTexture` Core Animation asks, for
+every picture it holds on the CPU, for a texture on that memory with no copy
+(`newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:`, not public;
+`CA::OGL::MetalContext::copy_image_to_texture` *(read)*). The card reads no memory of a program's, the driver
+has no such method, and the first desktop that was told Metal3 wrote "nil client storage texture from buffer"
+into the system log 81 times in its first minutes *(run)*. The driver now answers the property no itself. Core
+Animation then asks for a linear texture on a buffer, which is refused on purpose
+([section 8](#what-of-metal-is-there)), and fills a texture of its own: what it did when WindowServer was told
+Common1 (12 such lines in the first minutes of a desktop, 124 in the 14 hours of the boot before).
+
+**The way back.** WindowServer has no environment anybody can set, so the kext carries the word:
+`desktop-family=1` (Common1 alone) or `=2` (up to Mac2) in `/Library/ArcXe/config` is published as the entry
+`DesktopFamily` of the registry property `ArcXePipe`, which the Metal driver in WindowServer reads when its
+device is made (`axm_pipe_setup`, where it also learns of `display-flip=1`). No number, or 3, is Metal3. The
+driver says once in the system log which answer WindowServer's device gives and where it came from, and
+`tools/arcxe-report.sh` prints the line under "desktop acceleration".
+
+**Run on the card** *(the second PC, A750, one monitor lit, 2026-12-05)*:
+
+- Three boots with the answer Metal3 (the first with the kext of before, 0.28.0, which names no family):
+  WindowServer took its device each time, `BootSet=M`, the report's line "WindowServer's device answers GPU
+  family Metal3 (the driver's own answer)", frames flipped as before (`display-flip=1`), no refused function
+  and no report of WindowServer's. One boot with `desktop-family=1`: "... Common1 (desktop-family in the kext's
+  config)", `"DesktopFamily"=1` in the registry, and the desktop as it was before this stage.
+- Over SSH in the logged-in session: twelve applications opened and quit, Mission Control and Launchpad opened
+  and closed, the test program's window with its script (resize, move, cover, minimize) for each of its four
+  kinds of view. WindowServer stayed the same process; the pipe showed 3,627 frames meanwhile.
+- A fixed load, three rounds each (three applications, the window script for 8 s, Mission Control twice;
+  `ws-load.sh` in the readings folder): WindowServer used 6.13, 6.06 and 6.26 s of a processor for 854 to 874
+  frames with Metal3, and 6.15 and 6.07 s for 870 and 884 with Common1 (that boot's first round, with nothing
+  compiled yet, 18.1 s). No difference that this load shows.
+- A sleep of 154 s (`pmset relative wake 150`, `pmset sleepnow`): woke by the clock, WindowServer the same
+  process, the card's state restored, and the window script drew 547 frames afterwards, none late or missed.
+- The test program through the loader with the installed bundle: compositor 225 checks, server 174, layer 252,
+  frameworks 39, broad 14, lost 34, the parts of `--all` 3,096, none failed; compositor and server once more
+  with `ARCXE_METAL_FAMILY=common1`, 225 and 174. The compositor part has a case `says` since this stage (the
+  family a compositor's device says, and the no to client storage), and `tests/metal/run_compositor.sh` runs
+  the part a third time with the answer of before.
+
+**Seen and not explained.** In the first run of the compositor part with Metal3, "filters: the tree drawn again
+gives the same bytes" failed once (600 of 14.7 million bytes apart by 1), and in none of the seventeen runs
+of the part after it, with a full store or an empty one. It is the check [above](#core-animations-own-pipelines) that
+depends on when Core Animation has its pipelines; the same was seen once with Common1 on 2026-11-29. On Apple's
+own device under macOS 27.2 the same check fails in one or two cases of a run, different ones each time.
+
+**Looked at.** The checks above are processes, counts and logs (`screencapture` is refused over SSH). Asked at
+the end of that day's work, on the last of those boots, the machine's owner looked at the desktop and found it
+right.
+
+**Not done.** The pipe part of the test program was not run (it takes the display from a
+session in use); the virtual machine was not started; one monitor was plugged in; nothing ran for longer than
+minutes. `run_compositor.sh`'s third run was written and not run (the script brings the driver up anew).
 
 ### The security question
 

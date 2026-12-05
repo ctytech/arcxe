@@ -24,10 +24,26 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ## Not released yet
 
-ArcXe 0.28.0 (ArcXeFB unchanged; 0.27.0 had no release of its own), a change to Mesa's patch, an installer switch,
-a second firmware file, and a video decoder for VideoToolbox that a Metal bundle can be built with. Off unless
-asked for. And, in a Metal bundle built from the repository, GPU family Metal3 (no kext change): that one is
-there for every program that gets a device.
+ArcXe 0.29.0 (ArcXeFB unchanged; 0.27.0 and 0.28.0 had no release of their own), a change to Mesa's patch, an
+installer switch, a second firmware file, and a video decoder for VideoToolbox that a Metal bundle can be built
+with. Off unless asked for. And, in a Metal bundle built from the repository, GPU family Metal3 (no kext change
+for programs): that one is there for every program that gets a device, and for the desktop's compositor.
+
+- **The desktop on Metal 3** (2026-12-05; ArcXe 0.29.0, the Metal bundle, the translator). WindowServer's device
+  answers GPU family Metal3 as every program's does; it answered Common1 alone before. Core Animation's renderer
+  holds a layer's values in halves on a device of family Mac2 whose vendor is Intel, and draws with another set
+  of its functions; one of them read a half4 out of the first bytes of a union that begins with a float4, which
+  the translator refused and now reads (one change, `NOTICE`), and Core Animation ends the process when a
+  pipeline state is refused. The driver says no to textures on a program's own memory, which Metal's base class
+  offers for Mac2 and the card cannot have, and to sixteen more of the capabilities that class offers a device
+  of Mac2 and this driver has not (for every program; 28 such answers are still unchecked). Going through them
+  found a defect of the translator's, fixed: a sample's `min_lod_clamp()` was dropped unless the sample had
+  gradients (`NOTICE`; the test program's `texture.mip_min_lod`). **The way back**: `desktop-family=1` (Common1 alone) or `=2` (up to
+  Mac2) in `/Library/ArcXe/config`, read at boot; `tools/arcxe-report.sh` says which family WindowServer's device
+  answers. Run on one PC: three boots, twelve applications, Mission Control, the test program's windows, a sleep
+  and a wake, and a fixed load that cost WindowServer the same with either answer
+  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#the-desktop-on-metal-3)). The PC's owner looked at
+  the desktop and found it right.
 
 - **GPU family Metal3** (2026-12-05; the Metal bundle and the translator, no kext change). The device says yes to
   `MTLGPUFamilyMetal3`, and has what a program takes that for

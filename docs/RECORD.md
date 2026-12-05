@@ -945,6 +945,57 @@ in one file, FFmpeg 8.0 built with `h264_vulkan` and `hevc_vulkan` besides.
   binary archive for `newSpecializedFunctionWithHash:libraryPath:`, which is answered nil). Nobody looked at their
   windows. No program that asks for Metal 3 by name has been run.
 
+### What the card showed with the desktop on Metal 3
+
+2026-12-05, on the second physical PC (A750, macOS 26.7.3, one monitor at 2560 x 1440, `display-flip=1`), ArcXe
+0.29.0 as a test kext and a Metal bundle built from the branch `windowserver-metal3` (the Mesa of release 0.26.0).
+How it is done is in [HOW-IT-WORKS.md](HOW-IT-WORKS.md#the-desktop-on-metal-3); this is what was seen. The
+readings are in `out/readings/ws-metal3-2026-12-05` of the development machine.
+
+- **Before the change**, with the Metal3 answer forced on the test program (`ARCXE_METAL_FAMILY=metal3`): the
+  server part passed (166 checks), the compositor part ended at its fifteenth case, `filters`, in
+  `CA::OGL::MetalContext::create_pipeline_state`; the log named `Tc33Xh_Isrc` and the translator's "cannot
+  reinterpret load".
+- **With the translator's fix** the compositor part ran to its end with the answer, in a bundle that was not
+  installed: all checks but the one that needs the bundle installed.
+- **The first boot** on a device that says Metal3 (the kext still 0.28.0): `BootSet=M`, `Granted=Yes`, frames
+  flipped, no report. In WindowServer's log a method nobody had asked it for before,
+  `newTiledTextureWithBytesNoCopy:length:descriptor:offset:bytesPerRow:`, and Core Animation's "nil client
+  storage texture from buffer" 81 times in the first minutes. The boot before, on Common1, had 124 "nil linear
+  texture from buffer" in 14 hours; the next boot, with the driver's no to client storage, had 12 of those in its
+  first minutes and none of the other.
+- **What the device answers**, asked through the loader (260 yes-or-no properties): 48 yes with no family and
+  with Common1, 110 with Mac2, 111 with Metal3.
+- **With the driver's seventeen noes** (the audit of the same day; a bundle installed at 16:50, a restart at
+  16:56): 93 yes with Mac2 and 94 with Metal3, 48 with Common1 as before; the parts caps, family, metal3,
+  compositor, server, frameworks and broad pass before and after with records that are the same byte for byte;
+  the fixed load after the restart 18.52 s (first round), 6.26 and 6.26 s for 792, 891 and 902 frames.
+- **A sample's least level** (`min_lod_clamp()`, the translator's fix of the same evening; a bundle installed and
+  a restart at 17:19): the new test `texture.mip_min_lod` fails 5 of its 6 checks on the card with the
+  translator of before and none with the new one, and passes on Apple's M4; 95 yes with Metal3; `--all` 3,109
+  checks, compositor 225, server 174, layer 252, frameworks 39, broad 14, lost 34, none failed; the fixed load
+  18.31 s (first round), 6.08 and 6.05 s for 770, 879 and 860 frames. The translator: 2,294 library tests and its
+  four files' eight.
+- **What Core Animation compiles** in the compositor part: 82 functions with either answer; 67 named `...Xh...`
+  and 11 `..._lph` with Metal3, 59 `...Xc...` and 11 `..._lpf` with Common1; none refused.
+- **The desktop**: twelve applications, Mission Control, Launchpad, the test program's window with its script in
+  four kinds of view: WindowServer the same process, 3,627 frames shown. The owner's window manager (yabai) ended
+  once in its own handler for a window that had gone, with nothing of the driver in the process.
+- **The cost**, a fixed load of about 17 s, three rounds: WindowServer's processor time 6.13, 6.06, 6.26 s with
+  Metal3 (854, 867, 874 frames) and 18.12 (first after a boot), 6.15, 6.07 s with Common1 (790, 870, 884).
+- **Sleep**: 154 s, woke by the clock; the kext's record says saved in 757 ms, restored in 872 ms, one head lit
+  again in 17 ms; 547 frames of the window script afterwards, none late or missed.
+- **The way back**: `desktop-family=1`, a restart: the registry has `"DesktopFamily"=1`, the report says
+  "WindowServer's device answers GPU family Common1 (desktop-family in the kext's config)". The line taken out
+  again and a restart: Metal3.
+- **The numbers.** Through the loader with the installed bundle: compositor 225 checks, server 174, layer 252,
+  frameworks 39, broad 14, lost 34, `--all` 3,096, none failed; compositor and server with
+  `ARCXE_METAL_FAMILY=common1` 225 and 174. Host tests 109,887 checks. The translator: 2,294 library tests, and
+  its three files' four. On Apple's M4 (macOS 27.2) the compositor part fails one or two of "the tree drawn again
+  gives the same bytes", different ones each run, with the test program of before this stage too.
+- **The screen**: no session saw it. The machine's owner looked at the desktop on the last of that day's boots
+  (Metal3) and found it right.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

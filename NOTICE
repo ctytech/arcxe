@@ -253,6 +253,35 @@ Shader translator: translator/ (LGPL-3.0-or-later)
     - New files: translator/tests/arcxe_metal3.rs (the tests of the last two) and its test data,
       translator/src/testdata/arcxe_query_primitive.ll and arcxe_table_kernel.ll, arcxe_table_add.ll,
       arcxe_table_mul.ll: this project's own functions, compiled by Apple's compiler.
+  - Changed by this project, 2026-12-05 (the desktop's compositor on GPU family Metal3), under the same licence
+    (LGPL-3.0-or-later). Marked "ArcXe (2026-12-05)" in the source, with a test that fails without it;
+    docs/HOW-IT-WORKS.md, section 9, "The desktop on Metal 3", has the account. The files, under translator/:
+    - translator/src/native/emitter/body/vector_store.rs (emit_first_vector_aggregate_leading_lanes_load, new)
+      and core_inst.rs (its call, the last way tried for a load through an aggregate's address): a vector read
+      from the first bytes of an aggregate whose first member is a wider vector of another element type is the
+      member's leading lanes with their bits read as the result (a half4 from the first two floats of a float4).
+      It was refused ("cannot reinterpret load ... with non-bitcastable pointee"); Core Animation's functions
+      for a device that has halves read a colour matrix this way.
+    - New files: translator/tests/arcxe_compositor.rs (the test) and its test data,
+      translator/src/testdata/arcxe_union_rows.metal and arcxe_union_rows.ll: this project's own function,
+      compiled by Apple's compiler.
+  - Changed by this project, 2026-12-05 (a sample's min_lod_clamp()), under the same licence
+    (LGPL-3.0-or-later). Marked "ArcXe (2026-12-05)" in the source, with tests that fail without it;
+    docs/HOW-IT-WORKS.md, section 9, "The desktop on Metal 3" ("The least level, carried"), has the account. The
+    files, under translator/:
+    - translator/src/passes/air_calls/images/sample_depth.rs (find_sample_min_lod, sample_lod_at_least,
+      find_sample_fetch_lod, declare_min_lod, new; push_image_sample_min_lod and push_image_sample_dref; the
+      wrapper push_image_sample removed, which nothing calls any more) and sample.rs (lower_sample and the three
+      places a sample is made of fetches): the least level of detail a function names for a sample is carried
+      on every sample. It was read only behind gradients; on any other sample it was left out and nothing was
+      said. Where the card computes the level it is the MinLod operand, where the level is given the level is
+      the greater of the two.
+    - translator/src/native/owned_cfg.rs (the check of a sample's image operands): MinLod is taken on a sample
+      with an implicit level too, alone and behind a bias, an offset or both.
+    - New files: translator/tests/arcxe_min_lod.rs (four tests) and its test data,
+      translator/src/testdata/arcxe_min_lod.metal and arcxe_min_lod_plain.ll, arcxe_min_lod_bias_offset.ll,
+      arcxe_min_lod_compare.ll, arcxe_min_lod_vertex.ll: this project's own functions, compiled by Apple's
+      compiler.
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

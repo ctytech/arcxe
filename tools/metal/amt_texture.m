@@ -1480,6 +1480,79 @@ static bool texture_mip_gradient(struct amt *t)
     return true;
 }
 
+/*
+ * min_lod_clamp(c): whatever level of detail a sample comes to, by the derivatives, with a bias or by gradients, it
+ * is not below c. (Until 2026-12-05 the translator carried the clamp of a
+ * sample with gradients only and left every other out without a word: NOTICE.)
+ */
+static const char g_fs_minlod[] =
+    "fragment float4 fs_minlod(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],\n"
+    "                          constant Par &p [[buffer(0)]])\n"
+    "{\n"
+    "    float c = float(uint(in.pos.x)) * p.b.x + p.b.y;\n"
+    "    return tex.sample(smp, in.pos.xy * p.a.xy + p.a.zw, min_lod_clamp(c));\n"
+    "}\n"
+    "fragment float4 fs_minlod_offset(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],\n"
+    "                                 constant Par &p [[buffer(0)]])\n"
+    "{\n"
+    "    float c = float(uint(in.pos.x)) * p.b.x + p.b.y;\n"
+    "    return tex.sample(smp, in.pos.xy * p.a.xy + p.a.zw, min_lod_clamp(c), int2(1, 0));\n"
+    "}\n"
+    "fragment float4 fs_minlod_bias(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],\n"
+    "                               constant Par &p [[buffer(0)]])\n"
+    "{\n"
+    "    float c = float(uint(in.pos.x)) * p.b.x + p.b.y;\n"
+    "    return tex.sample(smp, in.pos.xy * p.a.xy + p.a.zw, bias(1.0), min_lod_clamp(c));\n"
+    "}\n"
+    "fragment float4 fs_minlod_grad(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]],\n"
+    "                               constant Par &p [[buffer(0)]])\n"
+    "{\n"
+    "    float c = float(uint(in.pos.x)) * p.b.x + p.b.y;\n"
+    "    return tex.sample(smp, in.pos.xy * p.a.xy + p.a.zw, gradient2d(float2(0.125, 0.0), float2(0.0, 0.125)), min_lod_clamp(c));\n"
+    "}\n";
+
+static bool texture_mip_min_lod(struct amt *t)
+{
+    static const double up[MIP_LEVELS] = { 0, 1, 2, 3, 4, 5 }, from3[MIP_LEVELS] = { 3, 3, 3, 3, 4, 5 }, from1[MIP_LEVELS] = { 1, 1, 2, 3, 4, 5 };
+    static const double from2[MIP_LEVELS] = { 2, 2, 2, 3, 4, 5 };
+    enum { W = 21 };
+    double part[W];
+    id<MTLLibrary> lib = amt_library(t, tex_source(g_fs_minlod), "mip_min_lod");
+
+    if (!lib)
+        return false;
+    id<MTLTexture> tex = tex_mip_chain(t);
+    NEED(tex && tex.mipmapLevelCount == MIP_LEVELS, "mip_min_lod: a managed %d x %d RGBA8Unorm texture with its %d levels, each of one colour",
+         MIP_SIZE, MIP_SIZE, MIP_LEVELS);
+    id<MTLRenderPipelineState> plain = amt_pipeline(t, lib, @"tex_vs", @"fs_minlod", MTLPixelFormatRGBA8Unorm, nil, "mip_min_lod");
+    id<MTLRenderPipelineState> offset = amt_pipeline(t, lib, @"tex_vs", @"fs_minlod_offset", MTLPixelFormatRGBA8Unorm, nil, "mip_min_lod");
+    id<MTLRenderPipelineState> bias = amt_pipeline(t, lib, @"tex_vs", @"fs_minlod_bias", MTLPixelFormatRGBA8Unorm, nil, "mip_min_lod");
+    id<MTLRenderPipelineState> grad = amt_pipeline(t, lib, @"tex_vs", @"fs_minlod_grad", MTLPixelFormatRGBA8Unorm, nil, "mip_min_lod");
+    id<MTLSamplerState> smp = mip_sampler(t, MTLSamplerMipFilterNearest, 0, FLT_MAX);
+    id<MTLSamplerState> linear = mip_sampler(t, MTLSamplerMipFilterLinear, 0, FLT_MAX);
+    NEED(smp && linear, "mip_min_lod: sampler states with a nearest and a linear mip filter");
+
+    mip_draw(t, plain, tex, smp, 1, 1, 1, 0, MIP_LEVELS, 2, up, 0, "texture.mip_min_lod.up",
+             "mip_min_lod: one texel to a pixel (level of detail 0) with min_lod_clamp(n), n = 0 to 5, reads level n");
+    mip_draw(t, plain, tex, smp, 8, 8, 1, 0, MIP_LEVELS, 2, from3, 0, "texture.mip_min_lod.above",
+             "mip_min_lod: 8 texels to a pixel (level of detail 3) with min_lod_clamp(n) reads level 3 until n is above it: 3, 3, 3, 3, 4, 5");
+    mip_draw(t, offset, tex, smp, 1, 1, 1, 0, MIP_LEVELS, 2, up, 0, "texture.mip_min_lod.offset",
+             "mip_min_lod: the same with an offset given too: level n");
+    mip_draw(t, bias, tex, smp, 1, 1, 1, 0, MIP_LEVELS, 2, from1, 0, "texture.mip_min_lod.bias",
+             "mip_min_lod: bias(1.0) and min_lod_clamp(n) on a level of detail of 0: 1, 1, 2, 3, 4, 5");
+    mip_draw(t, grad, tex, smp, 1, 1, 1, 0, MIP_LEVELS, 2, from2, 0, "texture.mip_min_lod.gradient",
+             "mip_min_lod: gradient2d() of 4 texels (level of detail 2) and min_lod_clamp(n): 2, 2, 2, 3, 4, 5");
+    for (unsigned x = 0; x < W; x++)
+        part[x] = x * 0.25;
+    mip_draw(t, plain, tex, linear, 1, 1, 0.25f, 0, W, 1, part, TOL_LINEAR, "texture.mip_min_lod.linear",
+             "mip_min_lod: min_lod_clamp(n) for n = 0 to 5 in steps of 1/4 with a linear mip filter is the two levels either side, "
+             "weighted (" WHY_LINEAR ")");
+    /* (Not here: a sample with min_lod_clamp() in a vertex function. Apple's compiler does not make a pipeline state of
+     * one on the M4, macOS 27.2: "Compilation failed due to an interrupted connection". The translator gives such a
+     * sample the clamp as its level, which its own test has: translator/translator/tests/arcxe_min_lod.rs.) */
+    return true;
+}
+
 /* A linear mip filter: between two levels, both, weighted by how far the level of detail is from each. */
 static bool texture_mip_linear(struct amt *t)
 {
@@ -3167,6 +3240,7 @@ bool amt_part_texture(struct amt *t)
     RUN("mip_bias", texture_mip_bias(t));
     RUN("mip_minify", texture_mip_minify(t));
     RUN("mip_gradient", texture_mip_gradient(t));
+    RUN("mip_min_lod", texture_mip_min_lod(t));
     RUN("mip_linear", texture_mip_linear(t));
     RUN("mip_generate", texture_mip_generate(t));
     RUN("mip_generate_npot", texture_mip_generate_npot(t));
