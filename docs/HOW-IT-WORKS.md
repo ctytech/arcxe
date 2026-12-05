@@ -1262,7 +1262,13 @@ for the video engine's range. Decoding reads no register and never showed it.
 **Licences.** FFmpeg's two libraries are LGPL and linked into the bundle's binary; the bundle carries the licence
 texts and the configuration, and `build/build_vt.sh` builds it again from this project's source and any FFmpeg
 with the same interfaces (`NOTICE`). H.264 and H.265 are in it, in FFmpeg's decoders and encoders and in the Mesa
-it needs: that is why no release's bundle has it yet.
+it needs, when it is built for all three codecs: a release's is not. With `VT_CODECS=av1` the script builds FFmpeg
+with its AV1 decoder and encoder alone, the decoder, the encoder and the registration take and name AV1 alone
+(`ARCXE_VIDEO_H26X` is 0), and the Mesa that goes with it is one with the codecs Mesa builds by default. That is
+what release 0.30.0's bundle carries: asked for H.264 or H.265, VideoToolbox finds nothing of this project's and
+uses what it has. For that to be worth anything Mesa's patch changes one more line: Mesa offered
+`VK_KHR_video_maintenance1`, which FFmpeg's AV1 encoder will not do without, only where H.264 or H.265 was
+built in, and now offers it where AV1 is.
 
 What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-through-videotoolbox).
 

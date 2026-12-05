@@ -320,11 +320,10 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -367,6 +367,16 @@
- 
+@@ -368,6 +368,16 @@
     if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)
        debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
-+
+ 
 +#ifdef HAVE_INTEL_ARCXE
 +   /* macOS, ArcXe.kext: the connection to the kernel driver is not a file. Memory, semaphores and fences cannot
 +    * be handed to another process as descriptors, there are no DRM device nodes and no format modifiers, and the
@@ -334,9 +333,10 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
 +#else
 +   const bool has_drm_fds = true;
 +#endif
- 
++
     *ext = (struct vk_device_extension_table) {
        .KHR_8bit_storage                      = true,
+       .KHR_16bit_storage                     = !device->drirc.debug.no_16bit,
 @@ -395,11 +405,11 @@
        .KHR_dynamic_rendering_local_read      = true,
        .KHR_extended_flags                    = true,
@@ -352,7 +352,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .KHR_format_feature_flags2             = true,
        .KHR_fragment_shader_barycentric       = device->info.ver >= 20,
        .KHR_fragment_shading_rate             = device->info.ver >= 11,
-@@ -496,7 +506,11 @@
+@@ -496,15 +506,21 @@
        .KHR_video_decode_h264                 = VIDEO_CODEC_H264DEC && video_decode_enabled,
        .KHR_video_decode_h265                 = VIDEO_CODEC_H265DEC && video_decode_enabled && device->has_huc,
        .KHR_video_decode_av1                  = device->info.ver >= 12 && VIDEO_CODEC_AV1DEC && video_decode_enabled,
@@ -364,7 +364,19 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .KHR_video_encode_queue                = video_encode_enabled,
        .KHR_video_encode_h264                 = VIDEO_CODEC_H264ENC && video_encode_enabled,
        .KHR_video_encode_h265                 = device->info.ver >= 12 && VIDEO_CODEC_H265ENC && video_encode_enabled,
-@@ -557,8 +571,8 @@
+       .KHR_video_encode_av1                  = device->info.verx10 == 125 && VIDEO_CODEC_AV1ENC && video_encode_enabled,
+       .KHR_video_maintenance1                = (video_decode_enabled &&
+-                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
++                                               (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC ||
++                                                VIDEO_CODEC_AV1DEC)) ||
+                                                (video_encode_enabled &&
+-                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC)),
++                                               (VIDEO_CODEC_H264ENC || VIDEO_CODEC_H265ENC ||
++                                                VIDEO_CODEC_AV1ENC)),
+       .KHR_video_maintenance2                = (video_decode_enabled &&
+                                                (VIDEO_CODEC_H264DEC || VIDEO_CODEC_H265DEC)) ||
+                                                (video_encode_enabled &&
+@@ -557,8 +573,8 @@
        .EXT_extended_dynamic_state            = true,
        .EXT_extended_dynamic_state2           = true,
        .EXT_extended_dynamic_state3           = true,
@@ -375,7 +387,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .EXT_external_memory_host              = device->info.has_userptr_uapi,
        .EXT_fragment_shader_interlock         = true,
        .EXT_global_priority                   = device->max_context_priority >=
-@@ -566,12 +580,15 @@
+@@ -566,12 +582,15 @@
        .EXT_global_priority_query             = device->max_context_priority >=
                                                 VK_QUEUE_GLOBAL_PRIORITY_MEDIUM_KHR,
        .EXT_graphics_pipeline_library         = !ANV_DEBUG(NO_GPL),
@@ -392,7 +404,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .EXT_image_robustness                  = true,
        .EXT_image_sliced_view_of_3d           = true,
        .EXT_image_view_min_lod                = true,
-@@ -581,7 +598,7 @@
+@@ -581,7 +600,7 @@
        .EXT_legacy_vertex_attributes          = true,
        .EXT_line_rasterization                = true,
        .EXT_load_store_op_none                = true,
@@ -401,7 +413,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        /* Enable the extension only if we have support on both the local &
         * system memory
         */
-@@ -594,7 +611,7 @@
+@@ -594,7 +613,7 @@
        .EXT_nested_command_buffer             = true,
        .EXT_non_seamless_cube_map             = true,
        .EXT_pci_bus_info                      = true,
@@ -410,7 +422,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .EXT_pipeline_creation_cache_control   = true,
        .EXT_pipeline_creation_feedback        = true,
        .EXT_pipeline_library_group_handles    = rt_enabled,
-@@ -609,7 +626,7 @@
+@@ -609,7 +628,7 @@
        .EXT_primitives_generated_query        = true,
        .EXT_private_data                      = true,
        .EXT_provoking_vertex                  = true,
@@ -419,7 +431,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        .EXT_robustness2                       = true,
        .EXT_sample_locations                  = true,
        .EXT_sampler_filter_minmax             = true,
-@@ -1169,9 +1186,15 @@
+@@ -1169,9 +1188,15 @@
        .descriptorBufferPushDescriptors = true,
  
        /* VK_EXT_map_memory_placed */
@@ -435,7 +447,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
  
        /* VK_KHR_shader_quad_control */
        .shaderQuadControl = true,
-@@ -2960,7 +2983,11 @@
+@@ -2960,7 +2985,11 @@
                             VK_QUEUE_VIDEO_DECODE_BIT_KHR : 0) |
                            (ANV_DEBUG(VIDEO_ENCODE) ?
                             VK_QUEUE_VIDEO_ENCODE_BIT_KHR : 0),
@@ -447,7 +459,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
              .engine_class = INTEL_ENGINE_CLASS_VIDEO,
           };
        }
-@@ -3018,7 +3045,12 @@
+@@ -3018,7 +3047,12 @@
     int master_fd = -1;
     int ret;
  
@@ -460,7 +472,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
     if (fd < 0) {
        if (errno == ENOMEM) {
           return vk_errorf(instance, VK_ERROR_OUT_OF_HOST_MEMORY,
-@@ -3277,7 +3309,7 @@
+@@ -3277,7 +3311,7 @@
  
     anv_physical_device_init_disk_cache(device);
  
@@ -469,7 +481,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        master_fd = open(primary_path, O_RDWR | O_CLOEXEC);
        if (master_fd >= 0) {
           /* fail if we don't have permission to even render on this device */
-@@ -3299,7 +3331,7 @@
+@@ -3299,7 +3333,7 @@
     /* Gather major/minor before WSI. */
     struct stat st;
  
@@ -478,7 +490,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
        device->has_master = true;
        device->master_major = major(st.st_rdev);
        device->master_minor = minor(st.st_rdev);
-@@ -3357,7 +3389,7 @@
+@@ -3357,7 +3391,7 @@
     vk_free(&instance->vk.alloc, device);
  fail_fd:
     intel_virtio_unref_fd(fd);
@@ -487,7 +499,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
     if (master_fd != -1)
        close(master_fd);
     return result;
-@@ -3378,7 +3410,7 @@
+@@ -3378,7 +3412,7 @@
     intel_perf_free(device->perf);
     anv_physical_device_finish_drirc(device);
     intel_virtio_unref_fd(device->local_fd);

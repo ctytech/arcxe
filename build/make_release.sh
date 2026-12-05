@@ -12,7 +12,11 @@
 #
 # The archive holds no firmware (install.sh fetches Intel's GuC image from kernel.org) and nothing of Apple's. The
 # bundle contains Mesa's Vulkan driver (MIT) and the shader translator (LGPL-3.0-or-later, with its licence texts
-# inside the bundle and its source in translator/ of the repository the archive names).
+# inside the bundle and its source in translator/ of the repository the archive names). Since 0.30.0 it also
+# holds the VideoToolbox decoder and encoder built for AV1 alone (build/build_vt.sh with VT_CODECS=av1 and a
+# Mesa with Mesa's default codecs; build/build_metal.sh with VIDEO=): FFmpeg's libavcodec and libavutil
+# (LGPL-2.1-or-later, licence texts inside), nothing of H.264 or H.265. A bundle whose video part registers
+# more than AV1 is refused.
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 KEXTS=${1:-$ROOT/out/kexts}; BUNDLE=${2:-$ROOT/out/metal/ArcXeMTLDriver.bundle}; OUT=${3:-$ROOT/out/release}
@@ -23,6 +27,11 @@ for k in ArcXe ArcXeFB; do
 done
 [ -f "$BUNDLE/Contents/Resources/libarcxe_metal.dylib" ] || die "$BUNDLE is missing; run build/build_metal.sh"
 codesign --verify --strict "$BUNDLE" 2>/dev/null || die "the bundle's signature does not verify"
+# a release carries nothing of H.264 or H.265: the video part, if there is one, must be the one built for AV1 alone
+REG="$BUNDLE/Contents/Resources/ArcXeVideo.bundle/Contents/MacOS/ArcXeVideoRegister"
+if [ -f "$REG" ] && strings "$REG" | grep -q "videotoolbox.video[a-z]*coder.\(avc\|hev\)"; then
+    die "the bundle's video part registers H.264 or H.265: build it with VT_CODECS=av1 for a release"
+fi
 VK=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$KEXTS/ArcXe.kext/Contents/Info.plist") || die "no version in ArcXe.kext"
 VF=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$KEXTS/ArcXeFB.kext/Contents/Info.plist") || die "no version in ArcXeFB.kext"
 REL=${4:-$VK}

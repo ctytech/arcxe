@@ -310,7 +310,9 @@ FFmpeg (LGPL-2.1-or-later), https://ffmpeg.org, linked into the video decoder an
   which carries FFmpeg's licence texts and the configuration it was built with. The bundle's own source is this
   project's, under its MIT licence; building the bundle again from it with another libavcodec and libavutil is
   how those are replaced. A bundle that is handed on with H.264 and H.265 in it (FFmpeg's decoders and encoders,
-  and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for whoever hands it on.
+  and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for whoever hands it on. The
+  releases' archives hold a bundle built for AV1 alone (VT_CODECS=av1, since 0.30.0): FFmpeg's AV1 decoder and
+  its Vulkan Video AV1 encoder, and a Mesa with the codecs Mesa builds by default.
 
 Intel Media Driver for VAAPI (MIT), https://github.com/intel/media-driver, commit f9d95d50 (2026-12-04)
   Copyright (c) 2019-2026 Intel Corporation; its licence is licenses/intel-media-driver-LICENSE.md (the

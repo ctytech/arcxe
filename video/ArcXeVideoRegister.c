@@ -48,6 +48,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* 0: AV1 alone is registered (video/arcxe_video.h; build/build_vt.sh with VT_CODECS=av1) */
+#ifndef ARCXE_VIDEO_H26X
+#define ARCXE_VIDEO_H26X 1
+#endif
+
 #define VR_VIDEOTOOLBOX "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox"
 #define VR_WAIT_MS 250
 
@@ -118,12 +123,16 @@ static int32_t vr_encoder(uint32_t codecType, CFAllocatorRef allocator, void **o
 static void vr_register(void *unused)
 {
     static const struct { int encoder; uint32_t codec; const char *id; const char *name; } entries[] = {
+#if ARCXE_VIDEO_H26X
         { 0, 'avc1', "com.arcxe.videotoolbox.videodecoder.avc",  "ArcXe H.264 decoder (Intel Arc video engine)" },
         { 0, 'hvc1', "com.arcxe.videotoolbox.videodecoder.hevc", "ArcXe H.265 decoder (Intel Arc video engine)" },
         { 0, 'hev1', "com.arcxe.videotoolbox.videodecoder.hev1", "ArcXe H.265 decoder (Intel Arc video engine)" },
+#endif
         { 0, 'av01', "com.arcxe.videotoolbox.videodecoder.av1",  "ArcXe AV1 decoder (Intel Arc video engine)" },
+#if ARCXE_VIDEO_H26X
         { 1, 'avc1', "com.arcxe.videotoolbox.videoencoder.avc",  "ArcXe H.264 encoder (Intel Arc video engine)" },
         { 1, 'hvc1', "com.arcxe.videotoolbox.videoencoder.hevc", "ArcXe H.265 encoder (Intel Arc video engine)" },
+#endif
         { 1, 'av01', "com.arcxe.videotoolbox.videoencoder.av1",  "ArcXe AV1 encoder (Intel Arc video engine)" },
     };
     /* VideoToolbox is in the process already (that is why this runs): this takes its handle and loads nothing. */

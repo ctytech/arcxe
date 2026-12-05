@@ -28,8 +28,9 @@
 #                      loaded from, with a link to it in /Library/GPUBundles (package/install_metal.sh --webkit).
 #   --video            with --desktop: the card's video engines too (ArcXe 0.27.0): the setting media=1, with which
 #                      the kext sets up the decoders and enhancers after everything else and offers them to
-#                      processes. They are reached through Mesa's Vulkan Video only, by a program that loads the
-#                      driver itself; macOS's own video decoding (VideoToolbox) does not use them. Unless
+#                      processes. They are reached through Mesa's Vulkan Video by a program that loads the
+#                      driver itself, and through macOS's own video path (VideoToolbox) by a program that has a
+#                      Metal device, for what the Metal bundle's video part was built for (a release's: AV1). Unless
 #                      --no-firmware is given, the HuC firmware is fetched too (package/huc_fetch.sh), which the
 #                      card's GSC loads for them (ArcXe 0.28.0): H.265 and VP9 decode and an encoder's rate
 #                      control need it.

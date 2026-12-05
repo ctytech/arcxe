@@ -1059,9 +1059,10 @@ seconds unless said. No kext was changed; the PC was restarted once, for the Met
 - **Not looked at**: more than one tile a picture; a second encode of a picture when the HuC asks for one; AV1
   at a bit rate without the HuC (the VideoToolbox encoder then falls back to a constant quantizer, which was
   seen for H.264 and H.265 only); any program but ffmpeg and the project's test program; a sleep while encoding.
-- **Release 0.30.0's bytes** (2026-12-06; the kexts are those the PC had run since the night before, byte for
-  byte; a bundle with 0.29.0's driver and translator and Mesa built anew from this source with Mesa's default
-  codecs, without the VideoToolbox part; one restart, one monitor, `media=1`): `--all` 3,109 checks, compositor
+- **Release 0.30.0's first bytes** (2026-12-06; replaced the same night, below; the kexts are those the PC had
+  run since the night before, byte for byte; a bundle with 0.29.0's driver and translator and Mesa built anew
+  from this source with Mesa's default codecs, without the VideoToolbox part; one restart, one monitor,
+  `media=1`): `--all` 3,109 checks, compositor
   225, server 174, layer 252, frameworks 39, broad 14, none failed; inside WebKit's GPU profile 3,089 of which 3
   fail, the test program's own writes of a file, which that profile refuses; WebKit's web view 19;
   `arcxe-client` 59 and 68 for Mesa's calls, of which one each fails with `media=1`: the two checks expect two
@@ -1070,6 +1071,24 @@ seconds unless said. No kext was changed; the PC was restarted once, for the Met
   Mesa as it refused 0.29.0's (no `VK_KHR_video_maintenance1`). A sleep of 155 s and a wake: the same
   WindowServer, the HuC loaded again, `--all` 3,109 after it. Chrome's pages were not run for this release, nor
   more than one monitor with these bytes on this day.
+- **Release 0.30.0's bytes as replaced** (2026-12-06, at the owner's word that a release may carry AV1 and
+  nothing of H.264 or H.265; the same kexts; a bundle with 0.29.0's driver and translator, Mesa with its default
+  codecs built anew from this source, which now offers the extension ffmpeg's AV1 encoder asks for, and the
+  VideoToolbox part built for AV1 alone; one restart, one monitor, `media=1`): `--all` 3,109 checks, compositor
+  225, server 174, layer 252, frameworks 39, broad 14, none failed; inside WebKit's GPU profile 3,089 with the
+  same three; WebKit's web view 19; `arcxe-client` as above. Through the archive's Mesa an ffmpeg built with
+  Vulkan decodes the two AV1 clips, every frame as software does, and encodes AV1: 4,010,542 bytes at
+  quantizer 96, 4,183 and 4,313 kbit/s of 4,000; H.264 and H.265 it is refused. Through VideoToolbox with the
+  installed bundle: AV1 encoded in seven cases (1080p at 4,147: 4,286 and 4,105 kbit/s, 38.0 and 37.9 dB; 10
+  bits 4,304), with the bundle named seventeen over four clips; the two AV1 clips decoded, every picture as
+  ffmpeg's software decoder's; an H.264 session got Apple's decoder, and an H.264 encode asked of the video part
+  was declined and VideoToolbox used its own. Google Chrome 158: its GPU process registered one decoder and one
+  encoder, played both AV1 clips on the card (two decoder sessions, 114 and 120 pictures, none failed) and an
+  H.264 clip without it; the WebGL, WebGPU, canvas and control-flow pages with the values they had. A sleep of
+  155 s and a wake: the same WindowServer, `--all` 3,109, AV1 encoded at a bit rate and decoded through
+  VideoToolbox after it. In the video part's binary nothing of FFmpeg's H.264 or H.265 decoders, encoders or
+  parsers; what still carries their names are FFmpeg's tables of profile names and the names of Apple's
+  constants that this project's own code refers to.
 
 ## How it was put together, before the desktop
 

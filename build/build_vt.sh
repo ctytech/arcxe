@@ -13,9 +13,14 @@
 #                             out/ffmpeg/ffmpeg-8.0.tar.xz). This script fetches nothing.
 #   VULKAN_HEADERS=<dir>      the directory that holds vulkan/vulkan.h and vk_video/ (default: Mesa's, in
 #                             out/mesa-src/mesa/include)
+#   VT_CODECS=av1             AV1 alone: FFmpeg is built without its H.264 and H.265 decoders and encoders, and
+#                             the bundle registers and takes AV1 only. With a Mesa built with Mesa's default
+#                             codecs (build/build_anv.sh without ANV_VIDEO_CODECS) nothing of H.264 or H.265
+#                             is in the bundle then: that is how a release's is built. Default: all three.
 #
 # FFmpeg is built here with nothing in it but what the bundle uses: its H.264, H.265 and AV1 decoders with their
-# Vulkan Video back ends, its Vulkan Video encoders for H.264, H.265 and AV1, and libavutil; no program, no file
+# Vulkan Video back ends, its Vulkan Video encoders for H.264, H.265 and AV1 (AV1's alone with VT_CODECS=av1),
+# and libavutil; no program, no file
 # formats, no assembly (the pictures are decoded and encoded by the card). It is built to be given Vulkan's entry
 # point by what it is linked into (--enable-vulkan-static): the bundle's binary has that function and gets it
 # from Mesa's driver. configure wants to see a libvulkan with the function before it believes that, so one is
@@ -51,9 +56,13 @@ CONFIG=( --arch=x86_64 --cc="xcrun clang -arch x86_64" --target-os=darwin --enab
   --disable-everything --disable-autodetect --disable-programs --disable-doc --disable-debug
   --disable-avformat --disable-avfilter --disable-avdevice --disable-swscale --disable-swresample
   --disable-network --disable-x86asm --disable-inline-asm --enable-pic --enable-static --disable-shared
-  --enable-decoder=h264,hevc,av1 --enable-hwaccel=h264_vulkan,hevc_vulkan,av1_vulkan
-  --enable-encoder=h264_vulkan,hevc_vulkan,av1_vulkan
   --enable-vulkan --enable-vulkan-static )
+case "${VT_CODECS:-all}" in
+    all) H26X=1; CONFIG+=( --enable-decoder=h264,hevc,av1 --enable-hwaccel=h264_vulkan,hevc_vulkan,av1_vulkan
+                           --enable-encoder=h264_vulkan,hevc_vulkan,av1_vulkan ) ;;
+    av1) H26X=0; CONFIG+=( --enable-decoder=av1 --enable-hwaccel=av1_vulkan --enable-encoder=av1_vulkan ) ;;
+    *)   echo "VT_CODECS is all or av1, not '$VT_CODECS'"; exit 1 ;;
+esac
 STAMP="$(shasum -a 256 "$TARBALL" 2>/dev/null | cut -c1-16) ${CONFIG[*]}"
 if [ ! -f "$BLD/libavcodec/libavcodec.a" ] || [ "$(cat "$FF/stamp" 2>/dev/null)" != "$STAMP" ]; then
     [ -f "$TARBALL" ] || { echo "no FFmpeg source: $TARBALL (ffmpeg-8.0.tar.xz from https://ffmpeg.org/releases/)"; exit 1; }
@@ -78,7 +87,7 @@ grep -q "^#define CONFIG_VULKAN_STATIC 1" "$BLD/config.h" || { echo "FFmpeg was 
 B="$OUT/ArcXeVideo.bundle"
 rm -rf "$B"
 mkdir -p "$B/Contents/MacOS" "$B/Contents/Resources/licenses" || exit 1
-COMMON=( -arch x86_64 -mmacosx-version-min="$MIN" -O2 -g0 -Wall -Wextra
+COMMON=( -arch x86_64 -mmacosx-version-min="$MIN" -O2 -g0 -Wall -Wextra -DARCXE_VIDEO_H26X="$H26X"
   -ffile-prefix-map="$ROOT"=arcxe -ffile-prefix-map="$HOME"=/build )
 xcrun clang "${COMMON[@]}" -bundle -fvisibility=hidden -I"$ROOT/video" -I"$SRC" -I"$BLD" \
     "$ROOT/video/ArcXeVideoDecoder.c" "$ROOT/video/ArcXeVideoEncoder.c" "$ROOT/video/arcxe_video_common.c" \

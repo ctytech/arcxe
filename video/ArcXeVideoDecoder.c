@@ -99,8 +99,10 @@ static struct vd *vd_of(VTVideoDecoderRef dec)
 static enum AVCodecID vd_codec_id(FourCharCode codec)
 {
     switch (codec) {
+#if ARCXE_VIDEO_H26X
     case 'avc1': case 'avc3': return AV_CODEC_ID_H264;
     case 'hvc1': case 'hev1': return AV_CODEC_ID_HEVC;
+#endif
     case 'av01':              return AV_CODEC_ID_AV1;
     default:                  return AV_CODEC_ID_NONE;
     }

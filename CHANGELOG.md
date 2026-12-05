@@ -8,7 +8,7 @@ short version. A release is numbered after its kext (ArcXe), except 0.21.1, whos
 
 | Release | Date | ArcXe | ArcXeFB | Metal bundle | What is new |
 |---|---|---|---|---|---|
-| [0.30.0](#0300) | 2026-12-06 | 0.30.0 | 0.11.0 | new, with a new build of Mesa | A fourth monitor (`display-heads=4`), HDMI 2.0, an HDMI monitor found over DDC, scaled and HiDPI modes; AV1 encoded at a bit rate (in Mesa's patch) |
+| [0.30.0](#0300) | 2026-12-06 | 0.30.0 | 0.11.0 | new, with a new build of Mesa and, for AV1, the VideoToolbox decoder and encoder | A fourth monitor (`display-heads=4`), HDMI 2.0, an HDMI monitor found over DDC, scaled and HiDPI modes; AV1 decoded and encoded on the card (`--video`), also at a bit rate |
 | [0.29.0](#0290) | 2026-12-05 | 0.29.0 | 0.10.0 (0.24.0's) | new, with new builds of Mesa and the translator | GPU family Metal3, for programs and for the desktop's compositor; the card's video engines (`--video`) |
 | [0.26.0](#0260) | 2026-12-04 | 0.26.0 | 0.10.0 (0.24.0's) | new, with a new build of the translator | A draw, a buffer and a readback cost less; Linux's low-latency hint (`low-latency=`) |
 | [0.25.0](#0250) | 2026-12-02 | 0.25.0 | 0.10.0 (0.24.0's) | new, with a new Mesa build | WebKit's GPU process on the card (`--webkit`) |
@@ -31,9 +31,9 @@ Nothing on `main` since 0.30.0.
 ## 0.30.0
 
 [Release](https://github.com/ctytech/arcxe/releases/tag/v0.30.0), 2026-12-06. ArcXe 0.30.0 and ArcXeFB 0.11.0 (the
-two go together: the link between them is version 4), and a Metal bundle that differs from 0.29.0's in Mesa's
-driver alone, built anew from this release's patch. What is new for a display is on as installed; the fourth
-monitor takes `display-heads=4`.
+two go together: the link between them is version 4), and a Metal bundle with 0.29.0's driver and translator,
+Mesa's driver built anew from this release's patch, and the VideoToolbox decoder and encoder for AV1. What is
+new for a display is on as installed; the fourth monitor takes `display-heads=4`.
 
 - **A fourth monitor** (`display-heads=4`): a head on pipe B, so every connector of an A750 is lit at once.
 - **HDMI 2.0**: TMDS up to 600 MHz, scrambled above 340 MHz (3840 x 2160 at 60 Hz), and a PLL setting computed
@@ -51,11 +51,18 @@ monitor takes `display-heads=4`.
   WindowServer's cursor manager, macOS 26.7.3). `tools/arcxe-displays unmirror all` takes them out in one step,
   which does not meet it.
 
-AV1 encoding at a bit rate: no kext change; Mesa's patch, the VideoToolbox encoder and their tests. As with
-0.29.0, the archive's Mesa has the codecs Mesa builds by default and its bundle no VideoToolbox part: through
-the archive AV1 is decoded, and what follows takes a Mesa built with `ANV_VIDEO_CODECS=all` and, for
-VideoToolbox, a bundle built with `VIDEO=`, both from the repository.
+AV1 on the card, for programs and for macOS's own video path: no kext change; Mesa's patch, the VideoToolbox
+decoder and encoder, and their tests. The archive's Metal bundle carries AV1 and nothing of H.264 or H.265: its
+Mesa has the codecs Mesa builds by default, and its VideoToolbox part is built for AV1 alone
+(`VT_CODECS=av1`). With `--video`, a program that has a Metal device has AV1 decoded and encoded by the card
+through VideoToolbox, and a program that loads the driver itself (an ffmpeg built with Vulkan) through Vulkan
+Video. H.264 and H.265 take a Mesa built with `ANV_VIDEO_CODECS=all` and a bundle built with `VIDEO=`, from the
+repository.
 
+- **The archive was replaced on 2026-12-06**, the day it was published: the first one's bundle had no
+  VideoToolbox part and a Mesa that ffmpeg's AV1 encoder refused. The kexts are the same bytes.
+- **AV1 encoding in a Mesa without H.264 and H.265**: Mesa offered the extension ffmpeg's AV1 encoder needs
+  only where one of those two was built in; the patch offers it for AV1 as well.
 - **AV1 at a constant or an average bit rate** through Mesa's Vulkan Video (the HuC firmware loaded): Mesa left
   AV1's rate control out, and the patch has the HuC do it as it does for H.264 and H.265 (`-rc_mode cbr` or
   `vbr` with ffmpeg's `av1_vulkan`). At 8 and 10 bits.

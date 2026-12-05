@@ -12,6 +12,7 @@
 #                         the encoder in
 #   <ffmpeg>              an ffmpeg with software decoders (Homebrew's): it decodes both files and measures
 #   VIDEO_TEST_SECONDS    how long one encode may take (120)
+#   VT_CODECS             the codecs to encode to (h264 hevc av1); "av1" for a bundle built with VT_CODECS=av1
 #
 # For each clip, to H.264, to H.265 and to AV1: at the default quality, at an average bit rate, at a constant bit rate,
 # with a key picture asked for every 25 pictures, and with the bit rate changed on the way. A case passes when
@@ -101,7 +102,7 @@ for clip in "$@"; do
     rate=$((w * h * 2 / 1000))
     case "$pix" in
         yuv420p)
-            for codec in h264 hevc av1; do
+            for codec in ${VT_CODECS:-h264 hevc av1}; do
                 one "$clip" "$codec at the default quality" 36 0 0 --codec $codec
                 one "$clip" "$codec at $rate kbit/s" 33 "$rate" 0 --codec $codec --bitrate "$rate"
                 one "$clip" "$codec at a constant $rate kbit/s" 33 "$rate" 0 --codec $codec --bitrate "$rate" --constant
@@ -109,8 +110,10 @@ for clip in "$@"; do
                 one "$clip" "$codec, the bit rate changed twice" 30 0 0 --codec $codec --bitrate "$rate" --rate-at "30:$((rate * 2))" --rate-at "80:$((rate / 2))"
             done ;;
         yuv420p10le)
-            one "$clip" "hevc Main 10 at the default quality" 36 0 0 --codec hevc --ten-bit
-            one "$clip" "hevc Main 10 at $rate kbit/s" 33 "$rate" 0 --codec hevc --ten-bit --bitrate "$rate"
+            case " ${VT_CODECS:-h264 hevc av1} " in *" hevc "*)
+                one "$clip" "hevc Main 10 at the default quality" 36 0 0 --codec hevc --ten-bit
+                one "$clip" "hevc Main 10 at $rate kbit/s" 33 "$rate" 0 --codec hevc --ten-bit --bitrate "$rate" ;;
+            esac
             one "$clip" "av1 at 10 bits at the default quality" 36 0 0 --codec av1 --ten-bit
             one "$clip" "av1 at 10 bits at $rate kbit/s" 33 "$rate" 0 --codec av1 --ten-bit --bitrate "$rate" ;;
         *) echo "SKIP $(basename "$clip"): pixel format $pix" ;;

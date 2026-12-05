@@ -50,8 +50,8 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **HDMI 2.0**: above 340 MHz (4K at 60 Hz), any pixel clock, and an HDMI monitor found without its hot-plug pin | 0.30.0 | always on | one PC, one 4K monitor: 3840 x 2160 at 60 Hz, checked by the monitor's own status, not yet by eye |
 | **Scaled and HiDPI modes** | 0.30.0 | always on with `display-modes=1` | one PC: a "looks like 1504 x 846" desktop on the 4K monitor, minutes |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded and encoded, for a program that has a Metal device | in the repository, not in a release's archive: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 49 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways (H.264 and H.265); Google Chrome 158 playing the clips, encoding with WebCodecs, in a call (H.264 and H.265); AV1 encoding by the project's test program only; minutes |
-| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). AV1 at a bit rate: 0.30.0's patch to Mesa. A release's own Mesa decodes AV1; the rest takes a Mesa built with the codecs | `--video` (`media=1`), and for all but AV1 decode a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
+| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded and encoded, for a program that has a Metal device | AV1: 0.30.0, in the archive's Metal bundle. H.264 and H.265: in the repository, in no release's archive (a Metal bundle built with them) | `--video`; for H.264 and H.265 a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 49 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways (H.264 and H.265); Google Chrome 158 playing the clips, encoding with WebCodecs, in a call (H.264 and H.265); AV1 encoding by the project's test program only; with 0.30.0's own bundle AV1 both ways and Chrome playing AV1; minutes |
+| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). AV1 encode, also at a bit rate: 0.30.0. A release's own Mesa has AV1 (0.29.0's decodes it only); H.264 and H.265 take a Mesa built with them | `--video` (`media=1`), and for H.264 and H.265 a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
 ([CHANGELOG.md](CHANGELOG.md)).
@@ -106,8 +106,9 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
 - A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
   log. Also known to be missing for programs: writing an sRGB texture from a kernel, tiled textures (and, in the
   releases so far, binary archives).
-- **macOS's own video decoding and encoding (VideoToolbox) use the card only with a Metal bundle built for it**,
-  which no release is yet. VideoToolbox takes a decoder or encoder plug-in in its folders from Apple alone (it
+- **macOS's own video decoding and encoding (VideoToolbox) use the card for AV1 since 0.30.0, and for H.264 and
+  H.265 only with a Metal bundle built for them**, which no release's is: a release carries nothing of H.264 or
+  H.265. VideoToolbox takes a decoder or encoder plug-in in its folders from Apple alone (it
   checks the signature), so they are registered inside each process by the Metal bundle, for a process that gets a
   Metal device ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#videotoolbox)). What follows from that and from how
   they are built:
@@ -134,12 +135,14 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
     QuickTime Player, AVFoundation's players and exporters, screen recording, H.265 with alpha and Dolby Vision
     (VideoToolbox puts its own layer over whatever decodes or encodes H.265, now these), interlaced H.264, long
     playing or recording, a sleep while a session is open, encoding without the HuC firmware;
-  - the bundle holds FFmpeg's libraries (LGPL) and a Mesa of its own built with H.264 and H.265
+  - the video part holds FFmpeg's libraries (LGPL) and a Mesa of its own. A release's is built for AV1 alone
+    (`VT_CODECS=av1`: FFmpeg without its H.264 and H.265 decoders and encoders, Mesa with the codecs it builds
+    by default). One built from the repository for all three has H.264 and H.265 in both
     (`ANV_VIDEO_CODECS=all`), which Mesa leaves out by default for the patent licences they may need
     ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
 - **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
   decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 at a bit rate (the
-  project's addition to Mesa, since 0.30.0; through a Mesa built with all codecs) was tried with one tile a picture, which is
+  project's addition to Mesa, since 0.30.0) was tried with one tile a picture, which is
   what ffmpeg asks for; with every picture a key picture it runs a sixth over the rate it was given, and its
   pictures are still about a decibel under H.265's at the same rate. ffmpeg's AV1 encoder with B-pictures (its
   default: say `-bf 0`) writes a stream in which a third of the pictures is never shown, with this work as

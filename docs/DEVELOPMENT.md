@@ -494,6 +494,10 @@ are built from `video/` with FFmpeg's source, which this repository does not hol
 build/build_vt.sh out/anv-video/libvulkan_intel.dylib out/vt
 ```
 
+With `VT_CODECS=av1` in front, and a Mesa built without `ANV_VIDEO_CODECS`, the bundle is for AV1 alone and has
+nothing of H.264 or H.265 in it: that is how a release's is built (`VT_CODECS=av1` for `vt_encode.sh` then has
+it try AV1 only).
+
 That builds FFmpeg's two libraries with only the three decoders and the three encoders in them (kept for the
 next run), then `out/vt/ArcXeVideo.bundle` and the test tools `out/vt/arcxe-vt` and `out/vt/arcxe-vtenc`. The
 bundle is not installed by itself; it goes into the Metal bundle, and with that to the machine:
