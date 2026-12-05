@@ -18,9 +18,9 @@
  *   family.int_attributes   bytes and shorts in a vertex buffer that the function reads as floats (not a family's
  *                           row: every device converts them; found by WebGL's conformance tests in a browser)
  *   family.sampler_index    a member of an array of samplers picked when the function runs (likewise found there)
- *   family.tessellation     NOT THERE: the one row of the families that is missing. On the card the test says
- *                           so and checks that such a pipeline is refused with that reason (and not handed to the
- *                           card's compiler as a vertex stage); on a device of Apple's it is passed over
+ *
+ * Tessellation, the row of Common2 that was missing until 2026-12-05, is in the part metal3 (tools/metal/amt_metal3.m,
+ * metal3.tess.*) with what GPU family Metal3 adds.
  *
  * What the families name and is not here yet says so itself when it is asked for, and is listed in
  * docs/HOW-IT-WORKS.md, section 8, "What the device says of itself".
@@ -144,16 +144,6 @@ static NSString *const k_source =
      "        c += texs[m].sample(samps[m], float2(0.75, 0.25)) * (i == 0 ? 1.0 : 0.0);\n"
      "    }\n"
      "    return c;\n"
-     "}\n"
-     "struct PatchPoint { float4 position [[attribute(0)]]; };\n"
-     "struct PatchIn { patch_control_point<PatchPoint> points; };\n"
-     "[[patch(quad, 4)]]\n"
-     "vertex Plain vs_patch(PatchIn in [[stage_in]], float2 uv [[position_in_patch]])\n"
-     "{\n"
-     "    Plain o;\n"
-     "    o.pos = mix(mix(in.points[0].position, in.points[1].position, uv.x), mix(in.points[3].position, in.points[2].position, uv.x), uv.y);\n"
-     "    o.uv = uv;\n"
-     "    return o;\n"
      "}\n"
      "kernel void k_sample(texture2d<float> tex [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],\n"
      "                     sampler s [[sampler(0)]], uint2 gid [[thread_position_in_grid]])\n"
@@ -902,38 +892,6 @@ static bool family_sampler_index(struct amt *t)
     return true;
 }
 
-/* --- tessellation: not there ------------------------------------------------------------------------------------- */
-
-/*
- * The card's driver has no tessellation yet. What it must do with a pipeline descriptor whose vertex function is
- * a post-tessellation one: refuse it, and say that tessellation is why. (The translator makes a tessellation
- * evaluation stage of such a function; drawn with as a vertex stage it would be the card's compiler's to trip
- * over.) When tessellation is there this test is its first: the pipeline state is made, and patches are drawn.
- */
-static bool family_tessellation(struct amt *t)
-{
-    if (t->ref) {
-        amt_skip("tessellation: a test of what the card's driver answers while it has none");
-        return true;
-    }
-    id<MTLLibrary> lib = amt_library(t, k_source, "tessellation");
-    if (!lib)
-        return false;
-    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    NSError *error = nil;
-    d.vertexFunction = [lib newFunctionWithName:@"vs_patch"];
-    d.fragmentFunction = [lib newFunctionWithName:@"fs_green"];
-    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
-    NEED(d.vertexFunction && d.fragmentFunction, "tessellation: a post-tessellation vertex function compiles and is a function of the library");
-    id<MTLRenderPipelineState> pipeline = [t->dev newRenderPipelineStateWithDescriptor:d error:&error];
-    printf("  NOT THERE: tessellation (GPU family Common2). A pipeline of a post-tessellation vertex function: %s\n",
-           pipeline ? "made" : error.localizedDescription.UTF8String);
-    CHECK(!pipeline && error && [error.localizedDescription rangeOfString:@"tessellation"].location != NSNotFound,
-          "tessellation: a pipeline state of a post-tessellation vertex function is refused, and tessellation is the reason given (%s)",
-          pipeline ? "it was made" : error ? error.localizedDescription.UTF8String : "no error");
-    return true;
-}
-
 bool amt_part_family(struct amt *t)
 {
     if (amt_want("family.viewports")) family_viewports(t);
@@ -944,6 +902,5 @@ bool amt_part_family(struct amt *t)
     if (amt_want("family.icb")) family_icb(t);
     if (amt_want("family.int_attributes")) family_int_attributes(t);
     if (amt_want("family.sampler_index")) family_sampler_index(t);
-    if (amt_want("family.tessellation")) family_tessellation(t);
     return true;
 }

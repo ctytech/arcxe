@@ -16,7 +16,8 @@
  *   - a range read from a buffer (executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:) is read when the
  *     call is encoded, from the buffer's contents as the processor sees them then.
  *
- * Patches (drawPatches:) are tessellation, which is not in this driver: such an entry draws nothing.
+ * An entry that draws patches (drawPatches:) draws nothing: tessellation is in the driver since 2026-12-05
+ * (axm_tess.h), but not from an indirect command buffer.
  */
 #import "AXMDriver.h"
 
@@ -93,7 +94,7 @@ static void bind(NSMutableDictionary * __strong *table, id<MTLBuffer> buffer, NS
        baseInstance:(NSUInteger)baseInstance tessellationFactorBuffer:(id<MTLBuffer>)factors
 tessellationFactorBufferOffset:(NSUInteger)factorOffset tessellationFactorBufferInstanceStride:(NSUInteger)stride
 {
-    axm_error_once("indirect command: drawPatches is tessellation, which is not in this driver yet: the entry draws nothing");
+    axm_error_once("indirect command: patches drawn by an entry of an indirect command buffer are not in this driver: the entry draws nothing");
     @synchronized(self) { _kind = AXM_ICB_NONE; }
 }
 - (void)drawIndexedPatches:(NSUInteger)controlPoints patchStart:(NSUInteger)start patchCount:(NSUInteger)count

@@ -42,6 +42,13 @@ struct axm_vk_info {
     uint32_t heap_textures, heap_samplers;  /* how many of each one set may hold that is written while it is bound */
     bool simd_groups;               /* the card can be told how many threads of a kernel run in step, and 32 is one
                                      * of the numbers (Metal's threadExecutionWidth is promised with it) */
+    /* VK_KHR_acceleration_structure and VK_KHR_ray_query: acceleration structures, and functions that send rays
+     * into them (AXMAccel.m) */
+    bool rays;
+    /* VK_EXT_mesh_shader: mesh and task stages (axm_mesh.h), and how much one mesh threadgroup may give: vertices,
+     * primitives, bytes of both together, bytes of memory its threads share, and the bytes of a task's payload */
+    bool mesh;
+    uint32_t mesh_vertices, mesh_primitives, mesh_output_bytes, mesh_shared_bytes, mesh_payload_bytes, mesh_threads, task_threads;
     bool stencil_export;            /* VK_EXT_shader_stencil_export: a fragment shader may give the stencil reference
                                      * (the driver's own pass for Metal's stencil resolve by the depth's sample) */
 };
@@ -299,6 +306,51 @@ void axm_cmd_draw(struct axm_cmd *c, uint32_t vertex_count, uint32_t instance_co
 void axm_cmd_draw_indexed(struct axm_cmd *c, uint32_t index_count, uint32_t instance_count, uint32_t first_index,
                           int32_t vertex_offset, uint32_t first_instance);
 void axm_cmd_draw_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, bool indexed);
+/* threadgroups of a mesh pipeline's first stage (its task stage if it has one): a grid of them, or the grid's three
+ * numbers from a buffer */
+void axm_cmd_draw_mesh(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t z);
+void axm_cmd_draw_mesh_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset);
+
+/* --- acceleration structures (AXMAccel.m) -------------------------------------------------------------------- */
+
+/* One on the card: Vulkan's object, the memory it lies in, and its address (what an instance names it by). */
+struct axm_accel {
+    VkAccelerationStructureKHR as;
+    struct axm_buffer storage;
+    uint64_t address, size;
+    bool top;                       /* of instances (else of triangles or boxes) */
+};
+/* What one is built of. A geometry of triangles or of bounding boxes: where its data lies on the card. */
+struct axm_accel_geometry {
+    bool boxes, opaque;
+    uint64_t data, stride;          /* the vertices, or the boxes (two corners of three floats each) */
+    VkFormat vertex_format;
+    uint32_t max_vertex;
+    uint64_t indices;               /* 0: none */
+    uint32_t index_bytes;           /* 2 or 4 */
+    uint64_t transform;             /* 0: none; else a matrix of three rows of four floats */
+    uint32_t count;                 /* triangles, or boxes */
+};
+struct axm_accel_build {
+    bool top;
+    uint32_t ngeometry;             /* (not top) */
+    const struct axm_accel_geometry *geometry;
+    uint64_t instances;             /* (top) where Vulkan's instance records lie, 64 bytes each */
+    uint32_t instance_count;
+    bool refit;                     /* built so that it can be refitted; or, in a build command, a refit */
+    bool fast_build;
+};
+/* How large one built of this will be at most, and how much scratch a build and a refit want. 0, or -1. */
+int  axm_accel_sizes(const struct axm_accel_build *b, uint64_t *size, uint64_t *build_scratch, uint64_t *refit_scratch);
+int  axm_accel_create(struct axm_accel *a, uint64_t size);
+void axm_accel_destroy(struct axm_accel *a);
+/* Builds dst (from: NULL; or what is refitted into dst, which may be dst itself). */
+void axm_cmd_accel_build(struct axm_cmd *c, const struct axm_accel_build *b, const struct axm_accel *dst, const struct axm_accel *from,
+                         uint64_t scratch);
+void axm_cmd_accel_copy(struct axm_cmd *c, const struct axm_accel *from, const struct axm_accel *to, bool compact);
+/* How large a compacted copy of one would be, written as a number of 32 or 64 bits into a buffer. false if the
+ * card gave no query for it. */
+bool axm_cmd_accel_compacted_size(struct axm_cmd *c, const struct axm_accel *a, VkBuffer buffer, uint64_t offset, bool wide);
 
 /* --- compute ------------------------------------------------------------------------------------------------- */
 void axm_cmd_push_constants(struct axm_cmd *c, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
@@ -326,6 +378,17 @@ struct axm_blend {
 struct axm_render_pipeline_desc {
     const uint32_t *vs, *fs;        /* SPIR-V; fs may be NULL: nothing is shaded, only depth and stencil written */
     size_t vs_bytes, fs_bytes;
+    /* Tessellation (axm_tess.h): the control and the evaluation stage between the two, and how many control points
+     * a patch has. tes NULL: none; the topology is then the draw's, else it is patches. */
+    const uint32_t *tcs, *tes;
+    size_t tcs_bytes, tes_bytes;
+    uint32_t patch_points;
+    /* Mesh shaders (axm_mesh.h): the mesh stage in the vertex stage's place (then vs is NULL and nothing is read
+     * from vertex buffers), and the task stage before it if the pipeline has an object function. Each stage's
+     * threadgroup size, which Metal gives with the draw, is the module's three specialization constants 0 to 2. */
+    const uint32_t *mesh, *task;
+    size_t mesh_bytes, task_bytes;
+    uint32_t mesh_local[3], task_local[3];
     VkPipelineLayout layout;
     uint32_t ncolor;
     VkFormat color_formats[AXM_MAX_COLOR];

@@ -399,11 +399,30 @@ pub extern "C" fn nvmtl_lower_mesh2(
     };
     let ll = match text(ll, "ll") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
     let entry = match text(entry, "entry") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
-    let link = match mode { 0 => Link::Direct, 1 => Link::Object, 2 => Link::Indirect, _ => { set_err("mode must be 0|1|2"); return -1; } };
-    if link != Link::Direct && cap == 0 { set_err("a linked mesh needs a threadgroup cap > 0"); return -1; }
+    // ArcXe (2026-12-05): mode 3, Link::Local (mesh_lower.rs): the kernels of a mesh function and, if obj_ll is given,
+    // of its object function for a consumer that runs them as the card's own stages. layout[8] is then the object's
+    // payload length in bytes. WAS: modes 0 to 2 only.
+    let link = match mode { 0 => Link::Direct, 1 => Link::Object, 2 => Link::Indirect, 3 => Link::Local, _ => { set_err("mode must be 0|1|2|3"); return -1; } };
+    if link != Link::Direct && link != Link::Local && cap == 0 { set_err("a linked mesh needs a threadgroup cap > 0"); return -1; }
     let mut obj: Option<(String, String)> = None;
+    let mut local_payload = 0u32;
     let rs = match link {
         Link::Direct => 0,
+        Link::Local => {
+            let mp = match payload_len(&ll, &entry) { Ok(n) => n, Err(e) => { set_err(&e); return -1; } };
+            if obj_ll.is_null() {
+                if mp != 0 { set_err(&format!("mesh {entry} reads a {mp}-byte payload but is drawn without an object stage")); return -1; }
+            } else {
+                if out_o.is_null() || out_o_len.is_null() { return -1; }
+                let ol = match text(obj_ll, "obj_ll") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
+                let oe = match text(obj_entry, "obj_entry") { Ok(s) => s, Err(e) => { set_err(&e); return -1; } };
+                let op = match payload_len(&ol, &oe) { Ok(n) => n, Err(e) => { set_err(&e); return -1; } };
+                if mp > op { set_err(&format!("mesh {entry} reads a {mp}-byte payload but object {oe} declares {op}")); return -1; }
+                local_payload = op;
+                obj = Some((ol, oe));
+            }
+            0
+        }
         Link::Indirect => {
             match payload_len(&ll, &entry) { Ok(0) => {}, Ok(n) => { set_err(&format!("mesh {entry} reads a {n}-byte payload but is drawn without an object stage")); return -1; }, Err(e) => { set_err(&e); return -1; } }
             record_stride(0)
@@ -421,9 +440,12 @@ pub extern "C" fn nvmtl_lower_mesh2(
     };
     let m = match lower_mesh_linked(&ll, &entry, link, rs, cap) { Ok(m) => m, Err(e) => { set_err(&e); return -1; } };
     let o_text = match &obj {
-        Some((ol, oe)) => match lower_object(ol, oe, &m.layout, m.tr, rs) { Ok(t) => Some(t), Err(e) => { set_err(&e); return -1; } },
+        Some((ol, oe)) => match if link == Link::Local { lower_object(ol, oe, &m.layout, LOCAL_RECORD, 0) } else { lower_object(ol, oe, &m.layout, m.tr, rs) } {
+            Ok(t) => Some(t), Err(e) => { set_err(&e); return -1; }
+        },
         None => None,
     };
+    let rs = if link == Link::Local { local_payload } else { rs };
     let give = |text: String, o: *mut *mut u8, ol: *mut usize| {
         let mut v = text.into_bytes(); v.push(0);
         hand_out(v, o, ol);

@@ -3295,7 +3295,7 @@ otherwise. "Not there" means the call answers nil or does nothing, and says so i
 
 | Metal | There | Not there | Tested by |
 |---|---|---|---|
-| **Device** | found through Metal's loader; name, vendor name ("Intel"), registry ID, location, memory sizes; headless (to every process but the test program that asks otherwise for itself: [section 9](#what-a-compositor-asks-beyond-core-animations-renderer)); `supportsTextureSampleCount:` (1, 2, 4, 8), `isDepth24Stencil8PixelFormatSupported` (yes), `supportsBCTextureCompression` (yes), `supports32BitFloatFiltering` (yes), `supports32BitMSAA` (yes), `readWriteTextureSupport` (tier 2), `areProgrammableSamplePositionsSupported` (yes), `maxThreadsPerThreadgroup` (1024 each way), `maxBufferLength` (1024 MiB), `getDefaultSamplePositions:`, `heapBufferSizeAndAlignWithLength:`, `heapTextureSizeAndAlignWithDescriptor:`, `minimumLinearTextureAlignmentForPixelFormat:` (16) | **`supportsFamily:` answers no to every family** ([below](#what-the-device-says-of-itself)); ray tracing, function pointers, dynamic libraries, texture LOD queries, barycentric coordinates, raster order groups, counters, sparse textures: all answered "no" | devices, caps |
+| **Device** | found through Metal's loader; name, vendor name ("Intel"), registry ID, location, memory sizes; headless (to every process but the test program that asks otherwise for itself: [section 9](#what-a-compositor-asks-beyond-core-animations-renderer)); `supportsTextureSampleCount:` (1, 2, 4, 8), `isDepth24Stencil8PixelFormatSupported` (yes), `supportsBCTextureCompression` (yes), `supports32BitFloatFiltering` (yes), `supports32BitMSAA` (yes), `readWriteTextureSupport` (tier 2), `areProgrammableSamplePositionsSupported` (yes), `maxThreadsPerThreadgroup` (1024 each way), `maxBufferLength` (1024 MiB), `getDefaultSamplePositions:`, `heapBufferSizeAndAlignWithLength:`, `heapTextureSizeAndAlignWithDescriptor:`, `minimumLinearTextureAlignmentForPixelFormat:` (16) | the Apple families and Metal4 (`supportsFamily:` says yes to Common1 to Common3, Mac2 and, since 2026-12-05, Metal3: [below](#what-the-device-says-of-itself)); dynamic libraries, barycentric coordinates, pull-model interpolation, counters, sparse textures, rasterization rate maps, vertex amplification: all answered "no" | devices, caps |
 | **Command queue and buffer** | status at every step, `error`, scheduled and completed handlers (once each, in the order added, on a dispatch queue of the queue's own and never on the thread that commits; on the program's queue after `setCompletionQueue:`, as on Apple's device), `waitUntilScheduled`, `waitUntilCompleted`, `enqueue` (a queue's buffers run in the order they were enqueued, whatever the order of the commits), retained references, GPU start and end times, commits from several threads, several queues; a completed handler may wait for a later command buffer of its queue (on Apple's own device that waits for ever); **`presentDrawable:`**, `presentDrawable:atTime:` and `presentDrawable:afterMinimumDuration:`: the drawable is told when the command buffer has completed without an error, before the completed handlers ([below](#how-a-layer-gets-its-drawables)) | error options (which encoder failed) | blit.cb.*, gaps.handler_waits (the card only), layer.basic, layer.present, server.queues |
 | **Events** | `newSharedEvent`, `newSharedEventWithHandle:`, `newSharedEventWithMachPort:` (Metal's own object, which is IOSurface's: its value, listeners, a handle, a port; it crosses to another process by its port or with a surface); `newEvent`; in a command buffer `encodeSignalEvent:value:` (given when the card has done what stands before it; never lowers an event) and `encodeWaitForEvent:value:` (what stands behind it, and the queue's later command buffers, wait) ([section 9](#what-a-compositor-asks-beyond-core-animations-renderer)) | a signal or wait inside an encoder (Metal has none either) | server.event.* |
 | **A lost device** | a command buffer whose shader does not end: status Error, `MTLCommandBufferErrorTimeout`, after the kext's five seconds, or after the 640 ms the card's firmware gives a job that will not make way when another process waits for the engine; everything after it in the process: `MTLCommandBufferErrorAccessRevoked`, at once; a process that draws meanwhile does not notice | getting the device back in the same process: the Vulkan device is lost for good, so is the Metal device | lost |
@@ -3303,16 +3303,16 @@ otherwise. "Not there" means the call answers nil or does nothing, and says so i
 | **Texture** | 1D, 1D array, 2D, 2D array, cube, cube array, 3D, 2D multisample; mip levels; **a new texture reads as zeroes** (not one in blocks, and not one a program places in a heap itself); usage render target, shader read, shader write, pixel format view; `replaceRegion:` and `getBytes:` for any region, level, slice and depth plane; views of other levels, slices, type and pixel format (`newTextureViewWithPixelFormat:...`) and with a swizzle; a swizzle in the descriptor; textures of a heap; **a texture on a buffer's memory** (`newTextureWithDescriptor:offset:bytesPerRow:`) and **on an IOSurface** (`newTextureWithDescriptor:iosurface:plane:`), both with an image of their own that is kept in step ([below](#heaps-late-store-actions-and-the-other-pieces)), and two textures on one surface are one image; **a surface's own pages are given to the card**, which copies the image into them as the last command of a command buffer that wrote it, and copies them into the image before a command buffer that reads the texture, **but only if the surface's seed has moved** since it last did ([section 9](#the-cost-of-a-frame)); the texture of a layer's drawable says `isFramebufferOnly` as the layer does; a texture made without a usage (`MTLTextureUsageUnknown`) is for every use and says so (its `usage` reads 0x17, as on Apple's device); `gpuResourceID`; **texture buffers** (`MTLTextureTypeTextureBuffer`: a view of a buffer's own memory, nothing copied; on a buffer or made by the device; [below](#a-game-through-vulkan)) | multisample arrays, an array of texture buffers as one argument, a texture buffer named by an argument buffer, shared textures, sparse, memoryless, lossy compression; a texture on a buffer or a surface shares no memory with it while the card draws | texture.*, blit.cpu.*, blit.t2t.*, gaps.tex1d, gaps.tex1d_array, gaps.cube_array, gaps.swizzle, every.linear_texture, every.iosurface, every.usage_unknown, gaps.new_texture_zero (the card only), layer.*, server.surface.seed, apps.texels |
 | **Pixel formats** | the 64 of `axm_formats.h`: every 8, 16 and 32-bit R, RG and RGBA format (unorm, snorm, uint, sint, float), A8, BGRA8, the sRGB forms of RGBA8 and BGRA8, RGB10A2 (unorm, uint), BGR10A2, RG11B10Float, RGB9E5Float, BC1 to BC7, Depth16, Depth32Float, Stencil8, Depth24Unorm_Stencil8, Depth32Float_Stencil8, and X32_Stencil8 / X24_Stencil8 as views. What the card can do with each (sample, filter, render, write from a kernel, resolve) is asked of the card when a texture is made, and a texture it cannot make is refused with the reason | the packed 16-bit formats, R8/RG8 sRGB, ASTC, ETC2/EAC, PVRTC (the card has none of the three), the extended-range and YUV formats | texture.format.* and gaps.format.* (all 64; the two stencil views through the formats they are views of), blit.buftex.*, blit.ds.* |
 | **Sampler state** | nearest and linear, the three mip filters, every address mode (clamp to edge, mirror clamp to edge, repeat, mirror repeat, clamp to zero, clamp to border colour with its three colours), LOD clamps, anisotropy up to 16 (for a state whose two filters are linear: with a nearest filter the state reads texels, as on Apple's device where a footprint is round), every compare function; **coordinates in pixels** (`normalizedCoordinates = NO`), in fragment functions and kernels; samplers a shader declares itself (`constexpr sampler`), coordinates in pixels included | the LOD clamps given with a `set...SamplerState:lodMinClamp:lodMaxClamp:` call (ignored); a border colour for integer textures; one border colour per direction; more than 255 different states with coordinates in pixels in a process | texture.sampler_*, texture.sampler_anisotropy_filters, gaps.sampler_pixel.* |
-| **Library and function** | Metal's own objects: from source, from a `.metallib`'s data or file, the default library of a bundle, stitched libraries; vertex, fragment and kernel functions, translated when a pipeline first wants them; **function constants** (`newFunctionWithName:constantValues:`, by index and by name, and through a function descriptor); what a function says of its attributes and constants; a function the translator cannot translate is still a function of the library and says why when a pipeline is made of it | binary archives, dynamic libraries, visible functions and function tables | every part, every.constants, gaps.metallib |
+| **Library and function** | Metal's own objects: from source, from a `.metallib`'s data or file, the default library of a bundle, stitched libraries; vertex, fragment and kernel functions, translated when a pipeline first wants them; **function constants** (`newFunctionWithName:constantValues:`, by index and by name, and through a function descriptor); what a function says of its attributes and constants; a function the translator cannot translate is still a function of the library and says why when a pipeline is made of it; visible functions linked by name; **function tables** that the program fills when it runs, and **binary archives** ([Metal 3](#metal-3)) | dynamic libraries; functions added to a pipeline state that is made already; intersection function tables | every part, every.constants, gaps.metallib; apps.linked; metal3.functions.*, metal3.archive |
 | **What a pipeline says of its arguments** | `MTLRenderPipelineReflection` and `MTLComputePipelineReflection` with the pipeline state: bindings and the older arguments, name, kind, index, access, whether the function uses it, the layout of a buffer's struct (members, offsets, types, arrays), a texture's kind, threadgroup memory; the entry "vertexBuffer.n" for each buffer of the vertex descriptor that an attribute the function reads lies in, as Apple's device adds it; an argument buffer's struct, and `newArgumentEncoderWithBufferIndex:` of a function | | every.reflection, argbuf.layout |
 | **Arguments of a function** | 31 buffers, 128 textures and 16 samplers per stage, each stage with slots of its own; buffer offsets; bytes given with the call (`set...Bytes:`); a slot a program left empty reads zeroes (a buffer of zeroes, a texture of one texel); **an array of textures as one argument**, read or written, each thread or fragment picking its member; **an array of samplers as one argument**, its member named by a constant or picked when the function runs (since 2026-11-29: each member is a sampler of its own to the module, and a pick is a sample of each member and a choice among them, [below](#a-browsers-gpu-process-on-the-card)); **argument buffers** ([below](#argument-buffers)): textures of every kind, samplers, arrays of both, pointers to buffers and plain values in a struct that is one buffer argument, in vertex and fragment functions and kernels, filled by an `MTLArgumentEncoder` or with `gpuResourceID` and `gpuAddress` written by the program, nested and as arrays indexed by the function; `useResource:` and `useHeap:` | `[[color(n)]]` as input (framebuffer fetch) | bind.*, caps.samplers16, caps.textures31, every.texture_array, argbuf.* |
-| **Render pipeline state** | vertex descriptor with 31 attributes, the 53 vertex formats of `axm_formats.h`, buffer slots up to 30, steps per vertex, per instance with a rate, and constant; 8 colour attachments, each with its own blending (every factor, blend colour and second source included, every operation) and write mask; depth and stencil formats; sample count; alpha to coverage; alpha to one; a pipeline of a vertex function alone | tessellation, layered rendering, vertex amplification, tile and mesh pipelines, indirect command buffers | bind.layouts, caps.attributes31, raster.blend_*, raster.mrt_*, gaps.alpha_to_one |
+| **Render pipeline state** | vertex descriptor with 31 attributes, the 53 vertex formats of `axm_formats.h`, buffer slots up to 30, steps per vertex, per instance with a rate, and constant; 8 colour attachments, each with its own blending (every factor, blend colour and second source included, every operation) and write mask; depth and stencil formats; sample count; alpha to coverage; alpha to one; a pipeline of a vertex function alone; **tessellation** (a post-tessellation vertex function, the factors, patches) and **mesh pipelines** (a mesh function, alone or behind an object function): [Metal 3](#metal-3) | vertex amplification, tile pipelines; patches drawn with their arguments in a buffer or by an entry of an indirect command buffer; what a mesh's primitive may carry beside its own values (a layer, a viewport, "culled", a primitive ID) | bind.layouts, metal3.tess.*, metal3.mesh.*, caps.attributes31, raster.blend_*, raster.mrt_*, gaps.alpha_to_one |
 | **Render pass and encoder** | colour, depth and stencil attachments by level, slice or depth plane; load and store actions, **also given late** (`setColorStoreAction:` and the like, for a pass that left them unknown); clear values for float, signed and unsigned formats; resolve of multisampled colour (average), depth (first sample, minimum, maximum) and stencil (first sample, or **the sample the depth filter chose**), also with "store and resolve"; **programmable sample positions**; **visibility results** (boolean and counting, up to 1024 in a pass); depth-stencil states (every compare function and stencil operation, masks, front and back, reference values); viewport, scissor, cull mode, winding, depth bias, depth clip mode, fill mode, blend colour; points, lines, line strips, triangles, triangle strips (a strip restarts at the highest index); instances with a first instance; 16 and 32-bit indices with a base vertex; draws with their arguments in a buffer; **a memory barrier inside a pass** (`memoryBarrierWithScope:afterStages:beforeStages:`, `textureBarrier`): a draw may then read the pass's own colour attachment through a texture, as Core Animation's renderer does ([section 9](#the-compositors-part-played-by-the-test-program)) | more than one viewport (the first is used), parallel encoders, rasterization rate maps, a stride given with the draw | raster.*, bind.indexed, bind.indirect, gaps.resolve_depth, gaps.resolve_stencil, every.store_late, every.sample_positions, every.visibility, gaps.target_read (the card only) |
 | **Compute** | pipeline states of a kernel; `dispatchThreadgroups:`, `dispatchThreads:` (threadgroups of unequal sizes at the edges), the number of groups from a buffer, **also one the card itself wrote** earlier in the command buffer; buffers, textures read, sampled, written and read-written (the 18 formats of tier 2), samplers; threadgroup memory (`setThreadgroupMemoryLength:`); atomics; 64-bit integers, half floats; `threadExecutionWidth` 32, and **the 32 threads of a SIMD group run in step** for a kernel that uses `simdgroup_barrier` or the `simd_` and `quad_` functions; 1024 threads in a group; **a kernel's stage input** (`stageInputDescriptor` of the compute pipeline descriptor: a struct per thread read from buffers by format, offset and stride, per thread along x or y or the same for all) | a stage input read through an index buffer, and a `setStageInRegion:` that does not begin at the grid's origin | compute.*, gaps.indirect_gpu, gaps.simd_groups, every.stage_in |
 | **Blit** | texture to texture (regions, levels, slices, faces, depth planes, whole textures laid level on level, multisampled textures), buffer to buffer, buffer to texture and back with row and image lengths and the depth and stencil options, `fillBuffer:`, `generateMipmapsForTexture:`, `synchronizeResource:` and `optimizeContents...` (nothing to do) | counters, indirect command buffers | blit.*, texture.mip_generate*, every.msaa_blit |
 | **Heap** | `newHeapWithDescriptor:` (automatic and placement, private or shared storage): one allocation on the card that buffers and textures are placed in; `size`, `usedSize`, `maxAvailableSizeWithAlignment:`; a resource gives its range back when it goes, or when it is made aliasable | sparse heaps, purgeable states | every.heap |
 | **Drawables** | a `CAMetalLayer` on the device: `nextDrawable`, the drawable's texture on the layer's IOSurface, presenting, presented handlers; `framebufferOnly` and not; BGRA8Unorm, BGRA8Unorm_sRGB, RGBA16Float, RGB10A2Unorm, BGR10A2Unorm; any size; a colour space on the layer. The frame is in the surface, written there by the card, when the command buffer completes ([below](#how-a-layer-gets-its-drawables)) | the extended-range formats (`BGRA10_XR` and the like); a residency set for the layer (it asks only a device of Apple's sixth family); presenting when the command buffer is scheduled, with the layer waiting on the drawable's shared event (the driver has events now, but tells the drawable at completion as before) | layer.*, and on a screen `arcxe-metal --window` |
-| **Not there at all** | | fences (accepted, nothing done), counters, residency sets, acceleration structures, I/O command queues, the Metal 4 interface (`MTL4...`) | |
+| **Not there at all** | | fences (accepted, nothing done), counters, residency sets, the Metal 4 interface (`MTL4...`). (Acceleration structures and ray tracing, and I/O command queues, are there since 2026-12-05: [Metal 3](#metal-3)) | |
 
 Three things about the card that a program may notice, none of them a difference from what Metal defines. An sRGB
 texture read in a shader is up to 0.0012 away from the exact curve (Apple's M4: 0.00012); a line strip does not
@@ -3371,8 +3371,9 @@ the driver (arrays of textures, cube arrays, sampler comparison, occlusion queri
 indirect draws, store and resolve); Common3 adds layered rendering, raster order groups, several viewports and
 stencil feedback; Mac2 all of those and texture barriers.
 
-**The answer now: yes to Common1, Common2, Common3 and Mac2** (and to Mac1, which the headers no longer name
-and programs still ask), no to every Apple family, to Metal3 and to Metal4. What changed is not the principle
+**The answer since 2026-11-29: yes to Common1, Common2, Common3 and Mac2** (and to Mac1, which the headers no
+longer name and programs still ask), no to every Apple family and to Metal4; **and since 2026-12-05 yes to Metal3**
+([Metal 3](#metal-3), below, which also brought tessellation, the row that was missing here). What changed is not the principle
 but what was learned of how the question is used. A program does not ask a family to find out about one
 feature; it asks it to decide whether to use the device at all. ANGLE's Metal backend, which is what a browser
 draws WebGL and its own pages with, asks `MTLGPUFamilyApple7`, then `MTLGPUFamilyMac2`, and after two noes
@@ -3383,7 +3384,7 @@ card](#a-browsers-gpu-process-on-the-card)). The rows of the three families, wit
 | Row (edition of 2020-10-21) | Family | In the driver | The evidence |
 |---|---|---|---|
 | Arrays of textures, cube map arrays, sampler comparison, counting occlusion queries, base vertex and instance, indirect draws, combined store and resolve, threadgroups of unequal sizes, texture swizzle, read-write textures | Common2 | yes, since the stages that brought them | every.texture_array, gaps.cube_array, texture.sampler_compare, every.visibility, bind.indexed, bind.indirect, raster.msaa_store_resolve, compute.threads, gaps.swizzle, compute.tex_rw |
-| **Tessellation** | Common2 | **no**: a pipeline descriptor that names a post-tessellation vertex function is refused with the reason, `drawPatches:` draws nothing and says so | |
+| **Tessellation** | Common2 | yes, since 2026-12-05 ([Metal 3](#metal-3)); until then a pipeline descriptor that named a post-tessellation vertex function was refused with the reason. Not there: patches drawn with their arguments in a buffer | metal3.tess.* |
 | Indirect command buffers | Common2 | **as far as the processor fills them**, since 2026-11-29 (`metal/driver/AXMIndirect.m`): the list is kept as it was given, an object per entry, and the encoder that executes a range encodes each entry as the draw or dispatch it is, with the entry's own pipeline state and buffers or the encoder's (`inheritPipelineState`, `inheritBuffers`); reset, copy and optimize of the blit encoder do their work when they are encoded; a range read from a buffer is read then too. **Not there**: a list that a function fills on the card (an argument of type `command_buffer` is not translated, and the pipeline state is refused with that reason), and entries that draw patches | family.icb |
 | Layered rendering | Common3 | yes, since 2026-11-29: a pass with `renderTargetArrayLength` draws into that many slices of an array, faces of a cube or planes of a 3D texture, from the attachment's slice on; the vertex function names the layer | family.layered |
 | Several viewports and scissors | Common3 | yes, since 2026-11-29: up to 16; how many is the encoder's to say, so both are dynamic state "with count"; a viewport that was given no scissor is cut to the pass's area | family.viewports |
@@ -3392,13 +3393,11 @@ card](#a-browsers-gpu-process-on-the-card)). The rows of the three families, wit
 | Texture barriers | Mac2 | yes: `textureBarrier` and `memoryBarrierWithScope:` (section 9) | gaps.target_read |
 | The LOD clamps given with the call that binds a sampler | (every family: Common1's "sampler LOD clamp") | yes, since 2026-11-29: a pair of clamps makes a sampler state of its own, once, kept by the state it was made from. ANGLE binds every sampler this way | family.lod_clamp_bind |
 
-So one row of Common2 is missing, tessellation, and of another the half that needs the card to write the list;
-and the claim is made all the same: a "no" keeps every browser off the card, and a program that does use what
-is missing is told so at the call, in the log, as with everything this driver has not. Tessellation is the next
-work on the Metal driver ([DEVELOPMENT.md](DEVELOPMENT.md), "What is left"): the translator already turns a
-post-tessellation vertex function into a tessellation evaluation stage, and the driver has to make the two
-stages before it (a vertex stage that hands the control points on, and a control stage that reads the factors
-from the program's buffer).
+So, until 2026-12-05, one row of Common2 was missing, tessellation, and of another the half that needs the card
+to write the list (which is missing still); and the claim was made all the same: a "no" keeps every browser off the card, and a program that does use what
+is missing is told so at the call, in the log, as with everything this driver has not. (Tessellation was then the next
+work on the Metal driver, and came with Metal 3: the translator turns a post-tessellation vertex function into a
+tessellation evaluation stage, and the driver makes the two stages before it.)
 
 **WindowServer is still told Common1 alone.** Everything about the desktop was seen with that answer. Core
 Animation's renderer chooses other functions for a device of family Mac2: with the claim, the test program's
@@ -3407,7 +3406,8 @@ state is refused; the function was `Tc33Xh_Isrc`, which the translator cannot tr
 load ... to Vector(Half, 4)": a half4 read through a pointer to a struct of other types). Until that is fixed
 in the translator and the compositor part has run with the claim, WindowServer, and the three parts of the test
 program that play its part (compositor, server, pipe), keep the old answer. `ARCXE_METAL_FAMILY=common1` in a
-process's environment gives any process that answer, `ARCXE_METAL_FAMILY=mac2` gives WindowServer the new one,
+process's environment gives any process that answer, `ARCXE_METAL_FAMILY=mac2` gives WindowServer the one of
+2026-11-29 (and any other process the answers of before Metal 3), `ARCXE_METAL_FAMILY=metal3` gives it today's,
 and `ARCXE_METAL_NO_FAMILY=1` makes the device answer no to Common1 as well, so that what a program does
 differently can be seen.
 
@@ -3455,6 +3455,124 @@ pass of every sample count it announces (2, 4, 8), a fragment function with 16 s
 a vertex function with 31 attributes, four threadgroups of 32 x 32 threads, a buffer of 64 MiB filled by the card.
 The limits behind those are Apple's for every family (31 vertex attributes, 31 buffers, 16 samplers per function,
 31 textures in the lowest family and 128 in the newer ones); the driver's own are 31, 31, 16 and 128.
+
+### Metal 3
+
+Since 2026-12-05 `supportsFamily:` says yes to `MTLGPUFamilyMetal3`, and the driver has what the yes is taken for.
+The test program's part `metal3` (`tools/metal/amt_metal3.m`, 165 checks) passes on the A750 and on Apple's M4.
+
+**What the family is.** Nothing that could be read says it feature by feature. The "Metal Feature Set Tables" of
+23 October 2026 have a column "Metal 3 & 4" that names a programming model, and for each feature the first Apple
+hardware family; no column for a family a card of another maker can be of. Apple's forum has an Apple engineer's
+answer that the name "is mostly marketing terminology for a set of the latest Metal features", and that a program
+should ask the Apple or Mac families. And Metal's own base class does not answer the question from features at
+all: `-[_MTLDevice supportsFamily:]` looks the family up in a list that `initGPUFamilySupport` fills from the
+kind of device (`getSupportedFamilies(MTLDeviceFeatureProfile)`). What decides is how the answer is used: a program
+asks Metal3 where there is no question of its own to ask, which is mesh shaders above all, and then goes on to
+`supportsRaytracing`, `supportsFunctionPointers` and the like for the rest. Every Mac that Apple says has Metal 3
+(Apple's own chips, the AMD cards of 2017 and later, Intel's UHD 630 and Iris Plus) has what the table below
+lists. So the claim is made when the device has it, each row with a test that passes on both machines:
+
+| What a Metal 3 card has | In the driver | The evidence |
+|---|---|---|
+| Tessellation (Common2's row, missing here until now) | `metal/driver/axm_tess.h`: a vertex and a control stage made for each pipeline, before the translator's evaluation stage | metal3.tess.quad, .inside, .partition, .triangle, .steps, .data, .indexed, .patch_index, .winding |
+| Mesh shaders: a mesh function, alone or behind an object function | `axm_mesh.h`: the two functions, lowered by the translator to kernels, made the card's own mesh and task stages | metal3.mesh.cells, .indirect, .object |
+| Ray tracing, in kernels and in render functions (`supportsRaytracing`, `supportsRaytracingFromRender`) | `AXMAccel.m`: acceleration structures that the card's driver builds on the card; the translator makes ray queries of Metal's intersector and intersection query | metal3.ray.primitive, .query, .instances, .fragment, .refit, .compact |
+| Function pointers, in kernels and in render functions (`supportsFunctionPointers`, `...FromRender`) | `AXMFunctions.m`: a visible function table is a buffer of numbers, and a lookup a choice among the functions the pipeline linked | metal3.functions.compute, .render |
+| Binary archives | `AXMArchive.m`: the list of the pipelines added, in a file of the driver's own | metal3.archive |
+| Fast resource loading (I/O command queues) | Metal's own classes, which need nothing of a driver but buffers and textures | metal3.io |
+| A fragment's primitive ID; which level a sample would read (`supportsQueryTextureLOD`) | the translator; the card has both | metal3.primitive_id, metal3.query_lod |
+| Argument buffers of tier 2 | as before ([Argument buffers](#argument-buffers)); the device now says so | argbuf.nested, .indexed, .written, .direct |
+
+**Tessellation.** Metal has one function for it, the post-tessellation vertex function, and says everything else
+with the pipeline descriptor, the vertex descriptor, the encoder and the draw. Vulkan has three stages. The
+translator makes the last, the evaluation stage, of Metal's function; the driver makes the two before it as SPIR-V,
+for each pipeline state (`axm_tess.h`, a small writer of modules and the two stages): a vertex stage that hands on
+what it reads (the control points' attributes, and those attributes of the patch that step per instance or not at
+all, so that the card reads them as it reads any vertex data), and a control stage that hands the control points
+on, reads the patch's factors from the program's factor buffer (halves; scaled; held to the pipeline's highest
+factor; made a power of two where the partition mode says so, since Vulkan has no such spacing), reads the data
+that steps per patch from the program's buffers, and gives the patch's number. The evaluation stage is fitted to
+the pipeline: its spacing, its winding, and the patch's number read from the control stage. What the control
+stage is told with a draw is 40 bytes of push constants, and its buffers are a set of its own (the fourth).
+
+What which patch is, was found by asking Apple's device, and is what the tests now hold the card to: the i-th
+patch of a draw reads the factors of patch *start + i*, whatever a patch index buffer says; the patch index
+buffer names the patch whose control points are drawn (without control point indices: the points at N times the
+number; with them: the indices at N times the number), whose data per patch is read, and whose number the
+function is given. The partition mode's default is pow2. With the output winding "clockwise" the triangles of a
+patch whose u runs right and v up on the screen are front faces of a clockwise front-facing winding; this driver
+draws into a viewport that is turned over, so the tessellator is told the other winding. A patch index buffer
+makes the driver put indices together for the card when the draw is encoded, from what the buffers hold then.
+Data per patch is read from a buffer by the control stage itself, so its formats are those written out there:
+floats, halves and 32-bit integers, at offsets and strides that are multiples of 4.
+
+**Mesh shaders.** The card has both stages (Vulkan's mesh and task shaders: Mesa's 67 smoke tests of them pass on
+the A750 under this kext). One difference decides how they are used: a Vulkan mesh shader must say how many
+vertices and primitives it gives before it writes the first, and Metal's mesh function writes them from any
+thread, in any order, and says the primitive count whenever it likes. So what the function gives goes into memory
+of its threadgroup first. The translator lowers a mesh function to a kernel that writes into a "buffer", and an
+object function to a kernel that writes its grid and payload into two; its lowering was written to lay every
+threadgroup's block out in one buffer for a whole draw, which a compute pass then fills and a vertex function
+draws. This project added a link to it, "Local" (`translator/translator/src/mesh_lower.rs`): each threadgroup's
+block begins at 0, the object's record and payload lie at fixed places. The driver translates the kernels and
+changes their SPIR-V (`axm_mesh.h`): the model (a mesh or task shader has a kernel's built-in values), the block's
+buffer made memory the threads of a group share, the payload's buffer made the payload both stages name, and a
+new entry function around the kernel's. In the mesh stage that function has the first thread set the count to
+nothing, every thread run the function and wait, the first thread work out from the indices how many vertices
+there are, every thread say the two counts (Vulkan wants them said by all, alike), and the first thread copy the
+block into the stage's outputs. In the task stage it ends with the grid and the payload. The fragment function's
+inputs are where the translator's vertex function for the block would write them, and what a primitive has is
+marked so in the fragment function's module too. The two threadgroup sizes, which Metal gives with the draw, are
+specialization constants: a Vulkan pipeline for each pair a pipeline state is drawn with.
+
+**Ray tracing.** The translator makes ray queries of Metal's `intersector` and `intersection_query`, so the card
+walks the structure and no function of the program is called for a hit. An acceleration structure is Vulkan's,
+built by the card's driver on the card (`AXMAccel.m`): a primitive structure is a bottom level of triangles or
+bounding boxes, straight from the program's buffers; an instance structure a top level, for which Metal's
+instance descriptors are written anew as Vulkan's records when the build is encoded (the matrix the other way
+round, the mask's low eight bits, the structure by its address), and each instance's user ID into a buffer of the
+structure's own, which is where the translator's functions read it (their binding 31). Sizes, builds, refits,
+copies, the size of a compacted copy and the compacted copy are Vulkan's. A structure is set at a buffer index
+of a stage, and is a binding of the stage's set like any other. Two things the tests showed: an intersection
+query takes an opaque triangle without asking and hands the function a triangle that is not opaque as a
+candidate, on Apple's device as on the card; and the translator started a query into a primitive structure with a
+mask of 0, so that it met nothing (fixed, with a test: `translator/translator/tests/arcxe_metal3.rs`).
+
+**Function tables.** The card calls no function it is handed at run time. With the functions a pipeline's
+descriptor links in hand, the translator makes of every lookup in a table a choice among them, and the table is
+what the choice reads: a buffer of 64-bit numbers, i + 1 for the i-th linked function and 0 for none. A function
+handle is that number; `setFunction:atIndex:` writes it; a table is set at the buffer index the function names
+for it. The translator read such a table only from a module with opaque pointers, which Apple's compiler does not
+write for Metal source: fixed there, with a test.
+
+**Binary archives and fast resource loading.** What is compiled is kept elsewhere here, for every program without
+its asking (the translations in the store on disk, what the card's compiler made in Mesa's cache). So an archive
+is the list of the pipelines that were added to it: adding one makes it once, a pipeline state asked for with
+"fail if it is not in the archive" is made if the list has it, and the archive's file holds the list. Fast
+resource loading needed no code: Metal's base class has the queue, the command buffer and the file handle, and
+they load into this driver's buffers and textures.
+
+**Not there** (each says so when it is asked for): a mesh's point size, clip distances, and what a primitive may
+carry beside its own values (a layer, a viewport, "culled", a primitive ID), which the translator's lowering does
+not take; values of a mesh that are halves, shorts or bytes; an object function's threadgroup memory; more
+primitives to a mesh threadgroup than the card gives (256); patches drawn with their arguments in a buffer;
+intersection functions of the program's own, so bounding boxes are built and never hit; motion, curves, and
+instance descriptors that the card itself writes (their buffer has to be one the processor can read, filled when
+the build is encoded); function tables in argument buffers; functions added to a pipeline state that is made
+already; dynamic libraries, barycentric coordinates (the card's driver has them from the next generation on),
+rasterization rate maps, vertex amplification, counters and sparse textures, which the device answers "no" to.
+Apple's frameworks ask an archive for more than the public interface (Maps asked
+`newSpecializedFunctionWithHash:libraryPath:`): answered nil, which they take for "not in the archive".
+
+**Tests.** The part `metal3`, 165 checks, on the A750 and on the M4; with it the parts of `--all` are 3,096 checks
+on the card and 3,021 on the M4, none failing (2026-12-05; the card's count through Metal's loader, the bundle
+installed). Host tests for the plain C (`tests/host/test_metal7.h`, on modules of `spirv_probe4.h`): what an
+evaluation stage reads, the two stages made for it read back by the driver's own scan, every format of data per
+patch, a mesh kernel made a mesh and a task stage, the binding table with an acceleration structure; and every
+function that reads a module handed it cut short at every word and with words changed. The stages `arcxe-xlate`
+writes out (`--mesh`, and `ARCXE_METAL_DUMP` for a pipeline's tessellation stages) were handed to `spirv-val` by
+hand. Three changes to the translator, each with a test (`NOTICE`).
 
 ### Shaders
 
@@ -3854,7 +3972,10 @@ arrays of them indexed by the function, written textures, the C layout, numbers 
 `--unannounced`). What is not established is tier 2's counts: the documentation gives them in the feature tables
 (textures and samplers per function by the hundred thousand and by the thousand), and this heap holds 131,066
 textures and 2,047 sampler descriptions for the whole process. A device that says tier 2 is believed by programs
-that then do not check; so the device says what is certain.
+that then do not check; so the device said what was certain. **Since 2026-12-05 it answers tier 2**, with the
+claim of GPU family Metal3 ([Metal 3](#metal-3)): a card of that family is taken to have it, and what the tier
+adds is what was tested. The counts are as they were, and `maxArgumentBufferSamplerCount` says the second of them.
+`ARCXE_METAL_FAMILY=mac2` gives a process the answer of before.
 
 **Tests.** The part `argbuf`: 123 checks, all passing on the A750 and on the M4. Host tests for the plain C (the
 slots, the numbers, the layout rule, the binding table with a heap and with members of the function's own set):

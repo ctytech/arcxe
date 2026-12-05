@@ -30,15 +30,16 @@ enum axm_spv_kind {
     AXM_SPV_STORAGE_IMAGE,          /* an image that is read and written as storage */
     AXM_SPV_SAMPLER,
     AXM_SPV_COMBINED,               /* image and sampler in one */
-    AXM_SPV_OTHER,                  /* input attachments, acceleration structures: not in this driver */
+    AXM_SPV_OTHER,                  /* input attachments: not in this driver */
     AXM_SPV_TEXEL_BUFFER,           /* a buffer's bytes fetched as texels (Metal's texture_buffer) */
     AXM_SPV_STORAGE_TEXEL_BUFFER,   /* the same, read and written as storage */
+    AXM_SPV_ACCELERATION,           /* an acceleration structure that rays are sent into */
 };
 
 /* (the values of SPIR-V's Dim) */
 enum { AXM_DIM_1D = 0, AXM_DIM_2D = 1, AXM_DIM_3D = 2, AXM_DIM_CUBE = 3, AXM_DIM_RECT = 4, AXM_DIM_BUFFER = 5, AXM_DIM_SUBPASS = 6 };
 /* (the values of SPIR-V's execution model) */
-enum { AXM_MODEL_VERTEX = 0, AXM_MODEL_FRAGMENT = 4, AXM_MODEL_COMPUTE = 5 };
+enum { AXM_MODEL_VERTEX = 0, AXM_MODEL_EVALUATION = 2, AXM_MODEL_FRAGMENT = 4, AXM_MODEL_COMPUTE = 5 };
 /* what a function gets when it reads an image: floats, signed or unsigned integers (the values of axm_formats.h's AXM_K_*) */
 enum { AXM_COMP_FLOAT = 0, AXM_COMP_SINT = 1, AXM_COMP_UINT = 2 };
 
@@ -160,6 +161,10 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
             if (len >= 2 && (id = ID(a[1])))
                 id->what = 2;
             break;
+        case 5341:  /* OpTypeAccelerationStructureKHR */
+            if (len >= 2 && (id = ID(a[1])))
+                id->what = 13;
+            break;
         case 27:    /* OpTypeSampledImage: result, image type */
             if (len >= 3 && (id = ID(a[1]))) {
                 id->what = 3;
@@ -273,6 +278,8 @@ static inline int axm_spv_scan(const uint32_t *w, size_t bytes, struct axm_spv_i
                 o->kind = AXM_SPV_UNIFORM_BUFFER;
         } else if (type->what == 2) {
             o->kind = AXM_SPV_SAMPLER;
+        } else if (type->what == 13) {
+            o->kind = AXM_SPV_ACCELERATION;
         } else if (type->what == 1 || type->what == 3) {
             const struct axm_spv_id_ *img = type->what == 3 ? ID(type->a) : type;
 

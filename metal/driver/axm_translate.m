@@ -59,6 +59,13 @@ static struct {
     int (*visible_refs)(const char *ll, uint8_t **out, size_t *len, char *err, size_t errlen);
     int (*link_visible)(const char *ll, const char *stage, const char *const *symbols, const char *const *modules, size_t n,
                         uint8_t **out, size_t *len, char *err, size_t errlen);
+    /* (a function that reads function tables filled at run time: axm_xlate_link_tables) */
+    int (*link_runtime)(const char *ll, const char *stage, const char *const *refs, const char *const *ref_mods, size_t nref,
+                        const char *const *cands, const char *const *cand_mods, size_t ncand, uint8_t **out, size_t *len, char *err, size_t errlen);
+    /* (a mesh function and its object function made kernels: axm_xlate_mesh) */
+    int (*lower_mesh2)(const char *obj_ll, const char *obj_entry, const char *ll, const char *entry, uint32_t mode, uint32_t cap,
+                       uint8_t **out_o, size_t *out_o_len, uint8_t **out_k, size_t *out_k_len, uint8_t **out_v, size_t *out_v_len,
+                       uint32_t *layout, char *err, size_t errlen);
     const char *why_not;
 } xl;
 
@@ -111,6 +118,8 @@ static void load_once(void)
         xl.set_kernel_stage_in = dlsym(h, "nvmtl_translate_set_kernel_stage_in");
         xl.visible_refs = dlsym(h, "nvmtl_visible_refs");
         xl.link_visible = dlsym(h, "nvmtl_link_visible");
+        xl.lower_mesh2 = dlsym(h, "nvmtl_lower_mesh2");
+        xl.link_runtime = dlsym(h, "nvmtl_link_runtime");
         if (!xl.translate || !xl.reflect || !xl.free || !xl.set_caps || !xl.set_threadgroup_lengths || !xl.translate_samplers)
             xl.why_not = "the shader translator has not the six functions this driver calls";
         else
@@ -279,6 +288,68 @@ char *axm_xlate_link(const char *text, int stage, const char *const *symbols, co
     }
     /* (the translator's text ends in a NUL of its own, which the length counts) */
     return xl_string(out, len);
+}
+
+char *axm_xlate_link_tables(const char *text, int stage, const char *const *ref_symbols, const char *const *ref_modules, size_t nrefs,
+                            const char *const *symbols, const char *const *modules, size_t n, char *err, size_t errlen)
+{
+    static const char *const stage_name[3] = { "vertex", "fragment", "kernel" };
+    uint8_t *out = NULL;
+    size_t len = 0;
+
+    if (stage < 0 || stage > 2) {
+        snprintf(err, errlen, "not a vertex, fragment or kernel function");
+        return NULL;
+    }
+    if (axm_xlate_ready(err, errlen))
+        return NULL;
+    if (!xl.link_runtime) {
+        snprintf(err, errlen, "the shader translator of this bundle links no function tables");
+        return NULL;
+    }
+    err[0] = 0;
+    if (xl.link_runtime(text, stage_name[stage], ref_symbols, ref_modules, nrefs, symbols, modules, n, &out, &len, err, errlen) || !out || !len) {
+        if (!err[0])
+            snprintf(err, errlen, "the translator did not link the function tables");
+        if (out)
+            xl.free(out, len);
+        return NULL;
+    }
+    return xl_string(out, len);
+}
+
+int axm_xlate_mesh(const char *object_text, const char *object_entry, const char *mesh_text, const char *mesh_entry,
+                   char **object, char **mesh, char **vertex, uint32_t layout[9], char *err, size_t errlen)
+{
+    const uint32_t mode = 3, cap = 0;       /* (the translator's Link::Local, which has no cap) */
+    uint8_t *o = NULL, *k = NULL, *v = NULL;
+    size_t o_len = 0, k_len = 0, v_len = 0;
+
+    *object = *mesh = *vertex = NULL;
+    if (axm_xlate_ready(err, errlen))
+        return -1;
+    if (!xl.lower_mesh2) {
+        snprintf(err, errlen, "the shader translator of this bundle lowers no mesh functions");
+        return -1;
+    }
+    err[0] = 0;
+    memset(layout, 0, 9 * sizeof(uint32_t));
+    if (xl.lower_mesh2(object_text, object_entry, mesh_text, mesh_entry, mode, cap, &o, &o_len, &k, &k_len, &v, &v_len, layout, err, errlen) ||
+        !k || !v || (object_text && !o)) {
+        if (!err[0])
+            snprintf(err, errlen, "the translator did not lower the mesh function");
+        if (o)
+            xl.free(o, o_len);
+        if (k)
+            xl.free(k, k_len);
+        if (v)
+            xl.free(v, v_len);
+        return -1;
+    }
+    *object = o ? xl_string(o, o_len) : NULL;
+    *mesh = xl_string(k, k_len);
+    *vertex = xl_string(v, v_len);
+    return 0;
 }
 
 int axm_xlate(const char *name, const char *text, int stage, const struct axm_xlate_options *o, uint32_t **spirv, size_t *bytes,

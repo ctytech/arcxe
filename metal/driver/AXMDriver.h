@@ -23,7 +23,13 @@
  *   AXMCommands.m   queues, command buffers, and the render, compute and blit encoders
  *   AXMArgument.m   argument buffers: the numbers textures and samplers go by, the heap of all of them, the layout
  *                   of an argument buffer and the encoder that writes one
+ *   AXMIndirect.m   indirect command buffers, as far as the processor fills them
+ *   AXMAccel.m      ray tracing: acceleration structures and the encoder that builds them
+ *   AXMFunctions.m  function handles and visible function tables
+ *   AXMArchive.m    binary archives
  *   axm_formats.h, axm_spirv.h, axm_bind.h, axm_heap.h, axm_argbuf.h   the tables, in plain C (the host tests run them)
+ *   axm_tess.h, axm_mesh.h   the stages the driver makes itself, as SPIR-V: the two before a tessellation
+ *                   evaluation stage, and a mesh or task stage out of a kernel (plain C too)
  *   axm_translate.m the way from a function's bitcode to SPIR-V; axm_vk.c the Vulkan side
  *   shaders/        the driver's own shaders (one kernel), as SPIR-V in axm_shaders_spv.h
  */
@@ -39,6 +45,8 @@
 #include "axm_heap.h"
 #include "axm_argbuf.h"
 #include "axm_events.h"
+#include "axm_tess.h"
+#include "axm_mesh.h"
 
 /* Metal's own base class of every device (Metal.framework exports it; it has no public header). */
 @interface _MTLDevice : NSObject <MTLDevice>
@@ -123,6 +131,7 @@ NSMethodSignature *axm_signature(Class cls, SEL sel);
 void axm_absent(id object, NSInvocation *inv);
 
 @class AXMDevice, AXMCommandQueue, AXMCommandBuffer, AXMBuffer, AXMTexture, AXMTexelBuffer, AXMSamplerState, AXMShader, AXMModule, AXMHeap;
+@class AXMAccelerationStructure;
 
 /*
  * Metal's private protocol of a device. MTLAddDevice, which puts a new device on Metal's list, asserts that the
@@ -450,6 +459,14 @@ struct axm_module_key {
 /* For a shader that is a function with others linked into it (axm_linked_shader_of): its text, given; and what
  * such a shader is made of. */
 - (void)axmSetText:(NSData *)text;
+/*
+ * A shader of a text that is given, which no function of a library has: what the translator's lowering made of a
+ * mesh or object function (a kernel, and the vertex function it would draw with). `set`: the descriptor set its
+ * arguments are moved to. `stages`: the stages its set is for, where they are not the type's own. `fit`: what
+ * makes of each translation the module the card is given (axm_mesh.h), or nil; it answers nil with the reason.
+ */
+- (instancetype)initWithDevice:(AXMDevice *)dev name:(NSString *)name type:(MTLFunctionType)type text:(NSData *)text set:(uint32_t)set
+                        stages:(VkShaderStageFlags)stages fit:(NSData *(^)(NSData *spirv, NSString **why))fit;
 - (NSData *)axmBitcode;
 - (const char *)axmTextOr:(char *)err length:(size_t)errlen;
 @end
@@ -482,6 +499,12 @@ static inline unsigned int axm_render_variant(MTLPrimitiveType type, MTLTriangle
                                          * a copy whose inputs are where _vm writes them (AXMLibrary.m, axmProgram:) */
     VkPipelineLayout _layout;
     bool _heap;                         /* a function reads the heap of all textures: it is the layout's third set */
+    NSData *_tessES;                    /* a tessellation pipeline's evaluation stage: _vm's module fitted to it (axm_tess.h) */
+    /* A mesh pipeline (axm_mesh.h): _vm is the mesh stage's module, _om the task stage's if there is an object
+     * function; its Vulkan pipelines are by the two threadgroup sizes a draw names, and by fill and clip mode. */
+    AXMModule *_om;
+    struct axm_mesh_pipe { uint32_t mesh_local[3], task_local[3]; uint8_t lines, clamp; VkPipeline pipeline; } *_meshPipes;
+    unsigned int _nmeshPipes;
     VkPipeline _p[AXM_RENDER_VARIANTS];
     bool _failed[AXM_RENDER_VARIANTS];
 }
@@ -496,7 +519,22 @@ static inline unsigned int axm_render_variant(MTLPrimitiveType type, MTLTriangle
     AXMRenderProgram *_plain;
     NSMutableDictionary<NSData *, AXMRenderProgram *> *_programs;   /* by the two stages' sampler keys */
     bool _broken;                       /* it stands for a state that could not be made: its draws draw nothing (axm_lenient) */
+    /* Tessellation (axm_tess.h): _vs is a post-tessellation vertex function, the translator's evaluation stage. The
+     * plan of the two stages this driver makes before it, and the two; NULL and nil for every other pipeline. */
+    struct axm_tess_plan *_tess;
+    NSData *_tessVS, *_tessCS;
+    uint8_t _tessIndexBytes;            /* control point indices: 0 none, 2 or 4 bytes each */
+    /* Mesh shaders (axm_mesh.h): _vs is then the mesh function's kernel made a mesh stage, _os the object
+     * function's made a task stage (nil: none), and _meshRef the vertex function the translator would draw the
+     * mesh's block with, of which only what it says of its outputs is used. NULL and nil for every other pipeline. */
+    struct axm_mesh_plan *_mesh;
+    AXMShader *_os, *_meshRef;
+    /* the functions the descriptor linked for each stage, in its order: what a function table's entries name (AXMFunctions.m) */
+    NSArray *_vertexCandidates, *_fragmentCandidates;
 }
+/* (a mesh pipeline's) for these threadgroup sizes; object: NULL without an object function */
+- (VkPipeline)meshPipelineOf:(AXMRenderProgram *)program objectLocal:(const uint32_t *)object meshLocal:(const uint32_t *)mesh
+                        fill:(MTLTriangleFillMode)fill clamp:(bool)clamp;
 /* vs, fs: AXM_SLOTS_SAMPLER numbers each (struct axm_module_key's), or NULL for the plain program */
 - (AXMRenderProgram *)programForVertexSamplers:(const uint8_t *)vs fragmentSamplers:(const uint8_t *)fs;
 - (VkPipeline)pipelineOf:(AXMRenderProgram *)program for:(MTLPrimitiveType)type fill:(MTLTriangleFillMode)fill clamp:(bool)clamp;
@@ -526,10 +564,65 @@ static inline unsigned int axm_render_variant(MTLPrimitiveType type, MTLTriangle
     NSMutableDictionary<NSData *, AXMKernelProgram *> *_programs;   /* by struct axm_module_key */
     struct axm_module_key _base;        /* what every module of this pipeline depends on: its stage input */
     bool _broken;                       /* as a render pipeline state's: its dispatches do nothing */
+    NSArray *_candidates;               /* the functions the descriptor linked, in its order (AXMFunctions.m) */
 }
 - (AXMKernelProgram *)programFor:(const struct axm_module_key *)key;
 - (VkPipeline)pipelineOf:(AXMKernelProgram *)program localSize:(const uint32_t *)local;
 @end
+
+/* The layout of a tessellation control stage's own set (AXM_TESS_SET): the factor buffer, the patch index buffer and
+ * the buffers of data per patch. Made once; VK_NULL_HANDLE if the card refuses it. */
+VkDescriptorSetLayout axm_tess_layout(void);
+
+/* --- ray tracing (AXMAccel.m) ------------------------------------------------------------------------------------ */
+
+/* An acceleration structure: Vulkan's, in memory of its own on the card. One of instances also has the user ID of
+ * each of its instances, in a buffer the translator's functions read them from (AXM_RES_INSTANCE_IDS), and keeps
+ * the structures its instances name. */
+@interface AXMAccelerationStructure : AXMObject <MTLAccelerationStructure> {
+@public
+    AXMDevice *_dev;
+    struct axm_accel _a;
+    AXMBuffer *_userIDs;
+    NSArray *_children;
+}
+@end
+
+/* --- function tables (AXMFunctions.m) ---------------------------------------------------------------------------- */
+
+/* A function a pipeline's descriptor linked, as that pipeline numbers it: its place in the list, from 1. */
+@interface AXMFunctionHandle : AXMObject <MTLFunctionHandle> {
+@public
+    AXMDevice *_dev;
+    NSString *_name;
+    MTLFunctionType _type;
+    uint64_t _number;
+    NSArray *_candidates;               /* the list it is a number in (a table takes only handles of its own list) */
+}
+@end
+
+/* A table of such numbers, of 64 bits each: a buffer, bound where the function names its table. */
+@interface AXMVisibleFunctionTable : AXMObject <MTLVisibleFunctionTable> {
+@public
+    AXMDevice *_dev;
+    AXMBuffer *_buffer;
+    NSUInteger _count;
+    NSArray *_candidates;
+}
+@end
+
+/* --- binary archives (AXMArchive.m) ------------------------------------------------------------------------------ */
+
+/* The list of the pipelines that were added to it. */
+@interface AXMBinaryArchive : AXMObject <MTLBinaryArchive>
+- (bool)axmHas:(NSData *)key;
+@end
+/* What a pipeline is known by in an archive: its functions' bitcode and what it draws into. */
+NSData *axm_archive_key_render(MTLRenderPipelineDescriptor *d);
+NSData *axm_archive_key_mesh(MTLMeshRenderPipelineDescriptor *d);
+NSData *axm_archive_key_compute(id<MTLFunction> kernel);
+/* Whether one of a descriptor's archives has the pipeline. */
+bool axm_archives_have(NSArray *archives, NSData *key);
 
 /* --- indirect command buffers (AXMIndirect.m) ------------------------------------------------------------------- */
 
@@ -671,6 +764,8 @@ struct axm_slots {
     /* a texture slot that was given a texture buffer holds it here, and nothing in texture[] */
     __unsafe_unretained AXMTexelBuffer *texels[AXM_SLOTS_TEXTURE];
     __unsafe_unretained AXMSamplerState *sampler[AXM_SLOTS_SAMPLER];
+    /* a buffer slot that was given an acceleration structure holds it here */
+    __unsafe_unretained AXMAccelerationStructure *accel[AXM_SLOTS_BUFFER];
     uint32_t pixel;                     /* the sampler slots that hold a state with coordinates in pixels, a bit each */
     __unsafe_unretained AXMBuffer *dispatch;    /* a kernel's AXM_RES_DISPATCH: the driver's buffer, and where in it */
     uint64_t dispatch_offset;

@@ -40,6 +40,10 @@
     X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults) X(vkGetBufferDeviceAddress)
 /* (of extensions: there if the driver has them) */
 #define VK_OPTIONAL(X) X(vkCmdSetSampleLocationsEXT) X(vkCmdSetSampleLocationsEnableEXT) \
+    X(vkCmdDrawMeshTasksEXT) X(vkCmdDrawMeshTasksIndirectEXT) \
+    X(vkCreateAccelerationStructureKHR) X(vkDestroyAccelerationStructureKHR) X(vkGetAccelerationStructureBuildSizesKHR) \
+    X(vkCmdBuildAccelerationStructuresKHR) X(vkGetAccelerationStructureDeviceAddressKHR) X(vkCmdCopyAccelerationStructureKHR) \
+    X(vkCmdWriteAccelerationStructuresPropertiesKHR) \
     X(vkGetImageSubresourceLayout) X(vkGetDeviceMemoryOpaqueCaptureAddress)
 
 static struct {
@@ -150,7 +154,10 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
     VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                     .pQueuePriorities = &priority };
     const char *extensions[16];
-    bool has_locations = false, has_eds3 = false, has_interlock = false;
+    bool has_locations = false, has_eds3 = false, has_interlock = false, has_mesh = false, has_rays = false;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR accel = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR };
+    VkPhysicalDeviceRayQueryFeaturesKHR ray_query = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR };
+    VkPhysicalDeviceMeshShaderFeaturesEXT mesh = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT };
     VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT interlock = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_INTERLOCK_FEATURES_EXT };
     VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &f2, .queueCreateInfoCount = 1,
                                .pQueueCreateInfos = &qci, .ppEnabledExtensionNames = extensions };
@@ -235,7 +242,19 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
         has_interlock = has_extension(ext, n, VK_EXT_FRAGMENT_SHADER_INTERLOCK_EXTENSION_NAME);
         has_locations = has_extension(ext, n, VK_EXT_SAMPLE_LOCATIONS_EXTENSION_NAME);
         has_eds3 = has_extension(ext, n, VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME);
+        has_mesh = has_extension(ext, n, VK_EXT_MESH_SHADER_EXTENSION_NAME);
+        has_rays = has_extension(ext, n, VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME) && has_extension(ext, n, VK_KHR_RAY_QUERY_EXTENSION_NAME) &&
+                   has_extension(ext, n, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME);
         free(ext);
+    }
+    if (has_rays) {
+        accel.pNext = &ray_query;
+        ray_query.pNext = f2.pNext;
+        f2.pNext = &accel;
+    }
+    if (has_mesh) {
+        mesh.pNext = f2.pNext;
+        f2.pNext = &mesh;
     }
     if (has_eds3)
         f14.pNext = &eds3;
@@ -245,6 +264,32 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
     }
     vk.vkGetPhysicalDeviceFeatures2(vk.phys, &f2);
     f2.features.robustBufferAccess = VK_FALSE;
+    /* Metal's ray tracing (AXMAccel.m): acceleration structures built on the card and rays sent from any function
+     * (ray queries); of the first extension nothing but the structures themselves. */
+    if (has_rays) {
+        const VkBool32 both = accel.accelerationStructure && ray_query.rayQuery && f12.bufferDeviceAddress;
+
+        accel.accelerationStructure = ray_query.rayQuery = both;
+        accel.accelerationStructureCaptureReplay = accel.accelerationStructureIndirectBuild = accel.accelerationStructureHostCommands = VK_FALSE;
+        if (both) {
+            extensions[next++] = VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME;
+            extensions[next++] = VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME;
+            extensions[next++] = VK_KHR_RAY_QUERY_EXTENSION_NAME;
+            vk.info.rays = true;
+        }
+    }
+    /* Metal's mesh and object functions (axm_mesh.h): both stages or neither, and nothing else of the extension
+     * (its other switches each want another feature switched on with them). */
+    if (has_mesh) {
+        const VkBool32 both = mesh.meshShader && mesh.taskShader;
+
+        mesh.meshShader = mesh.taskShader = both;
+        mesh.multiviewMeshShader = mesh.primitiveFragmentShadingRateMeshShader = mesh.meshShaderQueries = VK_FALSE;
+        if (both) {
+            extensions[next++] = VK_EXT_MESH_SHADER_EXTENSION_NAME;
+            vk.info.mesh = true;
+        }
+    }
     /* Metal's raster order groups: fragments that cover the same pixel go through the part of a fragment function
      * that reads and writes a texture or a buffer one after the other, in the order of their primitives. Vulkan's
      * word for it is the pixel interlock, which the translator puts around such a function (translator/, finalize). */
@@ -295,6 +340,25 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
 #undef X
     if (!vk.vkCmdSetSampleLocationsEXT || !vk.vkCmdSetSampleLocationsEnableEXT)
         vk.info.sample_locations = false;
+    if (!vk.vkCmdDrawMeshTasksEXT || !vk.vkCmdDrawMeshTasksIndirectEXT)
+        vk.info.mesh = false;
+    if (!vk.vkCreateAccelerationStructureKHR || !vk.vkDestroyAccelerationStructureKHR || !vk.vkGetAccelerationStructureBuildSizesKHR ||
+        !vk.vkCmdBuildAccelerationStructuresKHR || !vk.vkGetAccelerationStructureDeviceAddressKHR || !vk.vkCmdCopyAccelerationStructureKHR ||
+        !vk.vkCmdWriteAccelerationStructuresPropertiesKHR)
+        vk.info.rays = false;
+    if (vk.info.mesh) {
+        VkPhysicalDeviceMeshShaderPropertiesEXT mp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT };
+        VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &mp };
+
+        vk.vkGetPhysicalDeviceProperties2(vk.phys, &p2);
+        vk.info.mesh_vertices = mp.maxMeshOutputVertices;
+        vk.info.mesh_primitives = mp.maxMeshOutputPrimitives;
+        vk.info.mesh_output_bytes = mp.maxMeshOutputMemorySize;
+        vk.info.mesh_shared_bytes = mp.maxMeshSharedMemorySize;
+        vk.info.mesh_payload_bytes = mp.maxTaskPayloadSize;
+        vk.info.mesh_threads = mp.maxMeshWorkGroupInvocations;
+        vk.info.task_threads = mp.maxTaskWorkGroupInvocations;
+    }
 
     /* how many textures and samplers one set may hold that is written while it is bound (the heap of all textures);
      * and whether a kernel can be made to run 32 threads in step */
@@ -441,7 +505,9 @@ static void release(VkDeviceMemory mem, uint64_t size)
                             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)
 /* Every buffer has an address a shader can be handed (Metal's gpuAddress; an argument buffer names its buffers by
  * it), if the card's driver gives addresses out. Vulkan wants to be told with the buffer and with its memory. */
-#define BUFFER_USAGE (BUFFER_USAGE_PLAIN | (vk.info.f12.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0))
+/* (and any buffer may hold the vertices, indices or boxes an acceleration structure is built of) */
+#define BUFFER_USAGE (BUFFER_USAGE_PLAIN | (vk.info.f12.bufferDeviceAddress ? VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT : 0) | \
+                      (vk.info.rays ? VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR : 0))
 
 static const VkMemoryAllocateFlagsInfo g_addressable = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
                                                          .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT };
@@ -1362,9 +1428,10 @@ static VkDescriptorPool new_pool(struct axm_cmd *c)
         { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 },
         { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 },
         { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 32 },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32 },      /* (the last: only where the card's driver has them) */
     };
     const VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 64,
-                                            .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]), .pPoolSizes = sizes };
+                                            .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]) - (vk.info.rays ? 0 : 1), .pPoolSizes = sizes };
     VkDescriptorPool pool = VK_NULL_HANDLE, *grown;
 
     /* (the list grows by doubling: a pass of thousands of draws asks for hundreds of pools) */
@@ -1715,6 +1782,211 @@ void axm_cmd_draw_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, 
         vk.vkCmdDrawIndirect(c->cb, buffer, offset, 1, 0);
 }
 
+/* --- acceleration structures ---------------------------------------------------------------------------------- */
+
+/* A build's description in Vulkan's words. geometries, ranges, counts: room for b->ngeometry (or one, for instances). */
+static void accel_info(const struct axm_accel_build *b, VkAccelerationStructureBuildGeometryInfoKHR *info, VkAccelerationStructureGeometryKHR *geometries,
+                       VkAccelerationStructureBuildRangeInfoKHR *ranges, uint32_t *counts)
+{
+    const uint32_t n = b->top ? 1 : b->ngeometry;
+
+    memset(info, 0, sizeof(*info));
+    info->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+    info->type = b->top ? VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR : VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+    /* (every one may be copied into a smaller one: Metal asks no leave for that when one is built) */
+    info->flags = VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_COMPACTION_BIT_KHR | (b->refit ? VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR : 0) |
+                  (b->fast_build ? VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR : VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR);
+    info->mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+    info->geometryCount = n;
+    info->pGeometries = geometries;
+    memset(geometries, 0, n * sizeof(*geometries));
+    memset(ranges, 0, n * sizeof(*ranges));
+    for (uint32_t i = 0; i < n; i++) {
+        VkAccelerationStructureGeometryKHR *g = &geometries[i];
+
+        g->sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
+        if (b->top) {
+            g->geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
+            g->geometry.instances.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
+            g->geometry.instances.data.deviceAddress = b->instances;
+            counts[i] = ranges[i].primitiveCount = b->instance_count;
+            continue;
+        }
+        const struct axm_accel_geometry *s = &b->geometry[i];
+        g->flags = s->opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+        if (s->boxes) {
+            g->geometryType = VK_GEOMETRY_TYPE_AABBS_KHR;
+            g->geometry.aabbs.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_AABBS_DATA_KHR;
+            g->geometry.aabbs.data.deviceAddress = s->data;
+            g->geometry.aabbs.stride = s->stride;
+        } else {
+            g->geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
+            g->geometry.triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
+            g->geometry.triangles.vertexFormat = s->vertex_format;
+            g->geometry.triangles.vertexData.deviceAddress = s->data;
+            g->geometry.triangles.vertexStride = s->stride;
+            g->geometry.triangles.maxVertex = s->max_vertex;
+            g->geometry.triangles.indexType = s->index_bytes == 2 ? VK_INDEX_TYPE_UINT16 : s->index_bytes == 4 ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_NONE_KHR;
+            g->geometry.triangles.indexData.deviceAddress = s->index_bytes ? s->indices : 0;
+            g->geometry.triangles.transformData.deviceAddress = s->transform;
+        }
+        counts[i] = ranges[i].primitiveCount = s->count;
+    }
+}
+
+int axm_accel_sizes(const struct axm_accel_build *b, uint64_t *size, uint64_t *build_scratch, uint64_t *refit_scratch)
+{
+    const uint32_t n = b->top ? 1 : b->ngeometry;
+    VkAccelerationStructureBuildSizesInfoKHR sizes = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR };
+    VkAccelerationStructureBuildGeometryInfoKHR info;
+    VkAccelerationStructureGeometryKHR *geometries = calloc(n ? n : 1, sizeof(*geometries));
+    VkAccelerationStructureBuildRangeInfoKHR *ranges = calloc(n ? n : 1, sizeof(*ranges));
+    uint32_t *counts = calloc(n ? n : 1, sizeof(*counts));
+    int result = -1;
+
+    if (vk.up && vk.info.rays && geometries && ranges && counts) {
+        accel_info(b, &info, geometries, ranges, counts);
+        vk.vkGetAccelerationStructureBuildSizesKHR(vk.dev, VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &info, counts, &sizes);
+        *size = sizes.accelerationStructureSize;
+        *build_scratch = sizes.buildScratchSize;
+        *refit_scratch = sizes.updateScratchSize;
+        result = 0;
+    }
+    free(geometries);
+    free(ranges);
+    free(counts);
+    return result;
+}
+
+/* (of no kind yet: whether it is one of triangles or one of instances is said when it is built, as in Metal) */
+int axm_accel_create(struct axm_accel *a, uint64_t size)
+{
+    VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+                               .usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT };
+    VkAccelerationStructureCreateInfoKHR ci = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR, .size = size,
+                                                .type = VK_ACCELERATION_STRUCTURE_TYPE_GENERIC_KHR };
+    VkAccelerationStructureDeviceAddressInfoKHR ai = { .sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_DEVICE_ADDRESS_INFO_KHR };
+    VkMemoryAllocateFlagsInfo flags;
+    VkMemoryRequirements req;
+
+    memset(a, 0, sizeof(*a));
+    if (!vk.up || !vk.info.rays || !size || note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &a->storage.buf)) != VK_SUCCESS)
+        return -1;
+    vk.vkGetBufferMemoryRequirements(vk.dev, a->storage.buf, &req);
+    if (allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, addressable(&flags, NULL), &a->storage.mem) != VK_SUCCESS ||
+        note(vk.vkBindBufferMemory(vk.dev, a->storage.buf, a->storage.mem, 0)) != VK_SUCCESS) {
+        axm_accel_destroy(a);
+        return -1;
+    }
+    a->storage.alloc = req.size;
+    a->storage.size = size;
+    ci.buffer = a->storage.buf;
+    if (note(vk.vkCreateAccelerationStructureKHR(vk.dev, &ci, NULL, &a->as)) != VK_SUCCESS) {
+        axm_accel_destroy(a);
+        return -1;
+    }
+    ai.accelerationStructure = a->as;
+    a->address = vk.vkGetAccelerationStructureDeviceAddressKHR(vk.dev, &ai);
+    a->size = size;
+    return 0;
+}
+
+void axm_accel_destroy(struct axm_accel *a)
+{
+    if (a->as && vk.vkDestroyAccelerationStructureKHR)
+        vk.vkDestroyAccelerationStructureKHR(vk.dev, a->as, NULL);
+    a->as = VK_NULL_HANDLE;
+    axm_buffer_destroy(&a->storage);
+}
+
+/* (what was built is there for what follows in the command buffer: another build that names it, a function that sends rays into it) */
+static void accel_barrier(struct axm_cmd *c)
+{
+    const VkMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                                .srcAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT |
+                                                 VK_ACCESS_MEMORY_WRITE_BIT,
+                                .dstAccessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR | VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR |
+                                                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+
+    vk.vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, NULL, 0, NULL);
+}
+
+void axm_cmd_accel_build(struct axm_cmd *c, const struct axm_accel_build *b, const struct axm_accel *dst, const struct axm_accel *from,
+                         uint64_t scratch)
+{
+    const uint32_t n = b->top ? 1 : b->ngeometry;
+    VkAccelerationStructureBuildGeometryInfoKHR info;
+    VkAccelerationStructureGeometryKHR *geometries = calloc(n ? n : 1, sizeof(*geometries));
+    VkAccelerationStructureBuildRangeInfoKHR *ranges = calloc(n ? n : 1, sizeof(*ranges));
+    uint32_t *counts = calloc(n ? n : 1, sizeof(*counts));
+    const VkAccelerationStructureBuildRangeInfoKHR *all = ranges;
+
+    if (vk.info.rays && geometries && ranges && counts && !c->rendering) {
+        accel_info(b, &info, geometries, ranges, counts);
+        if (from) {
+            info.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+            info.flags |= VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
+            info.srcAccelerationStructure = from->as;
+        }
+        info.dstAccelerationStructure = dst->as;
+        info.scratchData.deviceAddress = scratch;
+        accel_barrier(c);
+        vk.vkCmdBuildAccelerationStructuresKHR(c->cb, 1, &info, &all);
+        accel_barrier(c);
+    }
+    free(geometries);
+    free(ranges);
+    free(counts);
+}
+
+void axm_cmd_accel_copy(struct axm_cmd *c, const struct axm_accel *from, const struct axm_accel *to, bool compact)
+{
+    const VkCopyAccelerationStructureInfoKHR info = { .sType = VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR, .src = from->as, .dst = to->as,
+                                                      .mode = compact ? VK_COPY_ACCELERATION_STRUCTURE_MODE_COMPACT_KHR :
+                                                                        VK_COPY_ACCELERATION_STRUCTURE_MODE_CLONE_KHR };
+
+    if (!vk.info.rays || c->rendering)
+        return;
+    accel_barrier(c);
+    vk.vkCmdCopyAccelerationStructureKHR(c->cb, &info);
+    accel_barrier(c);
+}
+
+bool axm_cmd_accel_compacted_size(struct axm_cmd *c, const struct axm_accel *a, VkBuffer buffer, uint64_t offset, bool wide)
+{
+    const VkQueryPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryCount = 1,
+                                       .queryType = VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR };
+    VkQueryPool pool = VK_NULL_HANDLE, *grown;
+
+    if (!vk.info.rays || c->rendering || note(vk.vkCreateQueryPool(vk.dev, &ci, NULL, &pool)) != VK_SUCCESS)
+        return false;
+    /* (the pool goes with the command buffer, as the pools of its passes' visibility results do) */
+    if (!(grown = realloc(c->queries, (c->nqueries + 1) * sizeof(*grown)))) {
+        vk.vkDestroyQueryPool(vk.dev, pool, NULL);
+        return false;
+    }
+    c->queries = grown;
+    c->queries[c->nqueries++] = pool;
+    accel_barrier(c);
+    vk.vkCmdResetQueryPool(c->cb, pool, 0, 1);
+    vk.vkCmdWriteAccelerationStructuresPropertiesKHR(c->cb, 1, &a->as, VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR, pool, 0);
+    vk.vkCmdCopyQueryPoolResults(c->cb, pool, 0, 1, buffer, offset, wide ? 8 : 4, VK_QUERY_RESULT_WAIT_BIT | (wide ? VK_QUERY_RESULT_64_BIT : 0));
+    accel_barrier(c);
+    return true;
+}
+
+void axm_cmd_draw_mesh(struct axm_cmd *c, uint32_t x, uint32_t y, uint32_t z)
+{
+    if (vk.vkCmdDrawMeshTasksEXT)
+        vk.vkCmdDrawMeshTasksEXT(c->cb, x, y, z);
+}
+
+void axm_cmd_draw_mesh_indirect(struct axm_cmd *c, VkBuffer buffer, uint64_t offset)
+{
+    if (vk.vkCmdDrawMeshTasksIndirectEXT)
+        vk.vkCmdDrawMeshTasksIndirectEXT(c->cb, buffer, offset, 1, 12);
+}
+
 void axm_cmd_push_constants(struct axm_cmd *c, VkPipelineLayout layout, VkShaderStageFlags stages, uint32_t offset,
                             uint32_t bytes, const void *data)
 {
@@ -1777,10 +2049,16 @@ static VkResult module(const uint32_t *spirv, size_t bytes, VkShaderModule *out)
 
 int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipeline *out, char *err, size_t errlen)
 {
-    VkPipelineShaderStageCreateInfo stages[2] = {
+    VkPipelineShaderStageCreateInfo stages[4] = {
         { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_VERTEX_BIT, .pName = "main" },
-        { .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .stage = VK_SHADER_STAGE_FRAGMENT_BIT, .pName = "main" },
     };
+    uint32_t nstages = 1;
+    /* (a mesh pipeline's two threadgroup sizes: specialization constants 0, 1 and 2 of each stage's module) */
+    static const VkSpecializationMapEntry local_entries[3] = { { 0, 0, 4 }, { 1, 4, 4 }, { 2, 8, 4 } };
+    const VkSpecializationInfo mesh_local = { .mapEntryCount = 3, .pMapEntries = local_entries, .dataSize = 12, .pData = d->mesh_local };
+    const VkSpecializationInfo task_local = { .mapEntryCount = 3, .pMapEntries = local_entries, .dataSize = 12, .pData = d->task_local };
+    const VkPipelineTessellationStateCreateInfo ts = { .sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
+                                                       .patchControlPoints = d->patch_points };
     VkVertexInputBindingDescription bindings[AXM_MAX_VERTEX_BUFFERS];
     VkVertexInputBindingDivisorDescription divisors[AXM_MAX_VERTEX_BUFFERS];
     VkVertexInputAttributeDescription attrs[AXM_MAX_VERTEX_ATTRS];
@@ -1792,7 +2070,8 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
     /* Metal restarts a strip at the highest index value, always; Vulkan allows that for strips without asking more */
     const bool strip = d->topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP || d->topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
     const VkPipelineInputAssemblyStateCreateInfo ia = { .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
-                                                        .topology = d->topology, .primitiveRestartEnable = strip };
+                                                        .topology = d->tes ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : d->topology,
+                                                        .primitiveRestartEnable = strip && !d->tes };
     /* (how many viewports and scissors there are is the encoder's: axm_cmd_viewports) */
     const VkPipelineViewportStateCreateInfo vp = { .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
     /* Culling, winding and depth bias are the encoder's (dynamic). With the viewport turned over, what is clockwise
@@ -1829,17 +2108,23 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
                                                 .depthAttachmentFormat = d->depth_format,
                                                 .stencilAttachmentFormat = d->stencil_format };
     VkGraphicsPipelineCreateInfo gpi = { .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .pNext = &rci,
-                                         .stageCount = d->fs ? 2 : 1, .pStages = stages, .pVertexInputState = &vi,
-                                         .pInputAssemblyState = &ia, .pViewportState = &vp, .pRasterizationState = &rs,
+                                         .pStages = stages, .pVertexInputState = d->mesh ? NULL : &vi,
+                                         .pInputAssemblyState = d->mesh ? NULL : &ia, .pTessellationState = d->tes ? &ts : NULL,
+                                         .pViewportState = &vp, .pRasterizationState = &rs,
                                          .pMultisampleState = &ms, .pDepthStencilState = &dss, .pColorBlendState = &cb,
                                          .pDynamicState = &ds, .layout = d->layout };
-    VkShaderModule vs = VK_NULL_HANDLE, fs = VK_NULL_HANDLE;
+    VkShaderModule made[4] = { VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE };
     VkResult r;
     uint32_t i;
 
     *out = VK_NULL_HANDLE;
     if (!vk.up)
         return fail(err, errlen, "the Vulkan driver is not up", VK_SUCCESS);
+    if (d->mesh && (!vk.info.mesh || d->vs || d->tes))
+        return fail(err, errlen, "mesh shaders: the card's driver has none, or a pipeline with a vertex stage as well", VK_SUCCESS);
+    if (d->tes && (!d->tcs || !d->patch_points || !vk.info.features.tessellationShader ||
+                   d->patch_points > vk.info.limits.maxTessellationPatchSize))
+        return fail(err, errlen, "tessellation: the card has none, or not patches of so many control points", VK_SUCCESS);
     if (d->nattrs > AXM_MAX_VERTEX_ATTRS || d->nbindings > AXM_MAX_VERTEX_BUFFERS || d->ncolor > AXM_MAX_COLOR)
         return fail(err, errlen, "more vertex attributes, vertex buffers or colour attachments than this driver takes", VK_SUCCESS);
     for (i = 0; i < d->nbindings; i++) {
@@ -1875,20 +2160,38 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
         att[i].colorWriteMask = b->write_mask;
     }
 
-    if ((r = module(d->vs, d->vs_bytes, &vs)) != VK_SUCCESS)
-        return fail(err, errlen, "the vertex shader's SPIR-V was not taken", r);
-    stages[0].module = vs;
-    if (d->fs) {
-        if ((r = module(d->fs, d->fs_bytes, &fs)) != VK_SUCCESS) {
-            vk.vkDestroyShaderModule(vk.dev, vs, NULL);
-            return fail(err, errlen, "the fragment shader's SPIR-V was not taken", r);
+    {
+        const struct { const uint32_t *spirv; size_t bytes; VkShaderStageFlagBits stage; const char *what; } parts[6] = {
+            { d->mesh ? d->task : NULL, d->task_bytes, VK_SHADER_STAGE_TASK_BIT_EXT, "the task shader's SPIR-V was not taken" },
+            { d->mesh, d->mesh_bytes, VK_SHADER_STAGE_MESH_BIT_EXT, "the mesh shader's SPIR-V was not taken" },
+            { d->vs, d->vs_bytes, VK_SHADER_STAGE_VERTEX_BIT, "the vertex shader's SPIR-V was not taken" },
+            { d->tes ? d->tcs : NULL, d->tcs_bytes, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, "the tessellation control shader's SPIR-V was not taken" },
+            { d->tes, d->tes_bytes, VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT, "the tessellation evaluation shader's SPIR-V was not taken" },
+            { d->fs, d->fs_bytes, VK_SHADER_STAGE_FRAGMENT_BIT, "the fragment shader's SPIR-V was not taken" },
+        };
+
+        nstages = 0;
+        for (i = 0; i < 6; i++) {
+            if (!parts[i].spirv)
+                continue;
+            if ((r = module(parts[i].spirv, parts[i].bytes, &made[nstages])) != VK_SUCCESS) {
+                while (nstages)
+                    vk.vkDestroyShaderModule(vk.dev, made[--nstages], NULL);
+                return fail(err, errlen, parts[i].what, r);
+            }
+            stages[nstages].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+            stages[nstages].stage = parts[i].stage;
+            stages[nstages].pName = "main";
+            stages[nstages].module = made[nstages];
+            stages[nstages].pSpecializationInfo = parts[i].stage == VK_SHADER_STAGE_MESH_BIT_EXT ? &mesh_local :
+                                                  parts[i].stage == VK_SHADER_STAGE_TASK_BIT_EXT ? &task_local : NULL;
+            nstages++;
         }
-        stages[1].module = fs;
     }
+    gpi.stageCount = nstages;
     r = note(vk.vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &gpi, NULL, out));
-    vk.vkDestroyShaderModule(vk.dev, vs, NULL);
-    if (fs)
-        vk.vkDestroyShaderModule(vk.dev, fs, NULL);
+    while (nstages)
+        vk.vkDestroyShaderModule(vk.dev, made[--nstages], NULL);
     if (r != VK_SUCCESS)
         return fail(err, errlen, "the shaders did not compile into a pipeline", r);
     return 0;

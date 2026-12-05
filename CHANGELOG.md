@@ -26,7 +26,23 @@ and 0.23.0 had no release of their own: they came out in 0.18.0 and 0.24.0.
 
 ArcXe 0.28.0 (ArcXeFB unchanged; 0.27.0 had no release of its own), a change to Mesa's patch, an installer switch,
 a second firmware file, and a video decoder for VideoToolbox that a Metal bundle can be built with. Off unless
-asked for.
+asked for. And, in a Metal bundle built from the repository, GPU family Metal3 (no kext change): that one is
+there for every program that gets a device.
+
+- **GPU family Metal3** (2026-12-05; the Metal bundle and the translator, no kext change). The device says yes to
+  `MTLGPUFamilyMetal3`, and has what a program takes that for
+  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#metal-3)): **tessellation** (the row of GPU family Mac2 that was
+  missing: the driver makes the two stages before the translator's evaluation stage); **mesh shaders** (a mesh
+  function, alone or behind an object function, run by the card's own mesh and task stages); **ray tracing** in
+  kernels and in render functions (acceleration structures of triangles, bounding boxes and instances, built on
+  the card; Metal's intersector and intersection query as ray queries); **function tables** that a program fills
+  when it runs; **binary archives**; **fast resource loading**; a fragment's primitive ID and texture LOD
+  queries; argument buffers answer tier 2. The test program's new part `metal3` (165 checks) passes on the A750
+  and on Apple's M4. Not there, and said when asked for: intersection functions of a program's own (so bounding
+  boxes are never hit), motion and curves, a mesh's point size and per-primitive layer, viewport and "culled",
+  patches drawn with their arguments in a buffer, dynamic libraries, rasterization rate maps, vertex
+  amplification, barycentric coordinates, counters, sparse textures. `ARCXE_METAL_FAMILY=mac2` in a process's
+  environment gives it the answers of before. Three changes to the translator (`NOTICE`).
 
 - **The card's video engines** (`sudo package/install.sh --desktop --video`, or `media=1` in
   `/Library/ArcXe/config`). After everything else of a bring-up the kext sets up the decoders (which also encode)

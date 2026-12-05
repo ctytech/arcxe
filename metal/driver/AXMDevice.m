@@ -455,7 +455,17 @@ static void axm_watch_properties(Class cls)
  * and what the card says; what is not in this driver is "no", whatever the card could do.
  *
  * supportsFamily: says yes to Common1, Common2, Common3 and to Mac2 (and Mac1, which Apple's headers no longer
- * name: the same family before macOS 13), and no to every Apple family, to Metal3 and to Metal4.
+ * name: the same family before macOS 13), since 2026-12-05 to Metal3, and no to every Apple family and to Metal4.
+ *
+ * Metal3. No table of Apple's that could be read says what the family holds (the edition of October 2026 names for
+ * each feature the first Apple family alone, and Apple's forum says of the name that it stands for "a set of the
+ * latest Metal features"); Metal's own base class answers the question from the kind of device, not from features
+ * (-[_MTLDevice initGPUFamilySupport]). What programs take a yes for is what has no question of its own: mesh
+ * shaders, above all. So the claim is made with what a Mac2 card with Metal 3 has and this driver now does, each
+ * with tests of tools/arcxe-metal's part metal3 that pass on the card and on Apple's device: tessellation, mesh
+ * and object functions, ray tracing in kernels and in render functions, function tables, binary archives, fast
+ * resource loading, primitive IDs and LOD queries, and argument buffers of tier 2. What is still missing says so
+ * when asked (docs/HOW-IT-WORKS.md, section 8, "Metal 3"). ARCXE_METAL_FAMILY=mac2 gives the answers of before.
  *
  * What a family is, is written in one place only: Apple's "Metal Feature Set Tables". The edition of 2020-10-21
  * is the last found with columns for the families a card that is not Apple's can be of (Common1 to Common3,
@@ -481,29 +491,40 @@ static void axm_watch_properties(Class cls)
  * 259 such properties none changes its answer when Common1 is claimed, so nothing is overridden on its account
  * (what the driver answers itself is below, AXM_YES and AXM_NO).
  */
-- (BOOL)supportsFamily:(MTLGPUFamily)family
+/* What the device claims in this process: 0 no family; 1 Common1 alone; 2 up to Mac2; 3 Metal3 too. */
+static int axm_family_claim(void)
 {
-    static _Atomic int claim = -1;      /* 0: none; 1: Common1 alone; 2: up to Mac2 */
+    static _Atomic int claim = -1;
 
     if (atomic_load(&claim) < 0) {
         const char *only = getenv("ARCXE_METAL_FAMILY"), *name = getprogname();
         /* (WindowServer is told what it was told when its compositor was brought up on this driver, Common1:
          * everything about the desktop was seen with that answer and nothing with another. ARCXE_METAL_FAMILY=mac2
-         * in its environment is the way to try.) */
+         * or =metal3 in its environment is the way to try.) */
         const bool compositor = name && !strcmp(name, "WindowServer");
 
         atomic_store(&claim, getenv("ARCXE_METAL_NO_FAMILY") ? 0 : only && !strcmp(only, "common1") ? 1 :
-                             only && !strcmp(only, "mac2") ? 2 : compositor ? 1 : 2);
+                             only && !strcmp(only, "mac2") ? 2 : only && !strcmp(only, "metal3") ? 3 : compositor ? 1 : 3);
     }
+    return atomic_load(&claim);
+}
+
+- (BOOL)supportsFamily:(MTLGPUFamily)family
+{
+    const int claim = axm_family_claim();
+
     axm_log("asked: supportsFamily:%ld", (long)family);
     switch ((long)family) {
     case MTLGPUFamilyCommon1:
-        return atomic_load(&claim) >= 1;
+        return claim >= 1;
     case MTLGPUFamilyCommon2:
     case MTLGPUFamilyCommon3:
     case 2001:                      /* MTLGPUFamilyMac1: gone from the headers, still asked */
     case MTLGPUFamilyMac2:
-        return atomic_load(&claim) >= 2;
+        return claim >= 2;
+    case MTLGPUFamilyMetal3:
+        /* (what the family adds needs the card's own mesh stages; the rest of it is this driver's: below) */
+        return claim >= 3 && axm_vk_info()->mesh && axm_vk_info()->features.tessellationShader;
     default:
         return NO;
     }
@@ -560,16 +581,27 @@ static bool format_has(VkFormat f, VkFormatFeatureFlags want)
 }
 /* Argument buffers (AXMArgument.m). How many different sampler states a program may name in them is how many
  * slots the heap has for samplers, less the one that stands for "no sampler". */
-- (MTLArgumentBuffersTier)argumentBuffersSupport { return MTLArgumentBuffersTier1; }
+/* (tier 2 with the Metal3 claim: everything the tier adds is tested, argbuf.nested, .indexed, .written, .direct;
+ * what it does not reach is the tables' counts for Apple's later cards: this heap has 131,066 textures and 2,047
+ * sampler states for the whole process, and says the second below) */
+- (MTLArgumentBuffersTier)argumentBuffersSupport
+{
+    return axm_family_claim() >= 3 && axm_heap_possible() ? MTLArgumentBuffersTier2 : MTLArgumentBuffersTier1;
+}
 - (NSUInteger)maxArgumentBufferSamplerCount { return axm_heap_possible() ? AXM_HEAP_SAMPLERS - 1 : 0; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsRaytracingFromRender { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
+/* (acceleration structures built on the card, and functions of every kind that send rays into them, where the
+ * card's driver has both: AXMAccel.m; metal3.ray) */
+- (BOOL)supportsRaytracing { return axm_vk_info()->rays; }
+- (BOOL)supportsRaytracingFromRender { return axm_vk_info()->rays; }
+/* (function tables that a program fills when it runs: a choice among the functions a pipeline linked, AXMFunctions.m;
+ * metal3.functions) */
+- (BOOL)supportsFunctionPointers { return YES; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsPrimitiveMotionBlur { return NO; }
 - (BOOL)supportsDynamicLibraries { return NO; }
 - (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsQueryTextureLOD { return NO; }
+/* (a function that asks which level a sample would read: the card answers it, SPIR-V's OpImageQueryLod; metal3.query_lod) */
+- (BOOL)supportsQueryTextureLOD { return YES; }
 - (BOOL)supportsPullModelInterpolation { return NO; }
 - (BOOL)supportsShaderBarycentricCoordinates { return NO; }
 - (BOOL)areBarycentricCoordsSupported { return NO; }
@@ -907,25 +939,22 @@ AXM_YES(supportsInt64)                              /* compute.arith (64-bit int
 
 #define AXM_NOT_YET(what) do { axm_error_once("%s is not in this driver yet: it answers nil", what); return nil; } while (0)
 /* (argument encoders are _MTLDevice's to make, out of the layout and the encoder this driver gives it: AXMArgument.m) */
-- (id<MTLBinaryArchive>)newBinaryArchiveWithDescriptor:(MTLBinaryArchiveDescriptor *)d error:(NSError **)error { AXM_NOT_YET("newBinaryArchiveWithDescriptor:"); }
+
 - (id<MTLDynamicLibrary>)newDynamicLibrary:(id<MTLLibrary>)library error:(NSError **)error { AXM_NOT_YET("newDynamicLibrary:"); }
 - (id<MTLDynamicLibrary>)newDynamicLibraryWithURL:(NSURL *)url error:(NSError **)error { AXM_NOT_YET("newDynamicLibraryWithURL:"); }
 /* (events are below, with the queues: a shared event is Metal's own object, which _MTLDevice makes) */
 - (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)d { AXM_NOT_YET("newRasterizationRateMapWithDescriptor:"); }
 - (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)d error:(NSError **)error { AXM_NOT_YET("newCounterSampleBufferWithDescriptor:"); }
-- (id<MTLAccelerationStructure>)newAccelerationStructureWithSize:(NSUInteger)size { AXM_NOT_YET("newAccelerationStructureWithSize:"); }
-- (id<MTLAccelerationStructure>)newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)d { AXM_NOT_YET("newAccelerationStructureWithDescriptor:"); }
+
 - (id<MTLTexture>)newSharedTextureWithDescriptor:(MTLTextureDescriptor *)d { AXM_NOT_YET("newSharedTextureWithDescriptor:"); }
 - (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)handle { AXM_NOT_YET("newSharedTextureWithHandle:"); }
-- (id<MTLIOCommandQueue>)newIOCommandQueueWithDescriptor:(MTLIOCommandQueueDescriptor *)d error:(NSError **)error { AXM_NOT_YET("newIOCommandQueueWithDescriptor:"); }
-- (id<MTLIOFileHandle>)newIOFileHandleWithURL:(NSURL *)url error:(NSError **)error { AXM_NOT_YET("newIOFileHandleWithURL:"); }
+
 /* (a stitched library is _MTLDevice's own work, like every library: Apple's compiler service stitches the
  * functions into new ones, whose bitcode the driver takes as it takes any function's. Core Image builds every
  * kernel it runs that way.) */
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                                             reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error { AXM_NOT_YET("tile render pipelines"); }
-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
-                                                            reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error { AXM_NOT_YET("mesh render pipelines"); }
+/* (mesh render pipelines: AXMLibrary.m, axm_mesh.h) */
 
 /* --- events, queues and buffers --- */
 

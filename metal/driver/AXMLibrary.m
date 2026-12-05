@@ -109,6 +109,8 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
             r->res = AXM_RES_TEXTURE;
         else if ([kind isEqual:@"StorageImage"])
             r->res = AXM_RES_STORAGE_TEXTURE;
+        else if ([kind isEqual:@"AccelerationStructureShadow"])     /* (an acceleration structure, at its buffer index) */
+            r->res = AXM_RES_ACCELERATION;
         else if ([kind isEqual:@"Sampler"])
             r->res = AXM_RES_SAMPLER;
         else if ([kind isEqual:@"StaticSampler"]) {
@@ -221,6 +223,8 @@ int axm_reflection_parse(NSData *json, const uint32_t *stage_in, uint32_t stage_
     NSData *_text;                      /* the function's LLVM assembly, with its NUL: made when the first module is */
     NSData *_json;                      /* the translator's reflection of it */
     NSMutableDictionary<NSData *, id> *_modules;    /* by key: an AXMModule, or the reason there is none (NSString) */
+    VkShaderStageFlags _stages;         /* the stages its set is for, where they are not its type's (a mesh or task stage) */
+    NSData *(^_fit)(NSData *spirv, NSString **why);     /* what makes the card's module of a translation; nil: nothing */
 }
 
 static NSData *key_data(const struct axm_module_key *key)
@@ -312,6 +316,8 @@ static NSData *key_data(const struct axm_module_key *key)
         [AXM_RES_EMBEDDED_STORAGE_TEXTURE] = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, [AXM_RES_EMBEDDED_SAMPLER] = VK_DESCRIPTOR_TYPE_SAMPLER,
         [AXM_RES_TEXEL_BUFFER] = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
         [AXM_RES_STORAGE_TEXEL_BUFFER] = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+        [AXM_RES_ACCELERATION] = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR,
+        [AXM_RES_INSTANCE_IDS] = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
     };
     static const uint32_t none[AXM_SLOTS_BUFFER];
     const int stage = _type == MTLFunctionTypeVertex ? AXM_STAGE_VERTEX : _type == MTLFunctionTypeFragment ? AXM_STAGE_FRAGMENT : AXM_STAGE_KERNEL;
@@ -427,6 +433,20 @@ static NSData *key_data(const struct axm_module_key *key)
         }
     }
     m->_spirv = [NSData dataWithBytesNoCopy:spirv length:bytes freeWhenDone:YES];
+    if (_fit) {
+        /* (a kernel of the translator's lowering made a mesh or task stage: axm_mesh.h) */
+        NSString *reason = nil;
+        NSData *fitted = _fit(m->_spirv, &reason);
+
+        if (!fitted) {
+            *why = [NSString stringWithFormat:@"function %@ was not made a stage: %@", _name, reason ?: @"no reason given"];
+            return nil;
+        }
+        m->_spirv = [fitted mutableCopy];       /* (written again below: its set) */
+        bytes = m->_spirv.length;
+        if (dump && dump[0] && ![_name containsString:@"/"])
+            [fitted writeToFile:[NSString stringWithFormat:@"%s/%@.stage.spv", dump, _name] atomically:NO];
+    }
     m->_info = calloc(1, sizeof(*m->_info));
     m->_refl = calloc(1, sizeof(*m->_refl));
     m->_table = calloc(1, sizeof(*m->_table));
@@ -441,15 +461,8 @@ static NSData *key_data(const struct axm_module_key *key)
         *why = [NSString stringWithFormat:@"function %@ cannot be used by this driver: %s", _name, err[0] ? err : "its module does not parse"];
         return nil;
     }
-    /* A post-tessellation vertex function ([[patch(quad, 4)]]): the translator makes a tessellation evaluation
-     * stage of it, which wants two stages before it that this driver does not make yet (a vertex stage that hands
-     * the control points on, a control stage that reads the factors). As a vertex stage it is nothing the card's
-     * compiler should be handed. Refused here, by what the module says it is, and not left to a vertex descriptor
-     * that happens to have a patch's step function. (2 is SPIR-V's TessellationEvaluation.) */
-    if (_type == MTLFunctionTypeVertex && m->_info->model == 2) {
-        *why = [NSString stringWithFormat:@"function %@ is a post-tessellation vertex function, and tessellation is not in this driver yet", _name];
-        return nil;
-    }
+    /* (A post-tessellation vertex function, [[patch(quad, 4)]]: the translator makes a tessellation evaluation
+     * stage of it, AXM_MODEL_EVALUATION. The pipeline state makes the two stages before it: axm_tess.h.) */
     /* a function that reads an argument buffer reaches textures and samplers through the heap of all of them */
     if (m->_table->heap && ![_dev axmHeapLayout]) {
         *why = [NSString stringWithFormat:@"function %@ reads textures or samplers of an argument buffer, and the card's driver has "
@@ -508,7 +521,8 @@ static NSData *key_data(const struct axm_module_key *key)
             b[next].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
         }
     }
-    const VkShaderStageFlags stages = _type == MTLFunctionTypeVertex ? VK_SHADER_STAGE_VERTEX_BIT :
+    const VkShaderStageFlags stages = _stages ? _stages : _type == MTLFunctionTypeVertex ?
+                                          (m->_info->model == AXM_MODEL_EVALUATION ? VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT : VK_SHADER_STAGE_VERTEX_BIT) :
                                       _type == MTLFunctionTypeFragment ? VK_SHADER_STAGE_FRAGMENT_BIT : VK_SHADER_STAGE_COMPUTE_BIT;
     if (axm_set_layout_create(b, m->_table->n, stages, &m->_layout)) {
         *why = [NSString stringWithFormat:@"function %@: the card refused the layout of its arguments", _name];
@@ -554,6 +568,23 @@ static NSData *key_data(const struct axm_module_key *key)
 - (void)axmSetText:(NSData *)text { _text = text; }
 - (NSData *)axmBitcode { return _bitcode; }
 - (const char *)axmTextOr:(char *)err length:(size_t)errlen { return [self axmText:err length:errlen] ? _text.bytes : NULL; }
+
+- (instancetype)initWithDevice:(AXMDevice *)dev name:(NSString *)name type:(MTLFunctionType)type text:(NSData *)text set:(uint32_t)set
+                        stages:(VkShaderStageFlags)stages fit:(NSData *(^)(NSData *spirv, NSString **why))fit
+{
+    if ((self = [super init])) {
+        _dev = dev;
+        _name = [name copy];
+        _type = type;
+        _text = text;
+        _bitcode = text;                /* (what the store on disk knows the translation by) */
+        _set = set;
+        _stages = stages;
+        _fit = [fit copy];
+        _asks = 0;
+    }
+    return self;
+}
 
 - (instancetype)initWithDevice:(AXMDevice *)dev function:(id)function bitcode:(NSData *)bitcode
 {
@@ -675,9 +706,13 @@ AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions 
             *why = [NSString stringWithFormat:@"function %@ cannot be used by this driver: %s", plain->_name, err];
         return nil;
     }
-    if (!strstr(text, "air.visible_function_reference"))
+    /* (a function that looks functions up in a table that the program fills when it runs: every lookup is made a
+     * choice among the functions the descriptor linked, in their order; AXMFunctions.m) */
+    const bool tables = strstr(text, "@air.get_function_pointer_visible_function_table(") != NULL;
+    NSArray *candidates = tables ? [linked.functions ?: @[] arrayByAddingObjectsFromArray:linked.binaryFunctions ?: @[]] : @[];
+    if (!strstr(text, "air.visible_function_reference") && !tables)
         return plain;
-    char *refs = axm_xlate_visible_refs(text, err, sizeof(err));
+    char *refs = strstr(text, "air.visible_function_reference") ? axm_xlate_visible_refs(text, err, sizeof(err)) : strdup("[]");
     NSArray *symbols = refs ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytesNoCopy:refs length:strlen(refs) freeWhenDone:YES]
                                                                options:0 error:NULL] : nil;
     if (![symbols isKindOfClass:[NSArray class]]) {
@@ -686,8 +721,13 @@ AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions 
                     plain->_name, err[0] ? err : "not a list"];
         return nil;
     }
-    if (!symbols.count)
+    if (!symbols.count && !tables)
         return plain;
+    if (tables && !candidates.count) {
+        if (why)
+            *why = [NSString stringWithFormat:@"function %@ reads a function table, and the pipeline's descriptor links no functions", plain->_name];
+        return nil;
+    }
     /* which linked function answers which name: the one of that name; and where one name is asked and one function
      * given, that one (a function made under another name for the purpose) */
     NSMutableArray<NSString *> *names = [NSMutableArray new];
@@ -726,6 +766,24 @@ AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions 
         [identity appendBytes:&length length:sizeof(length)];
         [identity appendData:bitcodes[i]];
     }
+    NSMutableArray<NSString *> *candidate_names = [NSMutableArray new];
+    NSMutableArray<NSData *> *candidate_bitcodes = [NSMutableArray new];
+    for (id f in candidates) {
+        id raw = [f respondsToSelector:@selector(bitcodeData)] ? [f bitcodeData] : nil;
+        NSData *bitcode = [raw isKindOfClass:[NSData class]] ? [NSData dataWithData:raw] : nil;
+        const uint64_t length = bitcode.length;
+
+        if (!bitcode.length) {
+            if (why)
+                *why = [NSString stringWithFormat:@"function %@ was not translated: a function the descriptor links for its tables has no bitcode", plain->_name];
+            return nil;
+        }
+        [candidate_names addObject:[f name] ?: @""];
+        [candidate_bitcodes addObject:bitcode];
+        [identity appendBytes:"T" length:1];
+        [identity appendBytes:&length length:sizeof(length)];
+        [identity appendData:bitcode];
+    }
     unsigned char digest[CC_SHA256_DIGEST_LENGTH + 2];
     CC_SHA256(identity.bytes, (CC_LONG)identity.length, digest);
     digest[CC_SHA256_DIGEST_LENGTH] = (unsigned char)plain->_type;
@@ -761,8 +819,35 @@ AXMShader *axm_linked_shader_of(AXMDevice *dev, id function, MTLLinkedFunctions 
             csymbols[i] = wanted[i].UTF8String;
             cmodules[i] = modules[i].UTF8String;
         }
-        char *all = axm_xlate_link(text, stage, csymbols, cmodules, names.count, e, sizeof(e));
-        if (!all) {
+        char *all = NULL;
+        if (tables) {
+            const NSUInteger n = candidate_names.count;
+            NSMutableArray<NSString *> *texts = [NSMutableArray new];
+            const char **ksymbols = calloc(n, sizeof(char *)), **kmodules = calloc(n, sizeof(char *));
+
+            for (NSUInteger i = 0; ksymbols && kmodules && i < n; i++) {
+                char *module = axm_air_text(candidate_bitcodes[i].bytes, candidate_bitcodes[i].length, e, sizeof(e));
+
+                if (!module) {
+                    refused = [NSString stringWithFormat:@"the linked function %@ cannot be read: %s", candidate_names[i], e];
+                    break;
+                }
+                [texts addObject:[NSString stringWithUTF8String:module] ?: @""];
+                free(module);
+                ksymbols[i] = candidate_names[i].UTF8String;
+                kmodules[i] = texts[i].UTF8String;
+            }
+            if (!refused && ksymbols && kmodules)
+                all = axm_xlate_link_tables(text, stage, csymbols, cmodules, names.count, ksymbols, kmodules, n, e, sizeof(e));
+            free(ksymbols);
+            free(kmodules);
+            if (!all) {
+                if (!refused)
+                    refused = [NSString stringWithFormat:@"its function tables were not linked with the descriptor's functions (%@): %s",
+                               [candidate_names componentsJoinedByString:@", "], e];
+                return nil;
+            }
+        } else if (!(all = axm_xlate_link(text, stage, csymbols, cmodules, names.count, e, sizeof(e)))) {
             refused = [NSString stringWithFormat:@"its visible functions (%@) were not linked: %s", [wanted componentsJoinedByString:@", "], e];
             return nil;
         }
@@ -865,6 +950,7 @@ static NSArray *vertex_descriptor_buffers(MTLVertexDescriptor *vd, uint32_t read
 @interface AXMRenderPipelineReflection : MTLRenderPipelineReflection {
 @public
     NSArray *_vertex[2], *_fragment[2];     /* [0] arguments, [1] bindings */
+    NSArray *_object[2], *_mesh[2];         /* (of a mesh pipeline) */
 }
 @end
 @implementation AXMRenderPipelineReflection
@@ -878,8 +964,8 @@ static NSArray *vertex_descriptor_buffers(MTLVertexDescriptor *vd, uint32_t read
 - (NSArray<id<MTLBinding>> *)vertexBindings { return _vertex[1]; }
 - (NSArray<id<MTLBinding>> *)fragmentBindings { return _fragment[1]; }
 - (NSArray<id<MTLBinding>> *)tileBindings { return @[]; }
-- (NSArray<id<MTLBinding>> *)objectBindings { return @[]; }
-- (NSArray<id<MTLBinding>> *)meshBindings { return @[]; }
+- (NSArray<id<MTLBinding>> *)objectBindings { return _object[1] ?: @[]; }
+- (NSArray<id<MTLBinding>> *)meshBindings { return _mesh[1] ?: @[]; }
 @end
 
 @interface AXMComputePipelineReflection : MTLComputePipelineReflection {
@@ -952,17 +1038,135 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
 @implementation AXMRenderProgram
 - (void)dealloc
 {
+    for (unsigned int i = 0; i < _nmeshPipes; i++)
+        axm_pipeline_destroy(_meshPipes[i].pipeline);
+    free(_meshPipes);
     for (unsigned int i = 0; i < AXM_RENDER_VARIANTS; i++)
         axm_pipeline_destroy(_p[i]);
     axm_pipeline_layout_destroy(_layout);
 }
 @end
 
+VkDescriptorSetLayout axm_tess_layout(void)
+{
+    static VkDescriptorSetLayout layout;
+    static dispatch_once_t once;
+
+    dispatch_once(&once, ^{
+        struct axm_set_binding b[AXM_TESS_BINDINGS];
+
+        for (uint32_t i = 0; i < AXM_TESS_BINDINGS; i++)
+            b[i] = (struct axm_set_binding){ .binding = i, .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .count = 1 };
+        if (axm_set_layout_create(b, AXM_TESS_BINDINGS, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &layout))
+            layout = VK_NULL_HANDLE;
+    });
+    return layout;
+}
+
 @implementation AXMRenderPipelineState {
 @public
     NSString *_label;
     NSUInteger _rasterSampleCount;
     BOOL _indirect;                     /* the descriptor said supportIndirectCommandBuffers */
+}
+- (void)dealloc
+{
+    free(_tess);
+    free(_mesh);
+}
+
+/*
+ * A pipeline of a post-tessellation vertex function: the plan of the two stages before the translator's evaluation
+ * stage (axm_tess.h), from what that stage reads, what the function says of its patch, the pipeline descriptor and
+ * the vertex descriptor; and the two stages. `in` gets the vertex descriptor as the vertex stage reads it (control
+ * points step per vertex there). nil, or why there is none.
+ */
+- (NSString *)axmTessellate:(MTLRenderPipelineDescriptor *)d module:(AXMModule *)vm vertexIn:(struct axm_vertex_in *)in
+{
+    struct axm_tess_plan *plan = calloc(1, sizeof(*plan));
+    id<MTLFunction> fn = d.vertexFunction;
+    MTLVertexDescriptor *vd = d.vertexDescriptor;
+    char err[256] = "";
+
+    if (!plan)
+        return @"no memory";
+    _tess = plan;
+    if (axm_tess_scan(vm->_spirv.bytes, vm->_spirv.length, &plan->iface, err, sizeof(err)))
+        return [NSString stringWithUTF8String:err];
+    plan->domain = (uint8_t)fn.patchType;
+    plan->points = fn.patchControlPointCount > 0 ? (uint32_t)fn.patchControlPointCount : plan->iface.points;
+    plan->partition = (uint8_t)d.tessellationPartitionMode;
+    plan->step = (uint8_t)d.tessellationFactorStepFunction;
+    plan->scaled = d.tessellationFactorScaleEnabled;
+    plan->clockwise = d.tessellationOutputWindingOrder == MTLWindingClockwise;
+    plan->max_factor = (uint32_t)MIN(MAX(d.maxTessellationFactor, 1u), (NSUInteger)axm_vk_info()->limits.maxTessellationGenerationLevel);
+    if (d.tessellationFactorFormat != MTLTessellationFactorFormatHalf)
+        return @"tessellation factors that are not halves";
+    _tessIndexBytes = d.tessellationControlPointIndexType == MTLTessellationControlPointIndexTypeUInt16 ? 2 :
+                      d.tessellationControlPointIndexType == MTLTessellationControlPointIndexTypeUInt32 ? 4 : 0;
+    for (uint32_t i = 0; i < plan->iface.nattrs; i++) {
+        const struct axm_tess_attr *a = &plan->iface.attr[i];
+        MTLVertexAttributeDescriptor *va = vd.attributes[a->location];
+        MTLVertexBufferLayoutDescriptor *l = va.format != MTLVertexFormatInvalid && va.bufferIndex < AXM_VERTEX_SLOTS ? vd.layouts[va.bufferIndex] : nil;
+
+        if (!l)
+            return [NSString stringWithFormat:@"the function reads attribute %u, which the vertex descriptor does not describe", a->location];
+        const MTLVertexStepFunction step = l.stepFunction;
+        if (step == MTLVertexStepFunctionPerPatchControlPoint ? a->patch : !a->patch)
+            return [NSString stringWithFormat:@"attribute %u is one %s in the function, and its buffer steps %s", a->location,
+                    a->patch ? "per patch" : "per control point", a->patch ? "per control point" : "another way"];
+        if (step != MTLVertexStepFunctionPerPatch) {
+            /* (per control point, per instance or not at all: the vertex stage reads it, as the card reads any vertex data) */
+            plan->forwarded |= 1u << a->location;
+            if (step == MTLVertexStepFunctionPerVertex)
+                return [NSString stringWithFormat:@"attribute %u steps per vertex in a pipeline that draws patches", a->location];
+            continue;
+        }
+        uint32_t buffer = 0;
+        while (buffer < plan->nbuffers && plan->buffer[buffer].slot != va.bufferIndex)
+            buffer++;
+        if (buffer == plan->nbuffers) {
+            if (buffer == AXM_TESS_DATA_MAX)
+                return @"data per patch from more buffers than this driver reads it from (4)";
+            plan->buffer[buffer].slot = (uint8_t)va.bufferIndex;
+            plan->buffer[buffer].stride = (uint32_t)l.stride;
+            plan->nbuffers++;
+        }
+        plan->data[plan->ndata].location = a->location;
+        plan->data[plan->ndata].format = (uint8_t)MIN(va.format, 255u);
+        plan->data[plan->ndata].buffer = (uint8_t)buffer;
+        plan->data[plan->ndata].offset = (uint32_t)va.offset;
+        plan->ndata++;
+    }
+    if (axm_tess_check(plan, err, sizeof(err)))
+        return [NSString stringWithUTF8String:err];
+    /* the vertex descriptor as the vertex stage reads it */
+    memset(in, 0, sizeof(*in));
+    for (NSUInteger i = 0; i < AXM_VERTEX_SLOTS; i++) {
+        MTLVertexAttributeDescriptor *a = vd.attributes[i];
+        MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+
+        in->attr[i].format = (uint8_t)MIN(a.format, 255u);
+        in->attr[i].buffer = (uint8_t)MIN(a.bufferIndex, 255u);
+        in->attr[i].offset = (uint32_t)a.offset;
+        in->layout[i].stride = (uint32_t)l.stride;
+        in->layout[i].step = l.stepFunction == MTLVertexStepFunctionPerPatchControlPoint ? AXM_STEP_PER_VERTEX : (uint8_t)MIN(l.stepFunction, 255u);
+        in->layout[i].rate = (uint32_t)l.stepRate;
+    }
+    size_t vs_bytes = 0, cs_bytes = 0;
+    uint32_t *vs = axm_tess_vertex_spv(plan, &vs_bytes), *cs = axm_tess_control_spv(plan, &cs_bytes);
+    if (vs)
+        _tessVS = [NSData dataWithBytesNoCopy:vs length:vs_bytes freeWhenDone:YES];
+    if (cs)
+        _tessCS = [NSData dataWithBytesNoCopy:cs length:cs_bytes freeWhenDone:YES];
+    if (!vs || !cs)
+        return @"no memory";
+    const char *dump = getenv("ARCXE_METAL_DUMP");
+    if (dump && dump[0]) {
+        [_tessVS writeToFile:[NSString stringWithFormat:@"%s/%@.tess-vertex.spv", dump, fn.name] atomically:NO];
+        [_tessCS writeToFile:[NSString stringWithFormat:@"%s/%@.tess-control.spv", dump, fn.name] atomically:NO];
+    }
+    return nil;
 }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
@@ -1018,6 +1222,29 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
      * samplers, the heap of all of them as the third (with a set of nothing in between if there is no fragment
      * function) */
     p->_heap = p->_vm->_table->heap || (p->_fm && p->_fm->_table->heap);
+    if ((p->_vm->_info->model == AXM_MODEL_EVALUATION) != (_tess != NULL)) {
+        *why = @"the vertex function is a post-tessellation vertex function for some of the sampler states that are set and not for others";
+        return nil;
+    }
+    if (_tess) {
+        /* the evaluation stage fitted to the pipeline, and a layout of four sets: the control stage's own is the last */
+        size_t bytes = 0;
+        uint32_t *fitted = axm_tess_fit(p->_vm->_spirv.bytes, p->_vm->_spirv.length, _tess, &bytes);
+        const VkDescriptorSetLayout four[4] = { p->_vm->_layout, p->_fm ? p->_fm->_layout : axm_empty_layout(),
+                                                p->_heap ? [_dev axmHeapLayout] : axm_empty_layout(), axm_tess_layout() };
+
+        if (!fitted) {
+            *why = @"the post-tessellation vertex function's module does not parse";
+            return nil;
+        }
+        p->_tessES = [NSData dataWithBytesNoCopy:fitted length:bytes freeWhenDone:YES];
+        if (!four[1] || !four[2] || !four[3] ||
+            axm_pipeline_layout_create(four, 4, 0, sizeof(struct axm_tess_push), VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, &p->_layout)) {
+            *why = @"the card refused the layout of the tessellation stages' arguments";
+            return nil;
+        }
+        return p;
+    }
     const VkDescriptorSetLayout sets[3] = { p->_vm->_layout, p->_fm ? p->_fm->_layout : p->_heap ? axm_empty_layout() : VK_NULL_HANDLE,
                                             p->_heap ? [_dev axmHeapLayout] : VK_NULL_HANDLE };
     if ((p->_heap && (!sets[1] || !sets[2])) || axm_pipeline_layout_create(sets, p->_heap ? 3 : p->_fm ? 2 : 1, 0, 0, 0, &p->_layout)) {
@@ -1025,6 +1252,118 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
         return nil;
     }
     return p;
+}
+
+/*
+ * A mesh pipeline's program: the mesh stage's module, the task stage's, the fragment function's (its inputs where
+ * the mesh stage writes them, those of a primitive marked so), and a layout of the mesh stage's set, the fragment
+ * function's, the heap's and the task stage's, with the two stages' push constants one after the other.
+ */
+- (AXMRenderProgram *)axmMeshProgram:(NSString **)why
+{
+    struct axm_module_key fk;
+    AXMRenderProgram *p = [AXMRenderProgram new];
+    AXMModule *ref = [_meshRef axmModuleFor:NULL why:why];
+
+    memset(&fk, 0, sizeof(fk));
+    if (_fs && [_fs axmAsksSamples])
+        fk.samples = (uint32_t)MAX(_rasterSampleCount, 1u);
+    if (!ref || !(p->_vm = [_vs axmModuleFor:NULL why:why]) || (_os && !(p->_om = [_os axmModuleFor:NULL why:why])) ||
+        (_fs && !(p->_fm = [_fs axmModuleFor:&fk why:why])))
+        return nil;
+    p->_fsSpirv = p->_fm ? p->_fm->_spirv : nil;
+    if (p->_fm) {
+        uint8_t map[32];
+        uint32_t per_primitive = 0;
+        NSMutableData *moved = [p->_fm->_spirv mutableCopy];
+        size_t bytes = 0;
+
+        if (axm_varying_map(ref->_refl, p->_fm->_refl, map) && axm_spv_move_inputs(moved.mutableBytes, moved.length, map) < 0) {
+            *why = @"the fragment function's module does not parse";
+            return nil;
+        }
+        for (uint32_t i = 0; i < _mesh->npattrs; i++)
+            if (_mesh->pattr[i].location < 32)
+                per_primitive |= 1u << _mesh->pattr[i].location;
+        uint32_t *marked = axm_mesh_fragment(moved.bytes, moved.length, per_primitive, &bytes);
+        if (!marked) {
+            *why = @"the fragment function's module does not parse";
+            return nil;
+        }
+        p->_fsSpirv = [NSData dataWithBytesNoCopy:marked length:bytes freeWhenDone:YES];
+    }
+    p->_heap = p->_vm->_table->heap || (p->_fm && p->_fm->_table->heap) || (p->_om && p->_om->_table->heap);
+    const VkDescriptorSetLayout sets[4] = { p->_vm->_layout, p->_fm ? p->_fm->_layout : axm_empty_layout(),
+                                            p->_heap ? [_dev axmHeapLayout] : axm_empty_layout(), p->_om ? p->_om->_layout : VK_NULL_HANDLE };
+    if (!sets[1] || !sets[2] ||
+        axm_pipeline_layout_create(sets, p->_om ? 4 : 3, 0, 96, VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT, &p->_layout)) {
+        *why = @"the card refused the layout of the mesh pipeline's arguments";
+        return nil;
+    }
+    return p;
+}
+
+- (VkPipeline)meshPipelineOf:(AXMRenderProgram *)program objectLocal:(const uint32_t *)object meshLocal:(const uint32_t *)mesh
+                        fill:(MTLTriangleFillMode)fill clamp:(bool)clamp
+{
+    static const uint32_t one[3] = { 1, 1, 1 };
+    const struct axm_vk_info *info = axm_vk_info();
+    const bool lines = fill == MTLTriangleFillModeLines;
+    struct axm_mesh_pipe want = { .lines = lines, .clamp = clamp };
+
+    if (!program || !_mesh)
+        return VK_NULL_HANDLE;
+    memcpy(want.mesh_local, mesh, sizeof(want.mesh_local));
+    memcpy(want.task_local, program->_om && object ? object : one, sizeof(want.task_local));
+    if (!mesh[0] || !mesh[1] || !mesh[2] || (uint64_t)mesh[0] * mesh[1] * mesh[2] > info->mesh_threads ||
+        !want.task_local[0] || !want.task_local[1] || !want.task_local[2] ||
+        (uint64_t)want.task_local[0] * want.task_local[1] * want.task_local[2] > info->task_threads) {
+        axm_error_once("draw of mesh threadgroups: a threadgroup of no threads, or of more than the card runs (%u in a mesh threadgroup, %u in "
+                       "an object threadgroup)", info->mesh_threads, info->task_threads);
+        return VK_NULL_HANDLE;
+    }
+    @synchronized(program) {
+        for (unsigned int i = 0; i < program->_nmeshPipes; i++) {
+            const struct axm_mesh_pipe *have = &program->_meshPipes[i];
+
+            if (!memcmp(have->mesh_local, want.mesh_local, sizeof(want.mesh_local)) && !memcmp(have->task_local, want.task_local, sizeof(want.task_local)) &&
+                have->lines == want.lines && have->clamp == want.clamp)
+                return have->pipeline;
+        }
+        struct axm_render_pipeline_desc d = _desc;
+        char err[256] = "";
+
+        d.vs = NULL;
+        d.vs_bytes = 0;
+        d.mesh = program->_vm->_spirv.bytes;
+        d.mesh_bytes = program->_vm->_spirv.length;
+        d.task = program->_om ? program->_om->_spirv.bytes : NULL;
+        d.task_bytes = program->_om ? program->_om->_spirv.length : 0;
+        memcpy(d.mesh_local, want.mesh_local, sizeof(d.mesh_local));
+        memcpy(d.task_local, want.task_local, sizeof(d.task_local));
+        d.fs = program->_fsSpirv.bytes;
+        d.fs_bytes = program->_fsSpirv.length;
+        d.layout = program->_layout;
+        d.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        d.polygon_mode = lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        d.depth_clamp = clamp;
+        if ((lines && !info->features.fillModeNonSolid) || (clamp && !info->features.depthClamp))
+            snprintf(err, sizeof(err), "the card has not this fill mode or depth clip mode");
+        /* (one that is not made is kept as such: a draw with these sizes is not tried again) */
+        if (err[0] || axm_render_pipeline_create(&d, &want.pipeline, err, sizeof(err))) {
+            axm_error("no mesh pipeline for mesh threadgroups of %u x %u x %u and object threadgroups of %u x %u x %u: %s", want.mesh_local[0],
+                      want.mesh_local[1], want.mesh_local[2], want.task_local[0], want.task_local[1], want.task_local[2], err);
+            want.pipeline = VK_NULL_HANDLE;
+        }
+        void *grown = realloc(program->_meshPipes, (program->_nmeshPipes + 1) * sizeof(*program->_meshPipes));
+        if (!grown) {
+            axm_pipeline_destroy(want.pipeline);
+            return VK_NULL_HANDLE;
+        }
+        program->_meshPipes = grown;
+        program->_meshPipes[program->_nmeshPipes++] = want;
+        return want.pipeline;
+    }
 }
 
 - (AXMRenderProgram *)programForVertexSamplers:(const uint8_t *)vs fragmentSamplers:(const uint8_t *)fs
@@ -1077,6 +1416,15 @@ static bool axm_topology(MTLPrimitiveType t, VkPrimitiveTopology *out)
 
             d.vs = program->_vm->_spirv.bytes;
             d.vs_bytes = program->_vm->_spirv.length;
+            if (_tess) {
+                d.vs = _tessVS.bytes;
+                d.vs_bytes = _tessVS.length;
+                d.tcs = _tessCS.bytes;
+                d.tcs_bytes = _tessCS.length;
+                d.tes = program->_tessES.bytes;
+                d.tes_bytes = program->_tessES.length;
+                d.patch_points = _tess->points;
+            }
             d.fs = program->_fsSpirv.bytes;
             d.fs_bytes = program->_fsSpirv.length;
             d.layout = program->_layout;
@@ -1129,6 +1477,9 @@ static void pipeline_done(uint64_t t0, const char *kind, id<MTLFunction> a, id<M
                                                               error:(NSError **)error
 {
     const uint64_t t0 = pipeline_begun();
+    /* (asked for only if an archive has it: it is made if one of the descriptor's has; AXMArchive.m) */
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && axm_archives_have(d.binaryArchives, axm_archive_key_render(d)))
+        options &= ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss;
     id<MTLRenderPipelineState> s = [self axmRenderPipelineOf:d options:options reflection:reflection error:error];
 
     pipeline_done(t0, "render", d.vertexFunction, d.fragmentFunction, options, s != nil);
@@ -1199,37 +1550,17 @@ static bool axm_refusal_is_ours(NSString *why)
     return false;
 }
 
-- (id<MTLRenderPipelineState>)axmRenderPipelineOf:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
-                                       reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
+/*
+ * What a pipeline draws into, from a render pipeline descriptor or a mesh render pipeline descriptor (the two name
+ * these alike): the colour attachments with their blending, the depth and stencil formats, the samples. nil, or
+ * why the card cannot have it.
+ */
+- (NSString *)axmTargetsOf:(MTLRenderPipelineDescriptor *)d state:(AXMRenderPipelineState *)s
 {
-    AXMRenderPipelineState *s = [AXMRenderPipelineState new];
     struct axm_render_pipeline_desc *p = &s->_desc;
-    struct axm_vertex_in in;
     const struct axm_vk_info *info = axm_vk_info();
     NSString *why = nil;
-    char err[256] = "";
 
-    if (error)
-        *error = nil;
-    if (reflection)
-        *reflection = nil;
-    s->_dev = self;
-    s->_label = [d.label copy];
-    s->_indirect = d.supportIndirectCommandBuffers;
-    if (!d.vertexFunction)
-        why = @"it needs a vertex function";
-    else if (!(s->_vs = axm_linked_shader_of(self, d.vertexFunction, [d respondsToSelector:@selector(vertexLinkedFunctions)] ? d.vertexLinkedFunctions : nil, &why)) ||
-             (d.fragmentFunction && !(s->_fs = axm_linked_shader_of(self, d.fragmentFunction,
-                                                                    [d respondsToSelector:@selector(fragmentLinkedFunctions)] ? d.fragmentLinkedFunctions : nil, &why))))
-        ;
-    else if (s->_vs->_type != MTLFunctionTypeVertex || (s->_fs && s->_fs->_type != MTLFunctionTypeFragment))
-        why = @"the vertex function is not a vertex function, or the fragment function not a fragment function";
-    else if (options & MTLPipelineOptionFailOnBinaryArchiveMiss)
-        why = @"it is in no binary archive (there are none in this driver), and the options say to fail then";
-    else {
-        s->_rasterSampleCount = MAX(d.rasterSampleCount, 1u);      /* (a module may depend on it: axmProgram) */
-        s->_plain = [s axmProgram:NULL fragment:NULL why:&why];
-    }
     /* the attachments */
     for (NSUInteger i = 0; !why && i < AXM_MAX_COLOR; i++) {
         MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
@@ -1275,6 +1606,10 @@ static bool axm_refusal_is_ours(NSString *why)
             p->stencil_format = (VkFormat)f->vk;
     }
     if (!why) {
+        if ([d respondsToSelector:@selector(vertexLinkedFunctions)]) {
+            s->_vertexCandidates = [d.vertexLinkedFunctions.functions copy];
+            s->_fragmentCandidates = [d.fragmentLinkedFunctions.functions copy];
+        }
         s->_rasterSampleCount = MAX(d.rasterSampleCount, 1u);
         p->samples = (uint32_t)s->_rasterSampleCount;
         p->alpha_to_coverage = d.alphaToCoverageEnabled;
@@ -1285,13 +1620,62 @@ static bool axm_refusal_is_ours(NSString *why)
         else if (p->ncolor > 1 && !info->features.independentBlend)
             why = @"the card blends all colour attachments alike";
     }
+    return why;
+}
+
+- (id<MTLRenderPipelineState>)axmRenderPipelineOf:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                       reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
+{
+    AXMRenderPipelineState *s = [AXMRenderPipelineState new];
+    struct axm_render_pipeline_desc *p = &s->_desc;
+    struct axm_vertex_in in;
+    const struct axm_vk_info *info = axm_vk_info();
+    NSString *why = nil;
+    char err[256] = "";
+    bool tess = false;
+    uint32_t vreads = 0, vfloats = 0;
+
+    if (error)
+        *error = nil;
+    if (reflection)
+        *reflection = nil;
+    s->_dev = self;
+    s->_label = [d.label copy];
+    s->_indirect = d.supportIndirectCommandBuffers;
+    if (!d.vertexFunction)
+        why = @"it needs a vertex function";
+    else if (!(s->_vs = axm_linked_shader_of(self, d.vertexFunction, [d respondsToSelector:@selector(vertexLinkedFunctions)] ? d.vertexLinkedFunctions : nil, &why)) ||
+             (d.fragmentFunction && !(s->_fs = axm_linked_shader_of(self, d.fragmentFunction,
+                                                                    [d respondsToSelector:@selector(fragmentLinkedFunctions)] ? d.fragmentLinkedFunctions : nil, &why))))
+        ;
+    else if (s->_vs->_type != MTLFunctionTypeVertex || (s->_fs && s->_fs->_type != MTLFunctionTypeFragment))
+        why = @"the vertex function is not a vertex function, or the fragment function not a fragment function";
+    else if (options & MTLPipelineOptionFailOnBinaryArchiveMiss)
+        why = @"it is in none of the descriptor's binary archives, and the options say to fail then";
+    else {
+        /* (a post-tessellation vertex function: the stages before it are planned first, the program's layout has their set) */
+        AXMModule *vm = [s->_vs axmModuleFor:NULL why:&why];
+
+        tess = vm && vm->_info->model == AXM_MODEL_EVALUATION;
+        if (tess && !info->features.tessellationShader)
+            why = @"the card's driver has no tessellation";
+        else if (tess)
+            why = [s axmTessellate:d module:vm vertexIn:&in];
+        if (vm && !why) {
+            s->_rasterSampleCount = MAX(d.rasterSampleCount, 1u);      /* (a module may depend on it: axmProgram) */
+            s->_plain = [s axmProgram:NULL fragment:NULL why:&why];
+        }
+    }
+    if (!why)
+        why = [self axmTargetsOf:d state:s];
     /* the vertex descriptor: what the vertex function reads must be described; the buffer slots in use become
      * Vulkan's vertex bindings, numbered from 0 (axm_vertex_build) */
     if (!why) {
         MTLVertexDescriptor *vd = d.vertexDescriptor;
 
-        memset(&in, 0, sizeof(in));
-        for (NSUInteger i = 0; vd && i < AXM_VERTEX_SLOTS; i++) {
+        if (!tess)
+            memset(&in, 0, sizeof(in));
+        for (NSUInteger i = 0; !tess && vd && i < AXM_VERTEX_SLOTS; i++) {
             MTLVertexAttributeDescriptor *a = vd.attributes[i];
             MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
 
@@ -1302,7 +1686,13 @@ static bool axm_refusal_is_ours(NSString *why)
             in.layout[i].step = (uint8_t)MIN(l.stepFunction, 255u);
             in.layout[i].rate = (uint32_t)l.stepRate;
         }
-        if (axm_vertex_build(vd ? &in : NULL, s->_plain->_vm->_info->inputs, MIN(info->limits.maxVertexInputBindings, (uint32_t)AXM_MAX_VERTEX_BUFFERS),
+        /* (what the vertex stage reads: the function's inputs, or of a tessellation pipeline what its vertex stage hands on) */
+        vreads = tess ? s->_tess->forwarded : s->_plain->_vm->_info->inputs;
+        vfloats = s->_plain->_vm->_info->float_inputs;
+        for (uint32_t i = 0; tess && i < s->_tess->iface.nattrs; i++)
+            if (s->_tess->iface.attr[i].comp == AXM_TESS_FLOAT)
+                vfloats |= 1u << s->_tess->iface.attr[i].location;
+        if (axm_vertex_build(vd ? &in : NULL, vreads, MIN(info->limits.maxVertexInputBindings, (uint32_t)AXM_MAX_VERTEX_BUFFERS),
                              info->limits.maxVertexInputBindingStride, info->f14.vertexAttributeInstanceRateZeroDivisor,
                              &s->_vertex, err, sizeof(err)))
             why = [NSString stringWithUTF8String:err];
@@ -1316,7 +1706,7 @@ static bool axm_refusal_is_ours(NSString *why)
          * for a format that says "scaled", and leaves it undefined for one that says "int". (WebGL's attributes
          * of bytes and shorts that are not normalized are these: ANGLE describes them as UChar3, Short2 and the
          * like and reads float vectors.) There are no scaled formats of 32 bits: those stay as they are. */
-        if (vf && s->_vertex.attr[i].location < 32 && (s->_plain->_vm->_info->float_inputs & (1u << s->_vertex.attr[i].location)))
+        if (vf && s->_vertex.attr[i].location < 32 && (vfloats & (1u << s->_vertex.attr[i].location)))
             format = axm_scaled_format(format);
         if (vf)
             axm_vk_format(format, &fp);
@@ -1364,7 +1754,7 @@ static bool axm_refusal_is_ours(NSString *why)
     if (reflection) {
         AXMRenderPipelineReflection *r = [AXMRenderPipelineReflection new];
 
-        NSArray *buffers = vertex_descriptor_buffers(d.vertexDescriptor, s->_plain->_vm->_info->inputs);
+        NSArray *buffers = vertex_descriptor_buffers(d.vertexDescriptor, tess ? vreads : s->_plain->_vm->_info->inputs);
 
         for (int k = 0; k < 2; k++) {
             r->_vertex[k] = [buffers arrayByAddingObjectsFromArray:reflected(self, d.vertexFunction, k)];
@@ -1395,6 +1785,198 @@ static bool axm_refusal_is_ours(NSString *why)
     MTLRenderPipelineReflection *reflection = nil;
     NSError *error = nil;
     id<MTLRenderPipelineState> s = [self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
+
+    handler(s, reflection, error);
+}
+
+/* --- mesh pipelines (axm_mesh.h) --- */
+
+/* A mesh or object function's text; nil with the reason. */
+static NSData *axm_stage_text(id<MTLFunction> function, MTLFunctionType type, const char *what, NSString **why)
+{
+    char err[400] = "";
+
+    if (![(id)function respondsToSelector:@selector(bitcodeData)] || function.functionType != type) {
+        *why = [NSString stringWithFormat:@"the %s function is none of a Metal library, or of another kind", what];
+        return nil;
+    }
+    id raw = [(id)function bitcodeData];
+    NSData *bitcode = [raw isKindOfClass:[NSData class]] ? [NSData dataWithData:raw] : nil;
+    char *text = bitcode.length ? axm_air_text(bitcode.bytes, bitcode.length, err, sizeof(err)) : NULL;
+    if (!text) {
+        *why = [NSString stringWithFormat:@"the %s function %@ cannot be read: %s", what, function.name, bitcode.length ? err : "it has no bitcode"];
+        return nil;
+    }
+    return [NSData dataWithBytesNoCopy:text length:strlen(text) + 1 freeWhenDone:YES];
+}
+
+- (id<MTLRenderPipelineState>)axmMeshPipelineOf:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                     reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
+{
+    AXMRenderPipelineState *s = [AXMRenderPipelineState new];
+    const struct axm_vk_info *info = axm_vk_info();
+    id<MTLFunction> mf = d.meshFunction, of = d.objectFunction;
+    NSData *mesh_text = nil, *object_text = nil;
+    char *object = NULL, *mesh = NULL, *vertex = NULL, err[600] = "";
+    uint32_t layout[9];
+    NSString *why = nil;
+
+    if (error)
+        *error = nil;
+    if (reflection)
+        *reflection = nil;
+    s->_dev = self;
+    s->_label = [d.label copy];
+    s->_indirect = d.supportIndirectCommandBuffers;
+    s->_rasterSampleCount = MAX(d.rasterSampleCount, 1u);
+    if (!info->mesh)
+        why = @"the card's driver has no mesh shaders";
+    else if (!mf)
+        why = @"it needs a mesh function";
+    else if (options & MTLPipelineOptionFailOnBinaryArchiveMiss)
+        why = @"it is in none of the descriptor's binary archives, and the options say to fail then";
+    else if (!(mesh_text = axm_stage_text(mf, MTLFunctionTypeMesh, "mesh", &why)) ||
+             (of && !(object_text = axm_stage_text(of, MTLFunctionTypeObject, "object", &why))))
+        ;
+    else if (d.fragmentFunction && !(s->_fs = axm_linked_shader_of(self, d.fragmentFunction, d.fragmentLinkedFunctions, &why)))
+        ;
+    else if (s->_fs && s->_fs->_type != MTLFunctionTypeFragment)
+        why = @"the fragment function is not a fragment function";
+    else if (axm_xlate_mesh(object_text.bytes, of.name.UTF8String, mesh_text.bytes, mf.name.UTF8String, &object, &mesh, &vertex, layout, err, sizeof(err)))
+        why = [NSString stringWithFormat:@"the mesh function %@%s%@ cannot be made a stage: %s", mf.name, of ? " behind the object function " : "",
+               of ? of.name : @"", err];
+    if (!why) {
+        struct axm_mesh_plan *plan = calloc(1, sizeof(*plan));
+        const struct axm_mesh_plan *made = plan;    /* (what the blocks below keep: the state frees it with itself, after its shaders) */
+        NSString *name = mf.name;
+        const char *dump = getenv("ARCXE_METAL_DUMP");
+
+        s->_mesh = plan;
+        if (plan) {
+            memcpy(&plan->layout, layout, sizeof(plan->layout));
+            plan->object = of != nil;
+        }
+        if (dump && dump[0] && ![name containsString:@"/"]) {
+            [[NSData dataWithBytes:mesh length:strlen(mesh)] writeToFile:[NSString stringWithFormat:@"%s/%@.mesh-kernel.ll", dump, name] atomically:NO];
+            if (object)
+                [[NSData dataWithBytes:object length:strlen(object)] writeToFile:[NSString stringWithFormat:@"%s/%@.object-kernel.ll", dump, of.name] atomically:NO];
+        }
+        /* the vertex function the translator would draw the block with: what it gives says what the mesh has */
+        s->_meshRef = [[AXMShader alloc] initWithDevice:self name:[name stringByAppendingString:@" (as a vertex function)"] type:MTLFunctionTypeVertex
+                                                   text:[NSData dataWithBytesNoCopy:vertex length:strlen(vertex) + 1 freeWhenDone:YES] set:0 stages:0 fit:nil];
+        vertex = NULL;
+        AXMModule *ref = plan ? [s->_meshRef axmModuleFor:NULL why:&why] : nil;
+        if (!plan)
+            why = @"no memory";
+        else if (ref && axm_mesh_outputs(ref->_spirv.bytes, ref->_spirv.length, plan, err, sizeof(err)))
+            why = [NSString stringWithUTF8String:err];
+        if (!why) {
+            /* what one mesh threadgroup gives must be what the card's mesh stage holds */
+            uint32_t vertex_bytes = 16, primitive_bytes = 4 * plan->layout.k;
+
+            for (uint32_t i = 0; i < plan->nvattrs; i++)
+                vertex_bytes += 4 * plan->vattr[i].n;
+            for (uint32_t i = 0; i < plan->npattrs; i++)
+                primitive_bytes += 4 * plan->pattr[i].n;
+            if (plan->layout.nv > info->mesh_vertices || plan->layout.np > info->mesh_primitives ||
+                (uint64_t)plan->layout.nv * vertex_bytes + (uint64_t)plan->layout.np * primitive_bytes > info->mesh_output_bytes ||
+                plan->layout.block > info->mesh_shared_bytes || AXM_MESH_PAYLOAD + plan->layout.payload > info->mesh_payload_bytes)
+                why = [NSString stringWithFormat:@"a mesh of %u vertices of %u bytes and %u primitives of %u bytes, with a payload of %u bytes, is "
+                       "more than one mesh threadgroup of the card gives (%u vertices, %u primitives, %u bytes of both, %u bytes of payload)",
+                       plan->layout.nv, vertex_bytes, plan->layout.np, primitive_bytes, plan->layout.payload, info->mesh_vertices,
+                       info->mesh_primitives, info->mesh_output_bytes, info->mesh_payload_bytes];
+        }
+        if (!why) {
+            const bool behind = of != nil;
+
+            s->_vs = [[AXMShader alloc] initWithDevice:self name:name type:MTLFunctionTypeKernel
+                                                  text:[NSData dataWithBytesNoCopy:mesh length:strlen(mesh) + 1 freeWhenDone:YES] set:0
+                                                stages:VK_SHADER_STAGE_MESH_BIT_EXT fit:^NSData *(NSData *spirv, NSString **reason) {
+                char e[256] = "";
+                size_t bytes = 0;
+                uint32_t *stage = axm_mesh_fit(spirv.bytes, spirv.length, made, false, behind ? 48 : 0, &bytes, e, sizeof(e));
+
+                if (!stage)
+                    *reason = [NSString stringWithUTF8String:e];
+                return stage ? [NSData dataWithBytesNoCopy:stage length:bytes freeWhenDone:YES] : nil;
+            }];
+            mesh = NULL;
+            if (object)
+                s->_os = [[AXMShader alloc] initWithDevice:self name:of.name type:MTLFunctionTypeKernel
+                                                      text:[NSData dataWithBytesNoCopy:object length:strlen(object) + 1 freeWhenDone:YES] set:AXM_TESS_SET
+                                                    stages:VK_SHADER_STAGE_TASK_BIT_EXT fit:^NSData *(NSData *spirv, NSString **reason) {
+                    char e[256] = "";
+                    size_t bytes = 0;
+                    uint32_t *stage = axm_mesh_fit(spirv.bytes, spirv.length, made, true, 0, &bytes, e, sizeof(e));
+
+                    if (!stage)
+                        *reason = [NSString stringWithUTF8String:e];
+                    return stage ? [NSData dataWithBytesNoCopy:stage length:bytes freeWhenDone:YES] : nil;
+                }];
+            object = NULL;
+            why = [self axmTargetsOf:(MTLRenderPipelineDescriptor *)d state:s];
+        }
+        if (!why)
+            s->_plain = [s axmMeshProgram:&why];
+    }
+    free(object);
+    free(mesh);
+    free(vertex);
+    if (why && axm_lenient() && axm_refusal_is_ours(why)) {
+        axm_error("mesh render pipeline state %s: %s. It is answered with a state that draws nothing (ARCXE_METAL_LENIENT=0: with nil)",
+                  d.label ? d.label.UTF8String : "without a label", why.UTF8String);
+        s->_broken = true;
+        return s;
+    }
+    if (why) {
+        if (error)
+            *error = axm_nserror(AXMErrorDomain, 1, @"no mesh render pipeline: %@", why);
+        return nil;
+    }
+    /* the pipeline for threadgroups of one thread now, so that stages the card's compiler does not take are refused here */
+    static const uint32_t one[3] = { 1, 1, 1 };
+    if (![s meshPipelineOf:s->_plain objectLocal:one meshLocal:one fill:MTLTriangleFillModeFill clamp:false]) {
+        if (axm_lenient()) {
+            axm_error("mesh render pipeline state %s: the stages did not compile for the card. It is answered with a state that draws "
+                      "nothing (ARCXE_METAL_LENIENT=0: with nil)", d.label ? d.label.UTF8String : "without a label");
+            s->_broken = true;
+            return s;
+        }
+        if (error)
+            *error = axm_nserror(AXMErrorDomain, 2, @"no mesh render pipeline: the stages did not compile for the card (the reason is in the log)");
+        return nil;
+    }
+    if (reflection) {
+        AXMRenderPipelineReflection *r = [AXMRenderPipelineReflection new];
+
+        for (int k = 0; k < 2; k++) {
+            r->_object[k] = of ? reflected(self, of, k) : @[];
+            r->_mesh[k] = reflected(self, mf, k);
+            r->_fragment[k] = reflected(self, d.fragmentFunction, k);
+            r->_vertex[k] = @[];
+        }
+        *reflection = r;
+    }
+    return s;
+}
+
+- (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                                                            reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection error:(NSError **)error
+{
+    const uint64_t t0 = pipeline_begun();
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && axm_archives_have(d.binaryArchives, axm_archive_key_mesh(d)))
+        options &= ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss;
+    id<MTLRenderPipelineState> s = [self axmMeshPipelineOf:d options:options reflection:reflection error:error];
+
+    pipeline_done(t0, "mesh render", d.meshFunction, d.fragmentFunction, options, s != nil);
+    return s;
+}
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
+                               completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler
+{
+    MTLRenderPipelineReflection *reflection = nil;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> s = [self newRenderPipelineStateWithMeshDescriptor:d options:options reflection:&reflection error:&error];
 
     handler(s, reflection, error);
 }
@@ -1569,6 +2151,10 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
     return nil;
 }
 
+/* The functions the descriptor of the compute pipeline that is being made on this thread links (the methods that
+ * take a descriptor say so; those that take a function alone link none). */
+static _Thread_local __unsafe_unretained MTLLinkedFunctions *g_linked;
+
 - (id<MTLComputePipelineState>)axmComputePipelineOf:(id<MTLFunction>)function stageIn:(MTLStageInputOutputDescriptor *)stageIn
                                               label:(NSString *)label options:(MTLPipelineOption)options
                                          reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
@@ -1578,6 +2164,16 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
                                                            error:error];
 
     pipeline_done(t0, "compute", function, nil, options, s != nil);
+    return s;
+}
+
+- (id<MTLComputePipelineState>)axmLinked:(MTLLinkedFunctions *)linked computePipelineOf:(id<MTLFunction>)function
+                                 stageIn:(MTLStageInputOutputDescriptor *)stageIn label:(NSString *)label options:(MTLPipelineOption)options
+                              reflection:(MTLAutoreleasedComputePipelineReflection *)reflection error:(NSError **)error
+{
+    g_linked = linked;
+    id<MTLComputePipelineState> s = [self axmComputePipelineOf:function stageIn:stageIn label:label options:options reflection:reflection error:error];
+    g_linked = nil;
     return s;
 }
 
@@ -1596,12 +2192,12 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
     s->_label = [label copy];
     if (!function)
         why = @"it needs a kernel function";
-    else if (!(s->_fn = axm_shader_of(self, function, &why)))
+    else if (!(s->_fn = axm_linked_shader_of(self, function, g_linked, &why)))
         ;
     else if (s->_fn->_type != MTLFunctionTypeKernel)
         why = @"the function is not a kernel";
     else if (options & MTLPipelineOptionFailOnBinaryArchiveMiss)
-        why = @"it is in no binary archive (there are none in this driver), and the options say to fail then";
+        why = @"it is in none of the descriptor's binary archives, and the options say to fail then";
     else if (!(why = stage_in_words(stageIn, s->_base.stage_in, &s->_base.stage_in_words)))
         s->_plain = [s axmProgram:&s->_base why:&why];
     /* compiled once now, for a group of one thread, so that a kernel the card's compiler does not take is refused here */
@@ -1631,6 +2227,7 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
             r->_list[k] = reflected(self, function, k);
         *reflection = r;
     }
+    s->_candidates = [g_linked.functions ?: @[] arrayByAddingObjectsFromArray:g_linked.binaryFunctions ?: @[]];
     return s;
 }
 
@@ -1650,7 +2247,9 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
                                                           reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                                error:(NSError **)error
 {
-    id<MTLComputePipelineState> state = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:reflection error:error];
+    if ((options & MTLPipelineOptionFailOnBinaryArchiveMiss) && axm_archives_have(d.binaryArchives, axm_archive_key_compute(d.computeFunction)))
+        options &= ~(MTLPipelineOption)MTLPipelineOptionFailOnBinaryArchiveMiss;
+    id<MTLComputePipelineState> state = [self axmLinked:d.linkedFunctions computePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:reflection error:error];
 
     if ([(id)state isKindOfClass:[AXMComputePipelineState class]])
         ((AXMComputePipelineState *)state)->_indirect = d.supportIndirectCommandBuffers;
@@ -1665,7 +2264,7 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
  * out/readings/vm-2026-11-28). tools/arcxe-kernel.m makes the same call on every kernel of a library. */
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error
 {
-    id<MTLComputePipelineState> state = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:error];
+    id<MTLComputePipelineState> state = [self axmLinked:d.linkedFunctions computePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:error];
 
     if ([(id)state isKindOfClass:[AXMComputePipelineState class]])
         ((AXMComputePipelineState *)state)->_indirect = d.supportIndirectCommandBuffers;
@@ -1675,7 +2274,7 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler
 {
     NSError *error = nil;
-    id<MTLComputePipelineState> s = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:&error];
+    id<MTLComputePipelineState> s = [self axmLinked:d.linkedFunctions computePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:MTLPipelineOptionNone reflection:NULL error:&error];
 
     handler(s, error);
 }
@@ -1703,7 +2302,7 @@ static NSString *stage_in_words(MTLStageInputOutputDescriptor *d, uint32_t *word
 {
     MTLComputePipelineReflection *reflection = nil;
     NSError *error = nil;
-    id<MTLComputePipelineState> s = [self axmComputePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:&reflection error:&error];
+    id<MTLComputePipelineState> s = [self axmLinked:d.linkedFunctions computePipelineOf:d.computeFunction stageIn:d.stageInputDescriptor label:d.label options:options reflection:&reflection error:&error];
 
     handler(s, reflection, error);
 }

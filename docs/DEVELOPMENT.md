@@ -41,6 +41,9 @@ before the desktop is in [RECORD.md](RECORD.md#how-it-was-put-together-before-th
 | `tests/cts/` | The subset of the conformance tests that is run (`subset.txt`), the runner that gives each chunk of cases a process and a watchdog (`run_cts.py`), the run of all groups with a bring-up before and a check of the driver after each (`run_subset.sh`), and the tables (`summarize.py`, `mesa_lists.py`). |
 | `kexts/ArcXe/arcxe_metal.h` | When the service Metal looks for exists, and what it is, as plain C for the kext and for the model (0.9.0). |
 | `metal/` | The Metal driver bundle: `ArcXeMTLDriver.m`, the bundle's own binary, and `arcxe_mtl_gate.h`, which process gets a device (plain C, run by the host tests); `driver/`: the driver, Metal's objects (`AXMDevice.m`, `AXMResources.m`, `AXMLibrary.m`, `AXMCommands.m`, and `AXMArgument.m` for argument buffers) on Vulkan (`axm_vk.c`), the way from a Metal library to SPIR-V (`axm_translate.m`), and five headers of plain C that the host tests run: pixel and vertex formats (`axm_formats.h`), what a SPIR-V module declares and the driver's changes to one (`axm_spirv.h`), the tables between Metal's arguments and Vulkan's (`axm_bind.h`), which ranges of a heap are taken (`axm_heap.h`), the numbers of textures and samplers and the layout of an argument buffer (`axm_argbuf.h`). MIT, this project's. (Corrected 2026-12-04: `driver/` also has `AXMIndirect.m` (indirect command buffers, as far as the processor fills them), `axm_store.m` (the store of translated shaders on disk) and `axm_pipe.c` (the driver's marks for the kext's display pipe), and `shaders/` the driver's own three shaders (the words of an indirect dispatch, and a stencil resolve by the sample the depth resolve chose), which `shaders.sh` compiles into `axm_shaders_spv.h`; the host tests run nine of its plain-C headers, the five above and `axm_mtlb.h` (the container of a Metal library), `axm_surface.h` (a texture on an IOSurface whose own pages are given to the card), `axm_events.h` (events in a command buffer) and `axm_store.h` (when an entry of that store is believed), and `metal/arcxe_mtl_gate_file.h`, which reads the list of processes from its file.) |
+| `metal/driver/axm_tess.h`, `axm_mesh.h`, `AXMAccel.m`, `AXMFunctions.m`, `AXMArchive.m` | What GPU family Metal3 brought (2026-12-05; [HOW-IT-WORKS.md](HOW-IT-WORKS.md#metal-3)): the two stages before a tessellation evaluation stage, and a small writer of SPIR-V modules for them (plain C); a mesh or object function's kernel made a mesh or task stage (plain C); acceleration structures and their encoder; function handles and visible function tables; binary archives. |
+| `tools/metal/amt_metal3.m` | The part `metal3` of the test program: tessellation, mesh shaders, ray tracing, function tables, binary archives, fast resource loading, a fragment's primitive ID and LOD queries. |
+| `tests/host/test_metal7.h`, `tests/host/spirv_probe4.h` | Host tests of `axm_tess.h`, `axm_mesh.h` and of acceleration structures in the binding table, on six modules the translator made. |
 | `translator/` | The shader translator: metal2vulkan with NullMoth's changes and C interface, copied from the reference, with this project's changes to it (eight defects fixed, each with a test of its own; `NOTICE` lists them). **LGPL-3.0-or-later** (`translator/LICENSE`); built as a library of its own. |
 | `build/build_translator.sh`, `build/build_metal.sh`, `build/build_metal_tests.sh` | The translator's library (fetching Rust's standard library for x86_64 and the lock file's crates into one directory); the bundle, and `arcxe-xlate`; the Metal test program, for the machine with the card and for the Mac it is built on. |
 | `package/install_metal.sh` | Puts the bundle into `/Library/GPUBundles` and names the processes that may use it; `--webkit` puts it where WebKit's GPU process may load it, with a link in `/Library/GPUBundles`; `--remove` takes it all away. |
@@ -867,23 +870,26 @@ In the order they depend on each other:
    it, broadly, a window of the test program's own is drawn by the card, and Core Animation's renderer draws a
    desktop's layer trees on it; and since 2026-11-29 a browser's GPU process draws through it, with the device
    saying GPU family Mac2 ([HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "What the device says of itself" and
-   "A browser's GPU process on the card"). Open, in the order they could be taken: **tessellation**, the one
-   row of Mac2's families that is not there (the translator makes the evaluation stage; the driver has to make
-   a vertex stage that hands the control points on and a control stage that reads the factors from the
-   program's buffer, and the patch draws); an indirect command buffer that a function fills on the card;
+   "A browser's GPU process on the card"), and since 2026-12-05 GPU family Metal3 (section 8, "Metal 3":
+   tessellation, mesh shaders, ray tracing, function tables, binary archives, fast resource loading). Open, in
+   the order they could be taken: **what Metal 3 left** (its section's "Not there": intersection functions of a
+   program's own, without which bounding boxes are never hit; what the translator's mesh lowering does not take,
+   a primitive's layer, viewport and "culled" among it; instance descriptors written by the card; patches drawn
+   with their arguments in a buffer; dynamic libraries; rasterization rate maps, vertex amplification, counters,
+   sparse textures); an indirect command buffer that a function fills on the card;
    **what programs find**: the translator cannot yet translate Core Animation's `Tc33Xh_Isrc`, which is why
    WindowServer is still told Common1, and each new program brings shaders nobody here wrote (one that does
    not translate draws nothing in a listed program, and says so); **every program** (since 2026-11-30 the list
    may say so, and a session and 38 applications ran so for minutes: [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section
    8, "Every program on the card"): somebody working in those programs and looking at them, for hours; what
-   AvatarKit still misses beside tessellation (an sRGB texture written by a kernel, which needs the function to
-   convert as it writes; a kernel's stage input of its `blend_generic` kind); binary archives and tiled
-   textures, which answer nil; **WebKit's GPU process** (since release 0.25.0, ArcXe 0.25.0, it
+   AvatarKit still misses (an sRGB texture written by a kernel, which needs the function to
+   convert as it writes; a kernel's stage input of its `blend_generic` kind; whether its tessellation draws now
+   was not looked at); tiled textures, which answer nil; **WebKit's GPU process** (since release 0.25.0, ArcXe 0.25.0, it
    draws on the card with `install_metal.sh --webkit`: [HOW-IT-WORKS.md](HOW-IT-WORKS.md), section 8, "WebKit's
    GPU process"): Safari itself, Mail and pages from the web, for longer than seconds; the
    device still says it is headless to every program but WindowServer; a place a sandboxed process
-   may keep translated shaders in (WebKit's GPU process has one since 0.25.0, Chrome's has none); Metal 3, which programs ask for by
-   name; what a layer may ask that is not there (presenting at schedule time through the drawable's event, the
+   may keep translated shaders in (WebKit's GPU process has one since 0.25.0, Chrome's has none); programs that ask
+   for Metal 3 by name, none of which has been run on the card yet; what a layer may ask that is not there (presenting at schedule time through the drawable's event, the
    extended-range formats, a display link of its own); programs other than the test program and the frameworks
    it calls, which will find what those did not; time: on a machine whose WindowServer has no GPU driver a
    presented frame reports no time and everything ran at about 30 frames a second (CoreDisplay puts 33 ms where

@@ -104,6 +104,9 @@ static VkDescriptorSet write_set(__unsafe_unretained AXMCommandBuffer *cb, __uns
     VkWriteDescriptorSet writes[AXM_BIND_MAX];
     union { VkDescriptorBufferInfo buffer; VkDescriptorImageInfo image; VkBufferView texels; } what[AXM_BIND_MAX];
     VkDescriptorImageInfo few[AXM_SLOTS_TEXTURE];       /* the textures of arrays of them (more of them: from the heap) */
+    VkWriteDescriptorSetAccelerationStructureKHR rays[8];
+    VkAccelerationStructureKHR handles[8];
+    uint32_t nrays = 0;
     VkDescriptorImageInfo *more = few;
     const uint32_t cap = MAX(t->images, (uint32_t)AXM_SLOTS_TEXTURE);
     uint32_t nmore = 0;
@@ -158,6 +161,42 @@ static VkDescriptorSet write_set(__unsafe_unretained AXMCommandBuffer *cb, __uns
             w->descriptorType = k >= 0 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             what[i].buffer.buffer = b->_b.buf;
             what[i].buffer.offset = offset;
+            what[i].buffer.range = VK_WHOLE_SIZE;
+            w->pBufferInfo = &what[i].buffer;
+            break;
+        }
+        case AXM_RES_ACCELERATION: {
+            /* (an acceleration structure is named through a structure of its own behind the write) */
+            __unsafe_unretained AXMAccelerationStructure *a = slots->accel[e->slot];
+
+            if (!a || nrays == sizeof(rays) / sizeof(rays[0])) {
+                axm_error_once("draw or dispatch: acceleration structure %u of %s is not set (or the function has more than eight); not done",
+                               e->slot, fn->_name.UTF8String);
+                goto done;
+            }
+            handles[nrays] = a->_a.as;
+            rays[nrays] = (VkWriteDescriptorSetAccelerationStructureKHR){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_ACCELERATION_STRUCTURE_KHR,
+                                                                          .accelerationStructureCount = 1,
+                                                                          .pAccelerationStructures = &handles[nrays] };
+            w->descriptorType = VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR;
+            w->pNext = &rays[nrays++];
+            break;
+        }
+        case AXM_RES_INSTANCE_IDS: {
+            /* the user IDs of the instances of the instance structure the stage has set (of the first, if it has several) */
+            __unsafe_unretained AXMBuffer *b = nil;
+
+            for (unsigned int k = 0; !b && k < AXM_SLOTS_BUFFER; k++)
+                b = slots->accel[k] ? slots->accel[k]->_userIDs : nil;
+            if (!b) {
+                b = [dev axmNoBuffer];
+                [cb hold:b];
+            }
+            if (!b)
+                goto done;
+            w->descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+            what[i].buffer.buffer = b->_b.buf;
+            what[i].buffer.offset = 0;
             what[i].buffer.range = VK_WHOLE_SIZE;
             w->pBufferInfo = &what[i].buffer;
             break;
@@ -373,6 +412,16 @@ static void slots_buffer(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLBuffer
     s->bufDirty |= 1u << index;
 }
 
+/* (an acceleration structure at a buffer index: what a function that sends rays names its structure by) */
+static void slots_accel(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLAccelerationStructure> structure, NSUInteger index)
+{
+    if (index >= AXM_SLOTS_BUFFER || (structure && ![(id)structure isKindOfClass:[AXMAccelerationStructure class]]))
+        return;
+    [cb hold:structure];
+    s->accel[index] = (AXMAccelerationStructure *)structure;
+    s->dirty = true;
+}
+
 static void slots_offset(struct axm_slots *s, NSUInteger offset, NSUInteger index)
 {
     if (index < AXM_SLOTS_BUFFER && s->offset[index] != offset) {
@@ -482,6 +531,15 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
     MTLWinding _winding;
     uint32_t _width, _height;
     bool _ended;
+    /* tessellation: the factor buffer as the encoder was told, and the scale */
+    AXMBuffer *_tessFactors;
+    NSUInteger _tessFactorOffset, _tessFactorStride;
+    float _tessScale;
+    bool _tessScaled;                   /* the program gave a scale (else it is 1) */
+    bool _patches;                      /* the draw being made ready draws patches */
+    /* mesh pipelines (axm_mesh.h): what the object and the mesh stage's slots hold, and the sets last written for them */
+    struct axm_slots _os, _ms;
+    struct axm_stage_set _osSet, _msSet;
 }
 @end
 
@@ -2483,6 +2541,15 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     /* (a state that stands for one that could not be made: AXMLibrary.m, axm_lenient) */
     if (_state->_broken)
         return false;
+    if (_state->_mesh) {
+        axm_error_once("draw: primitives or patches drawn with a mesh pipeline state, which draws mesh threadgroups");
+        return false;
+    }
+    if ((_state->_tess != NULL) != _patches) {
+        axm_error_once("draw: %s", _patches ? "patches drawn with a pipeline state whose vertex function is no post-tessellation vertex function" :
+                       "primitives drawn with a pipeline state of a post-tessellation vertex function, which draws patches");
+        return false;
+    }
     /* The state's modules: the plain ones, unless a sampler that a function reads has coordinates in pixels.
      * (The encoder's state keeps the pipeline state alive and that its programs: the pointers of this path are
      * not counted again for every draw.) */
@@ -2657,6 +2724,344 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     [_cb hold:b];
     axm_cmd_draw_indirect(&_cb->_c, b->_b.buf, offset, true);
 }
+
+/* --- acceleration structures (AXMAccel.m), at the buffer index a stage's function names its own by --- */
+- (void)setVertexAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{ if (!_ended) slots_accel(_cb, &_vs, structure, index); }
+- (void)setFragmentAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{ if (!_ended) slots_accel(_cb, &_fs, structure, index); }
+- (void)setObjectAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{ if (!_ended) slots_accel(_cb, &_os, structure, index); }
+- (void)setMeshAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{ if (!_ended) slots_accel(_cb, &_ms, structure, index); }
+
+/* --- function tables (AXMFunctions.m): each is a buffer of the driver's own, bound where the stage's function names its table --- */
+#define AXM_STAGE_TABLES(Stage, slots, dirty) \
+- (void)set##Stage##VisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index \
+{ \
+    AXMVisibleFunctionTable *t = (AXMVisibleFunctionTable *)table; \
+    if (_ended || (t && ![t isKindOfClass:[AXMVisibleFunctionTable class]])) \
+        return; \
+    [_cb hold:t]; \
+    slots_buffer(_cb, &slots, t ? t->_buffer : nil, 0, index); \
+    dirty; \
+} \
+- (void)set##Stage##VisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range \
+{ for (NSUInteger i = 0; i < range.length; i++) [self set##Stage##VisibleFunctionTable:tables[i] atBufferIndex:range.location + i]; }
+AXM_STAGE_TABLES(Vertex, _vs, if (index < AXM_SLOTS_BUFFER) _vbDirty |= 1u << index)
+AXM_STAGE_TABLES(Fragment, _fs, (void)0)
+AXM_STAGE_TABLES(Object, _os, (void)0)
+AXM_STAGE_TABLES(Mesh, _ms, (void)0)
+#undef AXM_STAGE_TABLES
+
+/* --- mesh threadgroups (axm_mesh.h) --- */
+
+/* The setters of the object and of the mesh stage: each stage has slots of its own. */
+#define AXM_STAGE_SETTERS(Stage, slots) \
+- (void)set##Stage##Buffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index \
+{ if (!_ended) slots_buffer(_cb, &slots, buffer, offset, index); } \
+- (void)set##Stage##BufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index \
+{ if (!_ended && index < AXM_SLOTS_BUFFER) slots_offset(&slots, offset, index); } \
+- (void)set##Stage##Buffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range \
+{ for (NSUInteger i = 0; i < range.length; i++) [self set##Stage##Buffer:buffers[i] offset:offsets[i] atIndex:range.location + i]; } \
+- (void)set##Stage##Bytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index \
+{ if (!_ended) slots_bytes(_cb, &slots, bytes, length, index); } \
+- (void)set##Stage##Texture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { if (!_ended) slots_texture(_cb, &slots, texture, index); } \
+- (void)set##Stage##Textures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range \
+{ for (NSUInteger i = 0; i < range.length; i++) [self set##Stage##Texture:textures[i] atIndex:range.location + i]; } \
+- (void)set##Stage##SamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)index { if (!_ended) slots_sampler(_cb, &slots, sampler, index); } \
+- (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range \
+{ for (NSUInteger i = 0; i < range.length; i++) [self set##Stage##SamplerState:samplers[i] atIndex:range.location + i]; } \
+- (void)set##Stage##SamplerState:(id<MTLSamplerState>)sampler lodMinClamp:(float)lodMin lodMaxClamp:(float)lodMax atIndex:(NSUInteger)index \
+{ [self set##Stage##SamplerState:axm_clamped(sampler, lodMin, lodMax) atIndex:index]; } \
+- (void)set##Stage##SamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers lodMinClamps:(const float [])lodMins \
+                lodMaxClamps:(const float [])lodMaxs withRange:(NSRange)range \
+{ for (NSUInteger i = 0; i < range.length; i++) [self set##Stage##SamplerState:axm_clamped(samplers[i], lodMins[i], lodMaxs[i]) atIndex:range.location + i]; }
+AXM_STAGE_SETTERS(Object, _os)
+AXM_STAGE_SETTERS(Mesh, _ms)
+#undef AXM_STAGE_SETTERS
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index
+{
+    axm_error_once("setObjectThreadgroupMemoryLength: an object function's threadgroup memory is not in this driver");
+}
+
+/*
+ * A draw of mesh threadgroups: `grid` threadgroups of the pipeline's first stage (the object function's, if it
+ * has one; else the mesh function's), each of the threads the draw names for its stage. `indirect`: the grid's
+ * three numbers are in a buffer instead. Each stage's kernel is told of its grid by twelve words of push constants
+ * (axm_bind.h, axm_dispatch_words): the object stage's first, the mesh stage's after them when there are both.
+ */
+- (void)axmMesh:(const uint32_t *)grid indirect:(AXMBuffer *)indirect offset:(NSUInteger)offset object:(MTLSize)objectThreads
+           mesh:(MTLSize)meshThreads threads:(const uint32_t *)exact
+{
+    struct axm_cmd *c = &_cb->_c;
+    const uint32_t ol[3] = { (uint32_t)objectThreads.width, (uint32_t)objectThreads.height, (uint32_t)objectThreads.depth };
+    const uint32_t ml[3] = { (uint32_t)meshThreads.width, (uint32_t)meshThreads.height, (uint32_t)meshThreads.depth };
+    const uint64_t t0 = axm_stat_t0();
+
+    axm_stat(AXM_STAT_DRAWS, 1);
+    if (_ended || !_state) {
+        axm_error_once("draw of mesh threadgroups: %s", _ended ? "the encoder has ended" : "no render pipeline state is set");
+        return;
+    }
+    if (_state->_broken)
+        return;
+    if (!_state->_mesh) {
+        axm_error_once("draw of mesh threadgroups: the pipeline state is none of a mesh function");
+        return;
+    }
+    __unsafe_unretained AXMRenderProgram *program = _state->_plain;
+    const bool object = program->_om != nil;
+    if (program != _program) {
+        _program = program;
+        _rebind = true;
+    }
+    const VkPipeline pipeline = [_state meshPipelineOf:program objectLocal:object ? ol : NULL meshLocal:ml fill:_fill clamp:_clamp];
+    axm_trace("pass %p: draw of mesh threadgroups (%s%s%s/%s), object threadgroups of %u x %u x %u, mesh threadgroups of %u x %u x %u%s", self,
+              object ? _state->_os->_name.UTF8String : "", object ? "/" : "", _state->_vs->_name.UTF8String,
+              _state->_fs ? _state->_fs->_name.UTF8String : "-", ol[0], ol[1], ol[2], ml[0], ml[1], ml[2], pipeline ? "" : ": NOT DRAWN");
+    if (!pipeline)
+        return;
+    if (pipeline != _bound) {
+        axm_cmd_bind_pipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        _bound = pipeline;
+    }
+    if (!axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 0, _state->_vs, program->_vm, &_ms, &_msSet, _rebind) ||
+        (program->_fm &&
+         !axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 1, _state->_fs, program->_fm, &_fs, &_fsSet, _rebind)) ||
+        (object &&
+         !axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, AXM_TESS_SET, _state->_os, program->_om, &_os, &_osSet, _rebind)))
+        return;
+    if (_rebind && program->_heap) {
+        const VkDescriptorSet heap = axm_heap_set();
+
+        axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, AXM_HEAP_SET, 1, &heap);
+    }
+    _ms.dirty = _os.dirty = _fs.dirty = false;
+    _ms.bufDirty = _ms.offDirty = _os.bufDirty = _os.offDirty = _fs.bufDirty = _fs.offDirty = 0;
+    _rebind = false;
+
+    /* What the kernels are told: the first stage's grid in threads (as the draw names it, if it named threads) and
+     * in threadgroups; the mesh stage behind an object function takes the grid its object asked for, which the card
+     * tells it (the top bit), and is given no number of threads. */
+    uint32_t words[24];
+    memset(words, 0, sizeof(words));
+    for (int d = 0; d < 3; d++) {
+        const uint32_t *first = object ? ol : ml;
+
+        words[d] = exact ? exact[d] : grid ? grid[d] * first[d] : 0xffffffffu;
+        words[9 + d] = grid ? grid[d] : 0x80000000u;
+        if (object) {
+            words[12 + d] = 0xffffffffu;
+            words[12 + 9 + d] = 0x80000000u;
+        }
+    }
+    axm_cmd_push_constants(c, program->_layout, VK_SHADER_STAGE_MESH_BIT_EXT | VK_SHADER_STAGE_TASK_BIT_EXT, 0, sizeof(words), words);
+    if (indirect) {
+        [_cb hold:indirect];
+        axm_cmd_draw_mesh_indirect(c, indirect->_b.buf, offset);
+    } else {
+        axm_cmd_draw_mesh(c, grid[0], grid[1], grid[2]);
+    }
+    axm_stat_ns(AXM_STAT_NS_DRAW, t0);
+}
+
+- (void)drawMeshThreadgroups:(MTLSize)groups threadsPerObjectThreadgroup:(MTLSize)objectThreads threadsPerMeshThreadgroup:(MTLSize)meshThreads
+{
+    const uint32_t grid[3] = { (uint32_t)groups.width, (uint32_t)groups.height, (uint32_t)groups.depth };
+
+    if (!grid[0] || !grid[1] || !grid[2])
+        return;
+    [self axmMesh:grid indirect:nil offset:0 object:objectThreads mesh:meshThreads threads:NULL];
+}
+/* (threads, not threadgroups: as many threadgroups of the first stage as hold them, and its kernel told the number
+ * of threads, so that those beyond it do nothing) */
+- (void)drawMeshThreads:(MTLSize)threads threadsPerObjectThreadgroup:(MTLSize)objectThreads threadsPerMeshThreadgroup:(MTLSize)meshThreads
+{
+    const bool object = _state && _state->_os;
+    const MTLSize per = object ? objectThreads : meshThreads;
+    const uint32_t exact[3] = { (uint32_t)threads.width, (uint32_t)threads.height, (uint32_t)threads.depth };
+
+    if (!per.width || !per.height || !per.depth || !exact[0] || !exact[1] || !exact[2])
+        return;
+    const uint32_t grid[3] = { (uint32_t)((threads.width + per.width - 1) / per.width), (uint32_t)((threads.height + per.height - 1) / per.height),
+                               (uint32_t)((threads.depth + per.depth - 1) / per.depth) };
+    [self axmMesh:grid indirect:nil offset:0 object:objectThreads mesh:meshThreads threads:exact];
+}
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset
+                   threadsPerObjectThreadgroup:(MTLSize)objectThreads threadsPerMeshThreadgroup:(MTLSize)meshThreads
+{
+    AXMBuffer *b = (AXMBuffer *)indirect;
+
+    if (![b isKindOfClass:[AXMBuffer class]] || offset + 12 > b->_b.size || (offset & 3)) {
+        axm_error_once("draw of mesh threadgroups: an indirect buffer or offset that cannot be");
+        return;
+    }
+    [self axmMesh:NULL indirect:b offset:offset object:objectThreads mesh:meshThreads threads:NULL];
+}
+
+/* --- patches (axm_tess.h) --- */
+
+- (void)setTessellationFactorBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset instanceStride:(NSUInteger)instanceStride
+{
+    AXMBuffer *b = (AXMBuffer *)buffer;
+
+    if (_ended || (b && ![b isKindOfClass:[AXMBuffer class]]))
+        return;
+    [_cb hold:b];
+    _tessFactors = b;
+    _tessFactorOffset = offset;
+    _tessFactorStride = instanceStride;
+}
+- (void)setTessellationFactorScale:(float)scale
+{
+    _tessScale = scale;
+    _tessScaled = true;
+}
+
+/*
+ * A draw of patches. The i-th patch of the draw has the factors of patch start + i; its number is start + i, or
+ * what the patch index buffer holds there; its control points are those of its number (the points, or without
+ * `control` the control point indices, at the number times the points of a patch) and so is its data per patch.
+ * The control stage is told all of it by its push constants and reads the buffers of its own set.
+ *
+ * With a patch index buffer the control points of the draw are not in the order of the vertex buffers, and the
+ * card is given indices for them, put together here from what the buffers hold now: such a buffer has to be one
+ * the processor can read, filled before the draw is encoded.
+ */
+- (void)axmPatches:(NSUInteger)points start:(NSUInteger)start count:(NSUInteger)count patches:(id<MTLBuffer>)patchBuffer
+     patchesOffset:(NSUInteger)patchOffset control:(id<MTLBuffer>)controlBuffer controlOffset:(NSUInteger)controlOffset
+         instances:(NSUInteger)instances base:(NSUInteger)base
+{
+    AXMBuffer *pb = (AXMBuffer *)patchBuffer, *cb = (AXMBuffer *)controlBuffer;
+    struct axm_cmd *c = &_cb->_c;
+
+    _patches = true;
+    const bool ready = [self axmReady:MTLPrimitiveTypeTriangle];
+    _patches = false;
+    axm_trace("pass %p: draw of %lu patches of %lu control points from patch %lu, %lu instances (%s/%s)%s", self, (unsigned long)count,
+              (unsigned long)points, (unsigned long)start, (unsigned long)instances, _state && _state->_vs ? _state->_vs->_name.UTF8String : "-",
+              _state && _state->_fs ? _state->_fs->_name.UTF8String : "-", ready ? "" : ": NOT DRAWN");
+    if (!ready || !count || !instances)
+        return;
+    const struct axm_tess_plan *plan = _state->_tess;
+    const uint32_t index_bytes = _state->_tessIndexBytes;
+    if (points != plan->points || (cb != nil) != (index_bytes != 0) || (pb && ![pb isKindOfClass:[AXMBuffer class]]) ||
+        (cb && ![cb isKindOfClass:[AXMBuffer class]]) || (patchOffset & 3) || (controlOffset % MAX(index_bytes, 1u))) {
+        axm_error_once("draw of patches: %lu control points to a patch where the function has %u, or control point indices where the "
+                       "pipeline state names none (or none where it names some), or a buffer or offset that cannot be",
+                       (unsigned long)points, plan->points);
+        return;
+    }
+    if (!_tessFactors || (_tessFactorOffset & 1) || (_tessFactorStride & 1) || _tessFactorOffset >= _tessFactors->_b.size) {
+        axm_error_once("draw of patches: no tessellation factor buffer is set, or its offset or instance stride is odd or beyond it");
+        return;
+    }
+    /* the control stage's set and what it is told */
+    __unsafe_unretained AXMBuffer *none = [_state->_dev axmNoBuffer];
+    const VkDescriptorSet set = axm_cmd_alloc_set(c, axm_tess_layout());
+    struct axm_tess_push push = { .patch_start = (uint32_t)start, .factor_half = (uint32_t)(_tessFactorOffset / 2),
+                                  .instance_halves = (uint32_t)(_tessFactorStride / 2), .flags = pb ? 1 : 0,
+                                  .scale = plan->scaled && _tessScaled ? _tessScale : 1.0f, .patches_word = (uint32_t)(patchOffset / 4) };
+    VkWriteDescriptorSet writes[AXM_TESS_BINDINGS];
+    VkDescriptorBufferInfo infos[AXM_TESS_BINDINGS];
+    if (!set || !none) {
+        axm_error_once("draw of patches: the card gave no descriptor set for the control stage");
+        return;
+    }
+    memset(writes, 0, sizeof(writes));
+    for (uint32_t i = 0; i < AXM_TESS_BINDINGS; i++) {
+        __unsafe_unretained AXMBuffer *b = i == AXM_TESS_BIND_FACTORS ? _tessFactors : i == AXM_TESS_BIND_PATCHES ? (pb ?: none) : none;
+
+        if (i >= AXM_TESS_BIND_DATA && i - AXM_TESS_BIND_DATA < plan->nbuffers) {
+            const uint32_t slot = plan->buffer[i - AXM_TESS_BIND_DATA].slot;
+
+            if (_vs.buffer[slot] && !(_vs.offset[slot] & 3)) {
+                b = _vs.buffer[slot];
+                push.data_word[i - AXM_TESS_BIND_DATA] = (uint32_t)(_vs.offset[slot] / 4);
+            } else {
+                axm_error_once("draw of patches: buffer %u, which holds data per patch, is not set or set at an offset that is no multiple "
+                               "of 4; the patches read zeroes", slot);
+            }
+        }
+        infos[i] = (VkDescriptorBufferInfo){ .buffer = b->_b.buf, .offset = 0, .range = VK_WHOLE_SIZE };
+        writes[i] = (VkWriteDescriptorSet){ .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .dstBinding = i, .descriptorCount = 1,
+                                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, .pBufferInfo = &infos[i] };
+    }
+    axm_update_sets(AXM_TESS_BINDINGS, writes);
+    [_cb hold:pb];
+    [_cb hold:cb];
+    [_cb hold:none];
+    axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, _program->_layout, AXM_TESS_SET, 1, &set);
+    axm_cmd_push_constants(c, _program->_layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof(push), &push);
+
+    if (!pb) {
+        /* the patches in the order of the buffers: the points themselves, or their indices as the program gave them */
+        if (!cb) {
+            axm_cmd_draw(c, (uint32_t)(count * points), (uint32_t)instances, (uint32_t)(start * points), (uint32_t)base);
+        } else {
+            axm_cmd_bind_index_buffer(c, cb->_b.buf, controlOffset, index_bytes == 2 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+            axm_cmd_draw_indexed(c, (uint32_t)(count * points), (uint32_t)instances, (uint32_t)(start * points), 0, (uint32_t)base);
+        }
+        return;
+    }
+    /* a patch index buffer: indices of 32 bits for the card, from the buffers as they are now */
+    const uint32_t *named = pb->_b.map ? (const uint32_t *)((const uint8_t *)pb->_b.map + patchOffset) : NULL;
+    const uint8_t *control = cb && cb->_b.map ? (const uint8_t *)cb->_b.map + controlOffset : NULL;
+    const uint64_t named_n = pb->_b.size > patchOffset ? (pb->_b.size - patchOffset) / 4 : 0;
+    const uint64_t control_n = cb && cb->_b.size > controlOffset ? (cb->_b.size - controlOffset) / index_bytes : 0;
+    uint32_t *indices = named && (!cb || control) && start + count <= named_n ? malloc(count * points * sizeof(uint32_t)) : NULL;
+    if (!indices) {
+        axm_error_once("draw of patches: a patch index buffer (or the control point index buffer drawn with one) that the processor "
+                       "cannot read, or that is shorter than the draw: not drawn");
+        return;
+    }
+    for (NSUInteger i = 0; i < count; i++)
+        for (NSUInteger k = 0; k < points; k++) {
+            const uint64_t at = (uint64_t)named[start + i] * points + k;
+
+            indices[i * points + k] = !cb ? (uint32_t)at : at >= control_n ? 0 :
+                                      index_bytes == 2 ? ((const uint16_t *)(const void *)control)[at] : ((const uint32_t *)(const void *)control)[at];
+        }
+    NSUInteger at = 0;
+    AXMBuffer *scratch = [_cb axmScratch:indices length:count * points * sizeof(uint32_t) offset:&at];
+    free(indices);
+    if (!scratch)
+        return;
+    axm_cmd_bind_index_buffer(c, scratch->_b.buf, at, VK_INDEX_TYPE_UINT32);
+    axm_cmd_draw_indexed(c, (uint32_t)(count * points), (uint32_t)instances, 0, 0, (uint32_t)base);
+}
+
+- (void)drawPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchBuffer
+    patchIndexBufferOffset:(NSUInteger)patchOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
+{
+    [self axmPatches:points start:start count:count patches:patchBuffer patchesOffset:patchOffset control:nil controlOffset:0
+           instances:instances base:base];
+}
+- (void)drawIndexedPatches:(NSUInteger)points patchStart:(NSUInteger)start patchCount:(NSUInteger)count patchIndexBuffer:(id<MTLBuffer>)patchBuffer
+    patchIndexBufferOffset:(NSUInteger)patchOffset controlPointIndexBuffer:(id<MTLBuffer>)controlBuffer
+    controlPointIndexBufferOffset:(NSUInteger)controlOffset instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
+{
+    if (!controlBuffer) {
+        axm_error_once("draw of indexed patches: no control point index buffer");
+        return;
+    }
+    [self axmPatches:points start:start count:count patches:patchBuffer patchesOffset:patchOffset control:controlBuffer
+       controlOffset:controlOffset instances:instances base:base];
+}
+/* (the two with their arguments in a buffer: the patches' count would have to be made a count of control points on
+ * the card first; not in this driver) */
+- (void)drawPatches:(NSUInteger)points patchIndexBuffer:(id<MTLBuffer>)patchBuffer patchIndexBufferOffset:(NSUInteger)patchOffset
+     indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset
+{
+    axm_error_once("draw of patches with its arguments in a buffer: not in this driver; nothing is drawn");
+}
+- (void)drawIndexedPatches:(NSUInteger)points patchIndexBuffer:(id<MTLBuffer>)patchBuffer patchIndexBufferOffset:(NSUInteger)patchOffset
+    controlPointIndexBuffer:(id<MTLBuffer>)controlBuffer controlPointIndexBufferOffset:(NSUInteger)controlOffset
+             indirectBuffer:(id<MTLBuffer>)indirect indirectBufferOffset:(NSUInteger)offset
+{
+    axm_error_once("draw of indexed patches with its arguments in a buffer: not in this driver; nothing is drawn");
+}
 @end
 
 /* --- the compute encoder --------------------------------------------------------------------------------------- */
@@ -2698,6 +3103,26 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 {
     if (!_ended)
         slots_buffer(_cb, &_slots, buffer, offset, index);
+}
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index
+{
+    if (!_ended)
+        slots_accel(_cb, &_slots, structure, index);
+}
+/* (a function table is a buffer of the driver's own, bound where the kernel names its table: AXMFunctions.m) */
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index
+{
+    AXMVisibleFunctionTable *t = (AXMVisibleFunctionTable *)table;
+
+    if (_ended || (t && ![t isKindOfClass:[AXMVisibleFunctionTable class]]))
+        return;
+    [_cb hold:t];
+    slots_buffer(_cb, &_slots, t ? t->_buffer : nil, 0, index);
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setVisibleFunctionTable:tables[i] atBufferIndex:range.location + i];
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {

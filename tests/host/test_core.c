@@ -4084,6 +4084,7 @@ static void test_real_firmware_level5(const char *path)
 #include "test_metal4.h"
 #include "test_metal5.h"
 #include "test_metal6.h"
+#include "test_metal7.h"
 #include "test_pipe.h"
 #include "test_boot.h"
 #include "test_cursor.h"
@@ -4237,6 +4238,9 @@ int main(int argc, char **argv)
     RUN(test_metal_events());
     RUN(test_metal_surface_more());
     RUN(test_metal_store());
+    RUN(test_metal_tess());
+    RUN(test_metal_mesh());
+    RUN(test_metal_rays());
     RUN(test_metal_texels());
     RUN(test_metal_varyings());
     RUN(test_pipe_agdc());

@@ -68,7 +68,15 @@ enum axm_res {
      * slot like any texture, and is another kind of thing to the card (a view of a buffer, not of an image): */
     AXM_RES_TEXEL_BUFFER,       /* the stage's texture slot `slot`, which must hold a texture buffer; fetched */
     AXM_RES_STORAGE_TEXEL_BUFFER,   /* the same, read and written as storage */
+    /* Ray tracing (AXMAccel.m): */
+    AXM_RES_ACCELERATION,       /* the acceleration structure set at the stage's buffer index `slot` */
+    AXM_RES_INSTANCE_IDS,       /* what the translator's functions read an instance's user ID from: a buffer of the
+                                 * driver's own with a number of 32 bits for each instance of the instance
+                                 * acceleration structure the stage has set; the binding AXM_BINDING_INSTANCE_IDS */
 };
+
+/* (the translator's: the stage's buffer bindings are 0 to 30 for Metal's slots, and it keeps the next for this) */
+#define AXM_BINDING_INSTANCE_IDS    31
 
 /* Where the driver puts that buffer: a binding of the stage's set that the translator's layout leaves free
  * (its written textures end at 607, what it makes up itself begins at 640). */
@@ -309,6 +317,27 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
             continue;
         }
         /* (the reflection's own set is 0 for every stage; the binding numbers are what both share) */
+        if (var->binding == AXM_BINDING_INSTANCE_IDS && var->kind == AXM_SPV_STORAGE_BUFFER) {
+            bool named = false;
+
+            for (uint32_t i = 0; i < refl->n; i++)
+                named |= refl->b[i].described && refl->b[i].binding == var->binding;
+            if (!named) {
+                /* the translator's own, as the dispatch block above: not an argument of the Metal function */
+                for (uint32_t i = 0; i < t->n; i++)
+                    if (t->e[i].binding == var->binding)
+                        e = &t->e[i];
+                if (e)
+                    continue;
+                if (t->n == AXM_BIND_MAX)
+                    return axm_bind_fail_(err, errlen, "more arguments than a Metal function can have", var->set, var->binding);
+                t->e[t->n].binding = var->binding;
+                t->e[t->n].res = AXM_RES_INSTANCE_IDS;
+                t->e[t->n].count = 1;
+                t->n++;
+                continue;
+            }
+        }
         for (uint32_t i = 0; i < refl->n; i++) {
             const struct axm_refl_binding *c = &refl->b[i];
 
@@ -360,6 +389,10 @@ static inline int axm_bind_build(const struct axm_spv_info *spv, uint32_t set, c
         case AXM_SPV_STORAGE_TEXEL_BUFFER:
             res = r->res == AXM_RES_STORAGE_TEXTURE ? AXM_RES_STORAGE_TEXEL_BUFFER : AXM_RES_NONE;
             limit = AXM_SLOTS_TEXTURE;
+            break;
+        case AXM_SPV_ACCELERATION:
+            res = r->res == AXM_RES_ACCELERATION ? AXM_RES_ACCELERATION : AXM_RES_NONE;
+            limit = AXM_SLOTS_BUFFER;
             break;
         case AXM_SPV_SAMPLER:
             if (r->res == AXM_RES_SAMPLER) {

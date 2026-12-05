@@ -1199,7 +1199,15 @@ pub(in crate::passes) fn lower_ray_queries(
                     if let Some(side) = lw.side_table_for(ctx, structure_var)? {
                         lw.query_sides.insert(query, side);
                     }
-                    let mask = id_operand(&inst, 7)?;
+                    // ArcXe (2026-12-05): a query into a primitive structure has no mask (Metal gives one only with
+                    // instances), and the operand that stands where an instanced query has it is 0: every instance mask is
+                    // then let through, as air.intersect has it below. WAS: the operand taken as the mask whatever the
+                    // structure, so that such a query was started with a mask of 0 and met nothing.
+                    let mask = if name.contains("instancing") {
+                        id_operand(&inst, 7)?
+                    } else {
+                        ctx.const_uint(255)
+                    };
                     let params = lw.params_from(&inst, 8)?;
                     let mut out = Vec::new();
                     let structure = lw.load_structure(&mut out, ctx, structure_var);

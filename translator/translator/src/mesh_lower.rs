@@ -4,12 +4,20 @@ pub const MESH_OUT_BUFFER: u32 = 30;
 pub const VERTEX_ENTRY: &str = "m2v_mesh_vs";
 pub const PAYLOAD_BUFFER: u32 = 29;
 pub const HEADER_BYTES: u32 = 64;
+// ArcXe (2026-12-05): Link::Local, for a consumer that runs the two kernels as the card's own task and mesh stages.
+// There the mesh buffer is a thread group's own memory, so a mesh kernel's block begins at 0 whatever group it is,
+// and an object kernel's record (its grid) lies at LOCAL_RECORD of that memory with its payload at LOCAL_PAYLOAD of
+// the payload buffer, where the mesh kernel reads it. WAS: only the three links that lay every group's block out
+// in one buffer shared by the whole draw.
+pub const LOCAL_RECORD: u32 = 32;
+pub const LOCAL_PAYLOAD: u32 = LOCAL_RECORD + 16;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Link {
     Direct,
     Object,
     Indirect,
+    Local,
 }
 
 pub fn record_stride(payload_len: u32) -> u32 {
@@ -342,7 +350,7 @@ pub fn lower_mesh_linked(
     rs: u32,
     cap: u32,
 ) -> Result<LoweredMesh, String> {
-    let linked = link != Link::Direct;
+    let linked = link != Link::Direct && link != Link::Local;
     if linked && (rs < 16 || !rs.is_multiple_of(16) || cap == 0) {
         return Err(format!(
             "mesh lowering: a linked mesh needs a record stride and a cap (rs {rs}, cap {cap})"
@@ -383,7 +391,7 @@ pub fn lower_mesh_linked(
         let b = &nodes[a];
         if b.contains("!\"air.payload\"") {
             match link {
-                Link::Object => payload = Some((*a, first_int(b).ok_or("mesh lowering: payload argument has no index")? as usize)),
+                Link::Object | Link::Local => payload = Some((*a, first_int(b).ok_or("mesh lowering: payload argument has no index")? as usize)),
                 Link::Direct => return Err("mesh lowering: an object-stage payload ([[payload]]) needs the object stage it belongs to (lower_mesh_linked with Link::Object)".into()),
                 Link::Indirect => return Err("mesh lowering: a mesh function with a [[payload]] cannot be drawn without its object stage".into()),
             }
@@ -400,7 +408,7 @@ pub fn lower_mesh_linked(
                 .nth(1)
                 .and_then(|r| r.split(',').next())
                 .and_then(|n| n.trim().parse::<u32>().ok());
-            if loc == Some(MESH_OUT_BUFFER) || (linked && loc == Some(PAYLOAD_BUFFER)) {
+            if loc == Some(MESH_OUT_BUFFER) || ((linked || link == Link::Local) && loc == Some(PAYLOAD_BUFFER)) {
                 return Err(format!(
                     "mesh lowering: the mesh function binds buffer {}, which the lowering owns",
                     loc.unwrap()
@@ -549,7 +557,7 @@ pub fn lower_mesh_linked(
     let tr = if linked { HEADER_BYTES + block } else { 0 };
     let pk = np * k;
 
-    let retyped = if link == Link::Object {
+    let retyped = if link == Link::Object || link == Link::Local {
         ll.replace(mesh_ty, out_ty)
             .replace("addrspace(6)", "addrspace(1)")
     } else {
@@ -619,7 +627,7 @@ pub fn lower_mesh_linked(
             let mut ps = params.clone();
             let mut narrow = String::new();
             let (utgp, untg) = match link {
-                Link::Direct => ("%m2v.tgp", "%m2v.ntg"),
+                Link::Direct | Link::Local => ("%m2v.tgp", "%m2v.ntg"),
                 Link::Object => ("%m2v.ltgp", "%m2v.g"),
                 Link::Indirect => ("%m2v.tgp", "%m2v.g"),
             };
@@ -672,6 +680,7 @@ pub fn lower_mesh_linked(
             let mv = mesh_value.as_str();
             prologue = Some(match link {
                 Link::Direct => format!("{narrow}{}  %m2v.boff = mul i32 %m2v.lin, {block}\n{gep}", lin.replace("GRID", "%m2v.ntg")),
+                Link::Local => format!("{narrow}  %m2v.boff = add i32 0, 0\n  %m2v.plo = add i32 0, {LOCAL_PAYLOAD}\n{gep}{pdef}"),
                 Link::Object => format!(
                     "  %m2v.j = extractelement <3 x i32> %m2v.tgp, i32 0\n  %m2v.o = extractelement <3 x i32> %m2v.tgp, i32 1\n\
                      {}{}  %m2v.big = icmp ugt i32 %m2v.mx0, {cap}\n  %m2v.mx = select i1 %m2v.big, i32 {cap}, i32 %m2v.mx0\n  \
@@ -1520,6 +1529,39 @@ mod mesh_lower_tests {
             }
         }
         out
+    }
+
+    // ArcXe (2026-12-05): Link::Local
+    #[test]
+    fn a_local_mesh_writes_its_block_at_the_start_of_the_groups_own_memory() {
+        let direct = lower_mesh(M42, "m_cols").expect("lowers direct");
+        let local = lower_mesh_linked(M42, "m_cols", Link::Local, 0, 0).expect("lowers local");
+        assert_eq!(local.layout, direct.layout);
+        assert_eq!(local.tr, 0);
+        assert!(local.kernel_ll.contains("%m2v.boff = add i32 0, 0"));
+        assert!(!local.kernel_ll.contains("%m2v.boff = mul i32 %m2v.lin"));
+        // nothing of the links that share one buffer: no record, no dead slot
+        assert!(!local.kernel_ll.contains("%m2v.dead"));
+        assert!(!local.kernel_ll.contains("%m2v.rec"));
+    }
+
+    #[test]
+    fn a_local_mesh_reads_the_payload_where_a_local_object_writes_it() {
+        let m = lower_mesh_linked(OBJ, "m_quad", Link::Local, 0, 0).expect("the mesh lowers local");
+        assert!(m.kernel_ll.contains("%m2v.boff = add i32 0, 0"));
+        assert!(m.kernel_ll.contains(&format!("%m2v.plo = add i32 0, {LOCAL_PAYLOAD}")));
+        assert!(m.kernel_ll.contains(&format!("!\"air.location_index\", i32 {PAYLOAD_BUFFER}")));
+        let o = lower_object(OBJ, "o_quads", &m.layout, LOCAL_RECORD, 0).expect("the object lowers local");
+        // every object's record at the same place of its own memory, the payload 16 bytes on
+        assert!(o.contains("%m2v.r0 = mul i32 %m2v.lin, 0"));
+        assert!(o.contains(&format!("%m2v.rec = add i32 %m2v.r0, {LOCAL_RECORD}")));
+        assert!(o.contains("%m2v.plo = add i32 %m2v.rec, 16"));
+    }
+
+    #[test]
+    fn a_direct_mesh_still_refuses_a_payload() {
+        let e = lower_mesh_linked(OBJ, "m_quad", Link::Direct, 0, 0).expect_err("must refuse");
+        assert!(e.contains("payload"), "{e}");
     }
 
     #[test]

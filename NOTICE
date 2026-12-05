@@ -232,6 +232,27 @@ Shader translator: translator/ (LGPL-3.0-or-later)
     nvmtl_translate_free takes back (20 places) and the reading of the stage name (8 places) are three functions,
     write_err, hand_out and parse_stage, which the exports call. Each export checks, answers and fails as before,
     with the same messages.
+  - Changed by this project, 2026-12-05 (GPU family Metal3), under the same licence (LGPL-3.0-or-later). Each
+    change is marked "ArcXe (2026-12-05)" in the source and has a test that fails without it; the last two were
+    found by tests on the card that pass on Apple's own device (tools/metal/amt_metal3.m); docs/HOW-IT-WORKS.md,
+    section 8, "Metal 3", has the accounts. The files, under translator/:
+    - translator/src/mesh_lower.rs and wrapper/src/lib.rs (nvmtl_lower_mesh2, mode 3): a fourth link, "Local",
+      for a consumer that runs the lowered kernels as the card's own mesh and task stages. A mesh kernel's block
+      begins at 0 of the mesh buffer whatever threadgroup it is, and it reads its payload at a fixed place
+      (LOCAL_PAYLOAD) of the payload buffer; an object kernel's record lies at LOCAL_RECORD. The three links that
+      were there lay every threadgroup's block out in one buffer for the whole draw. Tests: three in
+      mesh_lower_tests.
+    - translator/src/linked_functions.rs (rewrite_runtime_table_lookups): a visible function table that is a
+      typed pointer (%struct._visible_function_table_t addrspace(1)*, which is what Apple's compiler writes for
+      Metal source) is read as its 64-bit entries through a cast. It was refused ("runtime table operand is not
+      an opaque pointer"), so only modules with opaque pointers could read a table filled at run time.
+    - translator/src/passes/air_calls/ray_query.rs (lower_ray_queries, the reset of a query): a query into a
+      primitive acceleration structure is started with a mask of 255, as an intersector is. The operand that
+      stands where an instanced query has its mask is 0 there, and was taken for the mask: such a query met
+      nothing.
+    - New files: translator/tests/arcxe_metal3.rs (the tests of the last two) and its test data,
+      translator/src/testdata/arcxe_query_primitive.ll and arcxe_table_kernel.ll, arcxe_table_add.ll,
+      arcxe_table_mul.ll: this project's own functions, compiled by Apple's compiler.
   - The Rust crates it is built with, and Rust's standard library, keep their licences (MIT, Apache-2.0,
     Unlicense, Unicode-3.0): licenses/translator-rust-crates.txt lists them. None is in this repository.
 

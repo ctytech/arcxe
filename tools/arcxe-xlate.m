@@ -19,6 +19,13 @@
  *        (one function of a compiled library with the library's [[visible]] functions linked into it, as a
  *        pipeline's linked functions are: <name> is what the function calls, <visible function> what answers
  *        the call. Writes <function>.linked.ll and <function>.spv into the directory.)
+ *        arcxe-xlate <translator dylib> <library.metallib> <outdir> --tables <function> <visible function>...
+ *        (one function that reads visible function tables, with the functions a pipeline would link for them:
+ *        writes each function's text, <function>.tables.ll and <function>.spv)
+ *        arcxe-xlate <translator dylib> <library.metallib> <outdir> --mesh <mesh function> [<object function>]
+ *        (a mesh function, alone or behind an object function, as the translator lowers them and as the driver
+ *        makes stages of them: the kernels' and the vertex function's text, SPIR-V and reflection, and
+ *        <mesh function>.mesh.spv and .task.spv, the stages)
  * Built by build/build_metal.sh as out/metal/arcxe-xlate (x86_64, because the translator is built for x86_64; it
  * runs under Rosetta on Apple silicon). The translator is given the switches the driver gives it.
  */
@@ -31,6 +38,7 @@
 #include <stdlib.h>
 
 #include "axm_translate.h"
+#include "axm_mesh.h"
 
 static NSString *g_translator;
 
@@ -114,6 +122,114 @@ int main(int argc, char **argv)
             }
             [[NSData dataWithBytes:spirv length:bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.spv", argv[3], argv[5]] atomically:NO];
             printf("%s with %zu function(s) linked: stage %d, %zu bytes of SPIR-V\n", argv[5], n, type, bytes);
+            return 0;
+        } else if (argc >= 7 && !strcmp(argv[4], "--tables")) {
+            /* arcxe-xlate <translator> <library.metallib> <outdir> --tables <function> <candidate>...: a function that
+             * reads visible function tables, with the candidates a pipeline would link */
+            NSData *library = [NSData dataWithContentsOfFile:@(argv[2]) options:NSDataReadingMappedIfSafe error:NULL];
+            const char *symbols[16], *modules[16];
+            char err[1024] = "", *text, *linked, *json = NULL;
+            uint32_t *spirv = NULL;
+            size_t bytes = 0, json_bytes = 0, n = 0;
+            int type = -1, kind = -1;
+
+            g_translator = [[NSURL fileURLWithPath:@(argv[1])] URLByStandardizingPath].path;
+            if (!library || !(text = axm_library_text(library.bytes, library.length, argv[5], &type, err, sizeof(err)))) {
+                fprintf(stderr, "%s: %s\n", argv[5], library ? err : "cannot read the library");
+                return 1;
+            }
+            for (int i = 6; i < argc && n < 16; i++, n++) {
+                symbols[n] = argv[i];
+                if (!(modules[n] = axm_library_text(library.bytes, library.length, argv[i], &kind, err, sizeof(err)))) {
+                    fprintf(stderr, "%s: %s\n", argv[i], err);
+                    return 1;
+                }
+            }
+            [[NSFileManager defaultManager] createDirectoryAtPath:@(argv[3]) withIntermediateDirectories:YES attributes:nil error:NULL];
+            [[NSData dataWithBytes:text length:strlen(text)] writeToFile:[NSString stringWithFormat:@"%s/%s.ll", argv[3], argv[5]] atomically:NO];
+            for (size_t i = 0; i < n; i++)
+                [[NSData dataWithBytes:modules[i] length:strlen(modules[i])] writeToFile:[NSString stringWithFormat:@"%s/%s.ll", argv[3], symbols[i]] atomically:NO];
+            if (!(linked = axm_xlate_link_tables(text, type, NULL, NULL, 0, symbols, modules, n, err, sizeof(err)))) {
+                fprintf(stderr, "not linked: %s\n", err);
+                return 3;
+            }
+            [[NSData dataWithBytes:linked length:strlen(linked)] writeToFile:[NSString stringWithFormat:@"%s/%s.tables.ll", argv[3], argv[5]] atomically:NO];
+            if (axm_xlate(argv[5], linked, type, NULL, &spirv, &bytes, &json, &json_bytes, err, sizeof(err))) {
+                fprintf(stderr, "linked, NOT TRANSLATED: %s\n", err);
+                return 3;
+            }
+            [[NSData dataWithBytes:spirv length:bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.spv", argv[3], argv[5]] atomically:NO];
+            [[NSData dataWithBytes:json length:json_bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.json", argv[3], argv[5]] atomically:NO];
+            printf("%s with %zu candidate(s): stage %d, %zu bytes of SPIR-V\n", argv[5], n, type, bytes);
+            return 0;
+        } else if (argc >= 6 && !strcmp(argv[4], "--mesh")) {
+            /* arcxe-xlate <translator> <library.metallib> <outdir> --mesh <mesh function> [<object function>]:
+             * the two as the translator lowers them (kernels), each translated, with what it says of them */
+            NSData *library = [NSData dataWithContentsOfFile:@(argv[2]) options:NSDataReadingMappedIfSafe error:NULL];
+            char err[1024] = "", *mesh_text, *object_text = NULL, *o = NULL, *k = NULL, *v = NULL;
+            uint32_t layout[9];
+            int type = -1;
+
+            g_translator = [[NSURL fileURLWithPath:@(argv[1])] URLByStandardizingPath].path;
+            if (!library || !(mesh_text = axm_library_text(library.bytes, library.length, argv[5], &type, err, sizeof(err)))) {
+                fprintf(stderr, "%s: %s\n", argv[5], library ? err : "cannot read the library");
+                return 1;
+            }
+            printf("%s: kind %d\n", argv[5], type);
+            if (argc > 6 && !(object_text = axm_library_text(library.bytes, library.length, argv[6], &type, err, sizeof(err)))) {
+                fprintf(stderr, "%s: %s\n", argv[6], err);
+                return 1;
+            }
+            [[NSFileManager defaultManager] createDirectoryAtPath:@(argv[3]) withIntermediateDirectories:YES attributes:nil error:NULL];
+            [[NSData dataWithBytes:mesh_text length:strlen(mesh_text)] writeToFile:[NSString stringWithFormat:@"%s/%s.ll", argv[3], argv[5]] atomically:NO];
+            if (object_text)
+                [[NSData dataWithBytes:object_text length:strlen(object_text)] writeToFile:[NSString stringWithFormat:@"%s/%s.ll", argv[3], argv[6]] atomically:NO];
+            if (axm_xlate_mesh(object_text, argc > 6 ? argv[6] : NULL, mesh_text, argv[5], &o, &k, &v, layout, err, sizeof(err))) {
+                fprintf(stderr, "not lowered: %s\n", err);
+                return 3;
+            }
+            printf("layout: nv %u np %u k %u vs %u ps %u idx_off %u block %u tr %u rs %u\n", layout[0], layout[1], layout[2], layout[3],
+                   layout[4], layout[5], layout[6], layout[7], layout[8]);
+            /* (the vertex function first: the stages are made with what it says of the mesh's values) */
+            const struct { const char *suffix, *text; int stage; } parts[3] = { { "vertex", v, 0 }, { "object", o, 2 }, { "kernel", k, 2 } };
+            struct axm_mesh_plan plan;
+            memset(&plan, 0, sizeof(plan));
+            memcpy(&plan.layout, layout, sizeof(plan.layout));
+            plan.object = o != NULL;
+            for (int i = 0; i < 3; i++) {
+                uint32_t *spirv = NULL;
+                size_t bytes = 0, json_bytes = 0;
+                char *json = NULL;
+
+                if (!parts[i].text)
+                    continue;
+                [[NSData dataWithBytes:parts[i].text length:strlen(parts[i].text)]
+                    writeToFile:[NSString stringWithFormat:@"%s/%s.%s.ll", argv[3], argv[5], parts[i].suffix] atomically:NO];
+                if (axm_xlate(argv[5], parts[i].text, parts[i].stage, NULL, &spirv, &bytes, &json, &json_bytes, err, sizeof(err))) {
+                    printf("%s: lowered, NOT TRANSLATED: %s\n", parts[i].suffix, err);
+                    continue;
+                }
+                [[NSData dataWithBytes:spirv length:bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.%s.spv", argv[3], argv[5], parts[i].suffix] atomically:NO];
+                [[NSData dataWithBytes:json length:json_bytes] writeToFile:[NSString stringWithFormat:@"%s/%s.%s.json", argv[3], argv[5], parts[i].suffix] atomically:NO];
+                printf("%s: %zu bytes of SPIR-V, %zu of reflection\n", parts[i].suffix, bytes, json_bytes);
+                if (i == 0) {
+                    if (axm_mesh_outputs(spirv, bytes, &plan, err, sizeof(err))) {
+                        printf("the mesh's values: %s\n", err);
+                        return 3;
+                    }
+                    continue;
+                }
+                /* the stage the driver makes of the kernel (axm_mesh.h) */
+                size_t stage_bytes = 0;
+                uint32_t *stage = axm_mesh_fit(spirv, bytes, &plan, i == 1, i == 1 ? 0 : 48, &stage_bytes, err, sizeof(err));
+                if (!stage) {
+                    printf("%s: NO STAGE: %s\n", parts[i].suffix, err);
+                    continue;
+                }
+                [[NSData dataWithBytes:stage length:stage_bytes]
+                    writeToFile:[NSString stringWithFormat:@"%s/%s.%s.spv", argv[3], argv[5], i == 1 ? "task" : "mesh"] atomically:NO];
+                printf("%s: a %s stage of %zu bytes\n", parts[i].suffix, i == 1 ? "task" : "mesh", stage_bytes);
+            }
             return 0;
         } else if (argc != 4) {
             fprintf(stderr, "usage: arcxe-xlate <libnvmtl_translate.dylib> <source.metal> <outdir> [--stage-in <words,...>]\n");

@@ -63,6 +63,7 @@ run driver "the driver" xcrun clang "${COMMON[@]}" -dynamiclib -Wno-protocol -Wn
     -I"$ROOT/metal" -I"$ROOT/metal/driver" -I"$MESA/include" -I"$ROOT/kexts/ArcXe" \
     "$ROOT/metal/driver/AXMDevice.m" "$ROOT/metal/driver/AXMResources.m" "$ROOT/metal/driver/AXMLibrary.m" \
     "$ROOT/metal/driver/AXMCommands.m" "$ROOT/metal/driver/AXMArgument.m" "$ROOT/metal/driver/AXMIndirect.m" \
+    "$ROOT/metal/driver/AXMArchive.m" "$ROOT/metal/driver/AXMFunctions.m" "$ROOT/metal/driver/AXMAccel.m" \
     "$ROOT/metal/driver/axm_translate.m" \
     "$ROOT/metal/driver/axm_store.m" \
     "$ROOT/metal/driver/axm_vk.c" "$ROOT/metal/driver/axm_pipe.c" \

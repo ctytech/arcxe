@@ -3524,20 +3524,34 @@ pub fn rewrite_runtime_table_lookups(
                 .is_some_and(|values| values.contains(table_value));
             if is_table {
                 let table_ty = table_arg[..table_arg.len() - table_value.len()].trim();
-                if !table_ty.starts_with("ptr") {
-                    return Err(format!(
-                        "runtime table operand is not an opaque pointer ({table_ty}): {trimmed}"
-                    ));
-                }
                 let slot = arguments[1].trim();
                 let k = counter;
                 counter += 1;
                 let indent = &line[..line.len() - trimmed.len()];
-                output.push_str(&format!(
-                    "{indent}%m2v.vft.p{k} = getelementptr inbounds i64, {table_arg}, {slot}\n\
-                     {indent}%m2v.vft.id{k} = load i64, ptr addrspace(1) %m2v.vft.p{k}, align 8\n\
-                     {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n"
-                ));
+                if table_ty.starts_with("ptr") {
+                    output.push_str(&format!(
+                        "{indent}%m2v.vft.p{k} = getelementptr inbounds i64, {table_arg}, {slot}\n\
+                         {indent}%m2v.vft.id{k} = load i64, ptr addrspace(1) %m2v.vft.p{k}, align 8\n\
+                         {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n"
+                    ));
+                } else {
+                    // ArcXe (2026-12-05): a table that is a typed pointer, which is what Apple's compiler writes for
+                    // Metal source (%struct._visible_function_table_t addrspace(1)*): read as the i64 entries it is
+                    // through a cast. WAS: refused ("runtime table operand is not an opaque pointer"), so only modules
+                    // with opaque pointers (the shader converter's) could read a table filled at run time.
+                    let Some(star) = table_ty.find('*') else {
+                        return Err(format!(
+                            "runtime table operand is not a pointer ({table_ty}): {trimmed}"
+                        ));
+                    };
+                    let pointer_ty = &table_ty[..=star];
+                    output.push_str(&format!(
+                        "{indent}%m2v.vft.c{k} = bitcast {pointer_ty} {table_value} to i64 addrspace(1)*\n\
+                         {indent}%m2v.vft.p{k} = getelementptr inbounds i64, i64 addrspace(1)* %m2v.vft.c{k}, {slot}\n\
+                         {indent}%m2v.vft.id{k} = load i64, i64 addrspace(1)* %m2v.vft.p{k}, align 8\n\
+                         {indent}%m2v.vft.s{k} = trunc i64 %m2v.vft.id{k} to i32\n"
+                    ));
+                }
                 let open = instruction
                     .find("@air.get_function_pointer_visible_function_table(")
                     .unwrap();

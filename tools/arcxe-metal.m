@@ -29,6 +29,8 @@
  *   every      what every Metal device has: function constants, the reflection of a pipeline's arguments, argument
  *              buffers, arrays of textures and samplers, heaps, visibility results, a store action given late
  *   caps       what the device says of itself (families, limits, features) against what it does
+ *   metal3     what GPU family Metal3 adds: tessellation, mesh shaders, ray tracing, function tables, binary
+ *              archives, fast resource loading, a fragment's primitive ID and texture LOD queries
  *   frameworks Apple's own frameworks drawing offscreen on the device: Core Image, MetalKit, Metal Performance
  *              Shaders, SpriteKit, SceneKit (asked for by name: not part of --all)
  *   layer      a CAMetalLayer on the device, without a window: drawables, presenting, and what is then in a
@@ -592,7 +594,7 @@ static bool part_triangle(struct run *r, int frame, bool report)
 
 enum { PART_ALL, PART_DEVICES, PART_RESOURCES, PART_CLEAR, PART_TRIANGLE, PART_EVERYTHING, PART_BIND, PART_TEXTURE,
        PART_RASTER, PART_COMPUTE, PART_BLIT, PART_GAPS, PART_EVERY, PART_ARGBUF, PART_CAPS, PART_FRAMEWORKS, PART_BROAD, PART_LAYER,
-       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST, PART_FAMILY, PART_APPS };
+       PART_COMPOSITOR, PART_SERVER, PART_PIPE, PART_LOST, PART_FAMILY, PART_APPS, PART_METAL3 };
 
 /* resources, clear, triangle: as before the parts of tools/metal/ existed */
 static bool run_old(struct run *r, int part, double t0)
@@ -631,6 +633,7 @@ static bool run_parts(struct run *r, int part)
         { PART_CAPS, "caps", amt_part_caps },
         { PART_FAMILY, "family", amt_part_family },
         { PART_APPS, "apps", amt_part_apps },
+        { PART_METAL3, "metal3", amt_part_metal3 },
         { PART_FRAMEWORKS, "frameworks", amt_part_frameworks },
         { PART_BROAD, "broad", amt_part_broad },
         { PART_LAYER, "layer", amt_part_layer },
@@ -722,7 +725,7 @@ int main(int argc, char **argv)
                    !strcmp(p, "frameworks") ? PART_FRAMEWORKS : !strcmp(p, "broad") ? PART_BROAD : !strcmp(p, "layer") ? PART_LAYER :
                    !strcmp(p, "compositor") ? PART_COMPOSITOR : !strcmp(p, "server") ? PART_SERVER : !strcmp(p, "pipe") ? PART_PIPE :
                    !strcmp(p, "lost") ? PART_LOST : !strcmp(p, "family") ? PART_FAMILY :
-                   !strcmp(p, "apps") ? PART_APPS : -1;
+                   !strcmp(p, "apps") ? PART_APPS : !strcmp(p, "metal3") ? PART_METAL3 : -1;
         } else if (!strcmp(argv[i], "--all"))
             part = PART_EVERYTHING;
         else if (!strcmp(argv[i], "--ref"))

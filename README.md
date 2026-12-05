@@ -35,7 +35,7 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 |---|---|---|---|
 | **The card**: GuC firmware, the render and copy engines, video memory, interrupts, Intel's workarounds, frequency control; 45 self-test stages at each start | 0.16.0 | `--desktop` | the A750, in a virtual machine and on a PC |
 | **Vulkan**: Mesa's Intel driver (ANV) on the kext, without a window system | 0.16.0 | `--desktop` | 252,646 of Khronos's conformance tests: 170,626 pass, 82,017 not supported, 3 do not pass (none through this driver's doing) |
-| **Metal**: GPU family Mac2; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it | 0.16.0 | `--desktop` | results compared with an Apple GPU's |
+| **Metal**: GPU families Mac2 and, not yet in a release, Metal3; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it | 0.16.0 | `--desktop` | results compared with an Apple GPU's |
 | **The desktop**: WindowServer composites on the card | 0.16.0 | `--desktop` and the [boot arguments](#requirements) | a virtual machine, about an hour; a PC at 2560 x 1440, minutes |
 | **Programs on a list**: Chrome draws pages, WebGL and WebGPU | 0.19.0 | `--apps` | Google Chrome 158 |
 | **Every program** | 0.21.0 | `--apps --all` | a desktop session and 38 of macOS's applications, minutes each |
@@ -82,11 +82,15 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
 - Display sleep does not switch the monitors off.
 
 **Metal and programs**
-- GPU family Mac2 and no more. Programs that ask for Metal 3 (mesh shaders, ray tracing, most games) get a "no",
-  and of what Mac2 names, tessellation is not there, nor an indirect command buffer that a shader fills on the card:
-  a program that uses them is told so at the call.
+- GPU family Mac2 and no more in the releases so far: programs that ask for Metal 3 (mesh shaders, ray tracing, most
+  games) get a "no", and tessellation is not there. **In the repository since 2026-12-05, not released**: GPU family
+  Metal3, with tessellation, mesh shaders, ray tracing, function tables, binary archives and fast resource loading
+  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#metal-3) has what of each is there and what is not). Still missing
+  of what Mac2 names: an indirect command buffer that a shader fills on the card. A program that uses what is
+  missing is told so at the call.
 - A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
-  log. Also known to be missing for programs: writing an sRGB texture from a kernel, binary archives, tiled textures.
+  log. Also known to be missing for programs: writing an sRGB texture from a kernel, tiled textures (and, in the
+  releases so far, binary archives).
 - **macOS's own video decoding and encoding (VideoToolbox) use the card only with a Metal bundle built for it**,
   which no release is yet. VideoToolbox takes a decoder or encoder plug-in in its folders from Apple alone (it
   checks the signature), so they are registered inside each process by the Metal bundle, for a process that gets a
@@ -380,8 +384,8 @@ Mail and pages from the web were not tried.
 
 #### What a program may still find missing
 
-Each is said in the log when it is met (`tools/arcxe-report.sh`, "missing for a program"): tessellation, an sRGB
-texture written by a kernel, binary archives, tiled textures, video decoding on the card.
+Each is said in the log when it is met (`tools/arcxe-report.sh`, "missing for a program"): tessellation and binary
+archives (in the releases so far), an sRGB texture written by a kernel, tiled textures, video decoding on the card.
 
 > [!NOTE]
 > **Nobody has looked at these programs' windows for long or worked in them**: that they start, stay up and log

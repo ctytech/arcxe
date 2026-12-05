@@ -67,6 +67,29 @@ char *axm_xlate_visible_refs(const char *text, char *err, size_t errlen);
 char *axm_xlate_link(const char *text, int stage, const char *const *symbols, const char *const *modules, size_t n,
                      char *err, size_t errlen);
 
+/*
+ * A function that reads visible function tables (visible_function_table<...>, filled by the program when it runs:
+ * MTLVisibleFunctionTable). link_tables: the text with every lookup in a table made a choice among the candidates,
+ * the functions a pipeline's descriptor links, in their order: a table's entry is a number of 64 bits, i + 1 for
+ * candidate i and 0 for no function (the driver's table object writes them: AXMFunctions.m). symbols[i] is defined
+ * in modules[i]. The functions it calls by name are linked as by axm_xlate_link (refs). For the caller to free();
+ * NULL with the reason.
+ */
+char *axm_xlate_link_tables(const char *text, int stage, const char *const *ref_symbols, const char *const *ref_modules, size_t nrefs,
+                            const char *const *symbols, const char *const *modules, size_t n, char *err, size_t errlen);
+
+/*
+ * A mesh function, and the object function before it if the pipeline has one, as the translator lowers them: each
+ * becomes a kernel that writes what the function gives into a buffer instead (the translator's mesh_lower.rs has
+ * the layout; axm_mesh.h reads it back and makes stages of the kernels), with the translator's link "Local": each
+ * threadgroup's block at the start of memory of its own. object_text NULL: a mesh function alone. The three texts
+ * are the caller's to free(): *object (with an object function), *mesh, and *vertex, a vertex function the
+ * translator would draw the block with, which this driver translates only to learn where the fragment function's
+ * inputs lie. layout: nine numbers, struct axm_mesh_layout's. 0, or -1 with the reason.
+ */
+int axm_xlate_mesh(const char *object_text, const char *object_entry, const char *mesh_text, const char *mesh_entry,
+                   char **object, char **mesh, char **vertex, uint32_t layout[9], char *err, size_t errlen);
+
 /* An address in the translator's library once it is loaded (which build it is: axm_store.m), or NULL. */
 const void *axm_xlate_image(void);
 
