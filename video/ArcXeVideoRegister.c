@@ -1,16 +1,17 @@
 /*
- * ArcXeVideoRegister: makes the card's decoder known to VideoToolbox in the process this library is loaded into.
+ * ArcXeVideoRegister: makes the card's decoder and encoder known to VideoToolbox in the process this library is
+ * loaded into.
  *
  * VideoToolbox finds decoders as plug-ins in /System/Library/Video/Plug-Ins and /Library/Video/Plug-Ins, and
  * a plug-in that is not on the system volume must be signed by Apple: CoreMedia's registry checks every such
  * bundle against a signing requirement compiled into it ("anchor apple ...") and leaves out what fails. The
- * switch that turns the check off is read only on Apple's internal systems. So ArcXeVideoDecoder.bundle cannot
- * be found the way Apple's decoders are, wherever it is put (docs/HOW-IT-WORKS.md, "VideoToolbox", has how this
+ * switch that turns the check off is read only on Apple's internal systems. So ArcXeVideo.bundle cannot
+ * be found the way Apple's decoders and encoders are, wherever it is put (docs/HOW-IT-WORKS.md, "VideoToolbox", has how this
  * was read off the system).
  *
- * What VideoToolbox does take from anyone is a decoder registered by the process itself
- * (VTRegisterVideoDecoderWithInfo), and such a decoder then runs in that process, which is where the card can
- * be reached. This library is that registration, to be loaded by whatever of ArcXe is already in the process:
+ * What VideoToolbox does take from anyone is a decoder or an encoder registered by the process itself
+ * (VTRegisterVideoDecoderWithInfo, VTRegisterVideoEncoderWithInfo), and such a one then runs in that process,
+ * which is where the card can be reached. This library is that registration, to be loaded by whatever of ArcXe is already in the process:
  * the Metal bundle's gate loads it for a process that gets a device (metal/ArcXeMTLDriver.m), and a test can
  * insert it (DYLD_INSERT_LIBRARIES).
  *
@@ -18,20 +19,22 @@
  *
  *   - it does not link VideoToolbox and never loads it. A process that does not use VideoToolbox pays for one
  *     callback per library it loads; when VideoToolbox's image appears, the registration is made;
- *   - the decoder itself (FFmpeg's decoders, Mesa's driver) is loaded when VideoToolbox first asks for an
- *     instance, that is when the process first decodes H.264, H.265 or AV1;
+ *   - the decoder and encoder themselves (one file: FFmpeg's, with Mesa's driver beside it) are loaded when
+ *     VideoToolbox first asks for an instance, that is when the process first decodes H.264, H.265 or AV1 or
+ *     first encodes H.264 or H.265;
  *   - it never calls into VideoToolbox on the thread that loaded it. That thread may be inside VideoToolbox
  *     (VideoToolbox lists Metal's devices while it chooses a decoder, which is what loads the Metal bundle in
  *     a program that has not used Metal), or inside the dynamic loader. The registration runs on a thread of
  *     its own; the loading thread waits for it a moment when it is not inside the loader, so that the session
  *     being made is already offered the decoder, and goes on without it if the moment passes.
  *
- * What this cannot do: a program that has nothing of ArcXe in it when it makes its first decoding session gets
- * Apple's decoder for that session. That is a command-line program that never used Metal: VideoToolbox itself
+ * What this cannot do: a program that has nothing of ArcXe in it when it makes its first session gets Apple's
+ * decoder or encoder for that session. That is a command-line program that never used Metal: VideoToolbox itself
  * lists Metal's devices while it chooses the decoder, and the registration that follows comes after the choice.
  * A program with a window has had its Metal device long before.
  *
- * ARCXE_VIDEO_DECODER=0 in the environment keeps a process from registering; ARCXE_VIDEO_LOG=1 reports on stderr.
+ * ARCXE_VIDEO_DECODER=0 in the environment keeps a process from registering anything, ARCXE_VIDEO_ENCODER=0
+ * from registering the encoders; ARCXE_VIDEO_LOG=1 reports on stderr.
  */
 #include <CoreFoundation/CoreFoundation.h>
 #include <dispatch/dispatch.h>
@@ -48,16 +51,17 @@
 #define VR_VIDEOTOOLBOX "/System/Library/Frameworks/VideoToolbox.framework/Versions/A/VideoToolbox"
 #define VR_WAIT_MS 250
 
-/* VideoToolbox's and the decoder's, by their shapes only (video/vt_decoder_abi.h has them in full) */
+/* VideoToolbox's and the bundle's, by their shapes only (video/vt_abi.h has them in full) */
 typedef int32_t (*vr_factory_fn)(uint32_t codecType, CFAllocatorRef allocator, void **out);
 typedef int32_t (*vr_register_fn)(uint32_t codecType, CFDictionaryRef info, vr_factory_fn factory);
 
-#define VR_NOT_AVAILABLE (-12913)       /* kVTVideoDecoderNotAvailableNowErr */
+#define VR_NOT_AVAILABLE (-12913)               /* kVTVideoDecoderNotAvailableNowErr */
+#define VR_ENCODER_NOT_AVAILABLE (-12915)       /* kVTVideoEncoderNotAvailableNowErr */
 
 static atomic_int vr_started;
 static dispatch_semaphore_t vr_done;
-static pthread_once_t vr_decoder_once = PTHREAD_ONCE_INIT;
-static vr_factory_fn vr_decoder_factory;
+static pthread_once_t vr_video_once = PTHREAD_ONCE_INIT;
+static vr_factory_fn vr_decoder_factory, vr_encoder_factory;
 
 static int vr_logging(void)
 {
@@ -65,32 +69,33 @@ static int vr_logging(void)
     return e && atoi(e) > 0;
 }
 
-/* The decoder is the file ArcXeVideoDecoder beside this library. */
-static void vr_load_decoder(void)
+/* The decoder and the encoder are the file ArcXeVideo beside this library. */
+static void vr_load_video(void)
 {
     char path[PATH_MAX];
     Dl_info me;
     char *slash;
     void *lib;
 
-    if (!dladdr((void *)&vr_load_decoder, &me) || !me.dli_fname || strlen(me.dli_fname) + 32 > sizeof(path))
+    if (!dladdr((void *)&vr_load_video, &me) || !me.dli_fname || strlen(me.dli_fname) + 32 > sizeof(path))
         return;
     strlcpy(path, me.dli_fname, sizeof(path));
     if (!(slash = strrchr(path, '/')))
         return;
-    strlcpy(slash + 1, "ArcXeVideoDecoder", sizeof(path) - (size_t)(slash + 1 - path));
+    strlcpy(slash + 1, "ArcXeVideo", sizeof(path) - (size_t)(slash + 1 - path));
     lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (lib)
+    if (lib) {
         vr_decoder_factory = (vr_factory_fn)dlsym(lib, "ArcXeVideoDecoder_CreateInstance");
+        vr_encoder_factory = (vr_factory_fn)dlsym(lib, "ArcXeVideoEncoder_CreateInstance");
+    }
     if (vr_logging())
-        fprintf(stderr, "ArcXeVideoRegister: %s%s%s\n", path, vr_decoder_factory ? " loaded" : " not loaded: ",
-                vr_decoder_factory ? "" : lib ? "no factory in it" : dlerror());
+        fprintf(stderr, "ArcXeVideoRegister: %s%s%s\n", path, lib ? " loaded" : " not loaded: ", lib ? "" : dlerror());
 }
 
-/* What VideoToolbox calls for an instance. A decoder that cannot be loaded is one VideoToolbox passes over. */
-static int32_t vr_factory(uint32_t codecType, CFAllocatorRef allocator, void **out)
+/* What VideoToolbox calls for an instance. One that cannot be loaded is one VideoToolbox passes over. */
+static int32_t vr_decoder(uint32_t codecType, CFAllocatorRef allocator, void **out)
 {
-    pthread_once(&vr_decoder_once, vr_load_decoder);
+    pthread_once(&vr_video_once, vr_load_video);
     if (!vr_decoder_factory) {
         if (out)
             *out = NULL;
@@ -99,45 +104,59 @@ static int32_t vr_factory(uint32_t codecType, CFAllocatorRef allocator, void **o
     return vr_decoder_factory(codecType, allocator, out);
 }
 
+static int32_t vr_encoder(uint32_t codecType, CFAllocatorRef allocator, void **out)
+{
+    pthread_once(&vr_video_once, vr_load_video);
+    if (!vr_encoder_factory) {
+        if (out)
+            *out = NULL;
+        return VR_ENCODER_NOT_AVAILABLE;
+    }
+    return vr_encoder_factory(codecType, allocator, out);
+}
+
 static void vr_register(void *unused)
 {
-    static const struct { uint32_t codec; const char *id; const char *name; } decoders[] = {
-        { 'avc1', "com.arcxe.videotoolbox.videodecoder.avc",  "ArcXe H.264 decoder (Intel Arc video engine)" },
-        { 'hvc1', "com.arcxe.videotoolbox.videodecoder.hevc", "ArcXe H.265 decoder (Intel Arc video engine)" },
-        { 'hev1', "com.arcxe.videotoolbox.videodecoder.hev1", "ArcXe H.265 decoder (Intel Arc video engine)" },
-        { 'av01', "com.arcxe.videotoolbox.videodecoder.av1",  "ArcXe AV1 decoder (Intel Arc video engine)" },
+    static const struct { int encoder; uint32_t codec; const char *id; const char *name; } entries[] = {
+        { 0, 'avc1', "com.arcxe.videotoolbox.videodecoder.avc",  "ArcXe H.264 decoder (Intel Arc video engine)" },
+        { 0, 'hvc1', "com.arcxe.videotoolbox.videodecoder.hevc", "ArcXe H.265 decoder (Intel Arc video engine)" },
+        { 0, 'hev1', "com.arcxe.videotoolbox.videodecoder.hev1", "ArcXe H.265 decoder (Intel Arc video engine)" },
+        { 0, 'av01', "com.arcxe.videotoolbox.videodecoder.av1",  "ArcXe AV1 decoder (Intel Arc video engine)" },
+        { 1, 'avc1', "com.arcxe.videotoolbox.videoencoder.avc",  "ArcXe H.264 encoder (Intel Arc video engine)" },
+        { 1, 'hvc1', "com.arcxe.videotoolbox.videoencoder.hevc", "ArcXe H.265 encoder (Intel Arc video engine)" },
     };
     /* VideoToolbox is in the process already (that is why this runs): this takes its handle and loads nothing. */
     void *vt = dlopen(VR_VIDEOTOOLBOX, RTLD_NOW | RTLD_NOLOAD);
-    vr_register_fn reg = vt ? (vr_register_fn)dlsym(vt, "VTRegisterVideoDecoderWithInfo") : NULL;
-    int rating = 500, made = 0;
-    CFNumberRef rating_number;
+    vr_register_fn reg[2] = { vt ? (vr_register_fn)dlsym(vt, "VTRegisterVideoDecoderWithInfo") : NULL,
+                              vt ? (vr_register_fn)dlsym(vt, "VTRegisterVideoEncoderWithInfo") : NULL };
+    const char *no_encoder = getenv("ARCXE_VIDEO_ENCODER");
+    int rating = 500, made[2] = { 0, 0 };
+    CFNumberRef rating_number = CFNumberCreate(NULL, kCFNumberIntType, &rating);
 
     (void)unused;
-    if (reg) {
-        /* the words of a plug-in's CMMatchingInfo (video/Info.plist): a hardware decoder, rated above Apple's
-         * software ones (200) and its hardware ones (400), which a Mac with this card does not have */
-        rating_number = CFNumberCreate(NULL, kCFNumberIntType, &rating);
-        for (size_t i = 0; i < sizeof(decoders) / sizeof(decoders[0]); i++) {
-            CFStringRef id = CFStringCreateWithCString(NULL, decoders[i].id, kCFStringEncodingUTF8);
-            CFStringRef name = CFStringCreateWithCString(NULL, decoders[i].name, kCFStringEncodingUTF8);
-            const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"),
-                                   CFSTR("VTIsHardwareAccelerated"), CFSTR("VTRating") };
-            const void *values[] = { id, name, kCFBooleanTrue, rating_number };
-            CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
-                                                      &kCFTypeDictionaryValueCallBacks);
+    if (no_encoder && !strcmp(no_encoder, "0"))
+        reg[1] = NULL;
+    /* the words of a plug-in's CMMatchingInfo: hardware, rated above Apple's software decoders and encoders
+     * (200) and its hardware ones (400), which a Mac with this card does not have */
+    for (size_t i = 0; i < sizeof(entries) / sizeof(entries[0]); i++) {
+        CFStringRef id = CFStringCreateWithCString(NULL, entries[i].id, kCFStringEncodingUTF8);
+        CFStringRef name = CFStringCreateWithCString(NULL, entries[i].name, kCFStringEncodingUTF8);
+        const void *keys[] = { CFSTR("CMClassImplementationID"), CFSTR("CMClassImplementationName"),
+                               CFSTR("VTIsHardwareAccelerated"), CFSTR("VTRating") };
+        const void *values[] = { id, name, kCFBooleanTrue, rating_number };
+        CFDictionaryRef info = CFDictionaryCreate(NULL, keys, values, 4, &kCFTypeDictionaryKeyCallBacks,
+                                                  &kCFTypeDictionaryValueCallBacks);
 
-            if (reg(decoders[i].codec, info, vr_factory) == 0)
-                made++;
-            CFRelease(info);
-            CFRelease(name);
-            CFRelease(id);
-        }
-        CFRelease(rating_number);
+        if (reg[entries[i].encoder] &&
+            reg[entries[i].encoder](entries[i].codec, info, entries[i].encoder ? vr_encoder : vr_decoder) == 0)
+            made[entries[i].encoder]++;
+        CFRelease(info);
+        CFRelease(name);
+        CFRelease(id);
     }
+    CFRelease(rating_number);
     if (vr_logging())
-        fprintf(stderr, "ArcXeVideoRegister: %d decoders registered with VideoToolbox%s\n", made,
-                reg ? "" : " (VideoToolbox has no VTRegisterVideoDecoderWithInfo)");
+        fprintf(stderr, "ArcXeVideoRegister: %d decoders and %d encoders registered with VideoToolbox\n", made[0], made[1]);
     dispatch_semaphore_signal(vr_done);
 }
 
@@ -175,9 +194,9 @@ __attribute__((constructor)) static void vr_init(void)
 
     if (off && !strcmp(off, "0"))
         return;
-    /* VideoToolbox's own decoder service: its sandbox names the kernel services it may open, and the card is
-     * not one of them. A decoder registered there could only fail and be passed over, session after session. */
-    if (name && !strcmp(name, "VTDecoderXPCService"))
+    /* VideoToolbox's own service processes: their sandboxes name the kernel services they may open, and the
+     * card is not one of them. What is registered there could only fail and be passed over, session after session. */
+    if (name && (!strcmp(name, "VTDecoderXPCService") || !strcmp(name, "VTEncoderXPCService")))
         return;
     vr_done = dispatch_semaphore_create(0);
     if (!vr_done)

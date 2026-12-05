@@ -192,11 +192,11 @@ static Class gate_load_driver(void)
 }
 
 /*
- * The card's video decoder, for a process that got a device, if the bundle was built with one
- * (Contents/Resources/ArcXeVideoDecoder.bundle; build/build_metal.sh VIDEO=). Nothing of Metal's: VideoToolbox
- * takes a decoder that is not Apple's only from the process itself, and this bundle is what of ArcXe is in the
- * process. All that is loaded here is the few lines that tell VideoToolbox, once VideoToolbox is in the process
- * (video/ArcXeVideoRegister.c); the decoder follows when the process decodes video. A file named
+ * The card's video decoder and encoder, for a process that got a device, if the bundle was built with them
+ * (Contents/Resources/ArcXeVideo.bundle; build/build_metal.sh VIDEO=). Nothing of Metal's: VideoToolbox takes a
+ * decoder or encoder that is not Apple's only from the process itself, and this bundle is what of ArcXe is in
+ * the process. All that is loaded here is the few lines that tell VideoToolbox, once VideoToolbox is in the
+ * process (video/ArcXeVideoRegister.c); the rest follows when the process decodes or encodes video. A file named
  * ARCXE_VIDEO_OFF_PATH switches it off for the whole machine.
  */
 static void gate_load_video(void)
@@ -206,7 +206,7 @@ static void gate_load_video(void)
     if (!access(ARCXE_VIDEO_OFF_PATH, F_OK))
         return;
 
-    switch (gate_bundle_file("/../Resources/ArcXeVideoDecoder.bundle/Contents/MacOS/ArcXeVideoRegister", path)) {
+    switch (gate_bundle_file("/../Resources/ArcXeVideo.bundle/Contents/MacOS/ArcXeVideoRegister", path)) {
     case GATE_FILE_ABSENT:
         return;
     case GATE_FILE_REFUSED:

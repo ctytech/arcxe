@@ -47,25 +47,38 @@ asked for.
   and again at a wake from a sleep in which the card lost its power. With it Mesa offers H.265 decode and the
   H.264 and H.265 encoders' rate control: on the A750, H.265 at 8 and 10 bits decoded frame for frame as software
   does, and both encoders kept 4 Mbit/s within 13%. Without the file the video engines are offered as in 0.27.0.
-- **macOS's own video decoding on the card** (`video/`, `build/build_vt.sh`, then `build/build_metal.sh` with
-  `VIDEO=`; not in a release's bundle). A VideoToolbox decoder for H.264, H.265 and AV1: FFmpeg's decoders with
-  their Vulkan Video back end on Mesa's driver, giving every picture back before the call returns, as Apple's
-  decoders do. VideoToolbox takes a plug-in in its folders only if Apple signed it, so the Metal bundle's gate
-  loads a small library that registers the decoder in the process, for a process that gets a Metal device; the
-  decoder itself is loaded when the process first decodes. On the A750: seven clips through VideoToolbox, every
-  picture as Apple's software decoder's or ffmpeg's; Homebrew's ffmpeg with `-hwaccel videotoolbox`; Google Chrome
-  playing all seven on the card, H.265 among them, which that Chrome cannot play without a hardware decoder
+- **macOS's own video decoding and encoding on the card** (`video/`, `build/build_vt.sh`, then
+  `build/build_metal.sh` with `VIDEO=`; not in a release's bundle). A VideoToolbox decoder for H.264, H.265 and
+  AV1 and a VideoToolbox encoder for H.264 and H.265: FFmpeg's decoders and encoders with their Vulkan Video back
+  ends on Mesa's driver, behind VideoToolbox's interfaces, which were read off the running system. The decoder
+  gives every picture back before the call returns, as Apple's decoders do; the encoder turns a session's
+  properties (profile, bit rate or quality, key picture interval, frame rate, colour) into an encoder's settings
+  at the first picture, gives every sample back before the call returns, and writes what Apple's encoders write:
+  units behind their lengths, parameter sets in the format description. VideoToolbox takes a plug-in in its
+  folders only if Apple signed it, so the Metal bundle's gate loads a small library that registers both in the
+  process, for a process that gets a Metal device; the rest is loaded when the process first decodes or encodes.
+  On the A750: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's or ffmpeg's;
+  four clips encoded in 32 ways, each decoded in software and measured against its source (38 to 48 dB, bit
+  rates within 12% of what was asked); Homebrew's ffmpeg with `-hwaccel videotoolbox`, `h264_videotoolbox` and
+  `hevc_videotoolbox`; Google Chrome playing the clips on the card (H.265 among them, which that Chrome cannot
+  play without a hardware decoder) and encoding H.264 and H.265 on it with WebCodecs
   ([docs/RECORD.md](docs/RECORD.md#what-the-card-showed-through-videotoolbox)). A file
-  `/Library/GPUBundles/ArcXeVideoDecoder.off` switches it off.
-- **Not there**: encoding through VideoToolbox; the first session of a program that has not used Metal, and
-  sessions in VideoToolbox's own service process, which stay with Apple's decoders; Safari and QuickTime, untried;
-  VP9 decode, which Mesa's code for it got wrong on this card with or without the HuC and which is switched off;
-  rate control for AV1.
+  `/Library/GPUBundles/ArcXeVideo.off` switches both off.
+- **Not there**: the first session of a program that has not used Metal, and sessions in VideoToolbox's own
+  service processes, which stay with Apple's decoders and encoders; B-pictures, AV1 and multi-pass in the
+  encoder; VideoToolbox's low-latency rate control, which VideoToolbox refuses on such a Mac whatever the encoder
+  (Chrome's H.264 in a call is encoded in software as before); Safari and QuickTime, untried; VP9 decode, which
+  Mesa's code for it got wrong on this card with or without the HuC and which is switched off; rate control for
+  AV1.
 - Mesa's patch: a video session is given memory the driver can map; one video queue is offered, not one per
   decoder (two frames of one session decoded at once on two decoders damaged each other); VP9 decode is not
-  offered. Fixed on the way: with one queue offered and two decoders, Mesa's list of a queue's engines was
-  allocated for one entry and filled with two, eight bytes past its end. The system's allocator rounds the
-  request up and nothing showed; Chrome's ended its GPU process on it.
+  offered. Two faults fixed on the way, both about the card having two decoders. With one queue offered, Mesa's
+  list of a queue's engines was allocated for one entry and filled with two, eight bytes past its end: the
+  system's allocator rounds the request up and nothing showed, Chrome's ended its GPU process on it. And Mesa read
+  how many bytes an encode had written from the first decoder's register by its fixed address, whichever decoder
+  had done the work: of two encodes running at once, the one on the second decoder came out empty. Register
+  numbers of the video engine are now made relative to the engine that runs the batch, as those of the render
+  engine are.
 
 ## 0.26.0
 

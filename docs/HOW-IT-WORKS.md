@@ -1093,15 +1093,15 @@ What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-with-the-v
 
 ### VideoToolbox
 
-macOS's programs do not decode video themselves: they hand compressed samples to VideoToolbox and get pixel
-buffers back. `video/` makes the card's decoders one of VideoToolbox's decoders, for H.264, H.265 and AV1. Nothing
-of it is in the kext: it is the way from VideoToolbox to the Vulkan Video that the section above reaches the
-engines with.
+macOS's programs do not decode or encode video themselves: they hand compressed samples to VideoToolbox and get
+pixel buffers back, or the other way round. `video/` makes the card's video engines one of VideoToolbox's
+decoders, for H.264, H.265 and AV1, and one of its encoders, for H.264 and H.265. Nothing of it is in the kext:
+it is the way from VideoToolbox to the Vulkan Video that the section above reaches the engines with.
 
 **What a decoder is to VideoToolbox.** A CoreMedia object with two tables of functions, one that every such
 object has and one for video decoders: start a session for a format, decode one sample, say whether another
 format can be taken, a few about properties. The SDK has no header for it, since only Apple writes decoders.
-`video/vt_decoder_abi.h` is what was read off macOS 26: the symbols are exported by CoreMedia and VideoToolbox,
+`video/vt_abi.h` is what was read off macOS 26: the symbols are exported by CoreMedia and VideoToolbox,
 and the tables' layout was read from an instance of Apple's own software H.264 decoder
 (`arcxe-vt --tables ...`). The tables are packed to four bytes, so a function pointer follows the 32-bit version at
 offset 4. A decoder gets a sample and a token for it, and answers with a pixel buffer for that token
@@ -1128,19 +1128,21 @@ where it has to run: by default VideoToolbox decodes in a service process of its
 kernel services it may open, and ArcXe's is not one of them.
 
 **Who registers.** The part of ArcXe that is in every such process already is the Metal bundle. Its gate, when it
-has given a process a device, loads `ArcXeVideoRegister` from `Contents/Resources/ArcXeVideoDecoder.bundle` if
+has given a process a device, loads `ArcXeVideoRegister` from `Contents/Resources/ArcXeVideo.bundle` if
 the bundle was built with one (`build/build_metal.sh VIDEO=`; WindowServer is left out, and a file
-`/Library/GPUBundles/ArcXeVideoDecoder.off` switches it off for the machine). That library is a few lines: it
+`/Library/GPUBundles/ArcXeVideo.off` switches it off for the machine). That library is a few lines: it
 does not link VideoToolbox and never loads it; it waits for VideoToolbox's image to appear in the process,
-registers on a thread of its own (the thread that loaded it may be inside VideoToolbox or inside the dynamic
-loader), and loads the decoder, with FFmpeg and Mesa in it, when VideoToolbox first asks for an instance. In
-VideoToolbox's service process it does nothing.
+registers the decoders and the encoders on a thread of its own (the thread that loaded it may be inside
+VideoToolbox or inside the dynamic loader), and loads the rest, one file with FFmpeg in it and Mesa beside it,
+when VideoToolbox first asks for an instance. In VideoToolbox's service processes it does nothing.
 
-One case is out of its reach. A program that has not used Metal when it makes its first decoding session has
-nothing of ArcXe in it. VideoToolbox itself asks Metal for its devices while it chooses a decoder (to look up the
-registry keys Apple's hardware decoders need), which loads the bundle and registers the decoder, but the choice is
-made from a list taken before. That session gets Apple's decoder; the next one in the same process gets the
-card's. A program with a window has had its Metal device long before it decodes; a command-line program has not.
+One case is out of its reach. A program that has not used Metal when it makes its first session has nothing of
+ArcXe in it. VideoToolbox itself asks Metal for its devices while it chooses a decoder or an encoder (to look up
+the registry keys Apple's hardware ones need), which loads the bundle and registers the card's, but the choice is
+made from a list taken before. That session gets Apple's; the next one in the same process gets the card's. For
+an encoder that is worse than for a decoder: a program that insists on a hardware encoder, as ffmpeg does, is
+refused its first session, since this kind of Mac has none of Apple's. A program with a window has had its
+Metal device long before it decodes or encodes; a command-line program has not.
 
 **The decoder** (`video/ArcXeVideoDecoder.c`) is FFmpeg's H.264, H.265 and AV1 decoders with their Vulkan Video
 back end, the combination `tests/video/decode.sh` proved with the ffmpeg program, on a Mesa of its own inside the
@@ -1168,16 +1170,55 @@ no exported symbol but the factory.
   description itself; asked for BGRA it converts, and the result was Apple's to the byte. The one property the
   decoder has is that it is a hardware decoder, which a browser asks before it uses one.
 
-**A fault this brought out.** Mesa's patch offers one video queue (above). Mesa sized the list of a queue's
-engines by the number of queues and filled it with every engine of the class, so with one queue and two decoders
-it wrote eight bytes past the end. The system's allocator rounds eight bytes up to sixteen, and every run until
-then had been fine; Chrome's allocator checks, and ended Chrome's GPU process the first time the decoder made its
-device there. The list is now sized by the number of engines.
+**The encoder** (`video/ArcXeVideoEncoder.c`) is FFmpeg's `h264_vulkan` and `hevc_vulkan`, the encoders
+`tests/video/encode.sh` proved with the ffmpeg program, in the same file as the decoder and on the same Vulkan
+device. Its table was read with a stand-in whose every slot reported its call: the third slot is "complete
+frames", before the properties, and a frame's two times are passed by value.
 
-**Licences.** FFmpeg's two libraries are LGPL and linked into the decoder's binary; the bundle carries the licence
+- *Properties first, the encoder at the first picture.* A program makes the session, then sets the profile, the
+  bit rate or a quality, the key picture interval, the frame rate, colour; VideoToolbox hands each to the encoder
+  if the encoder's list names it. An FFmpeg encoder takes such things when it is opened and not later, so it is
+  opened at the first picture. A property that changes while pictures are coming means a new encoder, which
+  begins with a key picture. Programs that send video over a network move the bit rate all the time: that one
+  is taken up at once only where a key picture comes anyway or when it moved by more than a quarter, and waits
+  for the next key picture otherwise.
+- *What a session can be asked.* H.264 Constrained Baseline, Main, High; H.265 Main and Main 10, the depth going
+  by the pixel buffers unless the profile was named. An average bit rate, with a limit over a time, or a
+  constant one, or a quality from 0 to 1 (a quantizer from 46 down to 18; 26 if nothing was asked). The rates
+  are the HuC firmware's work: an encoder that cannot be opened at a rate is opened at a constant quantizer and
+  says so in its log. A key picture at an interval in pictures or seconds, and for any one picture on request.
+  No B-pictures, so every sample comes back before the call returns and "complete frames" has nothing to wait for.
+- *In.* VideoToolbox converts what the program hands in to the two-plane formats the encoder names (a BGRA
+  picture was tried). The rows are copied into a buffer of FFmpeg's and the card takes the picture from there
+  (0.6 ms for 1080p); the encoding itself is 6.9 ms.
+- *Out.* FFmpeg writes units behind start codes, the parameter sets in front. A program gets what Apple's
+  encoders give: each unit behind its four-byte length, the parameter sets in the sample's format description
+  (made by CoreMedia from the sets FFmpeg wrote, then by VideoToolbox into the session's own, which adds colour
+  and shape; for those VideoToolbox asks the encoder for what the program set), key pictures and the others
+  marked as such.
+- *What VideoToolbox itself refuses.* A session that asks for the low-latency rate control
+  (`EnableLowLatencyRateControl`) is refused with -12902 on the PC that was tried, with this encoder as with
+  Apple's alone: VideoToolbox runs that rate control itself and does not get it going there. Chrome asks for it
+  for H.264 in "realtime" use.
+
+**Two faults this brought out**, both about the card having two decoders. Mesa's patch offers one video queue
+(above). Mesa sized the list of a queue's engines by the number of queues and filled it with every engine of the
+class, so with one queue and two decoders it wrote eight bytes past the end. The system's allocator rounds eight
+bytes up to sixteen, and every run until then had been fine; Chrome's allocator checks, and ended Chrome's GPU
+process the first time the decoder made its device there. The list is now sized by the number of engines.
+
+The other is in how an encode reports what it wrote. The driver has the engine store its count of bytes from a
+register, and named that register by the first decoder's address (0x1C08A0), while the kext gives a context
+whichever decoder has fewer clients. An encode alone runs on the first and was right; of two at once, the one on
+the second read the first's register and came out with key pictures of 25 bytes and nothing else, through
+VideoToolbox and with the ffmpeg program alike. Mesa's command builder already turns the render engine's register
+numbers into "relative to the engine that runs this" (the bit Intel's commands have for it); it now does the same
+for the video engine's range. Decoding reads no register and never showed it.
+
+**Licences.** FFmpeg's two libraries are LGPL and linked into the bundle's binary; the bundle carries the licence
 texts and the configuration, and `build/build_vt.sh` builds it again from this project's source and any FFmpeg
-with the same interfaces (`NOTICE`). H.264 and H.265 are in it, in FFmpeg's decoders and in the Mesa it needs:
-that is why no release's bundle has the decoder yet.
+with the same interfaces (`NOTICE`). H.264 and H.265 are in it, in FFmpeg's decoders and encoders and in the Mesa
+it needs: that is why no release's bundle has it yet.
 
 What the card showed is in [RECORD.md](RECORD.md#what-the-card-showed-through-videotoolbox).
 

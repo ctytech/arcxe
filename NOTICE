@@ -251,15 +251,15 @@ Intel GuC and HuC firmware
   redistribution licence (LICENSE.i915 there). They are not part of this repository; package/fw_fetch.sh and
   package/huc_fetch.sh download them unmodified.
 
-FFmpeg (LGPL-2.1-or-later), https://ffmpeg.org, linked into the video decoder when it is built
-  video/ArcXeVideoDecoder.c uses FFmpeg's libavcodec and libavutil (its H.264, H.265 and AV1 decoders and their
-  Vulkan Video back ends). FFmpeg is not part of this repository: build/build_vt.sh builds the two libraries from
-  FFmpeg 8.0's source as published, unchanged, with nothing configured in that is under the GPL, and links them
-  into ArcXeVideoDecoder.bundle, which carries FFmpeg's licence texts and the configuration it was built with.
-  The decoder's own source is this project's, under its MIT licence; building the bundle again from it with
-  another libavcodec and libavutil is how those are replaced. A bundle that is handed on with H.264 and H.265 in
-  it (FFmpeg's decoders, and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for
-  whoever hands it on.
+FFmpeg (LGPL-2.1-or-later), https://ffmpeg.org, linked into the video decoder and encoder when they are built
+  video/ArcXeVideoDecoder.c and video/ArcXeVideoEncoder.c use FFmpeg's libavcodec and libavutil (its H.264, H.265
+  and AV1 decoders with their Vulkan Video back ends, and its Vulkan Video encoders for H.264 and H.265). FFmpeg
+  is not part of this repository: build/build_vt.sh builds the two libraries from FFmpeg 8.0's source as
+  published, unchanged, with nothing configured in that is under the GPL, and links them into ArcXeVideo.bundle,
+  which carries FFmpeg's licence texts and the configuration it was built with. The bundle's own source is this
+  project's, under its MIT licence; building the bundle again from it with another libavcodec and libavutil is
+  how those are replaced. A bundle that is handed on with H.264 and H.265 in it (FFmpeg's decoders and encoders,
+  and a Mesa built with ANV_VIDEO_CODECS=all) may need patent licences; that is for whoever hands it on.
 
 Linux mei driver (GPL-2.0), read and not included
   kexts/ArcXe/core/xe_heci.c talks to the card's GSC over its HECI interface. The interface's register and

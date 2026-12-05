@@ -1,8 +1,8 @@
 /*
- * What a VideoToolbox video decoder looks like to VideoToolbox, as far as this plug-in needs it.
+ * What a video decoder and a video encoder look like to VideoToolbox, as far as this bundle needs it.
  *
- * macOS's SDK has no header for this: VideoToolbox's decoders are plug-ins that only Apple writes. What is
- * declared here was read off the running system (macOS 26, x86_64) and is all there is to go by:
+ * macOS's SDK has no header for this: VideoToolbox's decoders and encoders are plug-ins that only Apple writes.
+ * What is declared here was read off the running system (macOS 26, x86_64) and is all there is to go by:
  *
  *   - the symbols are exported by CoreMedia and VideoToolbox (their .tbd files list them);
  *   - the layout of the tables was read from one of Apple's own decoders: tools/arcxe-vt.m --tables asks
@@ -13,10 +13,15 @@
  * A decoder is a CoreMedia object (CMBaseObject) of the class VTVideoDecoderGetClassID() names, made by
  * CMDerivedObjectCreate with a table of two parts: what every CoreMedia object answers (CMBaseClass) and
  * what a video decoder answers (VTVideoDecoderClass). The object carries derivedStorageSize bytes of the
- * decoder's own, zeroed, which CMBaseObjectGetDerivedStorage returns.
+ * decoder's own, zeroed, which CMBaseObjectGetDerivedStorage returns. An encoder is the same with
+ * VTVideoEncoderGetClassID() and VTVideoEncoderClass.
+ *
+ * The encoder's table was read with a stand-in whose every slot reported its call and what it was given, driven
+ * through a VTCompressionSession: the third slot is "complete frames", before the properties (the decoder's
+ * table has no such slot there), and the two times of a frame are passed by value.
  */
-#ifndef ARCXE_VT_DECODER_ABI_H
-#define ARCXE_VT_DECODER_ABI_H
+#ifndef ARCXE_VT_ABI_H
+#define ARCXE_VT_ABI_H
 
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -73,6 +78,32 @@ typedef struct {
     const VTVideoDecoderClass *videoDecoderClass;
 } VTVideoDecoderVTable;
 
+typedef struct OpaqueVTVideoEncoder *VTVideoEncoderRef;
+typedef struct OpaqueVTVideoEncoderSession *VTVideoEncoderSession;
+typedef struct OpaqueVTVideoEncoderFrame *VTVideoEncoderFrame;
+
+/*
+ * Version 1. Apple's software encoders leave setProperties and copySerializableProperties empty: VideoToolbox
+ * then sets each property through the base class's setProperty, if copySupportedPropertyDictionary names it.
+ * Later versions go on with multi-pass functions.
+ */
+typedef struct {
+    uint32_t version;                   /* 1 */
+    OSStatus (*startSession)(VTVideoEncoderRef, VTVideoEncoderSession, CMVideoDimensions);
+    OSStatus (*encodeFrame)(VTVideoEncoderRef, VTVideoEncoderFrame, CVImageBufferRef, CMTime presentationTime,
+                            CMTime duration, CFDictionaryRef frameProperties, VTEncodeInfoFlags *infoFlagsOut);
+    OSStatus (*completeFrames)(VTVideoEncoderRef, CMTime completeUntilPresentationTime);
+    OSStatus (*copySupportedPropertyDictionary)(VTVideoEncoderRef, CFDictionaryRef *);
+    OSStatus (*setProperties)(VTVideoEncoderRef, CFDictionaryRef);
+    OSStatus (*copySerializableProperties)(VTVideoEncoderRef, CFAllocatorRef, CFDictionaryRef *);
+    void *unused[12];
+} VTVideoEncoderClass;
+
+typedef struct {
+    CMBaseVTable base;
+    const VTVideoEncoderClass *videoEncoderClass;
+} VTVideoEncoderVTable;
+
 #pragma pack(pop)
 
 /* CoreMedia */
@@ -96,5 +127,17 @@ extern OSStatus VTDecoderSessionEmitDecodedFrame(VTVideoDecoderSession, VTVideoD
 typedef OSStatus (*VTVideoDecoderFactory)(FourCharCode codecType, CFAllocatorRef, VTVideoDecoderRef *out);
 extern OSStatus VTRegisterVideoDecoder(FourCharCode codecType, VTVideoDecoderFactory);
 extern OSStatus VTRegisterVideoDecoderWithInfo(FourCharCode codecType, CFDictionaryRef info, VTVideoDecoderFactory);
+
+/* VideoToolbox: the encoder's side */
+extern CMBaseClassID VTVideoEncoderGetClassID(void);
+extern OSStatus VTEncoderSessionSetPixelBufferAttributes(VTVideoEncoderSession, CFDictionaryRef attributes);
+extern OSStatus VTEncoderSessionCreateVideoFormatDescription(VTVideoEncoderSession, CMVideoCodecType, int32_t width,
+                                                             int32_t height, CFDictionaryRef extensions,
+                                                             CMVideoFormatDescriptionRef *out);
+extern OSStatus VTEncoderSessionEmitEncodedFrame(VTVideoEncoderSession, VTVideoEncoderFrame, OSStatus status,
+                                                 VTEncodeInfoFlags infoFlags, CMSampleBufferRef sampleBuffer);
+
+typedef OSStatus (*VTVideoEncoderFactory)(FourCharCode codecType, CFAllocatorRef, VTVideoEncoderRef *out);
+extern OSStatus VTRegisterVideoEncoderWithInfo(FourCharCode codecType, CFDictionaryRef info, VTVideoEncoderFactory);
 
 #endif

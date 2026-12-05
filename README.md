@@ -47,7 +47,7 @@ under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
 | **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
 | **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
 | **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **macOS's own video decoding** (VideoToolbox) on the card's decoders: H.264, H.265 and AV1, for a program that has a Metal device | not released yet: no kext of its own, a Metal bundle built with the decoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); Homebrew's ffmpeg through VideoToolbox; Google Chrome 158 playing the seven clips; minutes |
+| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded, H.264 and H.265 encoded, for a program that has a Metal device | not released yet: no kext of its own, a Metal bundle built with the decoder and encoder | `--video`, and a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 32 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways; Google Chrome 158 playing the clips, encoding with WebCodecs, in a call; minutes |
 | **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, the first two also at a bit rate | 0.27.0 and (the HuC firmware: H.265 decode, bit rates) 0.28.0, not released yet | `--video` (`media=1`), and a Mesa built with the codecs | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, seven encodes measured against their source, one sleep; minutes |
 
 How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
@@ -87,21 +87,32 @@ How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and ea
   a program that uses them is told so at the call.
 - A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
   log. Also known to be missing for programs: writing an sRGB texture from a kernel, binary archives, tiled textures.
-- **macOS's own video decoding (VideoToolbox) uses the card only with a Metal bundle built for it**, which no
-  release is yet. VideoToolbox takes a decoder plug-in in its folders from Apple alone (it checks the signature),
-  so the decoder is registered inside each process by the Metal bundle, for a process that gets a Metal device
-  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#videotoolbox)). What follows from that and from how it is built:
-  - decoding only; encoding through VideoToolbox is not there;
-  - a program that makes its first decoding session before it has used Metal (a command-line program) gets
-    Apple's decoder for that session; sessions that VideoToolbox runs in its own service process always do;
-  - every picture is copied from the card into the pixel buffer the program gets (1080p H.264: about 5 ms a
-    picture all told; a 2160p clip decoded at 57 pictures a second);
-  - H.264 at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 and 10 bits without film grain; anything else is
-    left to Apple's decoders, as is everything when the card cannot be reached;
-  - tried with one test program, Homebrew's ffmpeg and Google Chrome. Not tried: Safari and every web view,
-    QuickTime Player and AVFoundation's players, H.265 with alpha and Dolby Vision (VideoToolbox puts its own
-    layer over whatever decodes H.265, now this decoder), interlaced H.264, long playing, a sleep while decoding;
-  - the decoder holds FFmpeg's libraries (LGPL) and a Mesa of its own built with H.264 and H.265
+- **macOS's own video decoding and encoding (VideoToolbox) use the card only with a Metal bundle built for it**,
+  which no release is yet. VideoToolbox takes a decoder or encoder plug-in in its folders from Apple alone (it
+  checks the signature), so they are registered inside each process by the Metal bundle, for a process that gets a
+  Metal device ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#videotoolbox)). What follows from that and from how
+  they are built:
+  - a program that makes its first session before it has used Metal (a command-line program) gets Apple's decoder
+    or encoder for that session, and where Apple has none (a hardware encoder on this kind of Mac) the session
+    fails as it did before; sessions that VideoToolbox runs in its own service processes always stay with Apple's;
+  - every picture is copied: from the card into the pixel buffer the program gets, or from the program's pixel
+    buffer into the card's memory (1080p H.264: about 5 ms a picture decoded, 7.5 ms encoded);
+  - decoded: H.264 at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 and 10 bits without film grain; anything
+    else is left to Apple's decoders, as is everything when the card cannot be reached;
+  - encoded: H.264 Constrained Baseline, Main and High, H.265 Main and Main 10, at a quality or at an average or
+    constant bit rate, key pictures on request. No B-pictures, no AV1, no multi-pass, no layers. The bit rates
+    are the HuC firmware's work: without it the encoder uses a constant quantizer whatever rate was asked for.
+    A bit rate changed while encoding takes effect at once only when it moves by more than a quarter, and then
+    with a key picture; smaller steps wait for the next key picture;
+  - VideoToolbox's low-latency rate control is refused by VideoToolbox itself on a Mac without Apple's hardware
+    encoder, with this encoder as without. Chrome asks for it for H.264 in a call and in WebCodecs' "realtime"
+    mode: a call then encodes in Chrome's own software encoder as before, and WebCodecs with a hardware encoder
+    insisted on reports an error;
+  - tried with two test programs, Homebrew's ffmpeg and Google Chrome. Not tried: Safari and every web view,
+    QuickTime Player, AVFoundation's players and exporters, screen recording, H.265 with alpha and Dolby Vision
+    (VideoToolbox puts its own layer over whatever decodes or encodes H.265, now these), interlaced H.264, long
+    playing or recording, a sleep while a session is open, encoding without the HuC firmware;
+  - the bundle holds FFmpeg's libraries (LGPL) and a Mesa of its own built with H.264 and H.265
     (`ANV_VIDEO_CODECS=all`), which Mesa leaves out by default for the patent licences they may need
     ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
 - **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another

@@ -10,9 +10,10 @@
 #   TRANSLATOR=<libnvmtl_translate.dylib>   put this shader translator into the bundle, as build/build_translator.sh
 #                             writes it (without one the driver makes devices, buffers and textures, and no
 #                             library of shaders). It is LGPL-3.0-or-later: its licence texts go in with it.
-#   VIDEO=<ArcXeVideoDecoder.bundle>        put the card's VideoToolbox decoder into the bundle, as build/build_vt.sh
-#                             writes it: a process that gets a Metal device then also has H.264, H.265 and AV1
-#                             decoded by the card (docs/HOW-IT-WORKS.md "VideoToolbox"). It holds FFmpeg's libraries
+#   VIDEO=<ArcXeVideo.bundle>               put the card's VideoToolbox decoder and encoder into the bundle, as
+#                             build/build_vt.sh writes them: a process that gets a Metal device then also has
+#                             H.264, H.265 and AV1 decoded and H.264 and H.265 encoded by the card
+#                             (docs/HOW-IT-WORKS.md "VideoToolbox"). It holds FFmpeg's libraries
 #                             (LGPL-2.1-or-later) and a Mesa of its own with the video codecs; its licence texts are in it.
 #
 # The bundle:
@@ -20,7 +21,7 @@
 #   Contents/Resources/libarcxe_metal.dylib   the driver: Metal's objects on Vulkan
 #   Contents/Resources/libvulkan_intel.dylib  Mesa's Vulkan driver
 #   Contents/Resources/libnvmtl_translate.dylib, licenses/   the shader translator and its licence, with TRANSLATOR
-#   Contents/Resources/ArcXeVideoDecoder.bundle             the video decoder, with VIDEO
+#   Contents/Resources/ArcXeVideo.bundle                    the video decoder and encoder, with VIDEO
 # Everything is signed ad hoc (the linker's own signature is replaced, so that the bundle has one seal).
 # Beside the bundle: <outdir>/arcxe-xlate, the driver's shader path as a command (tools/arcxe-xlate.m).
 set -u
@@ -82,11 +83,11 @@ if [ -n "${TRANSLATOR:-}" ]; then
     cp "$(dirname "$TRANSLATOR")"/licenses/* "$B/Contents/Resources/licenses/" || exit 1
 fi
 if [ -n "${VIDEO:-}" ]; then
-    for f in Contents/MacOS/ArcXeVideoRegister Contents/MacOS/ArcXeVideoDecoder Contents/Resources/libvulkan_intel.dylib; do
-        [ -f "$VIDEO/$f" ] || { echo "$VIDEO is not the decoder's bundle (no $f)"; exit 1; }
+    for f in Contents/MacOS/ArcXeVideoRegister Contents/MacOS/ArcXeVideo Contents/Resources/libvulkan_intel.dylib; do
+        [ -f "$VIDEO/$f" ] || { echo "$VIDEO is not ArcXeVideo.bundle (no $f)"; exit 1; }
     done
     codesign --verify --strict "$VIDEO" 2> /dev/null || { echo "$VIDEO: the signature does not verify; run build/build_vt.sh again"; exit 1; }
-    cp -R "$VIDEO" "$B/Contents/Resources/ArcXeVideoDecoder.bundle" || exit 1
+    cp -R "$VIDEO" "$B/Contents/Resources/ArcXeVideo.bundle" || exit 1
 fi
 cp "$ROOT/metal/Info.plist" "$B/Contents/Info.plist" || exit 1
 plutil -lint "$B/Contents/Info.plist" > /dev/null || { echo "bad Info.plist"; exit 1; }

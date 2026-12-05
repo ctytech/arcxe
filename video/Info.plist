@@ -3,12 +3,12 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
-  <key>CFBundleExecutable</key><string>ArcXeVideoDecoder</string>
-  <key>CFBundleIdentifier</key><string>com.arcxe.video.decoder</string>
+  <key>CFBundleExecutable</key><string>ArcXeVideo</string>
+  <key>CFBundleIdentifier</key><string>com.arcxe.video</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-  <key>CFBundleName</key><string>ArcXeVideoDecoder</string>
+  <key>CFBundleName</key><string>ArcXeVideo</string>
   <key>CFBundlePackageType</key><string>BNDL</string>
-  <key>CFBundleShortVersionString</key><string>0.1.0</string>
-  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>CFBundleShortVersionString</key><string>0.2.0</string>
+  <key>CFBundleVersion</key><string>0.2.0</string>
 </dict>
 </plist>

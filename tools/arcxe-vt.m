@@ -13,7 +13,7 @@
  *
  * Usage:
  *   arcxe-vt [options] <movie>
- *     --plugin <file>       register the decoder in <file> (ArcXeVideoDecoder.bundle or its executable) in this
+ *     --plugin <file>       register the decoder in <file> (ArcXeVideo.bundle or its executable) in this
  *                           process only, for the track's codec, before the session is made. Nothing is installed.
  *     --metal-first         ask Metal for its devices before anything else, as a program with a window has done
  *                           long before it decodes: with the decoder inside the installed Metal bundle, that is
@@ -33,7 +33,7 @@
  *     --quiet               no line per picture
  *   arcxe-vt --tables <plug-in bundle> <factory function> <codec>
  *                           ask one of the system's decoder plug-ins for an instance and print the tables
- *                           behind it (how video/vt_decoder_abi.h was found), for example
+ *                           behind it (how video/vt_abi.h was found), for example
  *                           --tables /System/Library/Video/Plug-Ins/AppleH264SW.bundle H264VideoDecoder_CreateInstance avc1
  *
  * Build: build/build_vt.sh, or
@@ -47,7 +47,7 @@
 #include <dlfcn.h>
 #include <mach/mach_time.h>
 
-#include "../video/vt_decoder_abi.h"
+#include "../video/vt_abi.h"
 
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
 
@@ -191,7 +191,7 @@ static int tables(const char *bundle, const char *factory_name, const char *code
     printf("table at %p: base class %p, decoder class %p\n", (const void *)vt, (const void *)vt->base.baseClass,
            (const void *)vt->videoDecoderClass);
     dump_table("base class (CMBaseClass)", (const unsigned char *)vt->base.baseClass, 76);
-    dump_table("decoder class (VTVideoDecoderClass)", (const unsigned char *)vt->videoDecoderClass, 100);
+    dump_table("decoder or encoder class (VTVideoDecoderClass, VTVideoEncoderClass)", (const unsigned char *)vt->videoDecoderClass, 100);
     printf("the decoder's own storage at %p (object %p)\n", CMBaseObjectGetDerivedStorage((CMBaseObjectRef)dec), (void *)dec);
     CFShow(dec);
     return 0;

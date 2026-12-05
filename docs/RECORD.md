@@ -871,6 +871,49 @@ those of `tests/video/`.
   as a video), QuickTime Player and AVFoundation's players, H.265 with alpha, Dolby Vision, interlaced H.264,
   streams whose size changes, playing for longer than a few seconds, a sleep with a session open, the test VM.
 
+**Encoding**, the same day and machine, the HuC loaded; the bundle now `ArcXeVideo.bundle`, decoder and encoder
+in one file, FFmpeg 8.0 built with `h264_vulkan` and `hevc_vulkan` besides.
+
+- **Through VideoToolbox** (`tests/video/vt_encode.sh`, the encoder registered in the test program and brought in
+  by the installed Metal bundle alone): four clips, 720p, 1080p and 2160p at 8 bits and 1080p at 10, encoded in
+  32 ways, each file decoded by ffmpeg in software and measured against its source picture by picture. At the
+  default quality (quantizer 26) H.264 43.8 to 46.8 dB, H.265 43.9 to 47.0, Main 10 45.3. At a bit rate, average
+  or constant, 1,843 kbit/s for 720p, 4,147 for 1080p, 16,588 for 2160p: the files came out 3% under to 11% over
+  (1080p H.264: 4,344 and 4,320 kbit/s at 38.4 dB; H.265 4,006 and 4,313 at 39.4 and 39.6), the 2160p ones 45.1
+  to 46.7 dB. A key picture asked for every 25 pictures: there, and nowhere else. The bit rate doubled at picture
+  30 and quartered at picture 80: a new encoder each time, a key picture at each, 120 pictures out of 120. Every
+  sample came back before its call returned; no engine context was left in the kext after any of them.
+- **What a session was asked besides**, one clip each: H.264 Constrained Baseline at 6,000 kbit/s (6,208, 39.0 dB)
+  and Main at quality 0.5; H.265 Main 10 asked for by its profile from 8-bit pictures (VideoToolbox converts
+  them); BGRA pictures handed in (VideoToolbox converts, 39.0 dB at 6,280 kbit/s); 854 x 480, which is not a
+  multiple of sixteen (45.7 dB); BT.709 named, which the file then says. A 1080p picture takes 0.6 ms to get into
+  the card's memory and 6.9 ms to encode; the whole tool, reading and decoding the source included, ran at 81
+  pictures a second for 1080p, 259 for 720p, 33 for 2160p.
+- **Three encoders at once, each in its own process**: the second came out with two key pictures of 25 bytes and
+  118 failures, every time, H.264 and H.265, with rate control and without, and the ffmpeg program two at a time
+  showed the same (one file of 4.3 MB, one of 1,110 bytes). The second process's context is on the second decoder,
+  `vcs2`, and Mesa read the byte count from the first decoder's register (HOW-IT-WORKS.md "VideoToolbox"). With
+  that put right: three at once the same file three times, at a quality and at 4,000 kbit/s, 120 interrupts on
+  `vcs2` each time; the ffmpeg program two at once the same bytes twice for H.264, H.265 and AV1.
+  `tests/video/encode.sh` passed its seven cases with that Mesa as before.
+- **ffmpeg 9.1 (Homebrew)**: `-c:v h264_videotoolbox -b:v 4M` and `hevc_videotoolbox` with the registration
+  inserted: 4,194 kbit/s at 38.3 dB and 3,872 at 39.3, no complaint about a property. Without the registration,
+  on this Mac: "Cannot create compression session: -12908", as before there was an encoder, and the same with the
+  encoder in the installed Metal bundle only, since ffmpeg has no Metal of its own.
+- **Google Chrome 158**: at its start the GPU process makes a 640 x 480 session with each encoder and from then
+  on reports H.264 and H.265 hardware encoding. WebCodecs with a hardware encoder preferred
+  (`tests/browser/video-encode.js`): 90 pictures of 1280 x 720 at 3 Mbit/s to H.264 ("quality" mode) and to
+  H.265, two key pictures where they were asked for, on the card; decoded again, picture 60 differs from what
+  was drawn by 0.78 and 0.68 of 255 on average. H.264 in "realtime" mode: "Encoder initialization error", because
+  Chrome then asks VideoToolbox for its low-latency rate control and VideoToolbox answers -12902; the test tool
+  gets the same answer with the card's encoder and with Apple's encoders alone. A call in one page
+  (`tests/browser/webrtc-loopback.js`, H.264): 147 pictures sent and 146 received in five seconds, decoded on the
+  card, encoded by Chrome's software encoder.
+- **Not looked at**: encoding without the HuC (the fall back to a constant quantizer has not run on a card);
+  B-pictures; recordings longer than four seconds; QuickTime's and the system's screen recording, AVFoundation's
+  exporters, Safari; H.265 with alpha; a sleep with a session open; whether Linux shows the second decoder's
+  fault too.
+
 ## How it was put together, before the desktop
 
 The diagram as [DEVELOPMENT.md](DEVELOPMENT.md) had it until 2026-12-04, when it moved here with the record.

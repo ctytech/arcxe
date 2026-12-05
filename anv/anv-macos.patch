@@ -67,6 +67,22 @@ diff -ruN -x build -x arcxe a/src/intel/common/intel_gem.h b/src/intel/common/in
        ret = intel_virtio_ioctl(fd, request, arg);
  #else
        ret = ioctl(fd, request, arg);
+diff -ruN -x build -x arcxe a/src/intel/common/mi_builder.h b/src/intel/common/mi_builder.h
+--- a/src/intel/common/mi_builder.h
++++ b/src/intel/common/mi_builder.h
+@@ -134,9 +134,10 @@
+ {
+ #if GFX_VER >= 11
+    bool cs = reg >= 0x2000 && reg < 0x4000;
++   bool vcs = reg >= 0x1c0000 && reg < 0x1c4000;
+    return (struct mi_reg_num) {
+-      .num = reg - (cs ? 0x2000 : 0),
+-      .cs = cs,
++      .num = reg - (cs ? 0x2000 : vcs ? 0x1c0000 : 0),
++      .cs = cs || vcs,
+    };
+ #else
+    return (struct mi_reg_num) { .num = reg, };
 diff -ruN -x build -x arcxe a/src/intel/dev/meson.build b/src/intel/dev/meson.build
 --- a/src/intel/dev/meson.build
 +++ b/src/intel/dev/meson.build

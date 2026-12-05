@@ -3,9 +3,9 @@
 # every picture with VideoToolbox's own software decoder for the same clip. Run on the machine with the card,
 # as a user who may open the driver (client-any-user=1), with media=1 in /Library/ArcXe/config.
 #
-# usage: tests/video/vt.sh <arcxe-vt> <ArcXeVideoDecoder.bundle | installed> <clip>...
+# usage: tests/video/vt.sh <arcxe-vt> <ArcXeVideo.bundle | installed> <clip>...
 #
-#   <ArcXeVideoDecoder.bundle>   the decoder is registered in the test program only; nothing is installed
+#   <ArcXeVideo.bundle>          the decoder is registered in the test program only; nothing is installed
 #   installed                    the decoder is the one inside the installed Metal bundle: the test program asks
 #                                Metal for its devices first, as a program with a window has, and the bundle's
 #                                gate must bring the decoder in
@@ -20,19 +20,19 @@
 #   - three sessions one after the other in one process give the same pictures, and the kext has no decoder
 #     context left when the program has ended.
 set -u
-VT=${1:?usage: vt.sh <arcxe-vt> <ArcXeVideoDecoder.bundle | installed> <clip>...}
-PLUG=${2:?ArcXeVideoDecoder.bundle, or "installed"}
+VT=${1:?usage: vt.sh <arcxe-vt> <ArcXeVideo.bundle | installed> <clip>...}
+PLUG=${2:?ArcXeVideo.bundle, or "installed"}
 shift 2
 T=$(mktemp -d) || exit 1
 trap 'rm -rf "${T:?}"' EXIT
 REF=${VT_REFERENCE_FFMPEG:-}
 LIMIT=${VIDEO_TEST_SECONDS:-120}
 if [ "$PLUG" = installed ]; then
-    [ -d /Library/GPUBundles/ArcXeMTLDriver.bundle/Contents/Resources/ArcXeVideoDecoder.bundle ] ||
-        { echo "the installed Metal bundle has no ArcXeVideoDecoder.bundle (build/build_metal.sh VIDEO=)"; exit 1; }
+    [ -d /Library/GPUBundles/ArcXeMTLDriver.bundle/Contents/Resources/ArcXeVideo.bundle ] ||
+        { echo "the installed Metal bundle has no ArcXeVideo.bundle (build/build_metal.sh VIDEO=)"; exit 1; }
     HW=(--metal-first --require-hardware)
 else
-    [ -f "$PLUG/Contents/MacOS/ArcXeVideoDecoder" ] || { echo "$PLUG is not the decoder's bundle"; exit 1; }
+    [ -f "$PLUG/Contents/MacOS/ArcXeVideo" ] || { echo "$PLUG is not ArcXeVideo.bundle"; exit 1; }
     HW=(--plugin "$PLUG")
 fi
 

@@ -7,7 +7,7 @@
  * folder, which VideoToolbox takes only from Apple.) The way to the card is the one tests/video/ proved with
  * ffmpeg: FFmpeg's decoders read the stream and keep the reference pictures, their Vulkan Video back end has
  * Mesa's driver build the engine's commands, and the kext's video engine runs them. What this file adds is the
- * two ends: VideoToolbox's on one side (video/vt_decoder_abi.h), a pixel buffer filled from the decoded picture
+ * two ends: VideoToolbox's on one side (video/vt_abi.h), a pixel buffer filled from the decoded picture
  * on the other.
  *
  * Three things here are not obvious.
@@ -24,15 +24,16 @@
  * samples are whole temporal units, each showing one picture). So for AV1 what the decoder hands out for the
  * sample is given back if it hands something out, and otherwise the picture the sample decoded.
  *
- * FFmpeg is built to be given Vulkan's entry point (--enable-vulkan-static), and this file is what gives it:
- * vkGetInstanceProcAddr below loads Mesa's driver from this bundle and asks it. No Vulkan loader, no library
- * search path and no file outside the bundle are involved, and nothing is exported but the factory.
+ * FFmpeg is built to be given Vulkan's entry point (--enable-vulkan-static), and this binary is what gives it:
+ * vkGetInstanceProcAddr in arcxe_video_common.c loads Mesa's driver from this bundle and asks it. No Vulkan
+ * loader, no library search path and no file outside the bundle are involved, and nothing is exported but the
+ * two factories, this decoder's and the encoder's (ArcXeVideoEncoder.c).
  *
  * The picture is copied: read back from the card's memory into a pixel buffer. Section "VideoToolbox" of
  * docs/HOW-IT-WORKS.md says what that costs and what would avoid it.
  *
  * Environment (for tests): ARCXE_VIDEO_DRIVER names Mesa's driver file, ARCXE_VIDEO_LOG=1 reports on stderr,
- * =2 adds FFmpeg's own messages.
+ * =2 adds FFmpeg's own messages (arcxe_video_common.c).
  */
 #include <dlfcn.h>
 #include <limits.h>
@@ -50,153 +51,11 @@
 #include <libavutil/log.h>
 #include <libavutil/pixdesc.h>
 
-#include "vt_decoder_abi.h"
-
-#define ARCXE_EXPORT __attribute__((visibility("default")))
+#include "arcxe_video.h"
+#include "vt_abi.h"
 
 OSStatus ARCXE_EXPORT ArcXeVideoDecoder_CreateInstance(FourCharCode codecType, CFAllocatorRef allocator,
                                                        VTVideoDecoderRef *out);
-
-static int vd_log_level = -1;
-
-static int vd_logging(void)
-{
-    if (vd_log_level < 0) {
-        const char *e = getenv("ARCXE_VIDEO_LOG");
-        vd_log_level = e ? atoi(e) : 0;
-    }
-    return vd_log_level;
-}
-
-static void vd_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-static void vd_log(const char *fmt, ...)
-{
-    va_list ap;
-
-    if (vd_logging() <= 0)
-        return;
-    fputs("ArcXeVideoDecoder: ", stderr);
-    va_start(ap, fmt);
-    vfprintf(stderr, fmt, ap);
-    va_end(ap);
-    fputc('\n', stderr);
-}
-
-/* ---- Vulkan's entry point, from Mesa's driver in this bundle ---------------------------------------------- */
-
-typedef void (*vd_void_fn)(void);
-typedef vd_void_fn (*vd_gipa_fn)(void *instance, const char *name);
-
-static pthread_once_t vd_driver_once = PTHREAD_ONCE_INIT;
-static vd_gipa_fn vd_driver_gipa;
-
-/*
- * Mesa offers Vulkan Video only when asked to (ANV_DEBUG); the word is added to whatever the process has.
- * It is read when the driver makes its first instance, which is after this.
- */
-static void vd_ask_for_video(void)
-{
-    const char *have = getenv("ANV_DEBUG");
-    char both[512];
-
-    if (!have || !*have) {
-        setenv("ANV_DEBUG", "video-decode", 1);
-    } else if (!strstr(have, "video-decode")) {
-        snprintf(both, sizeof(both), "%s,video-decode", have);
-        setenv("ANV_DEBUG", both, 1);
-    }
-}
-
-static void vd_driver_load(void)
-{
-    char path[PATH_MAX];
-    const char *env = getenv("ARCXE_VIDEO_DRIVER");
-    Dl_info me;
-
-    if (env && *env) {
-        snprintf(path, sizeof(path), "%s", env);
-    } else {
-        /* <bundle>/Contents/MacOS/ArcXeVideoDecoder -> <bundle>/Contents/Resources/libvulkan_intel.dylib */
-        char *slash;
-
-        if (!dladdr((void *)&ArcXeVideoDecoder_CreateInstance, &me) || !me.dli_fname) {
-            vd_log("cannot tell where this plug-in is");
-            return;
-        }
-        snprintf(path, sizeof(path), "%s", me.dli_fname);
-        slash = strrchr(path, '/');
-        if (slash)
-            *slash = 0;
-        slash = strrchr(path, '/');
-        if (!slash) {
-            vd_log("%s is not inside a bundle", me.dli_fname);
-            return;
-        }
-        snprintf(slash, sizeof(path) - (size_t)(slash - path), "/Resources/libvulkan_intel.dylib");
-    }
-
-    vd_ask_for_video();
-    void *lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    if (!lib) {
-        vd_log("%s", dlerror());
-        return;
-    }
-    int32_t (*negotiate)(uint32_t *) = (int32_t (*)(uint32_t *))dlsym(lib, "vk_icdNegotiateLoaderICDInterfaceVersion");
-    vd_gipa_fn gipa = (vd_gipa_fn)dlsym(lib, "vk_icdGetInstanceProcAddr");
-    uint32_t version = 5;
-    if (!negotiate || !gipa || negotiate(&version) != 0 || version < 5) {
-        vd_log("%s is not the Vulkan driver this was built for", path);
-        return;
-    }
-    vd_log("driver %s", path);
-    vd_driver_gipa = gipa;
-}
-
-/* FFmpeg's hwcontext_vulkan.c calls this by name; it never leaves this file's image. */
-__attribute__((visibility("hidden"))) vd_void_fn vkGetInstanceProcAddr(void *instance, const char *name);
-vd_void_fn vkGetInstanceProcAddr(void *instance, const char *name)
-{
-    pthread_once(&vd_driver_once, vd_driver_load);
-    return vd_driver_gipa ? vd_driver_gipa(instance, name) : NULL;
-}
-
-/* ---- one Vulkan device for all of the process's sessions --------------------------------------------------- */
-
-static pthread_mutex_t vd_device_lock = PTHREAD_MUTEX_INITIALIZER;
-static AVBufferRef *vd_device;
-static unsigned vd_device_users;
-
-static AVBufferRef *vd_device_get(void)
-{
-    AVBufferRef *ref = NULL;
-
-    pthread_mutex_lock(&vd_device_lock);
-    if (!vd_device) {
-        pthread_once(&vd_driver_once, vd_driver_load);
-        if (vd_driver_gipa) {
-            int r = av_hwdevice_ctx_create(&vd_device, AV_HWDEVICE_TYPE_VULKAN, NULL, NULL, 0);
-            if (r < 0) {
-                vd_log("no Vulkan device: %s", av_err2str(r));
-                vd_device = NULL;
-            }
-        }
-    }
-    if (vd_device && (ref = av_buffer_ref(vd_device)))
-        vd_device_users++;
-    pthread_mutex_unlock(&vd_device_lock);
-    return ref;
-}
-
-static void vd_device_put(AVBufferRef **ref)
-{
-    if (!*ref)
-        return;
-    pthread_mutex_lock(&vd_device_lock);
-    av_buffer_unref(ref);
-    if (--vd_device_users == 0)
-        av_buffer_unref(&vd_device);
-    pthread_mutex_unlock(&vd_device_lock);
-}
 
 /* ---- the decoder ------------------------------------------------------------------------------------------- */
 
@@ -341,7 +200,7 @@ static enum AVPixelFormat vd_get_format(AVCodecContext *c, const enum AVPixelFor
     for (; *list != AV_PIX_FMT_NONE; list++)
         if (*list == AV_PIX_FMT_VULKAN)
             return *list;
-    vd_log("FFmpeg has no Vulkan decode for this stream");
+    axv_log("FFmpeg has no Vulkan decode for this stream");
     return AV_PIX_FMT_NONE;             /* no decoding in software here: VideoToolbox has its own for that */
 }
 
@@ -373,7 +232,7 @@ static void vd_close(struct vd *d)
     av_frame_free(&d->cur);
     av_frame_free(&d->sw);
     av_frame_free(&d->wrap);
-    vd_device_put(&d->device);
+    axv_device_put(&d->device);
     if (d->pool) {
         CVPixelBufferPoolRelease(d->pool);
         d->pool = NULL;
@@ -403,13 +262,13 @@ static OSStatus vd_start_session(VTVideoDecoderRef dec, VTVideoDecoderSession se
     d->crop_left = d->crop_top = 0;
     d->no_direct = 0;
     if (!codec_impl || !d->depth) {
-        vd_log("not taken: %c%c%c%c %dx%d%s", codec >> 24, codec >> 16, codec >> 8, codec, dim.width, dim.height,
+        axv_log("not taken: %c%c%c%c %dx%d%s", codec >> 24, codec >> 16, codec >> 8, codec, dim.width, dim.height,
                record ? "" : ", no configuration record");
         goto fail;
     }
 
     err = kVTVideoDecoderNotAvailableNowErr;
-    if (!(d->device = vd_device_get()))
+    if (!(d->device = axv_device_get()))
         goto fail;
 
     err = kVTAllocationFailedErr;
@@ -442,7 +301,7 @@ static OSStatus vd_start_session(VTVideoDecoderRef dec, VTVideoDecoderSession se
     err = kVTVideoDecoderUnsupportedDataFormatErr;
     r = avcodec_open2(d->avctx, codec_impl, NULL);
     if (r < 0) {
-        vd_log("FFmpeg does not open the decoder: %s", av_err2str(r));
+        axv_log("FFmpeg does not open the decoder: %s", av_err2str(r));
         goto fail;
     }
 #pragma clang diagnostic push
@@ -450,7 +309,7 @@ static OSStatus vd_start_session(VTVideoDecoderRef dec, VTVideoDecoderSession se
     r = d->avctx->properties & FF_CODEC_PROPERTY_FILM_GRAIN;   /* deprecated in FFmpeg 8, and the only early word on it */
 #pragma clang diagnostic pop
     if (r) {
-        vd_log("not taken: AV1 with film grain");
+        axv_log("not taken: AV1 with film grain");
         goto fail;
     }
 
@@ -458,10 +317,10 @@ static OSStatus vd_start_session(VTVideoDecoderRef dec, VTVideoDecoderSession se
     err = VTDecoderSessionSetPixelBufferAttributes(session, attrs);
     CFRelease(attrs);
     if (err) {
-        vd_log("VideoToolbox does not take the pixel buffer attributes: %d", (int)err);
+        axv_log("VideoToolbox does not take the pixel buffer attributes: %d", (int)err);
         goto fail;
     }
-    vd_log("session: %c%c%c%c %dx%d, %d bits%s", codec >> 24, codec >> 16, codec >> 8, codec, d->width, d->height,
+    axv_log("decoder session: %c%c%c%c %dx%d, %d bits%s", codec >> 24, codec >> 16, codec >> 8, codec, d->width, d->height,
            d->depth, d->full_range ? ", full range" : "");
     pthread_mutex_unlock(&d->lock);
     return noErr;
@@ -498,7 +357,7 @@ static CVPixelBufferRef vd_pixel_buffer(struct vd *d, OSType format, int width, 
         d->pool_format = format;
         d->pool_width = width;
         d->pool_height = height;
-        vd_log("own pixel buffer pool: %dx%d", width, height);
+        axv_log("own pixel buffer pool: %dx%d", width, height);
     }
     CVPixelBufferPoolCreatePixelBuffer(NULL, d->pool, &pb);
     return pb;
@@ -587,7 +446,7 @@ static OSStatus vd_picture_out(struct vd *d, AVFrame *hw, int left, int top, int
         r = (w->buf[0] && w->buf[1] && w->buf[2]) ? av_hwframe_transfer_data(w, hw, 0) : AVERROR(ENOMEM);
         av_frame_unref(w);
         if (r < 0) {
-            vd_log("FFmpeg does not read into the pixel buffer (%s): reading into own memory from here on", av_err2str(r));
+            axv_log("FFmpeg does not read into the pixel buffer (%s): reading into own memory from here on", av_err2str(r));
             d->no_direct = 1;
         }
     }
@@ -604,7 +463,7 @@ static OSStatus vd_picture_out(struct vd *d, AVFrame *hw, int left, int top, int
         }
         r = av_hwframe_transfer_data(d->sw, hw, 0);
         if (r < 0) {
-            vd_log("the picture does not come back from the card: %s", av_err2str(r));
+            axv_log("the picture does not come back from the card: %s", av_err2str(r));
             status = kVTVideoDecoderMalfunctionErr;
             goto done;
         }
@@ -662,7 +521,7 @@ static OSStatus vd_decode_frame(VTVideoDecoderRef dec, VTVideoDecoderFrame frame
 
         r = avcodec_send_packet(d->avctx, d->pkt);
         if (r < 0) {
-            vd_log("sample %llu: %s", (unsigned long long)d->samples, av_err2str(r));
+            axv_log("sample %llu: %s", (unsigned long long)d->samples, av_err2str(r));
             status = kVTVideoDecoderBadDataErr;
         }
         /*
@@ -750,11 +609,11 @@ static void vd_log_key(const char *what, CFStringRef key)
 {
     char name[128] = "?";
 
-    if (vd_logging() <= 0)
+    if (axv_logging() <= 0)
         return;
     if (key)
         CFStringGetCString(key, name, sizeof(name), kCFStringEncodingUTF8);
-    vd_log("%s %s", what, name);
+    axv_log("%s %s", what, name);
 }
 
 static OSStatus vd_copy_property(CMBaseObjectRef obj, CFStringRef key, CFAllocatorRef allocator, void *value_out)
@@ -789,7 +648,7 @@ static void vd_finalize(CMBaseObjectRef obj)
     struct vd *d = CMBaseObjectGetDerivedStorage(obj);
 
     if (d->avctx)
-        vd_log("session ends: %llu samples, %llu pictures, %llu not shown, %llu failed; %.1f ms in the decoder, "
+        axv_log("decoder session ends: %llu samples, %llu pictures, %llu not shown, %llu failed; %.1f ms in the decoder, "
                "%.1f ms waiting for the card and reading pictures back%s", (unsigned long long)d->samples, (unsigned long long)d->pictures,
                (unsigned long long)d->dropped, (unsigned long long)d->failed, (double)d->ns_decode / 1e6,
                (double)d->ns_read / 1e6, d->no_direct ? " (through own memory)" : "");
@@ -822,14 +681,8 @@ static const VTVideoDecoderVTable vd_vtable = {
     .videoDecoderClass = &vd_decoder_class,
 };
 
-static void vd_ffmpeg_quiet(void)
-{
-    av_log_set_level(vd_logging() >= 2 ? AV_LOG_VERBOSE : AV_LOG_QUIET);
-}
-
 OSStatus ArcXeVideoDecoder_CreateInstance(FourCharCode codecType, CFAllocatorRef allocator, VTVideoDecoderRef *out)
 {
-    static pthread_once_t once = PTHREAD_ONCE_INIT;
     CMBaseObjectRef obj = NULL;
     struct vd *d;
     OSStatus err;
@@ -839,7 +692,7 @@ OSStatus ArcXeVideoDecoder_CreateInstance(FourCharCode codecType, CFAllocatorRef
     *out = NULL;
     if (vd_codec_id(codecType) == AV_CODEC_ID_NONE)
         return kVTVideoDecoderUnsupportedDataFormatErr;
-    pthread_once(&once, vd_ffmpeg_quiet);
+    axv_ffmpeg_once();
     err = CMDerivedObjectCreate(allocator, &vd_vtable.base, VTVideoDecoderGetClassID(), &obj);
     if (err || !obj)
         return err ? err : kVTAllocationFailedErr;
