@@ -977,7 +977,7 @@ readings are in `out/readings/ws-metal3-2026-12-05` of the development machine.
   18.31 s (first round), 6.08 and 6.05 s for 770, 879 and 860 frames. The translator: 2,294 library tests and its
   four files' eight.
 - **Release 0.29.0's bytes** (kexts as above; a bundle with Mesa built anew from this source with Mesa's default
-  codecs, without the VideoToolbox part; four restarts, one of them without `media=1`): `--all` 3,109 checks,
+  codecs, without the VideoToolbox part; three restarts, one of them without `media=1`): `--all` 3,109 checks,
   compositor 225, server 174 (140 s the first time with the new Mesa, which compiles everything anew), layer
   252, frameworks 39, broad 14, lost 34, none failed; inside WebKit's GPU profile 3,089 of which 3 fail, the test
   program's own writes of a file, which that profile refuses; WebKit's web view 19; Chrome's WebGL, WebGPU,
