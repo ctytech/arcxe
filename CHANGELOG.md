@@ -44,7 +44,7 @@ them is version 4). The Metal bundle is 0.29.0's.
   WindowServer's cursor manager, macOS 26.7.3). `tools/arcxe-displays unmirror all` takes them out in one step,
   which does not meet it.
 
-On branch `av1-encode`, not on `main`: AV1 encoding at a bit rate. No kext change; Mesa's patch, the
+Also on `main`, in no release: AV1 encoding at a bit rate. No kext change; Mesa's patch, the
 VideoToolbox encoder and their tests.
 
 - **AV1 at a constant or an average bit rate** through Mesa's Vulkan Video (a Mesa built with
