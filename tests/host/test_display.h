@@ -1728,13 +1728,25 @@ static void test_display_sleep_irq_tile4(void)
           g_test_disp_irq.hpd == 1);
     CHECK(!xe.irq.foreign && !xe.irq.storm);
 
-    /* Display sleep/wake & preserve across xe_display_suspend() while asleep. */
-    CHECK(xe_display_head_power(&xe, 0, false) == 0);
-    CHECK(d->head[0].asleep && !d->head[0].active && d->head[0].sleep_saved.lit);
-    xe_display_suspend(&xe, saved);
-    CHECK(saved[0].lit && saved[0].req.port == d->head[0].sleep_saved.req.port);
-    CHECK(xe_display_head_power(&xe, 0, true) == 0);
-    CHECK(!d->head[0].asleep && d->head[0].active);
+    /* Display sleep -> system suspend -> system resume (DarkWake stays dark) -> display wake. */
+    {
+        u32 lit = 0;
+
+        CHECK(xe_display_head_power(&xe, 0, false) == 0);
+        CHECK(d->head[0].asleep && !d->head[0].active && d->head[0].sleep_saved.lit);
+        xe_display_suspend(&xe, saved);
+        CHECK(saved[0].lit && saved[0].was_asleep && saved[0].req.port == d->head[0].sleep_saved.req.port);
+        CHECK(xe_display_resume(&xe, saved, &lit) == 0);
+        CHECK((lit & 1u) == 0 && !d->head[0].active && d->head[0].asleep && d->head[0].sleep_saved.lit);
+        CHECK(xe_display_head_power(&xe, 0, true) == 0);
+        CHECK(!d->head[0].asleep && d->head[0].active);
+
+        /* Awake -> system suspend -> system resume (relights and clears asleep). */
+        xe_display_suspend(&xe, saved);
+        CHECK(saved[0].lit && !saved[0].was_asleep);
+        CHECK(xe_display_resume(&xe, saved, &lit) == 0);
+        CHECK((lit & 1u) == 1u && d->head[0].active && !d->head[0].asleep);
+    }
 
     /* Tile4 scanout pin alignment & PLANE_CTL/PLANE_STRIDE programming; unflip restores linear. */
     w = d->head[0].fb.width;

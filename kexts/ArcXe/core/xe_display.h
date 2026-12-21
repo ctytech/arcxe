@@ -614,6 +614,7 @@ struct xe_display_resume {
     bool lit;
     bool fb_owned;              /* its framebuffer was allocated by the mode set, not a place it was given */
     bool flipped;               /* it showed a client's buffer, in this slot */
+    bool was_asleep;            /* powered down by display sleep before system sleep: stay dark until display wake */
     u8   flip_slot;
     struct xe_display_request req;
 };

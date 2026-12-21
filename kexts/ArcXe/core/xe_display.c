@@ -2343,6 +2343,7 @@ void xe_display_suspend(struct xe_device *xe, struct xe_display_resume *heads)
 
         if (h->asleep && h->sleep_saved.lit) {
             heads[i] = h->sleep_saved;
+            heads[i].was_asleep = true;
             continue;
         }
         save_head_resume(xe, h, &heads[i]);
@@ -2528,10 +2529,11 @@ int xe_display_resume(struct xe_device *xe, const struct xe_display_resume *head
         struct xe_display_head *h = &d->head[i];
 
         h->active = false;
+        h->asleep = false;
         h->flipped = false;
         h->cursor.on = false;
         memset(&h->link, 0, sizeof(h->link));
-        if (heads[i].lit && heads[i].fb_owned)
+        if (heads[i].lit && heads[i].fb_owned && !heads[i].was_asleep)
             h->fb.fixed = true;
     }
     ret = xe_display_hw_init(xe);
@@ -2550,6 +2552,14 @@ int xe_display_resume(struct xe_device *xe, const struct xe_display_resume *head
 
         if (!r->lit)
             continue;
+        if (r->was_asleep) {
+            h->sleep_saved = *r;
+            h->sleep_saved.was_asleep = false;
+            h->asleep = true;
+            if (r->fb_owned)
+                h->fb.fixed = false;
+            continue;
+        }
         ret = xe_display_modeset(xe, i, &r->req);
         if (ret)
             ret = xe_display_modeset(xe, i, &r->req);

@@ -371,6 +371,7 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     int fPowerSeen = -1;
     volatile bool fWakeOwed = false;
     volatile bool fDisplayAsleep = false;
+    bool fSystemAsleep = false;
     volatile uint64_t fHwVblSeenAt = 0;
     volatile uint32_t fHwVblCount = 0;
     thread_call_t fWakeCall = nullptr;
@@ -378,7 +379,7 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     uint32_t fWakeLooks = 0, fWakeKicks = 0;
     uint32_t fSleepsSeen = 0, fWakesSeen = 0, fWakesLate = 0;
     void powerStateChange(uint32_t to);
-    void callDisplayPower(bool on);
+    void callDisplayPower(bool on, bool force = false);
     void publishConnectorProps(const ArcXeFBDisplay *d);
     void wakeTell(const char *how);
     bool arcxeAwake();
@@ -2374,26 +2375,28 @@ void ArcXeIntelFramebuffer::publishConnectorProps(const ArcXeFBDisplay *d)
     setProperty("AAPL,display-alias", (unsigned long long)fHead, 32);
 }
 
-void ArcXeIntelFramebuffer::callDisplayPower(bool on)
+void ArcXeIntelFramebuffer::callDisplayPower(bool on, bool force)
 {
+    const bool was = fDisplayAsleep;
     if (!on) {
-        if (fDisplayAsleep) return;
         fDisplayAsleep = true;
         if (fVblCall) thread_call_cancel(fVblCall);
+        if (was && !force) return;
     } else {
-        if (!fDisplayAsleep) return;
         fDisplayAsleep = false;
     }
-    IOService *arcxe = copyArcXe();
-    const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_DISPLAY_POWER);
-    if (arcxe && fn) {
-        ArcXeDisplayPower req = { ARCXE_DISPLAY_POWER_VERSION, fHead, on ? 1u : 0u, 0u };
-        const IOReturn r = arcxe->callPlatformFunction(fn, false, &req, nullptr, nullptr, nullptr);
-        if (r != kIOReturnSuccess && r != kIOReturnUnsupported)
-            FBLOG("%sdisplay %s returned %#x", tag(), on ? "wake" : "sleep", r);
+    if (!on || was || force) {
+        IOService *arcxe = copyArcXe();
+        const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_DISPLAY_POWER);
+        if (arcxe && fn) {
+            ArcXeDisplayPower req = { ARCXE_DISPLAY_POWER_VERSION, fHead, on ? 1u : 0u, 0u };
+            const IOReturn r = arcxe->callPlatformFunction(fn, false, &req, nullptr, nullptr, nullptr);
+            if (r != kIOReturnSuccess && r != kIOReturnUnsupported)
+                FBLOG("%sdisplay %s returned %#x", tag(), on ? "wake" : "sleep", r);
+        }
+        OSSafeReleaseNULL(fn);
+        OSSafeReleaseNULL(arcxe);
     }
-    OSSafeReleaseNULL(fn);
-    OSSafeReleaseNULL(arcxe);
     if (on && fVblCall && !fStopping) {
         uint64_t period;
         const uint64_t frameNs = fFrameNs;
@@ -2412,39 +2415,56 @@ void ArcXeIntelFramebuffer::powerStateChange(uint32_t to)
     if (to == kPowerOff) {
         // System sleep: IOFramebuffer has written down what it keeps and cleared pagingState. Said as
         // IONDRVFramebuffer says it (it resets what the wake restores); a wake still owed is dropped.
+        fSystemAsleep = true;
         fSleepsSeen++;
         fWakeOwed = false;
         if (fWakeCall) thread_call_cancel(fWakeCall);
+        if (fVblCall) thread_call_cancel(fVblCall);
         handleEvent(kIOFBNotifyWillSleep, (void *)true);
         powerPublish();
         return;
     }
+    if (fSystemAsleep) {
+        // Any transition out of kPowerOff (including DarkWake kPowerOff -> kPowerDoze) MUST signal
+        // kIOFBNotifyDidWake once ArcXe is awake, otherwise IOFramebuffer::pagingState stays 0
+        // and WindowServer deadlocks forever inside IOFramebuffer::_extEntry.
+        fSystemAsleep = false;
+        fDisplayAsleep = (to == kPowerDoze);
+        fWakesSeen++;
+        if (arcxeAwake()) {
+            wakeTell("at once: ArcXe has the card back");
+            return;
+        }
+        fWakeOwed = true;
+        fWakeOwedAt = mach_absolute_time();
+        fWakeLooks = 0;
+        fWakeKicks = 0;
+        FBLOG("%swoken before ArcXe (state %u): the wake is told once ArcXe has the card back", tag(), to);
+        wakeArm(10);
+        return;
+    }
+    if (fWakeOwed) {
+        // Track latest requested display state; wakeTell applies it once ArcXe is awake.
+        fDisplayAsleep = (to == kPowerDoze);
+        return;
+    }
     if (to == kPowerDoze) {
-        callDisplayPower(false);
+        callDisplayPower(false, false);
         return;
     }
-    if (from == kPowerDoze && to == kPowerOn) {
-        callDisplayPower(true);
+    if (to == kPowerOn) {
+        callDisplayPower(true, false);
         return;
     }
-    if (from != kPowerOff) return;                  // (the monitor's sleep and wake: nothing more to say)
-    fDisplayAsleep = false;
-    fWakesSeen++;
-    if (arcxeAwake()) {
-        wakeTell("at once: ArcXe has the card back");
-        return;
-    }
-    fWakeOwed = true;
-    fWakeOwedAt = mach_absolute_time();
-    fWakeLooks = 0;
-    fWakeKicks = 0;
-    FBLOG("%swoken before ArcXe: the wake is told once ArcXe has the card back", tag());
-    wakeArm(10);
 }
 
 void ArcXeIntelFramebuffer::wakeTell(const char *how)
 {
-    FBLOG("%swake told to IOGraphics (%s)", tag(), how);
+    if (fPowerSeen == kPowerDoze)
+        callDisplayPower(false, true);
+    else if (fPowerSeen == kPowerOn)
+        callDisplayPower(true, true);
+    FBLOG("%swake told to IOGraphics (state %d, %s)", tag(), fPowerSeen, how);
     handleEvent(kIOFBNotifyDidWake, (void *)true);
     powerPublish();
 }
@@ -2553,7 +2573,8 @@ IOReturn ArcXeIntelFramebuffer::setAttributeForConnection(IOIndex index, IOSelec
 {
     switch (attribute) {
     case kConnectionPower:
-        callDisplayPower(value != 0);
+        if (!fSystemAsleep && !fWakeOwed)
+            callDisplayPower(value != 0, false);
         return kIOReturnSuccess;
     case kConnectionFlags:
     case kConnectionProbe:

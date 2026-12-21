@@ -787,6 +787,7 @@ private:
 
     void stayOff(const char *why);
     void coreEnter();
+    bool coreEnterIfAwake();
     void coreLeave();
     bool coreIdleSleep(uint32_t usec);
 
@@ -1023,6 +1024,22 @@ void ArcXe::coreEnter()
     fOS.coreBusy = true;
 }
 
+bool ArcXe::coreEnterIfAwake()
+{
+    IOLockLock(fOS.coreLock);
+    while (fOS.coreBusy && !fOS.suspended && !fOS.stopping) {
+        fOS.coreWaiters++;
+        IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+        fOS.coreWaiters--;
+    }
+    if (fOS.suspended || fOS.stopping || fAsleep) {
+        IOLockUnlock(fOS.coreLock);
+        return false;
+    }
+    fOS.coreBusy = true;
+    return true;
+}
+
 void ArcXe::coreLeave()
 {
     fOS.coreBusy = false;
@@ -1137,6 +1154,14 @@ void ArcXe::pmWake()
     fAsleep = false;
     ArcXePmState st = {};
     if (used) arcxe_core_pm_state(fCore, &st);
+    if (fDisplayLock) {
+        IOLockLock(fDisplayLock);
+        for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) {
+            if (st.headsLit & (1u << h))
+                fHead[h].asleep = false;
+        }
+        IOLockUnlock(fDisplayLock);
+    }
     IOLog("ArcXe: wake %u: %s in %u ms (heads lit %#x; error %d%s%s)\n", fWakes, !used ? "nothing to put back" :
           err ? "the card did NOT come back: the device is wedged" : "the card is back", fWakeMs, st.headsLit, err,
           st.failedAt[0] ? "; failed at: " : "", st.failedAt);
@@ -3012,7 +3037,10 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
         IOLockUnlock(fDisplayLock);
         return kIOReturnOffline;
     }
-    coreEnter();
+    if (!coreEnterIfAwake()) {
+        IOLockUnlock(fDisplayLock);
+        return kIOReturnNotReady;
+    }
     if (!fCoreUsed) {
         r = -ENXIO;
     } else {
@@ -3051,9 +3079,10 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
         if (changes) {
             screenGeometry(head, w, h, row);
             placeClear(head, (uint64_t)row * h);
-            coreEnter();
-            if (fCoreUsed) arcxe_core_display_plane_on(fCore, head);
-            coreLeave();
+            if (coreEnterIfAwake()) {
+                if (fCoreUsed) arcxe_core_display_plane_on(fCore, head);
+                coreLeave();
+            }
         }
         H.placeWidth = w;
         H.placeHeight = h;
@@ -3061,12 +3090,13 @@ IOReturn ArcXe::displaySetModeForFb(ArcXeDisplaySetMode *io)
         H.last = req;
         H.last.planeOff = 0;
         H.fbModeSets++;
-        coreEnter();
-        if (fCoreUsed) {
-            check = arcxe_core_display_check(fCore, head, 100);
-            arcxe_core_display_state(fCore, head, &st);
+        if (coreEnterIfAwake()) {
+            if (fCoreUsed) {
+                check = arcxe_core_display_check(fCore, head, 100);
+                arcxe_core_display_state(fCore, head, &st);
+            }
+            coreLeave();
         }
-        coreLeave();
     } else {
         H.fbModeSetFailures++;
         if (relit) H.fbRelit++;
@@ -3213,8 +3243,7 @@ void ArcXe::hotplugLook(bool byHand)
     hotplugHeads(heads);
     bool anyUsable = false;
     for (uint32_t h = 0; h < ARCXE_HOTPLUG_HEADS; h++) anyUsable |= heads[h].usable != 0;
-    if (anyUsable) {
-        coreEnter();
+    if (anyUsable && coreEnterIfAwake()) {
         if (fCoreUsed) arcxe_core_display_hotplug_look(fCore, &pins);
         coreLeave();
     }
@@ -3305,8 +3334,10 @@ IOReturn ArcXe::displayPowerForFb(ArcXeDisplayPower *io)
         IOLockUnlock(fDisplayLock);
         return kIOReturnUnsupported;
     }
-    if (!on) H.asleep = true;
-    coreEnter();
+    if (!coreEnterIfAwake()) {
+        IOLockUnlock(fDisplayLock);
+        return kIOReturnNotReady;
+    }
     if (fCoreUsed) {
         if (!on) arcxe_core_display_unflip(fCore, head);
         r = arcxe_core_display_power(fCore, head, on);
@@ -3314,8 +3345,9 @@ IOReturn ArcXe::displayPowerForFb(ArcXeDisplayPower *io)
         r = -ENODEV;
     }
     coreLeave();
-    if (on && !r) H.asleep = false;
+    if (!r) H.asleep = (on == 0);
     IOLockUnlock(fDisplayLock);
+    if (on && !r) pipeKick(0);
     return r ? (r == -ENODEV ? kIOReturnNotReady : kIOReturnError) : kIOReturnSuccess;
 }
 
@@ -6001,7 +6033,10 @@ IOReturn ArcXe::cursorForFb(ArcXeCursor *io)
     }
     if (io->image && (!io->width || !io->height || io->width > 256 || io->height > 256)) return kIOReturnBadArgument;
     OSIncrementAtomic(&fCursorPlaneCalls);
-    coreEnter();
+    if (!coreEnterIfAwake()) {
+        fCursorOnPlane[io->head] = false;
+        return kIOReturnNotReady;
+    }
     int r = -ENODEV;
     if (fCoreUsed) {
         ArcXeFlipState st;
