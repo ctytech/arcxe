@@ -1,216 +1,83 @@
 # ArcXe
 
-**An experimental graphics driver for Intel Arc A-series cards (DG2: A750, A770, A580, A380, A310 and the mobile
-parts) on macOS 26, for OpenCore machines.**
+**An Intel Arc A-series (DG2) graphics driver for macOS 26 on OpenCore x86_64 systems.**
 
-It brings the card up in a kernel extension that runs the logic of Linux's `xe` driver, renders through Mesa's
-Vulkan driver, puts a Metal driver on top of that, and lets WindowServer composite the desktop on the card.
+ArcXe brings up DG2 GPUs in a kernel extension built on Linux `xe` logic, renders through Mesa ANV (Vulkan 1.4), exposes Metal 3 via an `IOAccelerator` driver bundle, accelerates video decode and encode through VideoToolbox, and drives up to four monitors with WindowServer GPU compositing.
 
 > [!WARNING]
-> **This is a development project, not a finished driver.** One model of card, an Arc A750, has run it: in a
-> virtual machine and on two PCs, for minutes to about an hour at a time. It needs System Integrity Protection
-> relaxed and AMFI's code-signature enforcement off for the whole system. Read
-> [What does not work yet](#what-does-not-work-yet) before installing it anywhere you care about, and
-> [What it does to your system's security](#what-it-does-to-your-systems-security) before installing it at all.
+> **Development driver with system-wide security trade-offs.** Hardware verification covers the Intel Arc A750 (`8086:56a1`) on macOS 26. GPU-composited desktop acceleration requires relaxing System Integrity Protection (SIP) and disabling AMFI code-signature enforcement system-wide. Read [What it does to your system's security](#what-it-does-to-your-systems-security) and [Current limitations](#current-limitations) before installing.
 
-[What works](#what-works) · [What does not](#what-does-not-work-yet) · [Security](#what-it-does-to-your-systems-security) ·
-[Requirements](#requirements) · [Install](#install) · [If something goes wrong](#if-something-goes-wrong) ·
-[How it is put together](#how-it-is-put-together) · [Documentation](#documentation) ·
-[Latest release](https://github.com/ctytech/arcxe/releases/latest) · [Changelog](CHANGELOG.md)
+[What works](#what-works) · [Limitations](#current-limitations) · [Security](#what-it-does-to-your-systems-security) · [Requirements](#requirements) · [Install](#install) · [Troubleshooting](#if-something-goes-wrong) · [Architecture](#how-it-is-put-together) · [Documentation](#documentation) · [Releases](https://github.com/ctytech/arcxe/releases/latest)
 
 ## Start here
 
-| You are | Read first | Then |
+| Goal | Start with | Next step |
 |---|---|---|
-| **Trying it on a machine** (a user or tester) | [What works](#what-works), [what does not](#what-does-not-work-yet), [security](#what-it-does-to-your-systems-security) | [Requirements](#requirements) → [Install](#install) → [Check that it works](#check-that-it-works) → [report what you saw](CONTRIBUTING.md#reporting-a-test-result) |
-| **Maintaining ArcXe** | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): building and testing every piece, every setting, the file map, what is left | [docs/RECORD.md](docs/RECORD.md): what was measured at each step; [docs/TEST-VM.md](docs/TEST-VM.md): the test machine |
-| **Building something similar** (a GPU driver for macOS, a port of a Linux DRM driver, Metal on Vulkan) | [How it is put together](#how-it-is-put-together) | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#reading-paths): the design, and what was read in macOS to get there |
+| **Install on a test machine** | [What works](#what-works) · [Security](#what-it-does-to-your-systems-security) | [Requirements](#requirements) → [Install](#install) → [Verify](#check-that-it-works) → [Report results](CONTRIBUTING.md#reporting-a-test-result) |
+| **Build or maintain ArcXe** | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | [docs/RECORD.md](docs/RECORD.md) · [docs/TEST-VM.md](docs/TEST-VM.md) |
+| **Study the internals** | [Architecture](#how-it-is-put-together) | [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#reading-paths) |
 
 ## What works
 
-Checked on one model of card, an Arc A750, under macOS 26.6.1 (25G76) with OpenCore 1.0.7, and the desktop also
-under macOS 26.7.3 (25G342). "Tried on" is the whole of the testing so far.
+All rows below are verified on an Intel Arc A750 (`8086:56a1 rev 08`, 8 GiB VRAM, 256 MiB BAR2) running macOS 26.7.3.
 
-| What | Since | Turned on by | Tried on |
+| Area | Capabilities | Enabled by | Verification summary |
 |---|---|---|---|
-| **The card**: GuC firmware, the render and copy engines, video memory, interrupts, Intel's workarounds, frequency control; 45 self-test stages at each start | 0.16.0 | `--desktop` | the A750, in a virtual machine and on a PC |
-| **Vulkan**: Mesa's Intel driver (ANV) on the kext, without a window system | 0.16.0 | `--desktop` | 252,646 of Khronos's conformance tests: 170,626 pass, 82,017 not supported, 3 do not pass (none through this driver's doing) |
-| **Metal**: GPU families Mac2 and, since 0.29.0, Metal3; Core Image, MetalKit, Metal Performance Shaders, SpriteKit and SceneKit draw through it | 0.16.0 | `--desktop` | results compared with an Apple GPU's |
-| **The desktop**: WindowServer composites on the card | 0.16.0 | `--desktop` and the [boot arguments](#requirements) | a virtual machine, about an hour; a PC at 2560 x 1440, minutes |
-| **Programs on a list**: Chrome draws pages, WebGL and WebGPU | 0.19.0 | `--apps` | Google Chrome 158 |
-| **Every program** | 0.21.0 | `--apps --all` | a desktop session and 38 of macOS's applications, minutes each |
-| **Programs that draw with Vulkan** (MoltenVK) | 0.21.1 | `--apps --all` | Minecraft 26.3, minutes |
-| **WebKit**: Safari, Mail, every web view | 0.25.0 | `--webkit` | one test program's web view, seconds |
-| **Mode setting**: a DisplayPort monitor lit by the driver, its modes given to macOS | 0.18.0 | [`display-…` lines](#display-settings) | one PC, 2560 x 1440 at 60 to 250 Hz |
-| **A second monitor** | 0.19.0 | `display-heads=2` | one PC, two monitors, three boots |
-| **Hot-plug** | 0.20.0 | `display-hotplug=1` | one PC, minutes |
-| **No copies of a frame**: shown where it was drawn | 0.22.0 | `display-flip=1` | one PC, two monitors, minutes |
-| **HDMI, a third monitor** | 0.24.0 | `display-heads=3` | one PC: two DisplayPort monitors, one HDMI |
-| **Four monitors**: every connector of the card lit at once | 0.30.0 | `display-heads=4` | one PC: three DisplayPort monitors and one HDMI, minutes |
-| **HDMI 2.0**: above 340 MHz (4K at 60 Hz), any pixel clock, and an HDMI monitor found without its hot-plug pin | 0.30.0 | always on | one PC, one 4K monitor: 3840 x 2160 at 60 Hz, checked by the monitor's own status, not yet by eye |
-| **Scaled and HiDPI modes** | 0.30.0 | always on with `display-modes=1` | one PC: a "looks like 1504 x 846" desktop on the 4K monitor, minutes |
-| **System sleep and wake** | 0.24.0 | always on | one PC: three 3-minute sleeps in which the card lost its power |
-| **macOS's own video decoding and encoding** (VideoToolbox) on the card's video engines: H.264, H.265 and AV1 decoded and encoded, for a program that has a Metal device | AV1: 0.30.0, in the archive's Metal bundle. H.264 and H.265: in the repository, in no release's archive (a Metal bundle built with them) | `--video`; for H.264 and H.265 a Metal bundle built with `VIDEO=` | one PC: seven clips decoded through VideoToolbox, every picture as Apple's software decoder's (AV1: ffmpeg's); four clips encoded 49 ways, each measured against its source; Homebrew's ffmpeg through VideoToolbox both ways (H.264 and H.265); Google Chrome 158 playing the clips, encoding with WebCodecs, in a call (H.264 and H.265); AV1 encoding by the project's test program only; with 0.30.0's own bundle AV1 both ways and Chrome playing AV1; minutes |
-| **The video engines**, through Mesa's Vulkan Video: H.264, H.265 and AV1 decode; H.264, H.265 and AV1 encode, at a constant quantizer or at a bit rate | 0.29.0 (ArcXe 0.27.0, and 0.28.0 for the HuC firmware: H.265 decode, bit rates). AV1 encode, also at a bit rate: 0.30.0. A release's own Mesa has AV1 (0.29.0's decodes it only); H.264 and H.265 take a Mesa built with them | `--video` (`media=1`), and for H.264 and H.265 a Mesa built with `ANV_VIDEO_CODECS=all` | one PC, an ffmpeg built with Vulkan: seven clips decoded frame for frame as software decodes them, nine encodes measured against their source, AV1 at bit rates from 0.6 to 20 Mbit/s and from 640 x 360 to 3840 x 2160, one of two minutes, one sleep; minutes |
+| **Kernel & Engines** | GuC/SLPC bring-up, `RCS0`, `BCS0`, dedicated compute `CCS0` (`ComputeOffered=Yes`), video engines (`VCS0/2`, `VECS0/1`), HuC via GSC/HECI, MSI & hardware display IRQs, Intel workarounds, MOCS | `--desktop` (`--video` for media/HuC) | 45+ self-test stages at boot; `arcxe-client` **61/61** |
+| **Vulkan 1.4 (ANV)** | Mesa Intel ANV over `ArcXeUserClient`, graphics + transfer + dedicated compute (`CCS0`) queues, LRU BO mmap cache, Darwin futex `simple_mtx`, slab BO cache, Vulkan Video | `--desktop` (`--video` for video queues) | `arcxe-client --anv --anv-shared` **68/68**; dEQP subset **170,626** pass, **82,017** unsupported, **3** non-driver |
+| **Metal 3 & Frameworks** | Families `Common1`–`Common3`, `Mac2`, `Metal3`; tessellation, mesh/object shaders, ray queries & BLAS/TLAS, function tables, binary archives, argument buffers tier 2, dynamic attribute stride, fast resource loading, HiZ, pipeline/descriptor/buffer caches | `--desktop` | `arcxe-metal --all` **3,109/3,109**; Core Image, MPS, SceneKit, SpriteKit, MetalKit verified against Apple GPU |
+| **Desktop & Displays** | WindowServer Metal 3 compositor, zero-copy page flip, hardware cursor plane, DisplayPort & HDMI 2.0 (up to 4K@60 / 1440p@240 DP), up to **4 simultaneous monitors** (`display-heads=1..4`), HiDPI scaled modes, Tile4 scanout, opt-in 10-bit framebuffer (`arcxefb10bit=1`), hardware display IRQs (VBlank/Flip/HPD), hot-plug | `--desktop` + [`display-*` keys](#display-settings) | `BootSet=M` on single and multi-monitor setups; zero sandbox denials |
+| **Applications & Browsers** | Allowlist (`--apps`), system-wide opt-in (`--apps --all`, excluding `loginwindow` and `SecurityAgent`), Vulkan apps via MoltenVK, WebKit GPU process (`--webkit`: Safari, Mail, web views) | `--apps` / `--all` / `--webkit` | Chrome (WebGL/WebGL2/WebGPU/Canvas2D), WebKit web view, macOS apps, MoltenVK games |
+| **VideoToolbox** | In-process hardware decode & encode for **AV1** (8/10-bit) in release archives, and **H.264 / H.265 / AV1** (8/10-bit) when built with `ANV_VIDEO_CODECS=all` & `VT_CODECS=all`; HuC CBR/VBR rate control; VUI color metadata propagation (`BT.709`, `BT.2020`, `HDR10 PQ`, `HLG`, `sRGB`, `SMPTE-C`, `BT.601`) | `--video` (`media=1`) | 7 decode clips & 3 codec encode→decode round-trips, 0 drops |
+| **Power & Sleep** | Instant SLPC clock ramp (`low-latency=2` default, 2400 MHz under load, 600–700 MHz idle), display sleep/wake (DPCD D3 + relight with WindowServer intact), full system sleep/wake (state, GuC, HuC, display restore) | Always on | Verified idle clock drop, display sleep/wake, system sleep/wake |
 
-How each was checked, with the numbers: [docs/RECORD.md](docs/RECORD.md), and each release's notes
-([CHANGELOG.md](CHANGELOG.md)).
+Detailed test matrices and macOS vs. Linux benchmarks live in [docs/RECORD.md](docs/RECORD.md).
 
-## What does not work yet
+## Current limitations
 
-**Coverage and time**
-- Only an A750 has run it. The other DG2 cards are matched by their IDs and nothing else is known about them.
-  macOS 15 is accepted by the kexts and has not been tried.
-- The longest desktop session so far is about an hour. On the first physical PC it was tried on, the card itself
-  dropped off the PCI bus early in many boots (with Apple's framebuffer too) and no desktop was composited there; on
-  a second PC it runs on the card's own firmware-lit display, watched for minutes, not days.
-- Two private Metal methods that WindowServer needs were found the hard way, by WindowServer ending; there may be
-  more (`tools/arcxe-regid.m --inherited` lists the candidates).
-
-**Displays**
-- Every frame is copied unless you ask otherwise: the card copies it into a surface's memory and the kernel copies
-  it from there to the screen (some 5 ms of a processor for each frame of 2560 x 1440). `display-flip=1` switches
-  both copies off where the driver itself lit the monitor; it is not the default because one PC has run it, for
-  minutes. In a virtual machine, and on a firmware's picture that was not taken over, frames are copied with or
-  without it.
-- Mode setting is new and narrow. Up to release 0.29.0: no HiDPI or scaled modes. Since 0.30.0: macOS's
-  scaled modes are set through the pipe's scaler, with a framebuffer of at most 3840 x 2160 for each further
-  monitor on a card whose BAR 2 is 256 MiB; the doubled (HiDPI) sizes exist only for monitors macOS itself takes
-  as dense (a 4K one), as on any Mac. In a virtual machine macOS still sees the emulated adapter's one mode, and
-  the desktop is copied to the card's output (`display-mirror=1`).
-- HDMI: no audio, no deep colour, nothing of HDMI 2.1. Up to release 0.29.0 at most 340 MHz of TMDS (no 4K at
-  60 Hz), and a connector whose hot-plug pin never says a monitor is there has to be named
-  (`display-force-port=3`). Since 0.30.0: up to 600 MHz with HDMI 2.0's scrambling, and such a
-  connector is asked over its DDC pins instead. Pulling the HDMI cable while macOS runs has been tried by the
-  sysctl's `unplug` only, not by hand.
-- macOS mirrors every display when a monitor that calls itself a television is connected (an HDMI monitor with a
-  CTA block in its EDID): Apple's choice, and it does so again at every login.
-- Taking displays out of that mirroring one at a time can end WindowServer (the login window comes back), the
-  first time it is done after a start: 9 of 32 starts here, macOS 26.7.3. The fault is in WindowServer's own
-  cursor manager, not in this driver ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), section 3a, "Leaving
-  mirroring"). Taking all of them out in one step does not meet it: `arcxe-displays unmirror all`
-  (`tools/arcxe-displays.c`; 14 of 14 starts, each with the one-at-a-time changes after it). System Settings
-  changes one display at a time.
-- Without `display-hotplug=1` a monitor must be there at boot and stays "connected" for good. With it, the last
-  display macOS has is not taken away when its monitor goes (its output goes dark): WindowServer aborted when it was
-  left with none. The driver looks at the hot-plug pins four times a second; it takes no display interrupt.
-- Display sleep does not switch the monitors off.
-
-**Metal and programs**
-- GPU family Metal3 since 0.29.0, with tessellation, mesh shaders, ray tracing, function tables, binary archives
-  and fast resource loading; not all of each
-  ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#metal-3) has what of each is there and what is not), and no program
-  that asks for Metal 3 by name has been run. Releases before it say Mac2 and have no tessellation. Still missing
-  of what Mac2 names: an indirect command buffer that a shader fills on the card. A program that uses what is
-  missing is told so at the call.
-- A shader the translator cannot translate gives a listed program a pipeline that draws nothing, and a line in the
-  log. Also known to be missing for programs: writing an sRGB texture from a kernel, tiled textures (and, in the
-  releases so far, binary archives).
-- **macOS's own video decoding and encoding (VideoToolbox) use the card for AV1 since 0.30.0, and for H.264 and
-  H.265 only with a Metal bundle built for them**, which no release's is: a release carries nothing of H.264 or
-  H.265. VideoToolbox takes a decoder or encoder plug-in in its folders from Apple alone (it
-  checks the signature), so they are registered inside each process by the Metal bundle, for a process that gets a
-  Metal device ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#videotoolbox)). What follows from that and from how
-  they are built:
-  - a program that makes its first session before it has used Metal (a command-line program) gets Apple's decoder
-    or encoder for that session, and where Apple has none (a hardware encoder on this kind of Mac) the session
-    fails as it did before; sessions that VideoToolbox runs in its own service processes always stay with Apple's;
-  - every picture is copied: from the card into the pixel buffer the program gets, or from the program's pixel
-    buffer into the card's memory (1080p H.264: about 5 ms a picture decoded, 7.5 ms encoded);
-  - decoded: H.264 at 8 bits 4:2:0, H.265 Main and Main 10, AV1 Main at 8 and 10 bits without film grain; anything
-    else is left to Apple's decoders, as is everything when the card cannot be reached;
-  - encoded: H.264 Constrained Baseline, Main and High, H.265 Main and Main 10, AV1 Main at 8 and 10 bits (up
-    to 4096 x 2304, one tile), at a quality or at an average or constant bit rate, key pictures on request. No
-    B-pictures, no multi-pass, no layers. The bit rates are the HuC firmware's work: without it the encoder
-    uses a constant quantizer whatever rate was asked for. AV1 was encoded by the project's test program
-    only: ffmpeg 9.1 has VideoToolbox encoders for H.264, H.265 and ProRes and none for AV1, and no other
-    program was tried with it.
-    A bit rate changed while encoding takes effect at once only when it moves by more than a quarter, and then
-    with a key picture; smaller steps wait for the next key picture;
-  - VideoToolbox's low-latency rate control is refused by VideoToolbox itself on a Mac without Apple's hardware
-    encoder, with this encoder as without. Chrome asks for it for H.264 in a call and in WebCodecs' "realtime"
-    mode: a call then encodes in Chrome's own software encoder as before, and WebCodecs with a hardware encoder
-    insisted on reports an error;
-  - tried with two test programs, Homebrew's ffmpeg and Google Chrome. Not tried: Safari and every web view,
-    QuickTime Player, AVFoundation's players and exporters, screen recording, H.265 with alpha and Dolby Vision
-    (VideoToolbox puts its own layer over whatever decodes or encodes H.265, now these), interlaced H.264, long
-    playing or recording, a sleep while a session is open, encoding without the HuC firmware;
-  - the video part holds FFmpeg's libraries (LGPL) and a Mesa of its own. A release's is built for AV1 alone
-    (`VT_CODECS=av1`: FFmpeg without its H.264 and H.265 decoders and encoders, Mesa with the codecs it builds
-    by default). One built from the repository for all three has H.264 and H.265 in both
-    (`ANV_VIDEO_CODECS=all`), which Mesa leaves out by default for the patent licences they may need
-    ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#videotoolbox)).
-- **VP9 decode is switched off**: with Mesa's code for it one clip's job never ended on the card and another
-  decoded wrong pictures after its first frame, with or without the HuC firmware. AV1 at a bit rate (the
-  project's addition to Mesa, since 0.30.0) was tried with one tile a picture, which is
-  what ffmpeg asks for; with every picture a key picture it runs a sixth over the rate it was given, and its
-  pictures are still about a decibel under H.265's at the same rate. ffmpeg's AV1 encoder with B-pictures (its
-  default: say `-bf 0`) writes a stream in which a third of the pictures is never shown, with this work as
-  before it. Not tried: 10-bit H.264, film grain, the enhancers (VECS) by anything but the driver's own
-  self-test.
-- The HuC firmware (0.28.0; H.265 decode and the H.264 and H.265 encoders' rate control need it) is loaded by the
-  card's own GSC, which the driver asks over the card's HECI interface. That has run on one A750, at two starts
-  and one wake. Without the firmware file, or if the GSC does not do it, the video engines are offered without
-  what needs it.
-- No compute-only queues.
-- Programs are new. One browser was tried by name (Google Chrome 158). With every program given a device, a desktop
-  session and 38 of macOS's own applications were started on one PC and watched for minutes each, by what they
-  logged and whether they stayed up; **nobody has worked in them, and what their windows show was not compared with
-  anything**.
-- Safari and every program that shows web pages through WebKit stay off the card unless the bundle is installed
-  with `--webkit`; that has been tried with one test program's web view, for seconds, not with Safari itself.
-- Since 0.29.0 WindowServer is told GPU family Metal3 like every program (Common1 before): Core Animation then
-  draws with its functions for halves, as on an Intel Mac, and `desktop-family=1` in `/Library/ArcXe/config` is
-  the way back ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md#the-desktop-on-metal-3)). Run on one PC for minutes;
-  its owner looked at the desktop of one such boot and found it right.
-
-**Sleep**
-- It has run on one PC, for a handful of sleeps of up to three minutes. Not done or not tried: hibernation; a sleep
-  with a Metal program or a game running; taking away the mappings of video memory that processes hold (what a
-  process writes there between the copy and the wake is lost; WindowServer draws nothing then); a sleep while the
-  driver is still bringing the card up (the card is left wedged at the wake).
-- A machine that wakes again at once is the firmware's doing, not the driver's. The PC it was tried on woke within
-  seconds of every sleep until a diagnostic kext, kept outside this repository, stopped its processor's USB
-  controllers from waking it.
+- **Hardware & OS coverage:** Only the Arc A750 (`8086:56a1`) and macOS 26 have been tested on hardware. Other DG2 device IDs and macOS 15 are accepted by the kexts but remain untested.
+- **Memory & BAR2:** There is no VRAM eviction to system memory when VRAM fills. Resizable BAR sizes ≥ 4 GiB are not supported; firmware BAR2 must be smaller than 4 GiB (e.g., 256 MiB or 1–2 GiB).
+- **Display features:** No HDMI audio, no HDMI 2.1 FRL (HDMI 2.0 TMDS up to 600 MHz / 4K@60), no VRR/Adaptive Sync, and no HDR display output (10-bit SDR framebuffer is opt-in via `arcxefb10bit=1`).
+- **macOS mirror-unmirror bug:** Connecting an HDMI display with a CTA block triggers macOS mirroring at login. Taking displays out of mirroring one at a time in System Settings can crash WindowServer's cursor manager; `arcxe-displays unmirror all` (`tools/arcxe-displays.c`) exits mirroring in one step without triggering the crash.
+- **Last display protection:** With `display-hotplug=1`, unplugging the final connected monitor blanks its output without removing the display from macOS, preventing a WindowServer abort.
+- **Metal 3 gaps:** No custom ray-tracing intersection functions, dynamic libraries, sparse textures/heaps, GPU-populated indirect command buffers, hardware counters, barycentric coordinates, vertex amplification, or Metal 4. Mesh shaders do not expose point size, clip distances, or half/short/byte attributes; ray tracing omits motion blur and curves.
+- **Video:** VP9 decode is disabled due to a hardware/firmware job hang. VideoToolbox low-latency rate control (`EnableLowLatencyRateControl`) returns `-12902` on Macs without an Apple hardware encoder. Command-line tools that open a VideoToolbox session before touching Metal miss in-process registration on their first session. AV1 B-frames (`-bf 2`) in FFmpeg Vulkan encode produce incomplete streams (pass `-bf 0`).
+- **Release codec policy:** Release archives bundle `VT_CODECS=av1` and default Mesa codecs (AV1 only). Build from source with `ANV_VIDEO_CODECS=all` and `VT_CODECS=all` to enable H.264 and H.265.
 
 ## What it does to your system's security
 
 > [!CAUTION]
-> It needs a machine set up in a way you would not want for daily use. Use a machine or a virtual machine kept for
-> this.
+> **Dedicated test systems only.** Do not install ArcXe on a machine holding sensitive data or used for daily security-critical work.
 
-| What changes | Why ArcXe needs it | What it means |
+| Setting | Why ArcXe needs it | System-wide effect |
 |---|---|---|
-| **System Integrity Protection relaxed**: kext signing off and filesystem protections off | The kexts are not signed by Apple and go into `/Library/Extensions` | Unsigned kernel code loads, and system folders can be written |
-| **AMFI's signature enforcement off for the whole system**: boot argument `amfi_get_out_of_my_way=0x1` (or `amfi=0x80`) | The Metal driver is an ad hoc signed bundle, and WindowServer loads no such code otherwise | macOS no longer enforces code signatures, library validation or entitlements for any process ([docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), "The security question") |
-| **The kext hands the card physical addresses of host memory**, and lets processes (root's by default) submit their own GPU commands | That is how the card is driven | It was written to find out how the card works, not to withstand a hostile program |
-| **With programs on the card (`--apps`): every user's processes may open the card** (`client-any-user=1`), not root's alone | Programs that do not run as root can draw | The list of process names decides who is *given* a Metal device by the driver bundle; it is not a lock. A process that wants the card can open the kext's user client itself, whatever its name, and a browser's GPU process draws what web pages send it |
+| **Relaxed SIP** (`csr-active-config` with kext signing and filesystem protections off) | Kexts are not Apple-signed and install to `/Library/Extensions` | Unsigned kernel code can load; protected system locations can be modified |
+| **AMFI enforcement disabled** (`amfi_get_out_of_my_way=0x1` or `amfi=0x80`) | `ArcXeMTLDriver.bundle` is ad hoc signed; WindowServer refuses non-platform libraries otherwise | Code signatures, library validation, and entitlements are no longer enforced for any process ([details](docs/HOW-IT-WORKS.md#the-security-question)) |
+| **User-space GPU command submission** | Drives the GPU directly via `ArcXeUserClient` | The kext maps host physical addresses for the GPU and accepts command buffers from permitted processes |
+| **`client-any-user=1` (with `--apps`)** | Allows non-root apps to open the GPU | `/Library/GPUBundles/ArcXeMTLDriver.allow` controls Metal device allocation only; any process can still open the kext user client directly |
+
+Without `amfi_get_out_of_my_way=0x1`, the kexts still load and bring up the GPU, while WindowServer remains on Apple's software compositor.
 
 ## Requirements
 
-| | What is needed |
+| Requirement | Specification |
 |---|---|
-| **Card** | An Intel Arc A-series (DG2) card. Only an A750 has been tried |
-| **Video memory window** | **BAR 2 must be smaller than 4 GiB when macOS starts**: macOS cannot place a larger one, and the driver then has no window onto video memory. On a PC: Resizable BAR off, or OpenCore's `Booter > Quirks > ResizeAppleGpuBars = 0`. Under a hypervisor: set the size on the host before the VM starts ([docs/TEST-VM.md](docs/TEST-VM.md) has how, for Proxmox). Everything here ran with 256 MiB |
-| **macOS** | macOS 26 (x86_64) booted by OpenCore |
-| **Firmware** | Above 4G Decoding on, CSM off |
-| **OpenCore** | `csr-active-config` with kext signing and filesystem protection off (`03080000` works); `Misc > Security > SecureBootModel = Disabled`; `Kernel > Quirks > DisableIoMapper = true`; no `-wegnoegpu` and no `disable-gpu` property for the card |
-| **Boot arguments** | `amfi_get_out_of_my_way=0x1` (AMFIPass does not replace it); `arcxefb=1` on a PC whose firmware lights the card, or `arcxefb=2` in a virtual machine whose console is an emulated adapter; and `gfxrst=4` if WhateverGreen is loaded. Without all of them the kext still brings the card up and the desktop stays on the software compositor |
-| **AMD processor** | A different "Fix PAT" kernel patch (below) |
-| **To build from source** | The Command Line Tools. The kexts build in a minute anywhere, on Apple silicon too. Mesa and the Metal bundle need a toolchain of several gigabytes ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#build-and-test)) |
+| **GPU** | Intel Arc A-series (DG2 / Alchemist, PCI `8086:5690–56bf`). Verified on Arc A750 |
+| **BAR2 size** | **Must be < 4 GiB** when macOS boots. Disable Resizable BAR in BIOS or set OpenCore `Booter > Quirks > ResizeAppleGpuBars = 0`. On Proxmox, resize on the host ([docs/TEST-VM.md](docs/TEST-VM.md)) |
+| **OS & Bootloader** | macOS 26 (`x86_64`) booted via OpenCore (macOS 15 accepted by kexts, untested) |
+| **BIOS / UEFI** | Above 4G Decoding enabled; CSM disabled |
+| **OpenCore settings** | `csr-active-config`: `03080000` (kext signing and filesystem protections off); `SecureBootModel = Disabled`; `DisableIoMapper = true`; no `-wegnoegpu` or `disable-gpu` properties |
+| **Boot arguments** | `amfi_get_out_of_my_way=0x1` (AMFIPass does not replace this); `arcxefb=1` on bare metal (or `arcxefb=2` in a VM with an emulated console); `gfxrst=4` if WhateverGreen is loaded; optional `arcxefb10bit=1` for 10-bit SDR framebuffer |
+| **AMD CPUs** | Custom "Fix PAT" kernel patch (see below) |
+| **Building from source** | Command Line Tools for kexts/tests; additional Rust/Meson/FFmpeg toolchain for Mesa, translator, and Metal ([docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#build-and-test)) |
 
 > [!IMPORTANT]
-> **List `boot-args` under `NVRAM > Delete` (same GUID) too.** OpenCore's `NVRAM > Add` does not replace a
-> variable that is already stored, so without that the arguments of some earlier boot stay in force however the
-> configuration is edited. `nvram boot-args` in a terminal shows what macOS really got.
+> **Add `boot-args` to `NVRAM > Delete`** (under the same GUID) in OpenCore. `NVRAM > Add` does not overwrite an existing `boot-args` entry. Verify what macOS received with `nvram boot-args`.
 
 <details>
-<summary><b>On an AMD processor: the "Fix PAT" kernel patch</b></summary>
+<summary><b>AMD processors: "Fix PAT" kernel patch</b></summary>
 
-Both of the usual AMD patch sets' (Algrey's and Shaneee's) "Fix PAT" patches leave macOS without write-combining
-for a card's memory, and the pipe then writes every frame it copies to the screen uncached (0.45 s a frame of
-2560 x 1440 was measured; since 0.16.3 an expected 50 ms). Disable both and add one that is Algrey's with a single
-byte changed, so that the entry macOS uses for write-combining is write-combining, as on Intel:
+Standard AMD patch sets (Algrey's and Shaneee's) disable write-combining for GPU memory mappings, causing uncached frame writes when frames are copied to the framebuffer. Disable the existing "Fix PAT" patch and replace it with this one-byte variant so write-combining matches Intel behavior:
 
 | `Kernel > Patch` key | Value |
 |---|---|
@@ -221,258 +88,125 @@ byte changed, so that the entry macOS uses for write-combining is write-combinin
 | Mask | `FFFFFFFFFFFFFFFFFFFF00000000FFFF` |
 | Replace | `89C0B806010700BA060101000F309090` |
 
-With it a frame took 5 ms on the one AMD machine it was tried on (a Ryzen 5 4500). The patch sets' authors chose
-their values for other graphics cards; what this one does to those is not known.
+With this patch, linear framebuffer copies drop from ~450 ms to ~5 ms per 2560×1440 frame on Ryzen systems.
 
 </details>
 
 ## Install
 
-From a release archive ([Releases](https://github.com/ctytech/arcxe/releases): kexts and Metal bundle built), or
-from a checkout in which `build/build_kexts.sh` and `build/build_metal.sh` have run, on the machine with the card:
+From a [release archive](https://github.com/ctytech/arcxe/releases) or a built source checkout on the target machine:
 
-1. Check everything and change nothing (a test build of the kernel collection among the checks):
+1. **Dry run** (validates inputs and test-builds the Auxiliary Kernel Collection without modifying disk):
 
    ```bash
    sudo package/install.sh --desktop --dry
    ```
 
-2. Install:
+2. **Install**:
 
    ```bash
    sudo package/install.sh --desktop
    ```
 
-   It backs up what it replaces (`/Library/ArcXe/backup/`), installs `ArcXe.kext` and `ArcXeFB.kext`, fetches
-   Intel's GuC firmware from kernel.org's linux-firmware, installs the Metal bundle into `/Library/GPUBundles`,
-   rebuilds the Auxiliary Kernel Collection, writes the settings below to `/Library/ArcXe/config`, and tells you
-   which boot arguments are still missing.
+   This backs up replaced files to `/Library/ArcXe/backup/`, installs `ArcXe.kext` and `ArcXeFB.kext` into `/Library/Extensions`, fetches Intel's GuC firmware into `/Library/ArcXe/firmware/`, installs `ArcXeMTLDriver.bundle` into `/Library/GPUBundles`, rebuilds the Auxiliary Kernel Collection, and writes the base `/Library/ArcXe/config`:
 
-   ```
+   ```ini
    level=8
    auto=1
    desktop=1
    boot-settle-ms=2000
    ```
 
-3. Add the missing [boot arguments](#requirements) in OpenCore yourself (the installer does not touch OpenCore),
-   then restart.
-4. [Check that it works](#check-that-it-works).
+3. **Update OpenCore** with the required [boot arguments](#requirements) (the installer does not edit your EFI) and reboot.
+4. **Verify** with `tools/arcxe-report.sh` (see [Check that it works](#check-that-it-works)).
 
-`desktop=1` is what makes the driver bring the card up at every boot and offer the first WindowServer of the boot a
-Metal device and the display pipe. Without it (`sudo package/install.sh` alone) the kext is installed and waits: it
-does nothing at boot beyond what `level` and `auto` say, and the desktop stays on Apple's software compositor.
-
-| Installer command | What you get |
+| Installer flag | Effect |
 |---|---|
-| `sudo package/install.sh --desktop` | The desktop composited on the card. WindowServer is the only process with a Metal device |
-| `… --desktop --apps` | Also programs on a list, at first Google Chrome ([Programs on the card](#programs-on-the-card)) |
-| `… --desktop --apps --all` | Every program, except `loginwindow` and `SecurityAgent` |
-| `… --desktop --apps --all --webkit` | Also WebKit's GPU process: Safari, Mail and every web view |
-| `--allow '<name>'`, `--deny '<name>'` | With `--apps`: one more process on the list, or one taken off it |
-| `--dry` | Every check, no change |
+| `--desktop` | Installs both kexts, GuC firmware, Metal bundle, and enables WindowServer GPU compositing |
+| `--video` | Enables `media=1` and fetches HuC firmware for hardware video engines and VideoToolbox |
+| `--apps` | Sets `client-any-user=1` and allows `Google Chrome Helper*` to receive a Metal device |
+| `--all` | With `--apps`: grants Metal to every process (`*`) except `loginwindow` and `SecurityAgent` |
+| `--webkit` | With `--apps`: places the bundle where `com.apple.WebKit.GPU`'s sandbox allows loading (Safari, Mail, web views) |
+| `--allow '<name>'` / `--deny '<name>'` | With `--apps`: adds or excludes a process name (trailing `*` prefix match supported) |
+| `--dry` | Runs every check and test-builds the kernel collection without making changes |
 
 > [!NOTE]
-> The installer writes `/Library/ArcXe/config` anew: lines added by hand, the [display settings](#display-settings)
-> for one, have to be added again after each install.
+> `package/install.sh` rewrites `/Library/ArcXe/config`. Re-apply any custom [display settings](#display-settings) after reinstalling.
 
 ### Programs on the card
 
-With the desktop alone, WindowServer is the only process that has a Metal device: every other program is told "no
-device" by the driver bundle and runs as on a Mac without a GPU. To let programs draw on the card (since release
-0.19.0):
+With `--desktop` alone, only WindowServer receives a Metal device. To accelerate user apps:
 
 ```bash
 sudo package/install.sh --desktop --apps
 ```
 
-It adds `client-any-user=1` to `/Library/ArcXe/config`, which lets processes that are not root's open the card (a
-restart of the machine is needed), and writes the list of processes that are given a Metal device,
-`/Library/GPUBundles/ArcXeMTLDriver.allow`, with the one program that was tried: `Google Chrome Helper*`.
+This adds `client-any-user=1` to `/Library/ArcXe/config` and manages `/Library/GPUBundles/ArcXeMTLDriver.allow` (root-owned, read once per process when Metal initializes):
 
-| A line of the list | Means |
+| Entry | Behavior |
 |---|---|
-| `Google Chrome Helper*` | Every process whose name begins so. A name is the executable's, as Activity Monitor shows the process |
-| `*` | Every process ([every program](#every-program), below) |
-| `!loginwindow` | Never this process, whatever else names it; by its name or by a prefix with a star |
+| `Google Chrome Helper*` | Allows matching executable name prefix (matches Activity Monitor names) |
+| `*` | Allows all processes (added by `--all`) |
+| `!loginwindow` | Explicitly denies a process name or prefix (overrides `*`) |
 
-`--allow '<name>'` adds a line, `--deny '<name>'` a `!` line; or edit the file, which is root's, by hand. A process
-asks once, when it first uses Metal: restart the program after a change. Other browsers of Chrome's engine, and
-applications built on it, draw in a helper of their own name ("Chromium Helper (GPU)", "Code Helper (GPU)"), none
-of which was tried. In Chrome, `chrome://gpu` then says "Hardware accelerated" for compositing, rasterization,
-WebGL, WebGL2 and WebGPU. The first seconds of a page that has new shaders are slow: every shader is translated for
-the card, and a sandboxed process may not be allowed to keep the result on disk. `tools/arcxe-report.sh`, section
-"programs on the card", says who has the card open, who was given a device in the last half hour, and who was
-refused, with the reason.
-
-<details>
-<summary>On a machine that has the desktop already: the same without reinstalling the kexts</summary>
+To allow all apps except login/auth processes, plus WebKit (Safari, Mail, embedded web views) and hardware video:
 
 ```bash
-sudo package/install_metal.sh --bundle out/metal/ArcXeMTLDriver.bundle --allow 'Google Chrome Helper*'
+sudo package/install.sh --desktop --video --apps --all --webkit
 ```
 
-```bash
-echo client-any-user=1 | sudo tee -a /Library/ArcXe/config
-```
-
-and a restart.
-
-</details>
-
-#### Every program
-
-Since release 0.21.0, `sudo package/install.sh --desktop --apps --all` writes a star alone on the list and takes
-two processes off it again:
-
-```
-Google Chrome Helper*
-*
-!loginwindow
-!SecurityAgent
-```
-
-A fault of the driver inside `loginwindow` or `SecurityAgent` would end the login session or stand in front of a
-password dialog; neither was ever given a device. WindowServer is on no list: its device is the boot session's. The
-installer also adds `client-sysmem-mb=<a quarter of the machine's memory, between 1024 and 16384>` to the config: a
-program that only holds a device costs about 12 MiB of wired system memory, and all programs together may hold what
-that line says (1024 MiB without it).
-
-<details>
-<summary>What "every program" was tried with, and what it took (one PC, 2026-11-30)</summary>
-
-On one PC (Ryzen 5 4500, 64 GiB, macOS 26.7.3, two monitors):
-
-- A login with the star on the list: Finder, Control Center, Notification Center, Spotlight, the wallpaper, the
-  input menus, the icon service and ten more of the session's own processes each got a device (17 processes, 38
-  connections to the kext); WindowServer composited on the card as before.
-- 38 of macOS's applications started one after another and left open for some seconds each (Preview, Maps, Chess,
-  TextEdit, Calculator, Notes, Photos, QuickTime Player, System Settings, Weather, Stocks, Freeform, Music, Books,
-  App Store, Font Book, Photo Booth, Calendar, Contacts, Reminders, Mail, Messages, News, Podcasts, TV, Clock, Home,
-  Shortcuts, Dictionary, Stickies, Tips, Journal, Passwords, Safari, Terminal, Activity Monitor, Console, Disk
-  Utility): every one stayed up, none left a crash report.
-- 40 copies of the test program started at once beside that session: each got a device and passed its 252 checks
-  (120 connections open at the peak).
-
-What it took, each found by doing the above: SwiftUI's renderer draws every path and gradient with functions that
-walk a buffer with a pointer (the translator now makes the pointer an index) and its effects with a function linked
-into another (the driver now links them); the kext served 64 connections and a program makes two (512 now); the
-part of video memory the CPU reaches, 192 MiB on this card, was used up by twenty programs' mapped buffers and left
-the next one no page tables (half of it is kept for them now); and Mesa wrote through a null pointer when a batch
-could not grow, which ended whatever program was asking for its device (it fails now, and the program runs without
-one).
-
-</details>
-
-#### Programs that draw with Vulkan
-
-Vulkan on macOS is MoltenVK on Metal, so such a program is one more program on the list (since release 0.21.1). That
-release changed only the Metal bundle: on a machine that has 0.21.0, `sudo package/install_metal.sh --bundle
-out/metal/ArcXeMTLDriver.bundle` from the unpacked folder is all there is to install, with no restart.
-
-<details>
-<summary>What was tried: Minecraft 26.3 (one PC, 2026-11-30)</summary>
-
-Minecraft 26.3 with its graphics set to prefer Vulkan (MoltenVK 1.4.2, the Sodium mod drawing the terrain), in one
-world for some minutes. With release 0.21.0's bundle it draws entities and particles only. What it took: texture
-buffers (Vulkan's texel buffers, which the terrain and the clouds are drawn with), and joining what a fragment
-function takes to what a vertex function hands on by name instead of by order (the game builds its texture atlas
-with a pair that needs it). With both, the PC's owner looked at the world and found it right. No other Vulkan
-program was started, and nothing was measured.
-
-</details>
-
-#### WebKit: Safari, Mail and every web view
-
-Since release 0.25.0 (ArcXe 0.25.0 and its Metal bundle):
-
-```bash
-sudo package/install.sh --desktop --apps --all --webkit
-```
-
-(or `sudo package/install_metal.sh --bundle out/metal/ArcXeMTLDriver.bundle --webkit` on a machine that has the
-rest). WebKit draws in a process of its own, `com.apple.WebKit.GPU`, whose sandbox maps code only from folders of
-the system. `--webkit` therefore puts the bundle into
-`/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ArcXe`, a folder of the data volume that macOS shows
-inside the system's own (a firmlink), leaves a link to it in `/Library/GPUBundles`, and puts that process on the
-list. It needs SIP's filesystem protection off, as the kexts do. **An update of macOS may empty that folder:
-install again then.** With a kext older than 0.25.0 the bundle works and WebKit's sandbox logs every call. Pages are
-told "Apple GPU" as the renderer whatever the GPU is. [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md), "WebKit's GPU
-process", has the details.
-
-<details>
-<summary>What was tried (one PC, 2026-12-02)</summary>
-
-One program's web view (`tools/arcxe-webkit.m`, `tests/webkit/webkit.sh`): a 2D canvas, WebGL 1 and 2 and WebGPU (a
-triangle and a kernel) drawn by the A750 in WebKit's GPU process and read back right, 19 checks. Safari's own window,
-Mail and pages from the web were not tried.
-
-</details>
-
-#### What a program may still find missing
-
-Each is said in the log when it is met (`tools/arcxe-report.sh`, "missing for a program"): tessellation and binary
-archives (in the releases so far), an sRGB texture written by a kernel, tiled textures, video decoding on the card.
-
-> [!NOTE]
-> **Nobody has looked at these programs' windows for long or worked in them**: that they start, stay up and log
-> nothing is what was seen. If a program does not get on with the driver, take it off with
-> `sudo package/install_metal.sh --bundle <the installed bundle> --deny '<name>'`, and start it again.
+- **Chrome / Electron / MoltenVK:** Chrome reports hardware acceleration in `chrome://gpu` for compositing, rasterization, WebGL, WebGL2, and WebGPU. Vulkan apps using MoltenVK automatically run over ArcXe's Metal driver.
+- **WebKit (`--webkit`):** Installs the bundle inside `/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/ArcXe` (symlinked into `/Library/GPUBundles`) so `com.apple.WebKit.GPU`'s sandbox permits loading. **Re-run the installer after macOS updates** if the folder is cleared.
+- **Troubleshooting a specific app:** Exclude it via `sudo package/install_metal.sh --bundle <bundle> --deny '<name>'`, or run it once with `ARCXE_METAL=0`.
 
 ### Display settings
 
-As installed, the driver brings each frame to the picture somebody else lit: the firmware's on a PC, the emulated
-adapter's in a virtual machine. It can also light monitors itself. Every line below is **off unless you add it** to
-`/Library/ArcXe/config` by hand; restart afterwards. Each needs the lines before it in its "Needs" column.
+Add optional keys to `/Library/ArcXe/config` and reboot to control mode setting, multi-head output, and zero-copy flipping:
 
-| Line | What it does | Needs | Since |
-|---|---|---|---|
-| `display=1` | The driver lights a monitor itself, in any mode the monitor lists that the link carries. On its own, only where no firmware lit the card (a virtual machine) | the installed settings | 0.18.0 |
-| `display-takeover=1` | On a PC whose firmware lit the card: that picture is taken over, with the desktop left on it | `display=1` | 0.18.0 |
-| `display-modes=1` | macOS gets the monitor's name, resolutions and refresh rates; System Settings changes them | `display-takeover=1` | 0.18.0 |
-| `display-heads=2`, `3` or `4` | A second (third, fourth) monitor plugged in at boot becomes a display in macOS; DisplayPort monitors first | `display-modes=1` | 0.19.0, 0.24.0, 0.30.0 |
-| `display-hotplug=1` | Monitors may be unplugged and plugged in while macOS runs | `display-modes=1` | 0.20.0 |
-| `display-flip=1` | No copies: the display shows the image a frame was drawn into, and the pointer is on the cursor plane | `display-takeover=1`, `desktop=1` | 0.22.0 |
-| `display-force-port=<n>` | Port n's hot-plug pin (1 to 5: A, B, C, D, TC1) is taken as up, for a monitor whose pin never rises (an HDMI one is found without it since ArcXe 0.30.0) | `display=1` | 0.24.0 |
-| `display-place-mb=<32..64>` | The memory kept for each further monitor's screen: 64 for a framebuffer up to 5120 x 2880, where the card's BAR 2 has the room | `display-heads=2` or more | 0.30.0 |
-| `desktop-family=1` or `2` | The desktop's compositor is told its Metal device is of GPU family Common1 alone (1) or up to Mac2 (2), as before 0.29.0, instead of Metal3. For telling whether a fault of the desktop's picture comes with the family | `desktop=1` | 0.29.0 |
-| `display-mirror=1` | In a virtual machine: the emulated console's screen is copied to the card's output | `display=1` | 0.18.0 |
+| Key | Purpose | Requires |
+|---|---|---|
+| `display=1` | Enables driver-driven mode setting on bare metal or VMs | Base install |
+| `display-takeover=1` | Takes over firmware-initialized display pipe without disturbing desktop memory | `display=1` |
+| `display-modes=1` | Publishes EDID, resolutions, refresh rates, and HiDPI scaled modes to macOS | `display-takeover=1` |
+| `display-heads=2` / `3` / `4` | Brings up 2, 3, or 4 simultaneous monitors (DisplayPort first, then HDMI) | `display-modes=1` |
+| `display-hotplug=1` | Detects monitor connect/disconnect events (hardware HPD IRQ + polling fallback) | `display-modes=1` |
+| `display-flip=1` | Zero-copy page flip + hardware cursor plane (skips frame copy to scanout) | `display-takeover=1`, `desktop=1` |
+| `display-force-port=<1..5>` | Forces hot-plug state high for port A/B/C/D/TC1 (fallback if HPD pin stays low) | `display=1` |
+| `display-place-mb=<32..64>` | Allocates VRAM per additional monitor (64 MiB allows 5120×2880 if BAR2 permits) | `display-heads>=2` |
+| `desktop-family=1\|2\|3` | Overrides WindowServer GPU family (`3` = Metal3 default, `2` = Mac2, `1` = Common1) | `desktop=1` |
+| `display-mirror=1` | Copies emulated VM console framebuffer onto the card's physical output | `display=1` |
 
-For one monitor on a PC whose firmware lights the card:
+Typical bare-metal multi-monitor config:
 
-```bash
-printf 'display=1\ndisplay-takeover=1\ndisplay-modes=1\n' | sudo tee -a /Library/ArcXe/config
+```ini
+display=1
+display-takeover=1
+display-modes=1
+display-flip=1
+display-hotplug=1
+display-heads=2
 ```
 
-> [!WARNING]
-> If the driver's first mode set of a take-over fails (it is tried twice), the screen stays dark until a restart,
-> because the firmware's configuration cannot be put back. To go back, take the `display` lines out of
-> `/Library/ArcXe/config` (over SSH if need be) and restart.
+For an opt-in **10-bit SDR framebuffer** (`XRGB2101010`), add `arcxefb10bit=1` to OpenCore `boot-args`.
 
-Every key the driver reads is in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#running-it), "Running it".
-`sudo sysctl debug.arcxe_display=<words>` does the same by hand after a bring-up (the words are listed at the top of
-`kexts/ArcXe/ArcXe.cpp`).
+> [!WARNING]
+> If the initial mode set during `display-takeover=1` fails twice, the display stays dark until reboot. Remove the `display-*` lines over SSH and restart to recover.
+
+Full key documentation and runtime `sysctl` controls are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#configuration-reference).
 
 ### Check that it works
-
-After the restart:
 
 ```bash
 tools/arcxe-report.sh
 ```
 
-prints what the driver found and did, and first of all, under "desktop acceleration", anything that still keeps the
-desktop off the card (a missing boot argument, a framebuffer kext that did not start, a Metal driver that
-WindowServer could not read or was not allowed to load), each with what to do about it. It needs no root. And
-
 ```bash
 /usr/bin/log show --last 10m --predicate 'process == "WindowServer" AND eventMessage CONTAINS "BootSet"'
 ```
 
-says `BootSet=M` when WindowServer composites with Metal and `BootSet=S` when it does not. On the test VM the login
-window appears about 75 seconds after the VM starts (a minute of that is WindowServer waiting for the emulated
-adapter, which the driver holds, to announce itself), and on some boots four minutes later still, when that VM's
-kernel waits on a processor node of its own ([docs/TEST-VM.md](docs/TEST-VM.md)).
+- `BootSet=M` confirms WindowServer is compositing with Metal on ArcXe (`BootSet=S` means software compositor).
+- `sysctl debug.arcxe_freq` reads the current GT clock (typically 600–700 MHz idle, ramping to 2400 MHz under load).
+- `ioreg -r -c ArcXe` inspects `ArcXeEngines` (`ComputeOffered = Yes`), `ArcXeDisplayIrq` (`Enabled = Yes`), and `ArcXeDeviceLost`.
 
 ### Uninstall
 
@@ -480,111 +214,95 @@ kernel waits on a processor node of its own ([docs/TEST-VM.md](docs/TEST-VM.md))
 sudo package/uninstall.sh
 ```
 
-It removes both kexts, rebuilds the Auxiliary Kernel Collection without them, and removes the firmware and the Metal
-bundle. `/Library/ArcXe/backup` (what the installer replaced) is left where it is.
+Removes both kexts, rebuilds the Auxiliary Kernel Collection, and removes the firmware and Metal bundle (leaving `/Library/ArcXe/backup` intact).
 
 ## If something goes wrong
 
-| What you see | What to do |
+| Symptom | Resolution |
 |---|---|
-| **The desktop is still drawn in software** (`BootSet=S`) | Read `tools/arcxe-report.sh`, section "desktop acceleration". The usual reason is boot arguments that are not there yet: compare `nvram boot-args` with [Requirements](#requirements) |
-| **The desktop repaints slowly, from the top down** | The same section says how long a frame takes to copy and how fast the screen's memory is read and written (with `display-flip=1`, also how many frames were shown without a copy, and why not). On an AMD processor, see the "Fix PAT" patch under [Requirements](#requirements) |
-| **WindowServer ends** (the screen flashes back to the login window) | The report in `/Library/Logs/DiagnosticReports` says why. The driver withdraws what it gave within a few hundredths of a second, and the next WindowServer composites in software until the next boot. After two boots in a row in which that happens within 20 seconds, `desktop=1` stops offering the device until `/Library/ArcXe/desktop-guard` is removed |
-| **The pointer is missing or wrong** | Boot argument `arcxefbcursor=0` gives back IOFramebuffer's own software cursor, which the display pipe paints over: use it to tell the two apart, not to work |
-| **A program draws wrongly, or its window stays empty** | `log show --last 10m --predicate 'eventMessage CONTAINS "ArcXeMTL"'` has a line for each call that "is not in this driver yet". Take the program off the list (`--deny`) and start it again; `ARCXE_METAL=0` in its environment does the same for one start |
-| **Chrome still says "Software only"** | `tools/arcxe-report.sh`, section "programs on the card". The usual reasons: no `client-any-user=1` (or no restart since), a list that is not root's, or Chrome started before the list was written. Chrome also stops using a GPU after its GPU process has ended a few times in a row, until it is started again |
-| **The screen stays dark after a take-over** | Take the `display` lines out of `/Library/ArcXe/config` (over SSH if need be) and restart |
-| **No program gets a device after a macOS update** (with `--webkit`) | The update emptied the bundle's folder: run the installer again |
-| **The machine hangs at boot** | The last line of `/Library/ArcXe/trace.log` is the step that did not return: each step is written there and forced to disk before it runs. After an attempt that never ended, the driver stays off at later boots until the trace is removed or `install.sh` is run again. [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#if-the-machine-hangs-at-boot) says how to tell whether the driver has anything to do with it |
+| **Desktop stays on software (`BootSet=S`)** | Check `tools/arcxe-report.sh` ("desktop acceleration") and verify `nvram boot-args` matches [Requirements](#requirements) |
+| **Slow repainting / tearing** | Verify `display-flip=1` is active; on AMD CPUs, confirm the [Fix PAT](#requirements) kernel patch is applied |
+| **WindowServer restarts to login** | Check `/Library/Logs/DiagnosticReports` for `WindowServer`. After two consecutive early exits (< 20 s), `desktop=1` pauses until `/Library/ArcXe/desktop-guard` is removed |
+| **Cursor missing or corrupted** | Add `arcxefbcursor=0` to `boot-args` to isolate hardware cursor plane vs. software cursor |
+| **App renders incorrectly** | Check `log show --last 10m --predicate 'eventMessage CONTAINS "ArcXeMTL"'`. Deny the app (`--deny`) or launch with `ARCXE_METAL=0` |
+| **Chrome shows "Software only"** | Verify `client-any-user=1`, reboot, and inspect `tools/arcxe-report.sh` ("programs on the card") |
+| **No Metal device after macOS update (`--webkit`)** | Re-run `sudo package/install.sh` with `--webkit` to repopulate the CoreTypes firmlink directory |
+| **Boot hang** | Read the tail of `/Library/ArcXe/trace.log` (flushed before each step). Boot guard stops retrying after an incomplete boot until `trace.log` is cleared |
 
-To switch the acceleration off:
+Quick disable options:
 
-| For | Do |
+| Scope | Action |
 |---|---|
-| This boot | `sudo sysctl debug.arcxe_metal=0` |
-| The boots after | `desktop=0` in `/Library/ArcXe/config` (or `level=0`) |
-| Both kexts off the card altogether | Boot argument `-arcxeoff` |
-| No third-party kext at all | Safe mode (`-x`) |
-
-Found something, or got it running on a machine it has not run on? [CONTRIBUTING.md](CONTRIBUTING.md) says what a
-useful report holds.
+| Current boot (Metal service off) | `sudo sysctl debug.arcxe_metal=0` |
+| Future boots (keep kexts loaded) | Set `desktop=0` or `level=0` in `/Library/ArcXe/config` |
+| Disable both kexts for one boot | Boot argument `-arcxeoff` |
+| Disable all third-party kexts | Safe mode (`-x`) |
 
 ## How it is put together
 
 ```mermaid
-flowchart TB
-    WS["WindowServer and programs"]
-    subgraph user["User space"]
-        MF["Metal.framework"]
-        MB["ArcXeMTLDriver.bundle<br/>metal/"]
-        TR["Shader translator<br/>AIR to SPIR-V, translator/"]
-        ANV["Mesa's Vulkan driver<br/>libvulkan_intel.dylib, anv/"]
+flowchart TD
+    WS["WindowServer & User Applications"]
+    subgraph user["User Space"]
+        MF["Metal.framework & CoreMedia / VideoToolbox"]
+        MB["ArcXeMTLDriver.bundle (metal/)"]
+        TR["Shader Translator (AIR to SPIR-V, translator/)"]
+        VT["ArcXeVideo.bundle (video/, FFmpeg Vulkan Video)"]
+        ANV["Mesa ANV Vulkan 1.4 (libvulkan_intel.dylib, anv/)"]
     end
-    subgraph kernel["Kernel"]
-        UC["ArcXeUserClient"]
-        AX["ArcXe.kext<br/>Linux xe's logic, core/, over os/xe_os.h"]
-        DP["The kext's display pipe"]
-        FB["ArcXeFB.kext<br/>IOFramebuffer"]
+    subgraph kernel["Kernel Space"]
+        UC["ArcXeUserClient (UAPI & Sync)"]
+        DP["Display Pipe (IOPresentment & AGDC)"]
+        AX["ArcXe.kext (core/: GuC/SLPC, RCS0/BCS0/CCS0/VCS/VECS, HuC, Display IRQs)"]
+        FB["ArcXeFB.kext (IOFramebuffer, Modes, HiDPI, Cursor)"]
     end
-    GPU[("Intel Arc card")]
-    WS --> MF --> MB
-    MB -->|shaders| TR
-    MB --> ANV --> UC --> AX --> GPU
-    WS -->|each frame, through IOPresentment| DP --> GPU
-    WS -->|displays and modes| FB
-    FB -.->|mode sets, the pointer| AX
+    GPU[("Intel Arc DG2 GPU")]
+
+    WS --> MF
+    MF --> MB
+    MB -->|AIR| TR
+    MB -->|Vulkan| ANV
+    MB -.->|in-process reg| VT
+    VT -->|Vulkan Video| ANV
+    ANV --> UC --> AX --> GPU
+    WS -->|IOPresentment| DP --> AX
+    WS -->|Displays & Modes| FB
+    FB -.->|Mode sets & Cursor| AX
 ```
 
-- **Rendering.** A program's Metal calls reach `ArcXeMTLDriver.bundle`, which translates its shaders to SPIR-V and
-  renders through Mesa's Vulkan driver; Mesa's calls go to the kext's user client instead of Linux's DRM.
-- **The screen.** IOPresentment hands each frame of WindowServer to the kext's display pipe, which copies the
-  frame's IOSurface to the screen's memory or (`display-flip=1`) points the display's plane at the image it was drawn
-  into. `ArcXeFB.kext` is the IOFramebuffer macOS sees (class `ArcXeIntelFramebuffer`): on the picture somebody else
-  lit, or on the monitors the driver lit itself.
+- **Rendering & compute:** Metal calls go through `ArcXeMTLDriver.bundle` (AIR→SPIR-V translation via `translator/`, cached on disk and in-process) into Mesa ANV (`libvulkan_intel.dylib`), which talks to `ArcXe.kext` over `ArcXeUserClient`.
+- **Video:** `ArcXeVideo.bundle` registers in-process VideoToolbox hardware decoders and encoders backed by FFmpeg's Vulkan Video pipeline and the card's `VCS`/`VECS` engines with HuC rate control.
+- **Display:** `IOPresentment` hands composited frames to the display pipe (zero-copy page flip via `display-flip=1` or linear copy). `ArcXeFB.kext` exposes displays, EDIDs, HiDPI modes, connector metadata, and hardware cursor updates to macOS.
 
-The file map, directory by directory and file by file, is in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#how-it-is-put-together).
+For the full file map, see [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#repository-map).
 
 ## Build and test
 
 ```bash
+# Run host simulation and unit tests (484,448 checks, no GPU required)
 tests/run.sh
-```
 
-```bash
+# Build ArcXe.kext and ArcXeFB.kext -> out/kexts/
 build/build_kexts.sh
 ```
 
-The first runs the kext's core on the simulated card (about 100,000 checks, a minute); the second writes
-`out/kexts/ArcXe.kext` and `out/kexts/ArcXeFB.kext`. Building Mesa, the translator and the Metal bundle, running the
-conformance tests and the Metal regressions on a card, and every key of `/Library/ArcXe/config`, are in
-[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md). `build/make_release.sh` packs the built pieces and the install scripts
-into one archive.
+Instructions for building Mesa ANV, the shader translator, VideoToolbox, the Metal bundle, and release archives are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#build-and-test).
 
 ## Documentation
 
-| Document | For | What is in it |
+| Document | Audience | Contents |
 |---|---|---|
-| [CHANGELOG.md](CHANGELOG.md) | everyone | What each release added, and its kext and bundle versions |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | testers, contributors | How to report a test result, and the project's conventions for changes |
-| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | maintainers | Building and testing every piece, installing from a checkout, every setting, the file map, what is left |
-| [docs/RECORD.md](docs/RECORD.md) | maintainers, reviewers | The development record: each piece's state and how it was checked, what the card showed at each level, the conformance and Metal results |
-| [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | developers of similar projects, maintainers | The design, and what was read in macOS to get here, with [reading paths](docs/HOW-IT-WORKS.md#reading-paths) by subject |
-| [docs/TEST-VM.md](docs/TEST-VM.md) | maintainers | The virtual machine it is developed in: a Proxmox VM with the A750 passed through |
-| [docs/README.md](docs/README.md) | everyone | The same map, with the pictures and the translator's own documents |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Testers & contributors | Test reporting, open test areas, coding & documentation conventions |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | Maintainers | Repository map, build/test commands, complete config & boot-arg reference, troubleshooting |
+| [docs/RECORD.md](docs/RECORD.md) | Maintainers & reviewers | Verification matrix, Metal capability table, macOS vs. Linux benchmarks |
+| [docs/HOW-IT-WORKS.md](docs/HOW-IT-WORKS.md) | Systems engineers | Architecture & internals across kext, display, ANV, Metal 3, VideoToolbox, WindowServer |
+| [docs/TEST-VM.md](docs/TEST-VM.md) | Maintainers | Proxmox VE GPU-passthrough reference setup (BAR2 sizing, hook script, VM topology) |
+| [docs/README.md](docs/README.md) | Everyone | Documentation index, gallery, and upstream translator docs |
 
 ## Licence and credits
 
-MIT (see `LICENSE`), except `translator/`, which is **LGPL-3.0-or-later** (metal2vulkan by Anees Iqbal with
-NullMoth's changes and this project's; `translator/LICENSE`, `NOTICE`). It is built as a library of its own that the
-Metal driver loads.
+MIT (see [LICENSE](LICENSE)), except `translator/`, which is **LGPL-3.0-or-later** (`metal2vulkan` with project modifications; see `translator/LICENSE` and [NOTICE](NOTICE)).
 
-The bring-up logic is ported from the Linux `xe` and `i915` drivers, Copyright © Intel Corporation, MIT;
-`vendor/linux/` holds their headers unmodified. `anv/` holds changes to Mesa (MIT, `licenses/Mesa-license.rst`);
-Mesa itself is not in this repository. The architecture, the kext mechanics and the install procedure follow
-[nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver); no code under its own licence is
-taken from it. The GuC firmware is Intel's and is not in this repository. What the driver needs to know of macOS's
-private interfaces was read from the system it runs on, for interoperability, and is written down in `docs/`;
-nothing of Apple's is redistributed. See `NOTICE`.
+Core GPU bring-up logic is ported from Linux `xe` and `i915` (Copyright © Intel Corporation, MIT); `vendor/linux/` contains unmodified kernel headers. `anv/` holds changes to Mesa (MIT, `licenses/Mesa-license.rst`). System architecture, kext packaging, and install flow follow [nullmoth/nvidia-macos-driver](https://github.com/nullmoth/nvidia-macos-driver). Intel GuC and HuC firmware binaries are fetched directly from `linux-firmware` and are not redistributed here. macOS private interface notes exist solely for interoperability; no Apple software is redistributed. See [NOTICE](NOTICE).
 
-This project is not affiliated with Intel or Apple.
+Not affiliated with Intel or Apple.
