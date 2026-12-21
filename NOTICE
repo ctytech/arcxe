@@ -15,12 +15,13 @@ Linux xe and i915 drivers (MIT)
   - kexts/ArcXe/core/xe_display.c, xe_display_hw.c, xe_dp.c and xe_vbt.c (mode setting) are ports of i915's
     display code (drivers/gpu/drm/i915/display: intel_display.c, intel_ddi.c, intel_dp.c, intel_dp_aux.c,
     intel_dp_link_training.c, intel_snps_phy.c, intel_ddi_buf_trans.c, intel_cdclk.c, intel_display_power.c,
-    intel_display_power_well.c, intel_hotplug_irq.c, intel_bios.c, skl_universal_plane.c, skl_watermark.c,
+    intel_display_power_well.c, intel_hotplug_irq.c, intel_display_irq.c, intel_bios.c, skl_universal_plane.c, skl_watermark.c,
     skl_scaler.c), each file naming the functions it follows; xe_display.h writes out the register offsets and
     bit names of i915_reg.h and the display headers beside it (those headers are not vendored: they do not
     compile outside Linux). The AUX and EDID transfer logic follows drivers/gpu/drm/display/drm_dp_helper.c
     and drivers/gpu/drm/drm_edid.c (MIT, Copyright (c) the DRM authors); the fixed timings named by number in
-    xe_edid.c are those of drm_edid.c's tables.
+    xe_edid.c are those of drm_edid.c's tables. The CCS0 compute-engine mode 1 setup in xe_gt.c follows
+    xe_gt_ccs_mode.c.
   - kexts/ArcXe/core/xe_wa.c, xe_tuning.c and xe_reg_whitelist.c hold the entries of the xe driver's tables that a
     DG2 can match, in Intel's wording; the out-of-band table in xe_wa.c is written out from xe_wa_oob.rules, from
     which Linux generates it.
@@ -47,12 +48,13 @@ Direct Rendering Manager headers (MIT-style permission notice in each file)
 Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commit 90a959eb, anv/MESA_BASE)
   Copyright (c) the Mesa authors; its licences are in licenses/Mesa-license.rst (Mesa's docs/license.rst at that
   commit, unmodified). Mesa itself is not in this repository: build/build_anv.sh exports it from a clone.
-  - anv/anv-macos.patch holds this project's changes to 37 of Mesa's files (the build files, src/util,
-    src/vulkan/runtime, src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build,
-    src/intel/vulkan, and what is not specific to macOS: one line of
-    src/compiler/spirv/vtn_structured_cfg.c, in src/intel/vulkan/genX_mi_builder.h a place for the command
-    builder's commands when a batch could not grow, where it wrote through the NULL the batch hands out, and
-    the AV1 encoder's rate control and reference pictures, see "Intel Media Driver" below),
+  - anv/anv-macos.patch holds this project's changes to 41 of Mesa's files (the build files, src/util including
+    Darwin futex-backed simple_mtx in simple_mtx.c and simple_mtx.h, src/vulkan/runtime,
+    src/vulkan/wsi/meson.build, src/intel/common, src/intel/dev/meson.build, src/intel/vulkan including the
+    bounded idle slab-parent BO cache in anv_slab_bo.c, anv_slab_bo.h and anv_device.c, and what is not
+    specific to macOS: one line of src/compiler/spirv/vtn_structured_cfg.c, in src/intel/vulkan/genX_mi_builder.h
+    a place for the command builder's commands when a batch could not grow, where it wrote through the NULL the
+    batch hands out, and the AV1 encoder's rate control and reference pictures, see "Intel Media Driver" below),
     under Mesa's MIT licence. The libvulkan_intel.dylib the build produces is Mesa's Intel Vulkan driver
     with those changes.
   - anv/arcxe/libdrm/xf86drm.h declares the device and version types the way Mesa's src/util/libdrm.h does
@@ -60,8 +62,8 @@ Mesa (MIT), https://gitlab.freedesktop.org/mesa/mesa, tag mesa-26.3.0-rc3 (commi
     its functions are those of libdrm's xf86drm.h (MIT-style notice; Copyright 1999 Precision Insight, Inc.,
     2000 VA Linux Systems, Inc.). No code of libdrm is included: anv/arcxe/intel_arcxe_drm.c is this project's.
   - tools/arcxe-anv.h makes the calls Mesa's driver makes, in its order (level 9); no code of Mesa's is in it.
-  - tools/arcxe-vk.c is compiled against Mesa's copy of the Khronos Vulkan headers (include/vulkan, Apache-2.0
-    or MIT), which stay in the Mesa tree.
+  - tools/arcxe-vk.c and tools/arcxe-vk-bench.c are compiled against Mesa's copy of the Khronos Vulkan headers
+    (include/vulkan, Apache-2.0 or MIT), which stay in the Mesa tree.
 
 Tools the Mesa build uses (build/anv_toolchain.sh fetches them; none is in this repository or in the driver)
   LLVM and clang 22.1.8 (Apache-2.0 with LLVM exceptions), the project's own macOS binary; SPIRV-LLVM-Translator
@@ -69,7 +71,7 @@ Tools the Mesa build uses (build/anv_toolchain.sh fetches them; none is in this 
   glslang (BSD-3-Clause and others, see its LICENSE.txt), CMake (BSD-3-Clause), Ninja (Apache-2.0), pkgconf
   (ISC), meson (Apache-2.0), Mako (MIT), MarkupSafe (BSD-3-Clause), PyYAML (MIT), packaging (Apache-2.0 or
   BSD-2-Clause). mesa_clc links LLVM, clang, the translator and SPIRV-Tools, and runs only on the build machine.
-  tools/arcxe-vk-spv.h is SPIR-V that glslang produced from this project's own shaders.
+  tools/arcxe-vk-spv.h and tools/arcxe-vk-bench-spv.h are SPIR-V that glslang produced from this project's own shaders.
 
 nullmoth/nvidia-macos-driver (PolyForm Noncommercial 1.0.0), https://github.com/nullmoth/nvidia-macos-driver
   The architecture of this project, the mechanics of its kexts (match categories on one PCI device, a start-up
