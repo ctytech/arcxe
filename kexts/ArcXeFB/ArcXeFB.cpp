@@ -138,7 +138,7 @@
 #include "arcxe_cursor.h"
 #include "arcxefb_modes.h"
 
-#define ARCXEFB_VERSION "0.11.0"
+#define ARCXEFB_VERSION "0.12.0"
 
 // Two of IOGraphics' own values, from its published source (IOGraphicsTypesPrivate.h), not in the SDK's headers:
 // the attribute IOFramebuffer sets on its power thread when the "low power" aggressiveness changes, and that
