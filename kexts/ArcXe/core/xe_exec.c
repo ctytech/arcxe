@@ -75,6 +75,10 @@ struct xe_hw_engine *xe_user_engine(struct xe_device *xe, const struct drm_xe_en
         if (!eci->engine_instance)
             hwe = &xe->gt.hw_engines[XE_HW_ENGINE_RCS0];
         break;
+    case DRM_XE_ENGINE_CLASS_COMPUTE:
+        if (xe->gt.ccs_offered && !eci->engine_instance)
+            hwe = &xe->gt.hw_engines[XE_HW_ENGINE_CCS0];
+        break;
     case DRM_XE_ENGINE_CLASS_COPY:
         if (!eci->engine_instance)
             hwe = &xe->gt.hw_engines[XE_HW_ENGINE_BCS0];
@@ -682,6 +686,7 @@ static u32 ring_free(const struct xe_exec_queue *q)
 int xe_exec_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
 {
     const struct drm_xe_exec *args = arg;
+    struct xe_sync_entry syncs_s[XE_SYNC_STACK_MAX];
     struct xe_sync_entry *syncs = NULL;
     struct xe_exec_queue *q;
     struct xe_fence *f;
@@ -702,7 +707,7 @@ int xe_exec_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
     if (q->state & (EXEC_QUEUE_STATE_BANNED | EXEC_QUEUE_STATE_RESET))
         return -XE_ECANCELED;
 
-    ret = xe_sync_parse(xe, xef, args->syncs, args->num_syncs, &syncs);
+    ret = xe_sync_parse_buf(xe, xef, args->syncs, args->num_syncs, syncs_s, ARRAY_SIZE(syncs_s), &syncs);
     if (ret)
         return ret;
     /* what the job is to wait for has not finished: Linux queues the job behind it, here the call is made again */
@@ -780,6 +785,6 @@ int xe_exec_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
     xe_sync_signal_out(xe, syncs, args->num_syncs, f);
 
 out:
-    xe_sync_free(xe, syncs, args->num_syncs);
+    xe_sync_free_buf(xe, syncs, args->num_syncs, syncs_s);
     return ret;
 }

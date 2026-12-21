@@ -44,6 +44,7 @@
 #include <string.h>
 
 #include "xe_core.h"
+#include "xe_display.h"
 
 /* Interrupt registers for a unit are always consecutive and ordered ISR, IMR, IIR, IER. */
 #define IMR(offset)     XE_REG((offset) + 0x4)
@@ -123,6 +124,12 @@ void xe_irq_enable_hwe(struct xe_device *xe)
     /* Unmask interrupts for each engine instance */
     xe_mmio_write32(xe, RCS0_RSVD_INTR_MASK, ~smask);
     xe_mmio_write32(xe, BCS_RSVD_INTR_MASK, ~smask);
+
+    /* Compute engine (CCS0 in mode 1): class enable in upper half, instance 0 mask in upper half. */
+    if (xe->gt.hw_engines[XE_HW_ENGINE_CCS0].name && xe->gt.hw_engines[XE_HW_ENGINE_CCS0].ring_enabled) {
+        xe_mmio_write32(xe, CCS_RSVD_INTR_ENABLE, smask);
+        xe_mmio_write32(xe, CCS0_CCS1_INTR_MASK, ~smask);
+    }
 
     /*
      * The video engines, once the media stages have set them up (xe_media.c; Linux enables them with the others):
@@ -212,6 +219,7 @@ static void xe_irq_reset(struct xe_device *xe)
     mask_and_disable(xe, PCU_IRQ_OFFSET);
 
     mask_and_disable(xe, GU_MISC_IRQ_OFFSET);
+    xe_display_irq_reset(xe);
 
     /*
      * The tile's top-level status register should be the last one to be reset to avoid possible bit re-latching
@@ -344,11 +352,14 @@ static int dg1_irq_service(struct xe_device *xe)
 
         ours = gt_irq_handler(xe, master_ctl);
 
-        /* the display's part of the master control is not handled here: see the top of this file */
+        if (master_ctl & DISPLAY_IRQ)
+            ours |= xe_display_irq_handle(xe);
+
         gu_misc_irq_ack(xe, master_ctl);
-        if (master_ctl & ~(GT_DW_IRQ(0) | GT_DW_IRQ(1))) {
+        if (master_ctl & ~(GT_DW_IRQ(0) | GT_DW_IRQ(1) | (xe->display.irq_enabled ? DISPLAY_IRQ : 0u))) {
             irq->foreign++;
-            irq->last_foreign = master_ctl & ~(GT_DW_IRQ(0) | GT_DW_IRQ(1));
+            irq->last_foreign = master_ctl & ~(GT_DW_IRQ(0) | GT_DW_IRQ(1) |
+                                               (xe->display.irq_enabled ? DISPLAY_IRQ : 0u));
         }
     }
 
@@ -409,10 +420,7 @@ void xe_irq_handler(void *arg)
 
 static void xe_irq_postinstall(struct xe_device *xe)
 {
-    /*
-     * Linux enables the display's interrupts and GU_MISC's backlight interrupt (GSE) here. Neither is this
-     * driver's: only the top-level enable is.
-     */
+    xe_display_irq_postinstall(xe);
     dg1_intr_enable(xe, true);
 }
 

@@ -140,7 +140,8 @@ static void check_media_refused(struct xe_device *xe)
     CHECK(uclient_open(xe, &c, T1, false));
     if (!c.xef)
         return;
-    CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &total) == 0 && total == 2);
+    CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &total) == 0 &&
+          total == 2u + (xe->gt.ccs_offered ? 1u : 0u));
     CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE, NULL) == 0);
     CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &zero, 1) == 0 && g_uerr == -XE_EINVAL);
     CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE, &zero, 1) == 0 && g_uerr == -XE_EINVAL);
@@ -153,7 +154,7 @@ static void check_media_refused(struct xe_device *xe)
 
 static void test_media_bringup(void)
 {
-    static const u16 both[2] = { 0, 1 }, second = 1, third = 2, zero = 0;
+    static const u16 both[2] = { 0, 1 }, second = 1, third = 2;
     static struct xe_device dev;
     struct xe_device *xe = &dev;
     struct xe_os *os = fresh8();
@@ -191,13 +192,14 @@ static void test_media_bringup(void)
     CHECK(uclient_open(xe, &c, T1, false));
     if (!c.xef)
         return;
-    CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &total) == 2 && total == 6);
+    CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &total) == 2 &&
+          total == 6u + (xe->gt.ccs_offered ? 1u : 0u));
     CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE, NULL) == 2);
     CHECK(media_listed(xe, c.xef, DRM_XE_ENGINE_CLASS_RENDER, NULL) == 1);
 
     /* what it may not name: a decoder the card does not have, a class nobody set up, two classes in one queue */
     CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_VIDEO_DECODE, &third, 1) == 0 && g_uerr == -XE_EINVAL);
-    CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_COMPUTE, &zero, 1) == 0 && g_uerr == -XE_EINVAL);
+    CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_COMPUTE, &second, 1) == 0 && g_uerr == -XE_EINVAL);
     CHECK(media_uqueue(xe, c.xef, c.vm, DRM_XE_ENGINE_CLASS_RENDER, &second, 1) == 0 && g_uerr == -XE_EINVAL);
     {
         struct drm_xe_engine_class_instance eci[2] = { { .engine_class = DRM_XE_ENGINE_CLASS_VIDEO_DECODE },

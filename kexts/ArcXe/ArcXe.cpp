@@ -634,6 +634,7 @@ private:
     arcxe_pipe_state fPipeClosed {};                // the sum of what closed clients did
     uint32_t fPipeClosedWhy[ARCXE_PIPE_WHY_COUNT] = {};     // ... and why their transactions ended
     uint64_t fPipeClosedUnknownSets = 0;            // ... and the bits of what they set that this pipe does not know
+    uint32_t fPipeClosedColorMatrixSets = 0;
     uint32_t fPipeClosedFlips[4] = {};              // ... and their flips, missed flips, late flips, unflips
     uint32_t fPipeOpens = 0, fPipeOpensRefused = 0, fAgdcClassRefusals = 0;
     char fAgdcWhyNot[96] {};
@@ -647,6 +648,7 @@ private:
     static uint64_t doorRegistryID(void *ctx, uint64_t object);
     void pipeReset(const char *why);
     void pipeReport();
+    void displayIrqReport();
     void bootPipeEarly();
     bool consoleMode(uint32_t *width, uint32_t *height, uint32_t *rowBytes, char *why, size_t whyLen);
     IOMemoryMap *bootPipeMapForeign(IOService *fb, uint32_t width, uint32_t height, uint32_t rowBytes, char *why,
@@ -687,6 +689,7 @@ private:
     // enough for its monitor's largest mode.
     struct DisplayHead {
         bool inPlace = false, joined = false;
+        bool asleep = false;        // powered down by display sleep (ARCXE_FN_DISPLAY_POWER)
         // Hot-plug (0.20.0): the port the head's monitor is on and a number for that monitor (from its EDID), as
         // its framebuffer driver was last told; gone: that monitor was unplugged, the head is dark, macOS was told.
         bool gone = false;
@@ -726,6 +729,12 @@ private:
     // ARCXE_HOTPLUG_LOOK_MS once the framebuffer driver has a monitor's modes; what a look means is decided in
     // arcxe_hotplug.h and done by the four functions below. Everything of it is under fDisplayLock.
     thread_call_t fHotplugCall = nullptr;
+    thread_call_t fDispIrqCall = nullptr;
+    volatile uint32_t fDispIrqVblMask = 0, fDispIrqFlipMask = 0, fDispIrqHpd = 0;
+    volatile SInt32 fDispIrqBusy = 0;
+    static void displayIrqTrampoline(void *ctx, uint32_t vblankHeads, uint32_t flipHeads, int hpd);
+    static void displayIrqEntry(thread_call_param_t p0, thread_call_param_t p1);
+    IOReturn displayPowerForFb(ArcXeDisplayPower *io);
     bool fHotplugCfg = false;                       // config: display-hotplug=1
     bool fHotplugOn = false;                        // the pins are looked at
     arcxe_hotplug fHotplug {};
@@ -1006,14 +1015,18 @@ void ArcXe::coreEnter()
 {
     IOLockLock(fOS.coreLock);
     // (and not from a sleep's suspend to the end of the wake's resume: the card may have no power)
-    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    if (fOS.coreBusy || fOS.suspended) {
+        fOS.coreWaiters++;
+        while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+        fOS.coreWaiters--;
+    }
     fOS.coreBusy = true;
 }
 
 void ArcXe::coreLeave()
 {
     fOS.coreBusy = false;
-    IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
+    if (fOS.coreWaiters) IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
     IOLockUnlock(fOS.coreLock);
 }
 
@@ -1025,9 +1038,15 @@ bool ArcXe::coreIdleSleep(uint32_t usec)
     AbsoluteTime deadline;
     clock_interval_to_deadline(usec ? usec : 1, kMicrosecondScale, &deadline);
     fOS.coreBusy = false;
-    IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
+    if (fOS.coreWaiters) IOLockWakeup(fOS.coreLock, &fOS.busyEvent, true);
+    fOS.irqWaiters++;
     const int how = IOLockSleepDeadline(fOS.coreLock, &fOS.irqEvent, deadline, THREAD_UNINT);
-    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    fOS.irqWaiters--;
+    if (fOS.coreBusy || fOS.suspended) {
+        fOS.coreWaiters++;
+        while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+        fOS.coreWaiters--;
+    }
     fOS.coreBusy = true;
     return how == THREAD_AWAKENED;
 }
@@ -1056,11 +1075,19 @@ IOReturn ArcXe::setPowerState(unsigned long ordinal, IOService *)
 void ArcXe::pmSleep()
 {
     if (fAsleep) return;
+    if (fThread == 1) {
+        // Wait briefly for an in-flight bring-up thread to finish before suspending the core.
+        for (int tries = 0; tries < 100 && fThread == 1; tries++) IOSleep(50);
+    }
     const uint64_t t0 = xe_os_time_us();
     fOS.pmHold = true;                  // (before anything can log: the trace's lines wait for the wake)
     fAsleep = true;
     IOLockLock(fOS.coreLock);
-    while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    if (fOS.coreBusy || fOS.suspended) {
+        fOS.coreWaiters++;
+        while (fOS.coreBusy || fOS.suspended) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+        fOS.coreWaiters--;
+    }
     fOS.coreBusy = true;
     const bool used = fCoreUsed && fCore;
     const int err = used ? arcxe_core_suspend(fCore) : 0;      // (lets go of the lock while clients' jobs finish)
@@ -1090,7 +1117,11 @@ void ArcXe::pmWake()
     if (!fAsleep) return;               // (the call at the registration, and any while awake)
     const uint64_t t0 = xe_os_time_us();
     IOLockLock(fOS.coreLock);
-    while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+    if (fOS.coreBusy) {
+        fOS.coreWaiters++;
+        while (fOS.coreBusy) IOLockSleep(fOS.coreLock, &fOS.busyEvent, THREAD_UNINT);
+        fOS.coreWaiters--;
+    }
     fOS.coreBusy = true;
     fOS.cardOff = false;
     const bool used = fCoreUsed && fCore;
@@ -1280,6 +1311,7 @@ bool ArcXe::start(IOService *provider)
     fMirrorCall = thread_call_allocate(&ArcXe::mirrorEntry, (thread_call_param_t)this);
     fJoinCall = thread_call_allocate(&ArcXe::joinEntry, (thread_call_param_t)this);
     fHotplugCall = thread_call_allocate(&ArcXe::hotplugEntry, (thread_call_param_t)this);
+    fDispIrqCall = thread_call_allocate(&ArcXe::displayIrqEntry, (thread_call_param_t)this);
     if (!fCoreMem || !fLogMem || !fOS.logLock || !fOS.coreLock || !fMetalLock || !fPipeLock || !fBootLock ||
         !fDisplayLock) {
         stop(provider);
@@ -1506,14 +1538,11 @@ void ArcXe::bringUp()
             opt.mediaNoLrc = (uint32_t)arcxe_config_int(text, len, "media-no-lrc=", 0);
             opt.mediaNoHuc = (uint32_t)arcxe_config_int(text, len, "media-no-huc=", 0);
             {
-                // low-latency=1 (default, as Linux): a queue made with Linux's low-latency hint is one the GuC is
-                // told to answer with a high frequency at once (Mesa gives the hint where its option
-                // force_guc_low_latency says so); =2: every client's queue is such a queue, asked for or not;
-                // =0: none is, the GuC is not told of the strategy either, and the device says it takes no hint.
-                // What it buys was not settled on the card: in two boots of an A750 the GuC left the GT at 600 to
-                // 800 of 2400 MHz for the first 0.3 to 1 s of a full load, in five later ones it was at 2400 MHz
-                // within a tenth of a second, with the hint and without (docs/RECORD.md).
-                const int ll = arcxe_config_int(text, len, "low-latency=", 1);
+                // low-latency=2 (default): every client's queue is given the low-latency hint so the GuC raises the
+                // GT frequency at once under SLPC_OPTIMIZED_STRATEGY_COMPUTE instead of ramping slowly from RPn;
+                // =1 (Linux default): only queues created with DRM_XE_EXEC_QUEUE_LOW_LATENCY_HINT; =0: none is, the
+                // GuC is not told of the strategy either, and the device says it takes no hint.
+                const int ll = arcxe_config_int(text, len, "low-latency=", 2);
                 opt.noLowLatency = ll == 0;
                 opt.allLowLatency = ll == 2;
             }
@@ -1823,6 +1852,7 @@ void ArcXe::bringUp()
     arcxe_core_init(fCore, &fOS, fLevel);
     arcxe_core_set_options(fCore, &opt);
     fCoreUsed = true;
+    arcxe_core_display_set_irq_cb(fCore, &ArcXe::displayIrqTrampoline, this);
     arcxe_core_probe(fCore);
     coreLeave();
 
@@ -2313,6 +2343,7 @@ void ArcXe::displayReport(uint32_t head, const ArcXeDisplayState &st, const char
     snprintf(key, sizeof(key), "ArcXeDisplay%s", head ? headKey(head) : "");
     setProperty(key, d);
     d->release();
+    displayIrqReport();
 }
 
 // The project's framebuffer of a head, retained: the one on the card's boot picture (head 0: the object of its
@@ -2526,6 +2557,11 @@ int ArcXe::displayLight(const ArcXeDisplayRequest &reqIn, bool takeover, bool mi
         }
         if (!err) {
             found = arcxe_core_display_up(fCore);
+            {
+                uint32_t fb10 = 0;
+                PE_parse_boot_argn("arcxefb10bit", &fb10, sizeof(fb10));
+                if (fb10 == 1) arcxe_core_display_set_fb_10bit(fCore, true);
+            }
             if (found < 0) {
                 err = found == -ENODEV ? ENODEV : EIO;
                 snprintf(note, sizeof(note), "the display engine did not come up, or the bring-up did not reach level 4 (error %d)", -found);
@@ -2682,6 +2718,11 @@ int ArcXe::displayLightHead(uint32_t head, const ArcXeDisplayRequest &reqIn, con
             strlcpy(note, "a firmware lit this card's display and it is not taken over: the first head first (\"on takeover\")", sizeof(note));
         } else {
             const int found = st0.ready ? 1 : arcxe_core_display_up(fCore);
+            {
+                uint32_t fb10 = 0;
+                PE_parse_boot_argn("arcxefb10bit", &fb10, sizeof(fb10));
+                if (fb10 == 1) arcxe_core_display_set_fb_10bit(fCore, true);
+            }
             arcxe_core_display_state(fCore, head, &st);
             if (found < 0) {
                 err = found == -ENODEV ? ENODEV : EIO;
@@ -3095,6 +3136,8 @@ void ArcXe::fillFbDisplay(uint32_t head, const ArcXeDisplayState &st, ArcXeFBDis
     d->edidBytes -= d->edidBytes % 128;
     // (0.30.0: what the pipe's scaler takes, for the framebuffer driver's scaled modes)
     arcxe_core_display_scaler_limits(&d->scalerMaxWidth, &d->scalerMaxHeight, &d->scalerMaxRateKHz);
+    d->connectorType = st.hdmi ? ARCXE_CONNECTOR_HDMI : ARCXE_CONNECTOR_DP;
+    d->portNumber = st.port + 1;
 }
 
 // --- hot-plug (arcxe_hotplug.h) -------------------------------------------------------------------------------------
@@ -3208,14 +3251,94 @@ void ArcXe::hotplugLook(bool byHand)
 // A head takes part once its framebuffer driver has had a monitor's modes; a further head also when it never had a
 // monitor (a boot with fewer: its framebuffer is offline and waits for exactly this), but not before the boot's own
 // word to the framebuffers has been said, nor while a monitor lit on it by hand has no framebuffer.
+void ArcXe::displayIrqTrampoline(void *ctx, uint32_t vblankHeads, uint32_t flipHeads, int hpd)
+{
+    ArcXe *me = (ArcXe *)ctx;
+    if (!me || me->fOS.stopping) return;
+    if (vblankHeads) __atomic_fetch_or(&me->fDispIrqVblMask, vblankHeads, __ATOMIC_RELEASE);
+    if (flipHeads) __atomic_fetch_or(&me->fDispIrqFlipMask, flipHeads, __ATOMIC_RELEASE);
+    if (hpd) __atomic_store_n(&me->fDispIrqHpd, 1u, __ATOMIC_RELEASE);
+    if (me->fDispIrqCall) thread_call_enter(me->fDispIrqCall);
+}
+
+void ArcXe::displayIrqEntry(thread_call_param_t p0, thread_call_param_t)
+{
+    ArcXe *me = (ArcXe *)p0;
+    OSIncrementAtomic(&me->fDispIrqBusy);
+    if (!me->fOS.stopping && !me->fAsleep) {
+        const uint32_t vbl = __atomic_exchange_n(&me->fDispIrqVblMask, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t flip = __atomic_exchange_n(&me->fDispIrqFlipMask, 0u, __ATOMIC_ACQ_REL);
+        const uint32_t hpd = __atomic_exchange_n(&me->fDispIrqHpd, 0u, __ATOMIC_ACQ_REL);
+        if (flip) me->pipeKick(0);
+        if (vbl) {
+            if (const OSSymbol *fn = OSSymbol::withCString(ARCXEFB_FN_VBLANK)) {
+                for (uint32_t h = 0; h < ARCXE_DISPLAY_HEADS; h++) {
+                    if (!(vbl & (1u << h))) continue;
+                    IOService *fb = me->copyFramebufferOfHead(h);
+                    if (fb) {
+                        ArcXeFBVBlank vb = { ARCXEFB_VBLANK_VERSION, h };
+                        fb->callPlatformFunction(fn, false, &vb, nullptr, nullptr, nullptr);
+                        fb->release();
+                    }
+                }
+                fn->release();
+            }
+        }
+        if (hpd && me->fHotplugCall && !me->fOS.stopping)
+            thread_call_enter(me->fHotplugCall);
+    }
+    OSDecrementAtomic(&me->fDispIrqBusy);
+}
+
+IOReturn ArcXe::displayPowerForFb(ArcXeDisplayPower *io)
+{
+    if (!io || io->version != ARCXE_DISPLAY_POWER_VERSION || io->head >= ARCXE_DISPLAY_HEADS)
+        return kIOReturnBadArgument;
+    if (fAsleep || fOS.stopping || !fDisplayLock || !fCoreUsed)
+        return kIOReturnNotReady;
+    const uint32_t head = io->head;
+    const int on = io->on ? 1 : 0;
+    int r = 0;
+    IOLockLock(fDisplayLock);
+    DisplayHead &H = fHead[head];
+    if (!H.inPlace) {
+        IOLockUnlock(fDisplayLock);
+        return kIOReturnUnsupported;
+    }
+    if (!on) H.asleep = true;
+    coreEnter();
+    if (fCoreUsed) {
+        if (!on) arcxe_core_display_unflip(fCore, head);
+        r = arcxe_core_display_power(fCore, head, on);
+    } else {
+        r = -ENODEV;
+    }
+    coreLeave();
+    if (on && !r) H.asleep = false;
+    IOLockUnlock(fDisplayLock);
+    return r ? (r == -ENODEV ? kIOReturnNotReady : kIOReturnError) : kIOReturnSuccess;
+}
+
 void ArcXe::hotplugHeads(arcxe_hotplug_head *heads)
 {
     static_assert(ARCXE_HOTPLUG_HEADS == ARCXE_DISPLAY_HEADS, "hot-plug decides for every head");
     bzero(heads, sizeof(arcxe_hotplug_head) * ARCXE_HOTPLUG_HEADS);
-    heads[0].usable = fHead[0].inPlace && fHead[0].joined;
-    heads[0].lit = heads[0].usable && !fHead[0].gone;
-    heads[0].port = fHead[0].port;
+    if (fHead[0].asleep) {
+        heads[0].usable = 0;
+        heads[0].lit = 1;
+        heads[0].port = fHead[0].port;
+    } else {
+        heads[0].usable = fHead[0].inPlace && fHead[0].joined;
+        heads[0].lit = heads[0].usable && !fHead[0].gone;
+        heads[0].port = fHead[0].port;
+    }
     for (uint32_t h = 1; h < ARCXE_DISPLAY_HEADS; h++) {
+        if (fHead[h].asleep) {
+            heads[h].usable = 0;
+            heads[h].lit = 1;
+            heads[h].port = fHead[h].port;
+            continue;
+        }
         heads[h].usable = fHeadFb[h] != nullptr && fHead[0].inPlace && fHead[0].joined && (!fHead[h].inPlace || fHead[h].joined);
         // (lit whether usable or not: a monitor lit by hand keeps its port from the other heads)
         heads[h].lit = fHead[h].inPlace && !fHead[h].gone;
@@ -5107,6 +5230,7 @@ void ArcXe::pipeReport()
     uint32_t whySum[ARCXE_PIPE_WHY_COUNT];
     for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] = fPipeClosedWhy[w];
     uint64_t unknownSets = fPipeClosedUnknownSets;
+    uint32_t colorMatrixSets = fPipeClosedColorMatrixSets;
     uint32_t open = 0, queuedNow = 0, lastWhy = 0;
     uint32_t flipSum[4] = { fPipeClosedFlips[0], fPipeClosedFlips[1], fPipeClosedFlips[2], fPipeClosedFlips[3] };
     for (unsigned i = 0; i < ARCXE_PIPE_MAX_CLIENTS; i++) {
@@ -5116,6 +5240,7 @@ void ArcXe::pipeReport()
         flipSum[2] += fPipeClients[i]->fPipe.flip_late; flipSum[3] += fPipeClients[i]->fPipe.unflips;
         for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) whySum[w] += fPipeClients[i]->fPipe.why_count[w];
         unknownSets |= fPipeClients[i]->fPipe.unknown_sets;
+        colorMatrixSets += fPipeClients[i]->fPipe.color_matrix_sets;
         queuedNow += c->queued;
         lastWhy = c->last_why;
         open++;
@@ -5159,6 +5284,7 @@ void ArcXe::pipeReport()
         if (fCoreUsed) arcxe_core_display_flip_state(fCore, &flipState);
         coreLeave();
     }
+    displayIrqReport();
     bootReport();
     arcxe_agdc desc;
     bzero(&desc, sizeof(desc));
@@ -5228,6 +5354,7 @@ void ArcXe::pipeReport()
         setNumber(dict, "WaitedForTheCard", sum.waited_busy, 32);
         setNumber(dict, "GaveUpWaiting", sum.gave_up_busy, 32);
         if (unknownSets) setNumber(dict, "UnknownSetBits", unknownSets, 64);
+        setNumber(dict, "ColorMatrixSets", colorMatrixSets, 32);
         setNumber(dict, "Dropped", sum.dropped, 32);
         setNumber(dict, "Refused", sum.refused, 32);
         setNumber(dict, "Pixels", sum.pixels, 64);
@@ -5556,6 +5683,7 @@ void ArcXe::pipeClientClose(ArcXePipeClient *client)
         fPipeClosed.refused += c->refused; fPipeClosed.dropped += c->dropped; fPipeClosed.pixels += c->pixels;
         for (unsigned w = 0; w < ARCXE_PIPE_WHY_COUNT; w++) fPipeClosedWhy[w] += client->fPipe.why_count[w];
         fPipeClosedUnknownSets |= client->fPipe.unknown_sets;
+        fPipeClosedColorMatrixSets += client->fPipe.color_matrix_sets;
         fPipeClosedFlips[0] += client->fPipe.flips; fPipeClosedFlips[1] += client->fPipe.flip_missed;
         fPipeClosedFlips[2] += client->fPipe.flip_late; fPipeClosedFlips[3] += client->fPipe.unflips;
     }
@@ -6276,18 +6404,30 @@ void ArcXe::clientClose(void *client)
 //   did at level 6.
 int ArcXe::clientCall(void *client, uint32_t nr, void *arg, uint32_t size)
 {
-    const uint64_t start = xe_os_time_us();
+    uint64_t start = 0;
     const uint64_t limit = 100 * 1000;
+    const bool syncWait = arcxe_core_client_is_sync_wait(nr) != 0;
     for (;;) {
         coreEnter();
         const bool alive = fCore && fCoreUsed && !fOS.stopping;
         const int ret = alive ? arcxe_core_client_call(fCore, client, nr, arg, size) : -ENODEV;
-        const uint64_t waited = xe_os_time_us() - start;
-        if (ret != -ARCXE_EAGAIN || waited > limit) {
+        if (ret != -ARCXE_EAGAIN) {
+            coreLeave();
+            return ret;
+        }
+        const uint64_t now = xe_os_time_us();
+        if (!start) start = now;
+        const uint64_t waited = now - start;
+        if (waited > limit) {
             coreLeave();
             return ret;
         }
         if (arcxe_core_irq_armed(fCore)) {
+            if (syncWait && waited < 65 && !fOS.coreWaiters) {
+                coreLeave();
+                IODelay(2);
+                continue;
+            }
             // (the call may have named a moment of its own: a wait's time running out, a job's time limit)
             const uint32_t usec = arcxe_core_client_sleep_us(fCore, (uint32_t)(limit - waited) + 1);
             if (usec) {
@@ -6321,6 +6461,29 @@ void ArcXe::publishLog()
     IOLockUnlock(fOS.logLock);
     setProperty("ArcXeLog", lines);
     lines->release();
+}
+
+void ArcXe::displayIrqReport()
+{
+    if (!fCoreUsed || !fOS.coreLock || fOS.stopping) return;
+    ArcXeDisplayIrqStats di = {};
+    coreEnter();
+    if (fCoreUsed && !fOS.stopping) arcxe_core_display_irq_stats(fCore, &di);
+    coreLeave();
+    if (OSDictionary *d = OSDictionary::withCapacity(10)) {
+        d->setObject("Enabled", di.enabled ? kOSBooleanTrue : kOSBooleanFalse);
+        setNumber(d, "VBlank0", di.vblank[0], 32);
+        setNumber(d, "VBlank1", di.vblank[1], 32);
+        setNumber(d, "VBlank2", di.vblank[2], 32);
+        setNumber(d, "VBlank3", di.vblank[3], 32);
+        setNumber(d, "Flip0", di.flip[0], 32);
+        setNumber(d, "Flip1", di.flip[1], 32);
+        setNumber(d, "Flip2", di.flip[2], 32);
+        setNumber(d, "Flip3", di.flip[3], 32);
+        setNumber(d, "HPD", di.hpd, 32);
+        setProperty("ArcXeDisplayIrq", d);
+        d->release();
+    }
 }
 
 // Everything a report needs, readable with `ioreg -l -w0 -r -c ArcXe` (tools/arcxe-report.sh).
@@ -6399,12 +6562,14 @@ void ArcXe::publishReport()
             setNumber(d, "GeometryDSS", info.dssGeometry);
             setNumber(d, "ComputeDSS", info.dssCompute);
             d->setObject("RenderEngineReady", info.engineReady ? kOSBooleanTrue : kOSBooleanFalse);
+            d->setObject("ComputeOffered", info.computeOffered ? kOSBooleanTrue : kOSBooleanFalse);
             setProperty("ArcXeEngines", d);
             d->release();
         }
     } else {
         removeProperty("ArcXeEngines");
     }
+    displayIrqReport();
     if (info.ctSent || info.ctEnabled) {
         if (OSDictionary *d = OSDictionary::withCapacity(6)) {
             d->setObject("Enabled", info.ctEnabled ? kOSBooleanTrue : kOSBooleanFalse);
@@ -6902,6 +7067,7 @@ IOReturn ArcXe::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, vo
         return req->state == kArcXeBootDisplayNotReady ? kIOReturnUnsupported : kIOReturnSuccess;
     }
     if (fn && fn->isEqualTo(ARCXE_FN_DISPLAY_SET_MODE)) return displaySetModeForFb((ArcXeDisplaySetMode *)p1);
+    if (fn && fn->isEqualTo(ARCXE_FN_DISPLAY_POWER)) return displayPowerForFb((ArcXeDisplayPower *)p1);
     if (fn && fn->isEqualTo(ARCXE_FN_CURSOR)) return cursorForFb((ArcXeCursor *)p1);
     if (fn && fn->isEqualTo(ARCXE_FN_AWAKE)) {
         ArcXeAwake *req = (ArcXeAwake *)p1;
@@ -6955,6 +7121,18 @@ void ArcXe::stop(IOService *provider)
         thread_call_t call = fJoinCall;
         fJoinCall = nullptr;
         thread_call_cancel(call);
+        for (int tries = 0; tries < 1000 && !thread_call_free(call); tries++) {
+            thread_call_cancel(call);
+            IOSleep(1);
+        }
+    }
+    if (fCoreUsed && fCore)
+        arcxe_core_display_set_irq_cb(fCore, nullptr, nullptr);
+    if (fDispIrqCall) {
+        thread_call_t call = fDispIrqCall;
+        fDispIrqCall = nullptr;
+        thread_call_cancel(call);
+        for (int tries = 0; tries < 5000 && fDispIrqBusy > 0; tries++) IOSleep(1);
         for (int tries = 0; tries < 1000 && !thread_call_free(call); tries++) {
             thread_call_cancel(call);
             IOSleep(1);

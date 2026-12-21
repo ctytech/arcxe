@@ -155,6 +155,7 @@ void xe_guc_submit_resume_rings(struct xe_device *xe)
                 continue;
             xe_lrc_write_ctx_reg(&q->lrc, CTX_RING_HEAD, q->lrc.ring.tail);
             xe_lrc_set_ring_tail(&q->lrc, q->lrc.ring.tail);
+            q->last_bind_gen = 0;
             q->state &= ~EXEC_QUEUE_STATE_SUBMITTED;
         }
     }

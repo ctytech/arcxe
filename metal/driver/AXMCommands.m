@@ -29,6 +29,26 @@ static dispatch_queue_t axm_handler_queue(dispatch_queue_t old, dispatch_queue_t
     return q;
 }
 
+static inline void axm_cb_hold(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained id object)
+{
+    const void *p = (__bridge const void *)object;
+    const unsigned slot = (unsigned)(((uintptr_t)p >> 4) & (AXM_HELD_RECENT - 1));
+
+    if (!object || cb->_recent[slot] == p)
+        return;
+    [cb hold:object];
+}
+
+static inline VkImageView axm_tex_view(__unsafe_unretained AXMTexture *tex, uint8_t dim, bool arrayed)
+{
+    const VkImageViewType want = dim == AXM_DIM_3D ? VK_IMAGE_VIEW_TYPE_3D :
+                                 dim == AXM_DIM_CUBE ? (arrayed ? VK_IMAGE_VIEW_TYPE_CUBE_ARRAY : VK_IMAGE_VIEW_TYPE_CUBE) :
+                                 dim == AXM_DIM_1D ? (arrayed ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D) :
+                                 arrayed ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+
+    return __builtin_expect(want == tex->_viewType, 1) ? tex->_view : [tex axmViewForDim:dim arrayed:arrayed];
+}
+
 /* --- a stage's set, written from the encoder's slots ----------------------------------------------------------- */
 
 static VkDescriptorSet write_set(__unsafe_unretained AXMCommandBuffer *cb, __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m,
@@ -51,6 +71,16 @@ static inline bool offset_ok(uint64_t offset, uint64_t size, uint64_t align)
     return offset < size && !(align > 1 && offset % align);
 }
 
+static inline uint64_t axm_mix64(uint64_t h, uint64_t v)
+{
+    v ^= v >> 30;
+    v *= 0xbf58476d1ce4e5b9ull;
+    v ^= v >> 27;
+    v *= 0x94d049bb133111ebull;
+    v ^= v >> 31;
+    return (h ^ v) * 0x100000001b3ull;
+}
+
 bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t number,
                     __unsafe_unretained AXMShader *fn, __unsafe_unretained AXMModule *m, const struct axm_slots *s,
                     struct axm_stage_set *have, bool rebind)
@@ -61,6 +91,7 @@ bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoin
     /* (a set that holds members of an argument buffer is made of the buffer's bytes, which may have changed since
      * the last draw without the encoder being told: it is written for every draw) */
     bool write = !have->set || have->m != m || !have->plain || s->dirty || t->embedded || (s->bufDirty & m->_used) || (moved & ~m->_dyn);
+    const uint64_t align = axm_vk_info()->limits.minStorageBufferOffsetAlignment;
 
     if (!t->n)
         return true;
@@ -68,8 +99,6 @@ bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoin
         if (!rebind && !(moved & m->_dyn))
             return true;
         /* the set as it is, with the offsets of now; one the card cannot be given: written anew, with zeroes there */
-        const uint64_t align = axm_vk_info()->limits.minStorageBufferOffsetAlignment;
-
         for (uint32_t k = 0; k < m->_ndyn && !write; k++) {
             __unsafe_unretained AXMBuffer *b = s->buffer[m->_dynSlot[k]];
 
@@ -80,14 +109,137 @@ bool axm_stage_bind(__unsafe_unretained AXMCommandBuffer *cb, VkPipelineBindPoin
         }
     }
     if (write) {
-        bool plain = true;
+        bool cacheable = t->n <= AXM_SET_CACHE_MAX_BIND && !t->embedded;
+        uint64_t key_a[AXM_SET_CACHE_MAX_BIND], key_b[AXM_SET_CACHE_MAX_BIND];
+        __unsafe_unretained AXMTexture *wr_tex[AXM_SET_CACHE_MAX_BIND];
+        uint32_t nwr = 0;
+        uint32_t cache_slot = 0;
 
-        memset(dyn, 0, sizeof(dyn));
-        have->set = axm_write_set(cb, fn, m, s, dyn, &plain);
-        have->m = m;
-        have->plain = plain;
-        if (!have->set)
-            return false;
+        if (cacheable) {
+            uint64_t h = 14695981039346656037ull;
+
+            h = axm_mix64(h, (uint64_t)(uintptr_t)m->_layout);
+            h = axm_mix64(h, t->n);
+            memset(dyn, 0, sizeof(dyn));
+            for (uint32_t i = 0; i < t->n && cacheable; i++) {
+                const struct axm_bind_entry *e = &t->e[i];
+
+                if (e->count > 1) {
+                    cacheable = false;
+                    break;
+                }
+                switch (e->res) {
+                case AXM_RES_BUFFER: {
+                    __unsafe_unretained AXMBuffer *b = s->buffer[e->slot];
+                    const uint64_t offset = s->offset[e->slot];
+                    const int k = m->_dynOf[i];
+
+                    if (!b || !offset_ok(offset, b->_b.size, align)) {
+                        cacheable = false;
+                        break;
+                    }
+                    if (k >= 0) {
+                        dyn[k] = (uint32_t)offset;
+                        key_a[i] = (uint64_t)(uintptr_t)b->_b.buf;
+                        key_b[i] = 0;
+                    } else {
+                        key_a[i] = (uint64_t)(uintptr_t)b->_b.buf;
+                        key_b[i] = offset;
+                    }
+                    break;
+                }
+                case AXM_RES_TEXTURE:
+                case AXM_RES_STORAGE_TEXTURE: {
+                    const bool storage = e->res == AXM_RES_STORAGE_TEXTURE;
+                    __unsafe_unretained AXMTexture *tex = s->texture[e->slot];
+
+                    if (!tex || (storage && !((tex->_parent ?: tex)->_i.d.usage & VK_IMAGE_USAGE_STORAGE_BIT))) {
+                        cacheable = false;
+                        break;
+                    }
+                    const VkImageView view = axm_tex_view(tex, e->dim, e->arrayed);
+                    if (!view) {
+                        cacheable = false;
+                        break;
+                    }
+                    key_a[i] = (uint64_t)(uintptr_t)view;
+                    key_b[i] = storage ? 1 : 0;
+                    if (storage)
+                        wr_tex[nwr++] = tex;
+                    break;
+                }
+                case AXM_RES_SAMPLER: {
+                    __unsafe_unretained AXMSamplerState *smp = s->sampler[e->slot];
+
+                    if (!smp) {
+                        cacheable = false;
+                        break;
+                    }
+                    key_a[i] = (uint64_t)(uintptr_t)smp->_sampler;
+                    key_b[i] = 0;
+                    break;
+                }
+                case AXM_RES_STATIC_SAMPLER:
+                    key_a[i] = (uint64_t)(uintptr_t)m->_statics[e->slot];
+                    key_b[i] = 0;
+                    break;
+                case AXM_RES_TEXEL_BUFFER:
+                case AXM_RES_STORAGE_TEXEL_BUFFER: {
+                    const bool storage = e->res == AXM_RES_STORAGE_TEXEL_BUFFER;
+                    __unsafe_unretained AXMTexelBuffer *tb = s->texels[e->slot];
+
+                    if (!tb || tb->_f->kind != e->comp || (storage && !tb->_storage)) {
+                        cacheable = false;
+                        break;
+                    }
+                    key_a[i] = (uint64_t)(uintptr_t)tb->_view;
+                    key_b[i] = storage ? 1 : 0;
+                    break;
+                }
+                default:
+                    cacheable = false;
+                    break;
+                }
+                if (cacheable) {
+                    h = axm_mix64(h, key_a[i]);
+                    h = axm_mix64(h, key_b[i]);
+                }
+            }
+            if (cacheable) {
+                cache_slot = (uint32_t)(h & (AXM_SET_CACHE_SIZE - 1));
+                const struct axm_set_cache_entry *ce = &cb->_setCache[cache_slot];
+                if (ce->layout == m->_layout && ce->set && ce->n == t->n &&
+                    !memcmp(ce->a, key_a, t->n * sizeof(key_a[0])) &&
+                    !memcmp(ce->b, key_b, t->n * sizeof(key_b[0]))) {
+                    for (uint32_t k = 0; k < nwr; k++)
+                        [cb axmWrites:wr_tex[k]];
+                    have->set = ce->set;
+                    have->m = m;
+                    have->plain = true;
+                    axm_cmd_bind_set_at(&cb->_c, point, layout, number, have->set, m->_ndyn, dyn);
+                    return true;
+                }
+            }
+        }
+        {
+            bool plain = true;
+
+            memset(dyn, 0, sizeof(dyn));
+            have->set = axm_write_set(cb, fn, m, s, dyn, &plain);
+            have->m = m;
+            have->plain = plain;
+            if (!have->set)
+                return false;
+            if (cacheable && plain) {
+                struct axm_set_cache_entry *ce = &cb->_setCache[cache_slot];
+
+                ce->layout = m->_layout;
+                ce->set = have->set;
+                ce->n = t->n;
+                memcpy(ce->a, key_a, t->n * sizeof(key_a[0]));
+                memcpy(ce->b, key_b, t->n * sizeof(key_b[0]));
+            }
+        }
     }
     axm_cmd_bind_set_at(&cb->_c, point, layout, number, have->set, m->_ndyn, dyn);
     return true;
@@ -406,7 +558,7 @@ static void slots_buffer(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLBuffer
     }
     if (buffer && ![(id)buffer isKindOfClass:[AXMBuffer class]])
         return;
-    [cb hold:buffer];
+    axm_cb_hold(cb, buffer);
     s->buffer[index] = (AXMBuffer *)buffer;
     s->offset[index] = offset;
     s->bufDirty |= 1u << index;
@@ -444,9 +596,13 @@ static void slots_texture(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLTextu
     }
     if (texture && ![(id)texture isKindOfClass:[AXMTexture class]])
         return;
-    [cb hold:texture];
-    if (texture)
-        [cb axmIn:(AXMTexture *)texture];
+    axm_cb_hold(cb, texture);
+    if (texture) {
+        __unsafe_unretained AXMTexture *t = (AXMTexture *)texture;
+
+        if (__builtin_expect(t->_parent != nil || t->_linear != nil || t->_surface != NULL, 0))
+            [cb axmIn:t];
+    }
     /* (the texture the slot has already: brought in step as any that is named, and nothing of the set changed) */
     if (s->texture[index] == (AXMTexture *)texture && !s->texels[index])
         return;
@@ -461,7 +617,7 @@ static void slots_sampler(AXMCommandBuffer *cb, struct axm_slots *s, id<MTLSampl
         return;
     if (sampler && s->sampler[index] == (AXMSamplerState *)sampler)
         return;
-    [cb hold:sampler];
+    axm_cb_hold(cb, sampler);
     s->sampler[index] = (AXMSamplerState *)sampler;
     if (sampler && ((AXMSamplerState *)sampler)->_pixel)
         s->pixel |= 1u << index;
@@ -505,6 +661,8 @@ static void uses(AXMCommandBuffer *cb, id resource, MTLResourceUsage usage)
     AXMRenderProgram *_program;         /* the state's modules for the sampler states that are set */
     uint8_t _programKey[2 * AXM_SLOTS_SAMPLER];
     VkPipeline _bound;                  /* the Vulkan pipeline that is bound */
+    VkPipelineLayout _boundLayout;      /* the layout whose sets are currently bound */
+    const struct axm_vertex_table *_boundVertex;
     struct axm_slots _vs, _fs;
     struct axm_rendering _pass;         /* the pass as it was begun */
     MTLStoreAction _late[AXM_MAX_COLOR + 2];    /* per attachment (colours, depth, stencil): the store action if the
@@ -1756,6 +1914,10 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     }
     if (!out->view)
         return false;
+    out->image = t->_img;
+    out->aspects = t->_aspects;
+    out->opt_layout = (t->_f->flags & (AXM_F_DEPTH | AXM_F_STENCIL)) && !t->_surface && !t->_linear &&
+                      !(t->_i.d.usage & VK_IMAGE_USAGE_SAMPLED_BIT);
     [self hold:t];
     if (a.loadAction == MTLLoadActionLoad)
         [self axmIn:t];
@@ -2122,14 +2284,16 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state
 {
-    if (_ended || ![(id)state isKindOfClass:[AXMRenderPipelineState class]])
+    if (_ended || _state == state)
         return;
-    if (_state != state) {
-        _rebind = true;
-        _program = nil;
-    }
-    _state = (AXMRenderPipelineState *)state;
-    [_cb hold:state];
+    if (![(id)state isKindOfClass:[AXMRenderPipelineState class]])
+        return;
+    AXMRenderPipelineState *ps = (AXMRenderPipelineState *)state;
+    _program = nil;
+    _state = ps;
+    if (&ps->_vertex != _boundVertex && ps->_vertex.nbindings)
+        _vbDirty |= ps->_vertex.buffers;
+    axm_cb_hold(_cb, ps);
 }
 
 /* vertex stage */
@@ -2138,14 +2302,25 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
     if (_ended)
         return;
     slots_buffer(_cb, &_vs, buffer, offset, index);
-    if (index < AXM_SLOTS_BUFFER)
+    if (index < AXM_SLOTS_BUFFER) {
+        _vs.strideSet &= ~(1u << index);
         _vbDirty |= 1u << index;
+    }
 }
 - (void)setVertexBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
 {
-    if (stride != MTLAttributeStrideStatic)
-        axm_error_once("setVertexBuffer:offset:attributeStride:atIndex: a stride given with the draw is not in this driver yet");
-    [self setVertexBuffer:buffer offset:offset atIndex:index];
+    if (_ended)
+        return;
+    slots_buffer(_cb, &_vs, buffer, offset, index);
+    if (index < AXM_SLOTS_BUFFER) {
+        if (stride != MTLAttributeStrideStatic) {
+            _vs.stride[index] = stride;
+            _vs.strideSet |= 1u << index;
+        } else {
+            _vs.strideSet &= ~(1u << index);
+        }
+        _vbDirty |= 1u << index;
+    }
 }
 - (void)setVertexBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index
 {
@@ -2154,18 +2329,39 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
         _vbDirty |= 1u << index;
     }
 }
+- (void)setVertexBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index
+{
+    if (!_ended && index < AXM_SLOTS_BUFFER) {
+        slots_offset(&_vs, offset, index);
+        if (stride != MTLAttributeStrideStatic) {
+            _vs.stride[index] = stride;
+            _vs.strideSet |= 1u << index;
+        } else {
+            _vs.strideSet &= ~(1u << index);
+        }
+        _vbDirty |= 1u << index;
+    }
+}
 - (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets withRange:(NSRange)range
 {
     for (NSUInteger i = 0; i < range.length; i++)
         [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+}
+- (void)setVertexBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger [])offsets
+        attributeStrides:(const NSUInteger [])strides withRange:(NSRange)range
+{
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setVertexBuffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
 }
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index
 {
     if (_ended)
         return;
     slots_bytes(_cb, &_vs, bytes, length, index);
-    if (index < AXM_SLOTS_BUFFER)
+    if (index < AXM_SLOTS_BUFFER) {
+        _vs.strideSet &= ~(1u << index);
         _vbDirty |= 1u << index;
+    }
 }
 - (void)setVertexTexture:(id<MTLTexture>)texture atIndex:(NSUInteger)index { if (!_ended) slots_texture(_cb, &_vs, texture, index); }
 - (void)setVertexTextures:(const id<MTLTexture> __unsafe_unretained [])textures withRange:(NSRange)range
@@ -2520,108 +2716,121 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
 }
 
 /* Everything a draw needs is bound: the pipeline for this kind of primitive, the vertex buffers, the two sets. */
-- (bool)axmReady:(MTLPrimitiveType)type
+static bool axm_render_ready_for(__unsafe_unretained AXMRenderEncoder *self, MTLPrimitiveType type);
+
+static inline bool axm_render_ready(__unsafe_unretained AXMRenderEncoder *self, MTLPrimitiveType type)
 {
     const uint64_t t0 = axm_stat_t0();
-    const bool ready = [self axmReadyFor:type];
+    const bool ready = axm_render_ready_for(self, type);
 
     axm_stat(AXM_STAT_DRAWS, 1);
     axm_stat_ns(AXM_STAT_NS_DRAW, t0);
     return ready;
 }
 
-- (bool)axmReadyFor:(MTLPrimitiveType)type
+- (bool)axmReady:(MTLPrimitiveType)type
 {
-    struct axm_cmd *c = &_cb->_c;
+    return axm_render_ready(self, type);
+}
 
-    if (_ended || !_state) {
-        axm_error_once("draw: %s", _ended ? "the encoder has ended" : "no render pipeline state is set");
+static bool axm_render_ready_for(__unsafe_unretained AXMRenderEncoder *self, MTLPrimitiveType type)
+{
+    struct axm_cmd *c = &self->_cb->_c;
+
+    if (self->_ended || !self->_state) {
+        axm_error_once("draw: %s", self->_ended ? "the encoder has ended" : "no render pipeline state is set");
         return false;
     }
     /* (a state that stands for one that could not be made: AXMLibrary.m, axm_lenient) */
-    if (_state->_broken)
+    if (self->_state->_broken)
         return false;
-    if (_state->_mesh) {
+    if (self->_state->_mesh) {
         axm_error_once("draw: primitives or patches drawn with a mesh pipeline state, which draws mesh threadgroups");
         return false;
     }
-    if ((_state->_tess != NULL) != _patches) {
-        axm_error_once("draw: %s", _patches ? "patches drawn with a pipeline state whose vertex function is no post-tessellation vertex function" :
+    if ((self->_state->_tess != NULL) != self->_patches) {
+        axm_error_once("draw: %s", self->_patches ? "patches drawn with a pipeline state whose vertex function is no post-tessellation vertex function" :
                        "primitives drawn with a pipeline state of a post-tessellation vertex function, which draws patches");
         return false;
     }
     /* The state's modules: the plain ones, unless a sampler that a function reads has coordinates in pixels.
      * (The encoder's state keeps the pipeline state alive and that its programs: the pointers of this path are
      * not counted again for every draw.) */
-    __unsafe_unretained AXMRenderProgram *program = _state->_plain;
-    const uint32_t vp = _vs.pixel & _state->_vs->_samplerSlots, fp = _state->_fs ? _fs.pixel & _state->_fs->_samplerSlots : 0;
+    __unsafe_unretained AXMRenderProgram *program = self->_state->_plain;
+    const uint32_t vp = self->_vs.pixel & self->_state->_vs->_samplerSlots, fp = self->_state->_fs ? self->_fs.pixel & self->_state->_fs->_samplerSlots : 0;
     if (vp | fp) {
         uint8_t key[2 * AXM_SLOTS_SAMPLER] = { 0 };
 
         for (unsigned int i = 0; i < AXM_SLOTS_SAMPLER; i++) {
             if (vp & (1u << i))
-                key[i] = _vs.sampler[i]->_pixel;
+                key[i] = self->_vs.sampler[i]->_pixel;
             if (fp & (1u << i))
-                key[AXM_SLOTS_SAMPLER + i] = _fs.sampler[i]->_pixel;
+                key[AXM_SLOTS_SAMPLER + i] = self->_fs.sampler[i]->_pixel;
         }
-        if (!_program || _program == _state->_plain || memcmp(key, _programKey, sizeof(key))) {
-            program = [_state programForVertexSamplers:vp ? key : NULL fragmentSamplers:fp ? key + AXM_SLOTS_SAMPLER : NULL];
-            memcpy(_programKey, key, sizeof(key));
+        if (!self->_program || self->_program == self->_state->_plain || memcmp(key, self->_programKey, sizeof(key))) {
+            program = [self->_state programForVertexSamplers:vp ? key : NULL fragmentSamplers:fp ? key + AXM_SLOTS_SAMPLER : NULL];
+            memcpy(self->_programKey, key, sizeof(key));
         } else {
-            program = _program;
+            program = self->_program;
         }
         if (!program)
             return false;
     }
-    if (program != _program) {
-        _program = program;
-        _rebind = true;                 /* (other modules: their sets are laid out differently) */
+    if (program != self->_program) {
+        self->_program = program;
+        if (program->_layout != self->_boundLayout)
+            self->_rebind = true;                 /* (other layouts: their sets must be bound anew) */
     }
     /* (the pipeline of this kind of draw: all but the first draw of a kind find it made, and read it from the
      * program without a message or a lock) */
     VkPipeline pipeline = (NSUInteger)type <= MTLPrimitiveTypeTriangleStrip ?
-        __atomic_load_n(&program->_p[axm_render_variant(type, _fill, _clamp)], __ATOMIC_ACQUIRE) : VK_NULL_HANDLE;
-    if (!pipeline && !(pipeline = [_state pipelineOf:program for:type fill:_fill clamp:_clamp]))
+        __atomic_load_n(&program->_p[axm_render_variant(type, self->_fill, self->_clamp)], __ATOMIC_ACQUIRE) : VK_NULL_HANDLE;
+    if (!pipeline && !(pipeline = [self->_state pipelineOf:program for:type fill:self->_fill clamp:self->_clamp]))
         return false;
-    if (pipeline != _bound) {
+    if (pipeline != self->_bound) {
         axm_cmd_bind_pipeline(c, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        _bound = pipeline;
+        self->_bound = pipeline;
     }
     /* vertex data: the pipeline's vertex binding k is fed from the buffer slot its table names */
-    const struct axm_vertex_table *vt = &_state->_vertex;
-    for (uint32_t k = 0; k < vt->nbindings; k++) {
-        const uint32_t slot = vt->binding[k].buffer;
-        __unsafe_unretained AXMBuffer *b = _vs.buffer[slot];
+    const struct axm_vertex_table *vt = &self->_state->_vertex;
+    if (vt->nbindings && (self->_rebind || self->_vbDirty || vt != self->_boundVertex)) {
+        for (uint32_t k = 0; k < vt->nbindings; k++) {
+            const uint32_t slot = vt->binding[k].buffer;
+            const uint64_t stride = (self->_vs.strideSet & (1u << slot)) ? self->_vs.stride[slot] : vt->binding[k].stride;
+            __unsafe_unretained AXMBuffer *b = self->_vs.buffer[slot];
 
-        if (!_rebind && !(_vbDirty & (1u << slot)))
-            continue;
-        if (!b) {
-            axm_error_once("draw: the vertex descriptor reads buffer %u, which is not set; the vertices read zeroes", slot);
-            b = [_state->_dev axmNoBuffer];
-            [_cb hold:b];
-            if (!b)
-                return false;
-            axm_cmd_bind_vertex_buffer(c, k, b->_b.buf, 0);
-        } else {
-            axm_cmd_bind_vertex_buffer(c, k, b->_b.buf, _vs.offset[slot]);
+            if (!self->_rebind && vt == self->_boundVertex && !(self->_vbDirty & (1u << slot)))
+                continue;
+            if (!b) {
+                axm_error_once("draw: the vertex descriptor reads buffer %u, which is not set; the vertices read zeroes", slot);
+                b = [self->_state->_dev axmNoBuffer];
+                axm_cb_hold(self->_cb, b);
+                if (!b)
+                    return false;
+                axm_cmd_bind_vertex_buffer_stride(c, k, b->_b.buf, 0, stride);
+            } else {
+                axm_cmd_bind_vertex_buffer_stride(c, k, b->_b.buf, self->_vs.offset[slot], stride);
+            }
         }
     }
-    _vbDirty = 0;
+    self->_boundVertex = vt;
+    self->_vbDirty = 0;
     /* the two stages' sets: written, bound again with other offsets, or left as they are (axm_stage_bind) */
-    if (!axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 0, _state->_vs, program->_vm, &_vs, &_vsSet, _rebind))
+    if (!axm_stage_bind(self->_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 0, self->_state->_vs, program->_vm, &self->_vs, &self->_vsSet, self->_rebind))
         return false;
     if (program->_fm &&
-        !axm_stage_bind(_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 1, _state->_fs, program->_fm, &_fs, &_fsSet, _rebind))
+        !axm_stage_bind(self->_cb, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, 1, self->_state->_fs, program->_fm, &self->_fs, &self->_fsSet, self->_rebind))
         return false;
     /* the heap of all textures and samplers, for functions that read an argument buffer's */
-    if (_rebind && program->_heap) {
+    if (self->_rebind && program->_heap) {
         const VkDescriptorSet heap = axm_heap_set();
 
         axm_cmd_bind_sets(c, VK_PIPELINE_BIND_POINT_GRAPHICS, program->_layout, AXM_HEAP_SET, 1, &heap);
     }
-    _vs.dirty = _fs.dirty = false;
-    _vs.bufDirty = _vs.offDirty = _fs.bufDirty = _fs.offDirty = 0;
-    _rebind = false;
+    self->_boundLayout = program->_layout;
+    self->_vs.dirty = self->_fs.dirty = false;
+    self->_vs.bufDirty = self->_vs.offDirty = self->_fs.bufDirty = self->_fs.offDirty = 0;
+    self->_rebind = false;
     return true;
 }
 
@@ -2642,65 +2851,88 @@ static VkClearValue axm_clear_color(const struct axm_format *f, MTLClearColor c)
               b->op_alpha, b->write_mask, _state->_desc.ncolor, _state->_desc.depth_format, _state->_desc.stencil_format);
 }
 
+static inline void axm_draw_primitives(__unsafe_unretained AXMRenderEncoder *self, MTLPrimitiveType type,
+                                       NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger base)
+{
+    const bool ready = axm_render_ready(self, type);
+
+    if (__builtin_expect(axm_tracing(), 0)) {
+        axm_trace_line("pass %p: draw of %lu vertices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
+                       (unsigned long)type, self->_state && self->_state->_vs ? self->_state->_vs->_name.UTF8String : "-",
+                       self->_state && self->_state->_fs ? self->_state->_fs->_name.UTF8String : "-",
+                       ready ? "" : ": NOT DRAWN");
+        [self axmTraceState];
+    }
+    if (ready)
+        axm_cmd_draw(&self->_cb->_c, (uint32_t)count, (uint32_t)instances, (uint32_t)start, (uint32_t)base);
+}
+
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances baseInstance:(NSUInteger)base
 {
-    const bool ready = [self axmReady:type];
-
-    axm_trace("pass %p: draw of %lu vertices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
-              (unsigned long)type, _state && _state->_vs ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
-              ready ? "" : ": NOT DRAWN");
-    [self axmTraceState];
-    if (ready)
-        axm_cmd_draw(&_cb->_c, (uint32_t)count, (uint32_t)instances, (uint32_t)start, (uint32_t)base);
+    axm_draw_primitives(self, type, start, count, instances, base);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
          instanceCount:(NSUInteger)instances
 {
-    [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instances baseInstance:0];
+    axm_draw_primitives(self, type, start, count, instances, 0);
 }
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count
 {
-    [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];
+    axm_draw_primitives(self, type, start, count, 1, 0);
 }
 
-- (bool)axmIndices:(id<MTLBuffer>)buffer offset:(NSUInteger)offset type:(MTLIndexType)type
+static inline bool axm_bind_indices(__unsafe_unretained AXMRenderEncoder *self, __unsafe_unretained id<MTLBuffer> buffer,
+                                    NSUInteger offset, MTLIndexType type)
 {
-    AXMBuffer *b = (AXMBuffer *)buffer;
+    __unsafe_unretained AXMBuffer *b = (AXMBuffer *)buffer;
 
     if (![b isKindOfClass:[AXMBuffer class]] || !axm_index_bytes(type) || offset >= b->_b.size) {
         axm_error_once("draw: an index buffer, index type or offset that cannot be");
         return false;
     }
-    [_cb hold:b];
-    axm_cmd_bind_index_buffer(&_cb->_c, b->_b.buf, offset, type == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+    axm_cb_hold(self->_cb, b);
+    axm_cmd_bind_index_buffer(&self->_cb->_c, b->_b.buf, offset, type == MTLIndexTypeUInt16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
     return true;
+}
+
+- (bool)axmIndices:(id<MTLBuffer>)buffer offset:(NSUInteger)offset type:(MTLIndexType)type
+{
+    return axm_bind_indices(self, buffer, offset, type);
+}
+
+static inline void axm_draw_indexed_primitives(__unsafe_unretained AXMRenderEncoder *self, MTLPrimitiveType type,
+                                               NSUInteger count, MTLIndexType indexType, __unsafe_unretained id<MTLBuffer> buffer,
+                                               NSUInteger offset, NSUInteger instances, NSInteger baseVertex, NSUInteger baseInstance)
+{
+    const bool ready = axm_render_ready(self, type) && axm_bind_indices(self, buffer, offset, indexType);
+
+    if (__builtin_expect(axm_tracing(), 0)) {
+        axm_trace_line("pass %p: draw of %lu indices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
+                       (unsigned long)type, self->_state && self->_state->_vs ? self->_state->_vs->_name.UTF8String : "-",
+                       self->_state && self->_state->_fs ? self->_state->_fs->_name.UTF8String : "-",
+                       ready ? "" : ": NOT DRAWN");
+        [self axmTraceState];
+    }
+    if (ready)
+        axm_cmd_draw_indexed(&self->_cb->_c, (uint32_t)count, (uint32_t)instances, 0, (int32_t)baseVertex, (uint32_t)baseInstance);
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
                    baseVertex:(NSInteger)baseVertex baseInstance:(NSUInteger)baseInstance
 {
-    const bool ready = [self axmReady:type] && [self axmIndices:buffer offset:offset type:indexType];
-
-    axm_trace("pass %p: draw of %lu indices, %lu instances, primitive %lu (%s/%s)%s", self, (unsigned long)count, (unsigned long)instances,
-              (unsigned long)type, _state && _state->_vs ? _state->_vs->_name.UTF8String : "-", _state && _state->_fs ? _state->_fs->_name.UTF8String : "-",
-              ready ? "" : ": NOT DRAWN");
-    [self axmTraceState];
-    if (ready)
-        axm_cmd_draw_indexed(&_cb->_c, (uint32_t)count, (uint32_t)instances, 0, (int32_t)baseVertex, (uint32_t)baseInstance);
+    axm_draw_indexed_primitives(self, type, count, indexType, buffer, offset, instances, baseVertex, baseInstance);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer indexBufferOffset:(NSUInteger)offset instanceCount:(NSUInteger)instances
 {
-    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset
-                  instanceCount:instances baseVertex:0 baseInstance:0];
+    axm_draw_indexed_primitives(self, type, count, indexType, buffer, offset, instances, 0, 0);
 }
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type indexCount:(NSUInteger)count indexType:(MTLIndexType)indexType
                   indexBuffer:(id<MTLBuffer>)buffer indexBufferOffset:(NSUInteger)offset
 {
-    [self drawIndexedPrimitives:type indexCount:count indexType:indexType indexBuffer:buffer indexBufferOffset:offset
-                  instanceCount:1 baseVertex:0 baseInstance:0];
+    axm_draw_indexed_primitives(self, type, count, indexType, buffer, offset, 1, 0, 0);
 }
 
 /* (the arguments in a buffer: Metal's two structures are Vulkan's, field for field) */

@@ -272,7 +272,7 @@ static void check_state_run(struct xe_os *os, struct xe_device *xe)
             CHECK((t->lrc_got[i] & want_lrc_rcs[i].read) == want_lrc_rcs[i].set);
     }
     CHECK(t->lrc_got[1] == 0x00040000);          /* the register that cannot be read back holds its field as well */
-    CHECK(os->svg_cmds == 50 && os->lri_ctx == 8 + 7);      /* the workaround batch's eight, and the seven changed */
+    CHECK(os->svg_cmds == 50 && os->lri_ctx == 8 + 7 + (xe->gt.ccs_offered ? (int)xe->gt.hw_engines[XE_HW_ENGINE_CCS0].reg_lrc.count : 0));
 
     /* mocs */
     CHECK(t->mocs_regs == 32 && t->mocs_ok_regs == 32 && xe->gt.mocs_programmed);

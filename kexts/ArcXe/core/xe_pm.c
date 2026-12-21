@@ -29,6 +29,7 @@
 #include <string.h>
 
 #include "xe_core.h"
+#include "xe_display.h"
 
 /* --- what is kept ------------------------------------------------------------------------------------------------- */
 
@@ -331,6 +332,7 @@ static void pm_stop(struct xe_device *xe)
 {
     xe_os_timer_cancel(xe->os);
     xe->job_timer.armed = false;
+    xe_display_irq_reset(xe);
     xe_irq_suspend(xe);
     if (xe->guc.upload_started && !xe_force_wake_get(xe, XE_FW_GT)) {
         /* Linux: xe_uc_suspend (the GuC is let go of: XE_GUC_ACTION_CLIENT_SOFT_RESET, then a sanitize) */
@@ -452,6 +454,8 @@ static int pm_gt_restart(struct xe_device *xe)
         xe_reg_sr_apply_mmio(xe, &xe->gt.reg_sr);
     }
     ret = xe_wopcm_init(xe);
+    if (!ret && xe->gt.ccs_offered)
+        xe_gt_ccs_mode_apply(xe);
     for_each_hw_engine(hwe, xe, id) {
         if (ret)
             break;

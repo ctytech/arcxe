@@ -232,6 +232,8 @@ static const u8 *reg_offsets(enum xe_engine_class class)
     switch (class) {
     case XE_ENGINE_CLASS_RENDER:
         return dg2_rcs_offsets;         /* graphics 12.55 to 12.69 */
+    case XE_ENGINE_CLASS_COMPUTE:
+        return dg2_xcs_offsets;         /* graphics 12.55 and later, before 20 */
     case XE_ENGINE_CLASS_COPY:
         return gen12_xcs_offsets;       /* every graphics version before 20 */
     case XE_ENGINE_CLASS_VIDEO_DECODE:

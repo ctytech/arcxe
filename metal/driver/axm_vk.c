@@ -23,6 +23,7 @@
     X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
     X(vkAllocateMemory) X(vkFreeMemory) X(vkMapMemory) \
     X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) \
+    X(vkCreatePipelineCache) X(vkDestroyPipelineCache) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) \
     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
     X(vkCreateGraphicsPipelines) X(vkCreateComputePipelines) X(vkDestroyPipeline) \
@@ -31,7 +32,7 @@
     X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable) X(vkCmdSetDepthCompareOp) \
     X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetStencilCompareMask) X(vkCmdSetStencilWriteMask) \
     X(vkCmdSetStencilReference) X(vkCmdSetDepthBiasEnable) X(vkCmdSetDepthBias) X(vkCmdSetBlendConstants) \
-    X(vkCmdBindVertexBuffers) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
+    X(vkCmdBindVertexBuffers) X(vkCmdBindVertexBuffers2) X(vkCmdBindIndexBuffer) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
     X(vkCmdDrawIndexedIndirect) X(vkCmdPushConstants) X(vkCmdDispatch) X(vkCmdDispatchIndirect) \
     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdCopyImage) \
     X(vkCmdBlitImage) X(vkGetDeviceBufferMemoryRequirements) X(vkGetDeviceImageMemoryRequirements) \
@@ -57,6 +58,7 @@ static struct {
     VkPhysicalDevice phys;
     VkDevice dev;
     VkQueue queue;
+    VkPipelineCache pipe_cache;
     uint32_t family;
     VkPhysicalDeviceMemoryProperties mem;
     struct axm_vk_info info;
@@ -335,6 +337,11 @@ static int up_locked(const char *driver_path, char *err, size_t errlen)
     vk.vkGetDeviceQueue(vk.dev, vk.family, 0, &vk.queue);
     if (!vk.queue)
         return fail(err, errlen, "the device gave no queue", VK_SUCCESS);
+    {
+        const VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+        if (vk.vkCreatePipelineCache(vk.dev, &pcci, NULL, &vk.pipe_cache) != VK_SUCCESS)
+            vk.pipe_cache = VK_NULL_HANDLE;
+    }
 #define X(name) vk.name = (PFN_##name)vk.get(vk.instance, #name);
     VK_OPTIONAL(X)
 #undef X
@@ -521,6 +528,61 @@ static const void *addressable(VkMemoryAllocateFlagsInfo *flags, const void *nex
     return flags;
 }
 
+/* Small recycle pool for frequently allocated/freed exact-size shared buffers (4 KiB..1 MiB). */
+#define AXM_BUF_POOL_MAX   32
+#define AXM_BUF_POOL_BYTES (8ull << 20)
+static struct {
+    pthread_mutex_t lock;
+    struct axm_buffer items[AXM_BUF_POOL_MAX];
+    uint32_t n;
+    uint64_t bytes;
+} buf_pool = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static bool buf_pool_take(uint64_t size, struct axm_buffer *out)
+{
+    bool got = false;
+
+    if (size < 4096 || size > (1ull << 20) || axm_vk_lost())
+        return false;
+    pthread_mutex_lock(&buf_pool.lock);
+    for (uint32_t i = buf_pool.n; i > 0; i--) {
+        if (buf_pool.items[i - 1].size == size) {
+            *out = buf_pool.items[i - 1];
+            buf_pool.items[i - 1] = buf_pool.items[--buf_pool.n];
+            buf_pool.bytes -= out->alloc;
+            atomic_fetch_add(&vk.allocated, out->alloc);
+            got = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&buf_pool.lock);
+    return got;
+}
+
+static bool buf_pool_put(struct axm_buffer *b)
+{
+    bool kept = false;
+
+    if (b->heap || b->host || b->priv || !b->buf || !b->mem || !b->map ||
+        b->size < 4096 || b->size > (1ull << 20) || axm_vk_lost())
+        return false;
+    pthread_mutex_lock(&buf_pool.lock);
+    if (buf_pool.n < AXM_BUF_POOL_MAX && buf_pool.bytes + b->alloc <= AXM_BUF_POOL_BYTES) {
+        buf_pool.items[buf_pool.n++] = *b;
+        buf_pool.bytes += b->alloc;
+        atomic_fetch_sub(&vk.allocated, b->alloc);
+        memset(b, 0, sizeof(*b));
+        kept = true;
+    }
+    pthread_mutex_unlock(&buf_pool.lock);
+    return kept;
+}
+
+static void setup_enqueue_buf(struct axm_buffer *b);
+static void setup_cancel_or_wait_buf(struct axm_buffer *b);
+static void setup_cancel_or_wait_img(struct axm_image *i);
+static void setup_flush_and_wait_all(void);
+
 int axm_buffer_create(struct axm_buffer *b, uint64_t size)
 {
     const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = BUFFER_USAGE,
@@ -529,7 +591,11 @@ int axm_buffer_create(struct axm_buffer *b, uint64_t size)
     VkMemoryRequirements req;
 
     memset(b, 0, sizeof(*b));
-    if (!vk.up || !size || note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf)) != VK_SUCCESS)
+    if (!vk.up || !size)
+        return -1;
+    if (buf_pool_take(size, b))
+        return 0;
+    if (note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf)) != VK_SUCCESS)
         return -1;
     vk.vkGetBufferMemoryRequirements(vk.dev, b->buf, &req);
     if (allocate(&req, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, addressable(&flags, NULL),
@@ -544,6 +610,34 @@ int axm_buffer_create(struct axm_buffer *b, uint64_t size)
         axm_buffer_destroy(b);
         return -1;
     }
+    return 0;
+}
+
+int axm_buffer_create_private(struct axm_buffer *b, uint64_t size)
+{
+    const VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = BUFFER_USAGE,
+                                     .sharingMode = VK_SHARING_MODE_EXCLUSIVE };
+    VkMemoryAllocateFlagsInfo flags;
+    VkMemoryRequirements req;
+
+    memset(b, 0, sizeof(*b));
+    if (!vk.up || !size)
+        return -1;
+    if (note(vk.vkCreateBuffer(vk.dev, &bci, NULL, &b->buf)) != VK_SUCCESS)
+        return -1;
+    vk.vkGetBufferMemoryRequirements(vk.dev, b->buf, &req);
+    if (allocate(&req, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, addressable(&flags, NULL), &b->mem) != VK_SUCCESS) {
+        vk.vkDestroyBuffer(vk.dev, b->buf, NULL);
+        return axm_buffer_create(b, size);
+    }
+    b->alloc = req.size;
+    b->size = size;
+    b->priv = true;
+    if (note(vk.vkBindBufferMemory(vk.dev, b->buf, b->mem, 0)) != VK_SUCCESS) {
+        axm_buffer_destroy(b);
+        return -1;
+    }
+    setup_enqueue_buf(b);
     return 0;
 }
 
@@ -619,6 +713,10 @@ uint64_t axm_buffer_address(const struct axm_buffer *b)
 
 void axm_buffer_destroy(struct axm_buffer *b)
 {
+    if (b->setup)
+        setup_cancel_or_wait_buf(b);
+    if (buf_pool_put(b))
+        return;
     if (b->buf)
         vk.vkDestroyBuffer(vk.dev, b->buf, NULL);
     if (b->heap) {
@@ -693,12 +791,10 @@ int axm_memory_create(struct axm_memory *m, uint64_t size, bool cpu_visible)
     return 0;
 }
 
-static void setup_wait(uint64_t number);
-
 void axm_memory_destroy(struct axm_memory *m)
 {
-    /* (images made in a heap's memory may still be waiting to be set up: not under them) */
-    setup_wait(UINT64_MAX);
+    /* (images made in a heap's memory may still be pending or in flight: flush and wait) */
+    setup_flush_and_wait_all();
     release(m->mem, m->size);
     memset(m, 0, sizeof(*m));
 }
@@ -733,13 +829,33 @@ int axm_buffer_create_in(struct axm_buffer *b, uint64_t size, const struct axm_m
  * the order they were handed over, each with a number; a later call frees those the card is done with, and the
  * image's end waits for its own (setup_wait): an image is not destroyed under a command buffer that names it.
  */
-#define AXM_SETUP_MAX 32
+/*
+ * Deferred setup queue: image layout transitions/clears and private-buffer zero-fills are batched into a single
+ * command buffer flushed before the next user submit (or when AXM_PENDING_MAX ops accumulate). Creating and
+ * destroying a texture before any submit costs zero GPU submissions and zero waits.
+ *
+ * Lock ordering: ALWAYS setup.lock -> vk.queue_lock.
+ */
+#define AXM_SETUP_MAX   32
+#define AXM_PENDING_MAX 64
+struct axm_pending_op {
+    bool is_buf;
+    VkImage img;
+    VkImageAspectFlags aspects;
+    VkFormat format;
+    bool clear;
+    VkBuffer buf;
+};
 static struct {
     pthread_mutex_t lock;
     struct axm_cmd c[AXM_SETUP_MAX];    /* a ring: first is the oldest */
     uint32_t first, n;
     uint64_t handed, done;              /* the number of the last one handed over, and of the last one freed */
+    struct axm_pending_op pending[AXM_PENDING_MAX];
+    atomic_uint pending_n;              /* modified only under setup.lock; cleared to 0 only after submit */
 } setup = { .lock = PTHREAD_MUTEX_INITIALIZER };
+
+static VkResult cmd_submit_raw(struct axm_cmd *c);
 
 /* (with the lock) The oldest, waited for if `wait`: freed, unless the card has not done with it yet. */
 static bool setup_reap(bool wait)
@@ -757,41 +873,160 @@ static bool setup_reap(bool wait)
     return true;
 }
 
-static VkResult run_soon(void (*record)(struct axm_cmd *c, void *ctx), void *ctx, uint64_t *number)
+/* (with setup.lock) Submits all queued setup ops in one command buffer. */
+static VkResult setup_flush_locked(void)
 {
-    struct axm_cmd c;
+    const uint32_t n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+    VkImageMemoryBarrier barriers[AXM_PENDING_MAX];
+    uint32_t nbar = 0;
+    struct axm_cmd sc;
     VkResult r;
 
-    *number = 0;
-    if (axm_cmd_begin(&c))
+    if (!n)
+        return VK_SUCCESS;
+    if (axm_cmd_begin(&sc))
         return VK_ERROR_INITIALIZATION_FAILED;
-    record(&c, ctx);
-    pthread_mutex_lock(&setup.lock);
-    /* (handed over with the lock, so that the ring's order is the queue's) */
-    r = axm_cmd_submit(&c);
+    for (uint32_t k = 0; k < n; k++) {
+        const struct axm_pending_op *op = &setup.pending[k];
+        if (!op->is_buf) {
+            barriers[nbar++] = (VkImageMemoryBarrier){
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = op->img,
+                .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+                .subresourceRange = { op->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS }
+            };
+        }
+    }
+    if (nbar)
+        vk.vkCmdPipelineBarrier(sc.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                                0, 0, NULL, 0, NULL, nbar, barriers);
+    for (uint32_t k = 0; k < n; k++) {
+        const struct axm_pending_op *op = &setup.pending[k];
+        if (op->is_buf) {
+            vk.vkCmdFillBuffer(sc.cb, op->buf, 0, VK_WHOLE_SIZE, 0);
+        } else if (op->clear) {
+            const VkImageSubresourceRange all = { op->aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
+            const bool blocks = op->format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && op->format <= VK_FORMAT_BC7_SRGB_BLOCK;
+
+            if (op->aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
+                static const VkClearColorValue nothing;
+
+                if (!blocks)
+                    vk.vkCmdClearColorImage(sc.cb, op->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
+            } else {
+                static const VkClearDepthStencilValue nothing;
+
+                vk.vkCmdClearDepthStencilImage(sc.cb, op->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
+            }
+        }
+    }
+    r = cmd_submit_raw(&sc);
     if (r != VK_SUCCESS) {
-        pthread_mutex_unlock(&setup.lock);
-        axm_cmd_free(&c);
+        axm_cmd_free(&sc);
+        atomic_store_explicit(&setup.pending_n, 0, memory_order_release);
         return r;
     }
     while (setup.n == AXM_SETUP_MAX)
         setup_reap(true);
-    setup.c[(setup.first + setup.n++) % AXM_SETUP_MAX] = c;
-    *number = ++setup.handed;
-    /* what the card is done with by now; the one just handed over is hardly among it */
+    setup.c[(setup.first + setup.n++) % AXM_SETUP_MAX] = sc;
+    setup.handed++;
+    atomic_store_explicit(&setup.pending_n, 0, memory_order_release);
     while (setup.n > 1 && setup_reap(false))
         ;
-    pthread_mutex_unlock(&setup.lock);
     return VK_SUCCESS;
 }
 
-/* Until the command buffer of this number is done and freed (UINT64_MAX: all of them). */
-static void setup_wait(uint64_t number)
+static void setup_enqueue_img(struct axm_image *i, bool clear)
 {
-    if (!number)
+    pthread_mutex_lock(&setup.lock);
+    uint32_t n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+    if (n == AXM_PENDING_MAX) {
+        setup_flush_locked();
+        n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+    }
+    setup.pending[n] = (struct axm_pending_op){
+        .is_buf = false,
+        .img = i->img,
+        .aspects = i->d.aspects,
+        .format = i->d.format,
+        .clear = clear,
+    };
+    atomic_store_explicit(&setup.pending_n, n + 1, memory_order_release);
+    i->setup = setup.handed + 1;
+    pthread_mutex_unlock(&setup.lock);
+}
+
+static void setup_enqueue_buf(struct axm_buffer *b)
+{
+    pthread_mutex_lock(&setup.lock);
+    uint32_t n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+    if (n == AXM_PENDING_MAX) {
+        setup_flush_locked();
+        n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+    }
+    setup.pending[n] = (struct axm_pending_op){
+        .is_buf = true,
+        .buf = b->buf,
+    };
+    atomic_store_explicit(&setup.pending_n, n + 1, memory_order_release);
+    b->setup = setup.handed + 1;
+    pthread_mutex_unlock(&setup.lock);
+}
+
+static void setup_cancel_or_wait_img(struct axm_image *i)
+{
+    if (!i->setup)
         return;
     pthread_mutex_lock(&setup.lock);
-    while (setup.n && setup.done < number)
+    if (i->setup > setup.handed) {
+        uint32_t n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+        for (uint32_t k = 0; k < n; k++) {
+            if (!setup.pending[k].is_buf && setup.pending[k].img == i->img) {
+                setup.pending[k] = setup.pending[--n];
+                atomic_store_explicit(&setup.pending_n, n, memory_order_release);
+                break;
+            }
+        }
+    } else {
+        while (setup.n && setup.done < i->setup)
+            setup_reap(true);
+    }
+    pthread_mutex_unlock(&setup.lock);
+    i->setup = 0;
+}
+
+static void setup_cancel_or_wait_buf(struct axm_buffer *b)
+{
+    if (!b->setup)
+        return;
+    pthread_mutex_lock(&setup.lock);
+    if (b->setup > setup.handed) {
+        uint32_t n = atomic_load_explicit(&setup.pending_n, memory_order_relaxed);
+        for (uint32_t k = 0; k < n; k++) {
+            if (setup.pending[k].is_buf && setup.pending[k].buf == b->buf) {
+                setup.pending[k] = setup.pending[--n];
+                atomic_store_explicit(&setup.pending_n, n, memory_order_release);
+                break;
+            }
+        }
+    } else {
+        while (setup.n && setup.done < b->setup)
+            setup_reap(true);
+    }
+    pthread_mutex_unlock(&setup.lock);
+    b->setup = 0;
+}
+
+static void setup_flush_and_wait_all(void)
+{
+    pthread_mutex_lock(&setup.lock);
+    if (atomic_load_explicit(&setup.pending_n, memory_order_relaxed))
+        setup_flush_locked();
+    while (setup.n)
         setup_reap(true);
     pthread_mutex_unlock(&setup.lock);
 }
@@ -808,33 +1043,6 @@ static bool zero_new_images(void)
         on = !(e && e[0] == '0');
     }
     return on;
-}
-
-static void to_general(struct axm_cmd *c, void *ctx)
-{
-    const struct axm_image *i = ctx;
-    const VkImageMemoryBarrier b = { .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-                                     .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
-                                     .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = i->img,
-                                     .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
-                                     .subresourceRange = { i->d.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS } };
-
-    vk.vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
-    if (zero_new_images() && !i->d.placed) {
-        const VkImageSubresourceRange all = { i->d.aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS };
-        const bool blocks = i->d.format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && i->d.format <= VK_FORMAT_BC7_SRGB_BLOCK;
-
-        if (i->d.aspects & VK_IMAGE_ASPECT_COLOR_BIT) {
-            static const VkClearColorValue nothing;
-
-            if (!blocks)
-                vk.vkCmdClearColorImage(c->cb, i->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
-        } else {
-            static const VkClearDepthStencilValue nothing;
-
-            vk.vkCmdClearDepthStencilImage(c->cb, i->img, VK_IMAGE_LAYOUT_GENERAL, &nothing, 1, &all);
-        }
-    }
 }
 
 /* Can an image for a display be made at all (axm_vk.h, axm_image_desc.scanout): the two calls that say where it
@@ -906,11 +1114,11 @@ static int image_create(struct axm_image *i, const struct axm_image_desc *d, con
         return fail(err, errlen, "no memory on the card for the image", r);
     }
     i->alloc = req.size;
-    if ((r = note(vk.vkBindImageMemory(vk.dev, i->img, m ? m->mem : i->mem, m ? offset : 0))) != VK_SUCCESS ||
-        (r = run_soon(to_general, i, &i->setup)) != VK_SUCCESS) {
+    if ((r = note(vk.vkBindImageMemory(vk.dev, i->img, m ? m->mem : i->mem, m ? offset : 0))) != VK_SUCCESS) {
         axm_image_destroy(i);
         return fail(err, errlen, "the image could not be set up", r);
     }
+    setup_enqueue_img(i, zero_new_images() && !d->placed);
     if (d->scanout) {
         /* where the picture lies: the card's address of its first pixel in this process's address space, and
          * how long its rows are. Whether a plane can read that is the kext's to say. */
@@ -961,8 +1169,8 @@ int axm_image_needs(const struct axm_image_desc *d, uint64_t *bytes, uint64_t *a
 
 void axm_image_destroy(struct axm_image *i)
 {
-    /* (the command buffer that set it up may not have run yet: not under it) */
-    setup_wait(i->setup);
+    /* (cancel if still pending, or wait if the setup batch was already submitted) */
+    setup_cancel_or_wait_img(i);
     if (i->img)
         vk.vkDestroyImage(vk.dev, i->img, NULL);
     if (!i->heap)
@@ -1233,7 +1441,7 @@ VkDescriptorSetLayout axm_empty_layout(void)
  * seen by the next. No more than AXM_SPARE_KITS and AXM_SPARE_SETS are kept; a lost device keeps nothing.
  */
 #define AXM_SPARE_KITS 32
-#define AXM_SPARE_SETS 256
+#define AXM_SPARE_SETS 64
 static struct {
     pthread_mutex_t lock;
     struct axm_spare_kit { VkCommandPool pool; VkCommandBuffer cb, pre; VkFence fence; } kit[AXM_SPARE_KITS];
@@ -1323,7 +1531,7 @@ bool axm_cmd_pre_copy_buffer_to_image(struct axm_cmd *c, VkBuffer buf, VkImage i
     return true;
 }
 
-VkResult axm_cmd_submit(struct axm_cmd *c)
+static VkResult cmd_submit_raw(struct axm_cmd *c)
 {
     VkCommandBuffer both[2] = { c->pre, c->cb };
     VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &c->cb };
@@ -1356,6 +1564,16 @@ VkResult axm_cmd_submit(struct axm_cmd *c)
     else
         c->dead = true;                 /* (what a refused submit leaves of the fence is not known) */
     return r;
+}
+
+VkResult axm_cmd_submit(struct axm_cmd *c)
+{
+    if (atomic_load_explicit(&setup.pending_n, memory_order_acquire) != 0) {
+        pthread_mutex_lock(&setup.lock);
+        setup_flush_locked();
+        pthread_mutex_unlock(&setup.lock);
+    }
+    return cmd_submit_raw(c);
 }
 
 VkResult axm_cmd_wait(struct axm_cmd *c, uint64_t timeout_ns)
@@ -1423,14 +1641,14 @@ void axm_cmd_free(struct axm_cmd *c)
 static VkDescriptorPool new_pool(struct axm_cmd *c)
 {
     static const VkDescriptorPoolSize sizes[] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 64 },
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 },
-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 128 },
-        { VK_DESCRIPTOR_TYPE_SAMPLER, 256 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 64 },
-        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 64 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 32 },
-        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 32 },      /* (the last: only where the card's driver has them) */
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 }, { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1024 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 4096 },
+        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 8192 },  { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 2048 },
+        { VK_DESCRIPTOR_TYPE_SAMPLER, 4096 },        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1024 },
+        { VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, 1024 }, { VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, 512 },
+        { VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, 512 },     /* (the last: only where the card's driver has them) */
     };
-    const VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 64,
+    const VkDescriptorPoolCreateInfo ci = { .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 1024,
                                             .poolSizeCount = sizeof(sizes) / sizeof(sizes[0]) - (vk.info.rays ? 0 : 1), .pPoolSizes = sizes };
     VkDescriptorPool pool = VK_NULL_HANDLE, *grown;
 
@@ -1557,6 +1775,9 @@ void axm_cmd_begin_rendering(struct axm_cmd *c, const struct axm_rendering *r)
     VkRenderingInfo ri = { .sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = { { 0, 0 }, { r->width, r->height } },
                            .layerCount = r->layers ? r->layers : 1, .colorAttachmentCount = r->ncolor,
                            .pColorAttachments = color };
+    VkImage ds_img = VK_NULL_HANDLE;
+    VkImageAspectFlags ds_aspects = 0;
+    bool ds_load_keep = false, ds_store = false;
 
     for (uint32_t i = 0; i < r->ncolor && i < AXM_MAX_COLOR; i++)
         attachment(&color[i], &r->color[i]);
@@ -1569,8 +1790,47 @@ void axm_cmd_begin_rendering(struct axm_cmd *c, const struct axm_rendering *r)
         ri.pStencilAttachment = &stencil;
     }
     axm_cmd_barrier(c);
+    /*
+     * Render-only depth/stencil attachments (never created with SAMPLED_BIT): transition to
+     * DEPTH_STENCIL_ATTACHMENT_OPTIMAL for the pass so ANV keeps full DG2 HiZ+CCS instead of write-through HIZ_CCS_WT.
+     */
+    {
+        const bool d_opt = r->depth.view && r->depth.opt_layout && r->depth.image;
+        const bool s_opt = r->stencil.view && r->stencil.opt_layout && r->stencil.image;
+        const bool same = !r->depth.view || !r->stencil.view || r->depth.image == r->stencil.image;
+
+        if (same && ((r->depth.view && r->stencil.view) ? (d_opt && s_opt) : (d_opt || s_opt))) {
+            ds_img = r->depth.view ? r->depth.image : r->stencil.image;
+            ds_aspects = (r->depth.view ? r->depth.aspects : 0) | (r->stencil.view ? r->stencil.aspects : 0);
+            ds_load_keep = (r->depth.view && r->depth.load == VK_ATTACHMENT_LOAD_OP_LOAD) ||
+                           (r->stencil.view && r->stencil.load == VK_ATTACHMENT_LOAD_OP_LOAD);
+            ds_store = (r->depth.view && r->depth.store == VK_ATTACHMENT_STORE_OP_STORE) ||
+                       (r->stencil.view && r->stencil.store == VK_ATTACHMENT_STORE_OP_STORE);
+            const VkImageMemoryBarrier b = {
+                .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = ds_load_keep ? VK_ACCESS_MEMORY_WRITE_BIT : 0,
+                .dstAccessMask = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                .oldLayout = ds_load_keep ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                .newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                .image = ds_img,
+                .subresourceRange = { ds_aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS },
+            };
+            vk.vkCmdPipelineBarrier(c->cb, ds_load_keep ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                                    VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                    0, 0, NULL, 0, NULL, 1, &b);
+            if (r->depth.view)
+                depth.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+            if (r->stencil.view)
+                stencil.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+    }
     vk.vkCmdBeginRendering(c->cb, &ri);
     c->rendering = true;
+    c->ds_opt_img = ds_img;
+    c->ds_opt_aspects = ds_aspects;
+    c->ds_opt_store = ds_store;
     /* (a pass begins with no viewport and no scissor of its own: the encoder sets the first of each) */
     c->nvp = c->nsc = 0;
     c->area_w = r->width;
@@ -1583,6 +1843,25 @@ void axm_cmd_end_rendering(struct axm_cmd *c)
         return;
     vk.vkCmdEndRendering(c->cb);
     c->rendering = false;
+    if (c->ds_opt_img) {
+        const VkImageMemoryBarrier b = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+            .srcAccessMask = c->ds_opt_store ? VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT : 0,
+            .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+            .oldLayout = c->ds_opt_store ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+            .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+            .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+            .image = c->ds_opt_img,
+            .subresourceRange = { c->ds_opt_aspects, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS },
+        };
+        vk.vkCmdPipelineBarrier(c->cb,
+                                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                                VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
+        c->ds_opt_img = VK_NULL_HANDLE;
+        c->ds_opt_aspects = 0;
+        c->ds_opt_store = false;
+    }
 }
 
 /* (the two dynamic states are only in the pipelines of a driver that has them: axm_render_pipeline_create) */
@@ -1754,6 +2033,14 @@ void axm_cmd_bind_vertex_buffer(struct axm_cmd *c, uint32_t binding, VkBuffer bu
     const VkDeviceSize off = offset;
 
     vk.vkCmdBindVertexBuffers(c->cb, binding, 1, &buffer, &off);
+}
+
+void axm_cmd_bind_vertex_buffer_stride(struct axm_cmd *c, uint32_t binding, VkBuffer buffer, uint64_t offset, uint64_t stride)
+{
+    const VkDeviceSize off = offset;
+    const VkDeviceSize str = stride;
+
+    vk.vkCmdBindVertexBuffers2(c->cb, binding, 1, &buffer, &off, NULL, &str);
 }
 
 void axm_cmd_bind_index_buffer(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, VkIndexType type)
@@ -2098,6 +2385,7 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
         VK_DYNAMIC_STATE_CULL_MODE, VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE,
         VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP, VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE,
         VK_DYNAMIC_STATE_STENCIL_OP, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE,
+        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE,
         VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_ENABLE_EXT, VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT,
     };
     const VkPipelineDynamicStateCreateInfo ds = { .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
@@ -2189,7 +2477,7 @@ int axm_render_pipeline_create(const struct axm_render_pipeline_desc *d, VkPipel
         }
     }
     gpi.stageCount = nstages;
-    r = note(vk.vkCreateGraphicsPipelines(vk.dev, VK_NULL_HANDLE, 1, &gpi, NULL, out));
+    r = note(vk.vkCreateGraphicsPipelines(vk.dev, vk.pipe_cache, 1, &gpi, NULL, out));
     while (nstages)
         vk.vkDestroyShaderModule(vk.dev, made[--nstages], NULL);
     if (r != VK_SUCCESS)
@@ -2235,12 +2523,12 @@ int axm_compute_pipeline_create(const uint32_t *spirv, size_t bytes, VkPipelineL
         if (simd_groups && vk.info.simd_groups && !(e && e[0] == '0'))
             ci.stage.pNext = &simd;
     }
-    r = note(vk.vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, out));
+    r = note(vk.vkCreateComputePipelines(vk.dev, vk.pipe_cache, 1, &ci, NULL, out));
     if (r != VK_SUCCESS && ci.stage.pNext) {
         /* (it does not compile for 32 in step: better a kernel whose SIMD groups may be split than none; the caller
          * is told, and says so) */
         ci.stage.pNext = NULL;
-        r = note(vk.vkCreateComputePipelines(vk.dev, VK_NULL_HANDLE, 1, &ci, NULL, out));
+        r = note(vk.vkCreateComputePipelines(vk.dev, vk.pipe_cache, 1, &ci, NULL, out));
         if (r == VK_SUCCESS && err && errlen)
             snprintf(err, errlen, "split");
     }

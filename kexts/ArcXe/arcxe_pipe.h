@@ -729,11 +729,14 @@ static inline int arcxe_pipe_flip_plan(const struct arcxe_pipe_scanout *e, const
 
 /* the block's mask at +0: what a transaction sets. User space can set seven bits: the two planes, the time, and
  * four things this pipe says it has not (a pipe scaler, bit 4; a colour matrix, 6; rotation, 11; blanking
- * extensions, 16). A plain frame of the presentation code is 0x101. */
+ * extensions, 16). A plain frame of the presentation code is 0x101. WindowServer still sends the colour matrix
+ * bit (0x40) on display fades/mode changes/wake even though AGDC does not advertise it; accept it cleanly. */
 #define ARCXE_PIPE_SET_PLANE0       (1ull << 0)
 #define ARCXE_PIPE_SET_PLANE1       (1ull << 1)
+#define ARCXE_PIPE_SET_COLOR_MATRIX (1ull << 6)
 #define ARCXE_PIPE_SET_TIME         (1ull << 8)
-#define ARCXE_PIPE_SET_KNOWN        (ARCXE_PIPE_SET_PLANE0 | ARCXE_PIPE_SET_PLANE1 | ARCXE_PIPE_SET_TIME)
+#define ARCXE_PIPE_SET_KNOWN        (ARCXE_PIPE_SET_PLANE0 | ARCXE_PIPE_SET_PLANE1 | ARCXE_PIPE_SET_COLOR_MATRIX | \
+                                     ARCXE_PIPE_SET_TIME)
 
 /* selector 9's flags: the level asked for in bits 0 and 1 (1: active, the frame is the one shown; 2: complete,
  * a later one has taken its place), bit 2: do not wait, bit 3: say the state instead */
@@ -831,6 +834,7 @@ struct arcxe_pipe_client {
      * client is handed (ARCXE_PIPE_SEL_STATE): for the driver's own report, which could not say what a failed
      * transaction of WindowServer's had failed on. */
     uint32_t why_count[ARCXE_PIPE_WHY_COUNT];
+    uint32_t color_matrix_sets;     /* transactions that included ARCXE_PIPE_SET_COLOR_MATRIX (0x40) */
     /* frames shown where they were drawn (also not part of the state a client is handed): transactions flipped;
      * ones that could be neither flipped nor copied, so that nothing was shown; flips the plane did not take
      * within the limit; copies after which the plane had to be pointed back at the screen's own memory */
@@ -1019,6 +1023,8 @@ static inline uint32_t arcxe_pipe_end(struct arcxe_pipe_client *c, const void *b
         t->why = ARCXE_PIPE_WHY_NO_SURFACE;
     else if ((t->set & ARCXE_PIPE_SET_PLANE0) && t->kind > ARCXE_PIPE_PLANE_ACCEL)
         t->why = ARCXE_PIPE_WHY_PLANE;
+    if (!t->why && (t->set & ARCXE_PIPE_SET_COLOR_MATRIX))
+        c->color_matrix_sets++;
     t->state = ARCXE_PIPE_TXN_QUEUED;
     t->ended_us = now_us;
     c->q[c->queued++] = *t;

@@ -949,6 +949,7 @@ static void head_off(struct xe_device *xe, struct xe_display_head *h, bool slice
 
     if (h->active) {
         slices = true;
+        xe_display_irq_disable_head(xe, (unsigned int)(h - d->head));
         pipe_off(xe, h->pipe);
         if (pipe_well_up(xe, h->pipe))
             (void)xe_display_power_well(xe, XD_HSW_PWR_WELL_CTL2, XD_PW_IDX_PW_A + h->pipe, false, false, "pipe");
@@ -965,7 +966,87 @@ void xe_display_head_off(struct xe_device *xe, unsigned int head)
 
     if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
         return;
+    d->head[head].asleep = false;
     head_off(xe, &d->head[head], false);
+}
+
+static void save_head_resume(const struct xe_device *xe, const struct xe_display_head *h, struct xe_display_resume *r)
+{
+    const struct xe_display *d = &xe->display;
+    const struct xe_display_port *port;
+    unsigned int k;
+
+    memset(r, 0, sizeof(*r));
+    if (!h->active || !h->fb.bytes || h->port >= XE_PORT_COUNT)
+        return;
+    port = &d->ports[h->port];
+    r->lit = true;
+    r->fb_owned = !h->fb.fixed;
+    r->flipped = h->flipped;
+    r->flip_slot = h->flip_slot;
+    r->req.port = h->port;
+    for (k = 0; k < port->info.nmodes; k++)
+        if (!memcmp(&port->info.modes[k], &h->mode, sizeof(h->mode)))
+            break;
+    if (k < port->info.nmodes) {
+        r->req.mode_index = k + 1;
+    } else {
+        r->req.width = h->mode.hdisplay;
+        r->req.height = h->mode.vdisplay;
+        r->req.refresh_hz = (xe_mode_refresh_mhz(&h->mode) + 500) / 1000;
+    }
+    r->req.fb_width = h->fb.width;
+    r->req.fb_height = h->fb.height;
+    r->req.bpc = h->bpc;
+    r->req.fb_fixed = true;
+    r->req.fb_vram_offset = h->fb.vram_offset;
+    r->req.fb_capacity = h->fb.bytes;
+    if (h->hdmi) {
+        r->req.hdmi_level_plus1 = (u8)(h->hdmi_level + 1);
+        r->req.hdmi_dvi = !h->hdmi_mode;
+    }
+}
+
+/* Display sleep and wake (kPowerDoze / kConnectionPower): powers down the head's pipe and DP sink (D3) while
+ * remembering its mode and framebuffer so wake relights the exact same picture without disturbing macOS layout. */
+int xe_display_head_power(struct xe_device *xe, unsigned int head, bool on)
+{
+    struct xe_display *d = &xe->display;
+    struct xe_display_head *h;
+    int ret;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
+        return -XE_ENODEV;
+    h = &d->head[head];
+    if (!on) {
+        if (h->asleep)
+            return 0;
+        if (!h->active)
+            return -XE_ENODEV;
+        save_head_resume(xe, h, &h->sleep_saved);
+        h->sleep_saved.flipped = false;
+        h->asleep = true;
+        head_off(xe, h, true);
+        xe_info(xe, "display: head %u asleep (pipe %c off, DP sink D3)", head, 'A' + h->pipe);
+        return 0;
+    }
+    if (!h->asleep)
+        return 0;
+    h->asleep = false;
+    if (!h->sleep_saved.lit)
+        return 0;
+    if (h->sleep_saved.fb_owned)
+        h->fb.fixed = true;
+    ret = xe_display_modeset(xe, head, &h->sleep_saved.req);
+    if (ret)
+        ret = xe_display_modeset(xe, head, &h->sleep_saved.req);
+    if (h->sleep_saved.fb_owned && h->fb.bytes && h->fb.vram_offset == h->sleep_saved.req.fb_vram_offset)
+        h->fb.fixed = false;
+    if (!ret)
+        xe_info(xe, "display: head %u awake (pipe %c relit)", head, 'A' + h->pipe);
+    else
+        xe_err(xe, "display: head %u failed to wake (error %d)", head, -ret);
+    return ret;
 }
 
 /* Everything dark: this driver's outputs, and any pipe somebody else left running. */
@@ -1047,15 +1128,28 @@ static void write_plane(struct xe_device *xe, struct xe_display_head *h, bool ar
     wr(xe, XD_CUR_WM_TRANS(pipe), 0);
     wr(xe, XD_CUR_BUF_CFG(pipe), XD_PLANE_BUF_END(ddb_end - 1) | XD_PLANE_BUF_START(ddb_end - DDB_CURSOR));
     if (arm) {
-        /* the control register arms itself when the plane was off; the surface register arms the rest */
-        wr(xe, XD_PLANE_CTL(pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) | XD_PLANE_CTL_FORMAT_XRGB_8888);
+        /* the control register arms itself when the plane was off; the surface register arms the rest.
+         * Keep XRGB_8888 for the 32-bit XRGB8888 linear framebuffer even when the pipe/link outputs 10 bpc. */
+        wr(xe, XD_PLANE_CTL(pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) |
+           (h->fb_10bit ? XD_PLANE_CTL_FORMAT_XRGB_2101010 : XD_PLANE_CTL_FORMAT_XRGB_8888) |
+           XD_PLANE_CTL_TILED_LINEAR);
         wr(xe, XD_PLANE_SURF(pipe), fb->ggtt);
         /* (the head's own framebuffer again, whatever a flip had put there; and the pointer's plane, whose
          * watermark the lines above have just switched off, as it is wanted) */
         h->flipped = false;
+        h->flip_tiled = false;
         h->flip_surf = fb->ggtt;
         cursor_apply(xe, h, true);
     }
+}
+
+/* Opt-in 10-bit XRGB2101010 primary plane format for all heads (arcxefb10bit=1). */
+void xe_display_set_fb_10bit(struct xe_device *xe, bool on)
+{
+    unsigned int i;
+
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        xe->display.head[i].fb_10bit = on;
 }
 
 /* The plane of a mode that was set with the plane left off (so that the framebuffer could be painted first). */
@@ -1564,7 +1658,9 @@ int xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_
                 h->link.eq_tries, fb_w, fb_h, h->fb.stride, (unsigned long long)h->fb.vram_offset,
                 h->fb.fixed ? " (the place it was given)" : "", h->fb.ggtt, h->scaled ? ", scaled by the pipe" : "", d->cdclk);
     }
+    h->asleep = false;
     d->last_error = 0;
+    xe_display_irq_enable_head(xe, head);
     return 0;
 
 fail_dark:
@@ -1717,7 +1813,8 @@ int xe_display_scanout_check(const struct xe_bo *bo, u64 bo_offset, u32 width, u
  * Holds the buffer and maps width x height of it, from bo_offset on, at a place in the global GTT. The slot's
  * number (0 and up), or a negative error. The buffer is held until xe_display_scanout_unpin.
  */
-int xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride)
+int xe_display_scanout_pin_tiled(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height,
+                                 u32 stride, u8 tiling)
 {
     struct xe_display *d = &xe->display;
     struct xe_scanout *s;
@@ -1727,6 +1824,8 @@ int xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset
 
     if (!d->hw_ready)
         return -XE_ENODEV;
+    if (tiling > 1 || (tiling == 1 && (stride & 127)))
+        return -XE_EINVAL;
     ret = xe_display_scanout_check(bo, bo_offset, width, height, stride);
     if (ret) {
         d->scanout_refused++;
@@ -1762,8 +1861,14 @@ int xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset
     s->width = width;
     s->height = height;
     s->stride = stride;
+    s->tiling = tiling;
     d->scanout_pins++;
     return (int)slot;
+}
+
+int xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride)
+{
+    return xe_display_scanout_pin_tiled(xe, bo, bo_offset, width, height, stride, 0);
 }
 
 /* Does a plane scan out from this slot's buffer, or is one about to (its registers point there)? */
@@ -1859,7 +1964,14 @@ int xe_display_flip(struct xe_device *xe, unsigned int head, unsigned int slot)
     s = &d->scanout[slot];
     if (s->width != h->fb.width || s->height != h->fb.height)
         return -XE_E2BIG;
-    wr(xe, XD_PLANE_STRIDE(h->pipe), s->stride / 64);
+    const bool tiled = s->tiling == 1;
+    if (tiled != h->flip_tiled) {
+        wr(xe, XD_PLANE_CTL(h->pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) |
+           (h->fb_10bit ? XD_PLANE_CTL_FORMAT_XRGB_2101010 : XD_PLANE_CTL_FORMAT_XRGB_8888) |
+           (tiled ? XD_PLANE_CTL_TILED_4 : XD_PLANE_CTL_TILED_LINEAR));
+        h->flip_tiled = tiled;
+    }
+    wr(xe, XD_PLANE_STRIDE(h->pipe), tiled ? (s->stride / 128) : (s->stride / 64));
     wr(xe, XD_PLANE_SURF(h->pipe), d->scanout_ggtt[slot]);
     h->flipped = true;
     h->flip_slot = (u8)slot;
@@ -1899,6 +2011,12 @@ void xe_display_unflip(struct xe_device *xe, unsigned int head, bool wait)
     h->unflips++;
     if (!d->hw_ready || !h->active || !h->fb.bytes)
         return;
+    if (h->flip_tiled) {
+        wr(xe, XD_PLANE_CTL(h->pipe), XD_PLANE_CTL_ENABLE | XD_PLANE_CTL_ARB_SLOTS(1) |
+           (h->fb_10bit ? XD_PLANE_CTL_FORMAT_XRGB_2101010 : XD_PLANE_CTL_FORMAT_XRGB_8888) |
+           XD_PLANE_CTL_TILED_LINEAR);
+        h->flip_tiled = false;
+    }
     wr(xe, XD_PLANE_STRIDE(h->pipe), h->fb.stride / 64);
     wr(xe, XD_PLANE_SURF(h->pipe), h->fb.ggtt);
     h->flip_surf = h->fb.ggtt;
@@ -2215,45 +2333,169 @@ int xe_display_boot_port(const struct xe_device *xe)
 void xe_display_suspend(struct xe_device *xe, struct xe_display_resume *heads)
 {
     struct xe_display *d = &xe->display;
-    unsigned int i, k;
+    unsigned int i;
 
     memset(heads, 0, sizeof(*heads) * XE_DISPLAY_HEADS);
     if (!d->hw_ready)
         return;
     for (i = 0; i < XE_DISPLAY_HEADS; i++) {
         const struct xe_display_head *h = &d->head[i];
-        struct xe_display_resume *r = &heads[i];
-        const struct xe_display_port *port;
 
-        if (!h->active || !h->fb.bytes || h->port >= XE_PORT_COUNT)
+        if (h->asleep && h->sleep_saved.lit) {
+            heads[i] = h->sleep_saved;
             continue;
-        port = &d->ports[h->port];
-        r->lit = true;
-        r->fb_owned = !h->fb.fixed;
-        r->flipped = h->flipped;
-        r->flip_slot = h->flip_slot;
-        r->req.port = h->port;
-        for (k = 0; k < port->info.nmodes; k++)
-            if (!memcmp(&port->info.modes[k], &h->mode, sizeof(h->mode)))
-                break;
-        if (k < port->info.nmodes) {
-            r->req.mode_index = k + 1;
-        } else {
-            r->req.width = h->mode.hdisplay;
-            r->req.height = h->mode.vdisplay;
-            r->req.refresh_hz = (xe_mode_refresh_mhz(&h->mode) + 500) / 1000;
         }
-        r->req.fb_width = h->fb.width;
-        r->req.fb_height = h->fb.height;
-        r->req.bpc = h->bpc;
-        r->req.fb_fixed = true;
-        r->req.fb_vram_offset = h->fb.vram_offset;
-        r->req.fb_capacity = h->fb.bytes;
-        if (h->hdmi) {
-            r->req.hdmi_level_plus1 = (u8)(h->hdmi_level + 1);
-            r->req.hdmi_dvi = !h->hdmi_mode;
+        save_head_resume(xe, h, &heads[i]);
+    }
+}
+
+/* --- display interrupts (GEN11+/DG2) ------------------------------------------------------------------------ */
+
+static void de_irq_clear_block(struct xe_device *xe, u32 imr, u32 iir, u32 ier)
+{
+    wr(xe, imr, ~0u);
+    wr(xe, ier, 0);
+    wr(xe, iir, ~0u);
+    (void)rd(xe, iir);
+    wr(xe, iir, ~0u);
+}
+
+/* Masks and clears every display interrupt source so no unowned interrupt can fire and trip irq_storm_off. */
+void xe_display_irq_reset(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int p;
+
+    d->irq_enabled = false;
+    d->irq_vblank_mask = 0;
+    d->irq_hpd_pending = 0;
+    if (!d->hw_ready)
+        return;
+    wr(xe, XD_GEN11_DISPLAY_INT_CTL, 0);
+    for (p = 0; p < XE_MAX_PIPES; p++)
+        de_irq_clear_block(xe, XD_GEN8_DE_PIPE_IMR(p), XD_GEN8_DE_PIPE_IIR(p), XD_GEN8_DE_PIPE_IER(p));
+    de_irq_clear_block(xe, XD_GEN8_DE_PORT_IMR, XD_GEN8_DE_PORT_IIR, XD_GEN8_DE_PORT_IER);
+    de_irq_clear_block(xe, XD_GEN8_DE_MISC_IMR, XD_GEN8_DE_MISC_IIR, XD_GEN8_DE_MISC_IER);
+    de_irq_clear_block(xe, XD_GEN11_DE_HPD_IMR, XD_GEN11_DE_HPD_IIR, XD_GEN11_DE_HPD_IER);
+    de_irq_clear_block(xe, XD_SDEIMR, XD_SDEIIR, XD_SDEIER);
+}
+
+void xe_display_irq_postinstall(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int i, p;
+    u32 sde_bits = 0;
+
+    if (!d->hw_ready)
+        return;
+    d->irq_enabled = true;
+    for (p = 0; p < XE_PORT_COUNT; p++) {
+        if (!d->ports[p].vbt.present)
+            continue;
+        const struct xe_port_desc *pd = &xe_port_descs[p];
+
+        sde_bits |= pd->hpd_ddi == 0xff ? XD_SDE_TC_HOTPLUG_DG2(0) : XD_SDE_DDI_HOTPLUG(pd->hpd_ddi);
+    }
+    if (sde_bits) {
+        wr(xe, XD_SDEIIR, sde_bits);
+        wr(xe, XD_SDEIER, sde_bits);
+        wr(xe, XD_SDEIMR, ~sde_bits);
+    }
+    wr(xe, XD_GEN11_DISPLAY_INT_CTL, XD_GEN11_DISPLAY_IRQ_ENABLE);
+    for (i = 0; i < XE_DISPLAY_HEADS; i++)
+        if (d->head[i].active)
+            xe_display_irq_enable_head(xe, i);
+}
+
+void xe_display_irq_enable_head(struct xe_device *xe, unsigned int head)
+{
+    struct xe_display *d = &xe->display;
+    const u32 bits = XD_GEN8_PIPE_VBLANK | XD_GEN9_PIPE_PLANE1_FLIP_DONE;
+    unsigned int pipe;
+
+    if (!d->hw_ready || !d->irq_enabled || head >= XE_DISPLAY_HEADS || !d->head[head].active)
+        return;
+    pipe = d->head[head].pipe;
+    wr(xe, XD_GEN8_DE_PIPE_IIR(pipe), bits);
+    wr(xe, XD_GEN8_DE_PIPE_IER(pipe), bits);
+    wr(xe, XD_GEN8_DE_PIPE_IMR(pipe), ~bits);
+    d->irq_vblank_mask |= 1u << head;
+}
+
+void xe_display_irq_disable_head(struct xe_device *xe, unsigned int head)
+{
+    struct xe_display *d = &xe->display;
+    unsigned int pipe;
+
+    if (!d->hw_ready || head >= XE_DISPLAY_HEADS)
+        return;
+    pipe = d->head[head].pipe;
+    d->irq_vblank_mask &= ~(1u << head);
+    de_irq_clear_block(xe, XD_GEN8_DE_PIPE_IMR(pipe), XD_GEN8_DE_PIPE_IIR(pipe), XD_GEN8_DE_PIPE_IER(pipe));
+}
+
+/* Handles DISPLAY_IRQ (bit 16 of GFX_MSTR_IRQ) inside dg1_irq_service(). Never blocks; only invokes irq_cb
+ * (which schedules a thread_call) for owned heads. Returns true if any display interrupt bit was serviced. */
+bool xe_display_irq_handle(struct xe_device *xe)
+{
+    struct xe_display *d = &xe->display;
+    u32 ctl, vblank_heads = 0, flip_heads = 0;
+    bool handled = false, hpd = false;
+    unsigned int i;
+
+    if (!d->hw_ready || !d->irq_enabled)
+        return false;
+    ctl = rd(xe, XD_GEN11_DISPLAY_INT_CTL);
+    if (!ctl || ctl == ~0u)
+        return false;
+    wr(xe, XD_GEN11_DISPLAY_INT_CTL, ctl & ~XD_GEN11_DISPLAY_IRQ_ENABLE);
+    for (i = 0; i < XE_DISPLAY_HEADS; i++) {
+        const struct xe_display_head *h = &d->head[i];
+        u32 iir;
+
+        if (!(ctl & XD_GEN8_DE_PIPE_IRQ(h->pipe)))
+            continue;
+        iir = rd(xe, XD_GEN8_DE_PIPE_IIR(h->pipe));
+        if (iir && iir != ~0u) {
+            wr(xe, XD_GEN8_DE_PIPE_IIR(h->pipe), iir);
+            handled = true;
+            if (h->active && (iir & XD_GEN8_PIPE_VBLANK)) {
+                d->irq_vblank[i]++;
+                d->irq_vblank_us[i] = xe_os_time_us();
+                vblank_heads |= 1u << i;
+            }
+            if (h->active && (iir & XD_GEN9_PIPE_PLANE1_FLIP_DONE)) {
+                d->irq_flip[i]++;
+                flip_heads |= 1u << i;
+            }
         }
     }
+    if (ctl & XD_GEN8_DE_PCH_IRQ) {
+        const u32 sde = rd(xe, XD_SDEIIR);
+        if (sde && sde != ~0u) {
+            wr(xe, XD_SDEIIR, sde);
+            handled = true;
+            d->irq_hpd++;
+            d->irq_hpd_pending |= sde;
+            hpd = true;
+        }
+    }
+    if (ctl & XD_GEN8_DE_PORT_IRQ) {
+        const u32 piir = rd(xe, XD_GEN8_DE_PORT_IIR);
+        if (piir && piir != ~0u) { wr(xe, XD_GEN8_DE_PORT_IIR, piir); handled = true; }
+    }
+    if (ctl & XD_GEN8_DE_MISC_IRQ) {
+        const u32 miir = rd(xe, XD_GEN8_DE_MISC_IIR);
+        if (miir && miir != ~0u) { wr(xe, XD_GEN8_DE_MISC_IIR, miir); handled = true; }
+    }
+    if (ctl & XD_GEN11_DE_HPD_IRQ) {
+        const u32 hiir = rd(xe, XD_GEN11_DE_HPD_IIR);
+        if (hiir && hiir != ~0u) { wr(xe, XD_GEN11_DE_HPD_IIR, hiir); handled = true; hpd = true; }
+    }
+    wr(xe, XD_GEN11_DISPLAY_INT_CTL, XD_GEN11_DISPLAY_IRQ_ENABLE);
+    if ((vblank_heads || flip_heads || hpd) && d->irq_cb)
+        d->irq_cb(d->irq_ctx, vblank_heads, flip_heads, hpd);
+    return handled;
 }
 
 /*
@@ -2297,6 +2539,10 @@ int xe_display_resume(struct xe_device *xe, const struct xe_display_resume *head
         d->last_error = ret;
         xe_err(xe, "display: the engine did not come up again after the sleep (error %d)", -ret);
         return ret;
+    }
+    if (xe_irq_armed(xe)) {
+        xe_display_irq_reset(xe);
+        xe_display_irq_postinstall(xe);
     }
     for (i = 0; i < XE_DISPLAY_HEADS; i++) {
         const struct xe_display_resume *r = &heads[i];
@@ -2349,6 +2595,10 @@ int xe_display_init(struct xe_device *xe)
         return ret;
     }
     (void)xe_display_read_vbt(xe);
+    if (xe_irq_armed(xe)) {
+        xe_display_irq_reset(xe);
+        xe_display_irq_postinstall(xe);
+    }
     xe_info(xe, "display: engine up: core clock %u kHz, configuration table %s", d->cdclk,
             d->vbt_valid ? "read from the card's flash" : "not found");
     return 0;

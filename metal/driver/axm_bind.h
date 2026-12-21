@@ -478,7 +478,7 @@ enum { AXM_STEP_CONSTANT = 0, AXM_STEP_PER_VERTEX = 1, AXM_STEP_PER_INSTANCE = 2
 
 struct axm_vertex_in {          /* a Metal vertex descriptor */
     struct { uint8_t format; uint8_t buffer; uint32_t offset; } attr[AXM_VERTEX_SLOTS];     /* format 0: not used */
-    struct { uint32_t stride; uint8_t step; uint32_t rate; } layout[AXM_VERTEX_SLOTS];
+    struct { uint32_t stride; uint8_t step; bool dynamic; uint32_t rate; } layout[AXM_VERTEX_SLOTS];
 };
 
 struct axm_vertex_table {
@@ -547,7 +547,7 @@ static inline int axm_vertex_build(const struct axm_vertex_in *in, uint32_t read
             snprintf(err, errlen, "buffer %u has a step function that is not in this driver (tessellation's)", b);
             return -1;
         }
-        if (in->layout[b].step != AXM_STEP_CONSTANT && !in->layout[b].stride) {
+        if (in->layout[b].step != AXM_STEP_CONSTANT && !in->layout[b].stride && !in->layout[b].dynamic) {
             snprintf(err, errlen, "buffer %u has vertex data and no stride", b);
             return -1;
         }

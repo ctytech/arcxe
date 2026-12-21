@@ -100,13 +100,13 @@ static u32 emit_pipe_control(u32 *dw, u32 i, u32 bit_group_0, u32 bit_group_1, u
     return i;
 }
 
-static u32 emit_pipe_invalidate(bool invalidate_tlb, u32 *dw, u32 i)
+static u32 emit_pipe_invalidate(bool invalidate_tlb, bool compute, u32 *dw, u32 i)
 {
     u32 flags = PIPE_CONTROL_CS_STALL |
                 PIPE_CONTROL_COMMAND_CACHE_INVALIDATE |
                 PIPE_CONTROL_INSTRUCTION_CACHE_INVALIDATE |
                 PIPE_CONTROL_TEXTURE_CACHE_INVALIDATE |
-                PIPE_CONTROL_VF_CACHE_INVALIDATE |
+                (compute ? 0 : PIPE_CONTROL_VF_CACHE_INVALIDATE) |
                 PIPE_CONTROL_CONST_CACHE_INVALIDATE |
                 PIPE_CONTROL_STATE_CACHE_INVALIDATE |
                 PIPE_CONTROL_QW_WRITE |
@@ -117,12 +117,12 @@ static u32 emit_pipe_invalidate(bool invalidate_tlb, u32 *dw, u32 i)
     return emit_pipe_control(dw, i, 0, flags, LRC_PPHWSP_SCRATCH_ADDR, 0);
 }
 
-static u32 emit_render_cache_flush(u32 *dw, u32 i)
+static u32 emit_render_cache_flush(bool compute, u32 *dw, u32 i)
 {
     const u32 flags = PIPE_CONTROL_CS_STALL |
-                      PIPE_CONTROL_TILE_CACHE_FLUSH |
-                      PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH |
-                      PIPE_CONTROL_DEPTH_CACHE_FLUSH |
+                      (compute ? 0 : (PIPE_CONTROL_TILE_CACHE_FLUSH |
+                                      PIPE_CONTROL_RENDER_TARGET_CACHE_FLUSH |
+                                      PIPE_CONTROL_DEPTH_CACHE_FLUSH)) |
                       PIPE_CONTROL_DC_FLUSH_ENABLE |
                       PIPE_CONTROL_FLUSH_ENABLE;
 
@@ -177,9 +177,10 @@ static void emit_lrc_regs(struct xe_device *xe, struct xe_exec_queue *q)
 
 /*
  * __emit_job_gen12_simple: for engines that need nothing special (no 3D pipeline, no auxiliary table). With page
- * tables of its own the context's translations are invalidated first (Linux: job->ring_ops_flush_tlb).
+ * tables of its own the context's translations are invalidated when new mappings were bound since its last job
+ * (Linux: job->ring_ops_flush_tlb).
  */
-static void emit_job_simple(struct xe_exec_queue *q, u64 batch_addr, u32 seqno)
+static void emit_job_simple(struct xe_exec_queue *q, u64 batch_addr, u32 seqno, bool flush_tlb)
 {
     struct xe_lrc *lrc = &q->lrc;
     const u32 ppgtt_flag = q->vm ? BIT(8) : 0;
@@ -190,7 +191,7 @@ static void emit_job_simple(struct xe_exec_queue *q, u64 batch_addr, u32 seqno)
 
     i = emit_copy_timestamp(lrc, dw, i);
 
-    if (q->vm) {
+    if (q->vm && flush_tlb) {
         dw[i++] = preparser_disable(true);
         i = emit_flush_imm_ggtt(xe_lrc_start_seqno_ggtt_addr(lrc), seqno, invalidate, dw, i);
         dw[i++] = preparser_disable(false);
@@ -255,13 +256,17 @@ void xe_ring_ops_emit_job(struct xe_device *xe, struct xe_exec_queue *q, u64 bat
 {
     struct xe_lrc *lrc = &q->lrc;
     const u32 ppgtt_flag = q->vm ? BIT(8) : 0;
+    const bool flush_tlb = !q->vm || q->last_bind_gen != q->vm->bind_gen;
     u32 dw[MAX_JOB_SIZE_DW], i = 0;
+
+    if (q->vm)
+        q->last_bind_gen = q->vm->bind_gen;
 
     emit_lrc_regs(xe, q);
 
-    /* emit_job_gen12_copy; a context could only be made for the render and the copy engine (xe_lrc.c) */
-    if (q->hwe->class != XE_ENGINE_CLASS_RENDER) {
-        emit_job_simple(q, batch_addr, seqno);
+    /* emit_job_gen12_copy; CCS shares the render pipeline's PIPE_CONTROL path (__emit_job_gen12_render_compute). */
+    if (q->hwe->class != XE_ENGINE_CLASS_RENDER && q->hwe->class != XE_ENGINE_CLASS_COMPUTE) {
+        emit_job_simple(q, batch_addr, seqno, flush_tlb);
         return;
     }
 
@@ -279,17 +284,23 @@ void xe_ring_ops_emit_job(struct xe_device *xe, struct xe_exec_queue *q, u64 bat
         return;
     }
 
+    const bool compute = q->hwe->class == XE_ENGINE_CLASS_COMPUTE;
+
     i = emit_copy_timestamp(lrc, dw, i);
 
-    dw[i++] = preparser_disable(true);
-    i = emit_pipe_invalidate(true, dw, i);
-    dw[i++] = preparser_disable(false);
+    if (flush_tlb) {
+        dw[i++] = preparser_disable(true);
+        i = emit_pipe_invalidate(true, compute, dw, i);
+        dw[i++] = preparser_disable(false);
+    } else {
+        i = emit_pipe_invalidate(false, compute, dw, i);
+    }
 
     i = emit_store_imm_ggtt(xe_lrc_start_seqno_ggtt_addr(lrc), seqno, dw, i);
 
     i = emit_bb_start(batch_addr, ppgtt_flag, dw, i);
 
-    i = emit_render_cache_flush(dw, i);
+    i = emit_render_cache_flush(compute, dw, i);
 
     i = emit_pipe_imm_ggtt(xe_lrc_seqno_ggtt_addr(lrc), seqno, dw, i);
 

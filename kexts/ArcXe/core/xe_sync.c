@@ -416,22 +416,66 @@ static int syncobj_points_get(struct xe_device *xe, struct xe_file *xef, u64 use
 static int syncobj_array_wait(struct xe_device *xe, struct xe_file *xef, u64 user_handles, u64 user_points,
                               u32 count, u32 flags, s64 timeout_nsec, u32 *first_signaled)
 {
-    struct xe_syncobj **objs;
-    u64 *points;
+    u32 handles_s[XE_SYNC_STACK_MAX];
+    struct xe_syncobj *objs_s[XE_SYNC_STACK_MAX];
+    u64 points_s[XE_SYNC_STACK_MAX];
+    u32 *handles = NULL;
+    struct xe_syncobj **objs = NULL;
+    u64 *points = NULL;
     u32 i, done = 0, first = ~0u;
     int ret;
 
-    ret = syncobj_array_find(xe, xef, user_handles, count, &objs);
+    if (!count)
+        return -XE_EINVAL;
+    if (count > XE_FILE_MAX_SYNCOBJ_ARRAY)
+        return -XE_ENOMEM;
+    if (count <= XE_SYNC_STACK_MAX) {
+        handles = handles_s;
+        objs = objs_s;
+    } else {
+        handles = xe_os_alloc(xe->os, (size_t)count * sizeof(*handles));
+        objs = xe_os_alloc(xe->os, (size_t)count * sizeof(*objs));
+        if (!handles || !objs) {
+            xe->heap_fail++;
+            ret = -XE_ENOMEM;
+            goto out;
+        }
+    }
+    ret = xe_os_copy_from_user(xe->os, xef->task, user_handles, handles, (size_t)count * sizeof(*handles));
     if (ret)
-        return ret;
-    ret = syncobj_points_get(xe, xef, user_points, count, &points);
-    if (ret)
-        goto out_objs;
+        goto out;
+    for (i = 0; i < count; i++) {
+        objs[i] = xe_handle_lookup(&xef->syncobjs, handles[i]);
+        if (!objs[i]) {
+            ret = -XE_ENOENT;
+            goto out;
+        }
+    }
+    if (handles != handles_s) {
+        xe_os_free(xe->os, handles, (size_t)count * sizeof(*handles));
+        handles = NULL;
+    }
+    if (user_points) {
+        if (count <= XE_SYNC_STACK_MAX) {
+            points = points_s;
+        } else {
+            points = xe_os_alloc(xe->os, (size_t)count * sizeof(*points));
+            if (!points) {
+                xe->heap_fail++;
+                ret = -XE_ENOMEM;
+                goto out;
+            }
+        }
+        ret = xe_os_copy_from_user(xe->os, xef->task, user_points, points, (size_t)count * sizeof(*points));
+        if (ret)
+            goto out;
+    }
 
     for (i = 0; i < count; i++) {
         struct xe_fence *f = objs[i]->fence;
+        const u64 pt = points ? points[i] : 0;
 
-        if (!f || fence_find_point(&f, points[i])) {
+        if (!f || fence_find_point(&f, pt)) {
             /* nothing was put there yet: an error, unless the caller said it will wait for that too */
             if (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE))
                 continue;
@@ -455,9 +499,12 @@ static int syncobj_array_wait(struct xe_device *xe, struct xe_file *xef, u64 use
     }
 
 out:
-    xe_os_free(xe->os, points, (size_t)count * sizeof(*points));
-out_objs:
-    xe_os_free(xe->os, objs, (size_t)count * sizeof(*objs));
+    if (handles && handles != handles_s)
+        xe_os_free(xe->os, handles, (size_t)count * sizeof(*handles));
+    if (points && points != points_s)
+        xe_os_free(xe->os, points, (size_t)count * sizeof(*points));
+    if (objs && objs != objs_s)
+        xe_os_free(xe->os, objs, (size_t)count * sizeof(*objs));
     return ret;
 }
 
@@ -719,7 +766,7 @@ int xe_syncobj_transfer_ioctl(struct xe_device *xe, struct xe_file *xef, void *a
 
 /* --- the sync list of an exec or a bind ---------------------------------------------------------------------- */
 
-void xe_sync_free(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count)
+void xe_sync_free_buf(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count, struct xe_sync_entry *stack_buf)
 {
     u32 i;
 
@@ -729,7 +776,13 @@ void xe_sync_free(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count)
         xe_fence_put(xe, syncs[i].fence);
         xe_fence_put(xe, syncs[i].chain);
     }
-    xe_os_free(xe->os, syncs, (size_t)count * sizeof(*syncs));
+    if (syncs != stack_buf)
+        xe_os_free(xe->os, syncs, (size_t)count * sizeof(*syncs));
+}
+
+void xe_sync_free(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count)
+{
+    xe_sync_free_buf(xe, syncs, count, NULL);
 }
 
 /*
@@ -738,9 +791,12 @@ void xe_sync_free(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count)
  * of a timeline, which the timeline must have reached. An entry with it names where the call's own fence goes: a
  * sync object, or a new point of a timeline. The entries are good for this call only.
  */
-int xe_sync_parse(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32 count, struct xe_sync_entry **out)
+int xe_sync_parse_buf(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32 count,
+                      struct xe_sync_entry *stack_buf, u32 stack_cap, struct xe_sync_entry **out)
 {
+    struct drm_xe_sync in_s[XE_SYNC_STACK_MAX];
     struct xe_sync_entry *syncs;
+    bool batched = false;
     u32 i;
     int ret = 0;
 
@@ -749,19 +805,36 @@ int xe_sync_parse(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32
         return 0;
     if (count > XE_FILE_MAX_SYNCS)
         return -XE_EINVAL;
-    syncs = xe_os_alloc(xe->os, (size_t)count * sizeof(*syncs));
-    if (!syncs) {
-        xe->heap_fail++;
-        return -XE_ENOMEM;
+    if (stack_buf && count <= stack_cap) {
+        syncs = stack_buf;
+        memset(syncs, 0, (size_t)count * sizeof(*syncs));
+    } else {
+        syncs = xe_os_alloc(xe->os, (size_t)count * sizeof(*syncs));
+        if (!syncs) {
+            xe->heap_fail++;
+            return -XE_ENOMEM;
+        }
+    }
+    if (count <= XE_SYNC_STACK_MAX) {
+        ret = xe_os_copy_from_user(xe->os, xef->task, user_syncs, in_s, (size_t)count * sizeof(in_s[0]));
+        if (ret) {
+            xe_sync_free_buf(xe, syncs, count, stack_buf);
+            return ret;
+        }
+        batched = true;
     }
     for (i = 0; i < count && !ret; i++) {
         struct xe_sync_entry *e = &syncs[i];
         struct drm_xe_sync in;
         struct xe_fence *f;
 
-        ret = xe_os_copy_from_user(xe->os, xef->task, user_syncs + (u64)i * sizeof(in), &in, sizeof(in));
-        if (ret)
-            break;
+        if (batched) {
+            in = in_s[i];
+        } else {
+            ret = xe_os_copy_from_user(xe->os, xef->task, user_syncs + (u64)i * sizeof(in), &in, sizeof(in));
+            if (ret)
+                break;
+        }
         if ((in.flags & ~(u32)DRM_XE_SYNC_FLAG_SIGNAL) || in.reserved[0] || in.reserved[1]) {
             ret = -XE_EINVAL;
             break;
@@ -809,11 +882,16 @@ int xe_sync_parse(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32
         }
     }
     if (ret) {
-        xe_sync_free(xe, syncs, count);
+        xe_sync_free_buf(xe, syncs, count, stack_buf);
         return ret;
     }
     *out = syncs;
     return 0;
+}
+
+int xe_sync_parse(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32 count, struct xe_sync_entry **out)
+{
+    return xe_sync_parse_buf(xe, xef, user_syncs, count, NULL, 0, out);
 }
 
 /* Is there something on the list the call must wait for that has not finished? */

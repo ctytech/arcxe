@@ -1675,4 +1675,103 @@ static void test_hotplug_decide(void)
     }
 }
 
+static struct {
+    u32 calls, vbl, flip, hpd;
+} g_test_disp_irq;
+
+static void test_disp_irq_cb(void *ctx, u32 vblank_heads, u32 flip_heads, bool hpd)
+{
+    (void)ctx;
+    g_test_disp_irq.calls++;
+    g_test_disp_irq.vbl |= vblank_heads;
+    g_test_disp_irq.flip |= flip_heads;
+    if (hpd)
+        g_test_disp_irq.hpd++;
+}
+
+/* Wave 1: display sleep/wake, display IRQs (VBlank/Flip/HPD), Tile4 scanout & 10-bit plane format. */
+static void test_display_sleep_irq_tile4(void)
+{
+    struct xe_display_request req = { .port = -1 };
+    struct xe_display_resume saved[XE_DISPLAY_HEADS];
+    struct xe_device xe;
+    struct xe_bo *bo = NULL;
+    u8 vbt[DISP_VBT_MAX];
+    struct xe_os *os = disp_up(&xe, vbt, true, true);
+    struct xe_display *d = &xe.display;
+    u32 pipe_ctl, stride, w, h;
+    int slot;
+
+    if (!os)
+        return;
+    memset(&g_test_disp_irq, 0, sizeof(g_test_disp_irq));
+    CHECK(xe_display_init(&xe) == 0 && xe_display_detect(&xe) == 1);
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].active);
+
+    /* Display IRQ enable & handling: VBlank + Flip-Done + HPD, no foreign count, no storm. */
+    d->irq_cb = test_disp_irq_cb;
+    d->irq_ctx = NULL;
+    xe_display_irq_reset(&xe);
+    CHECK(!d->irq_enabled && !d->irq_hpd_pending);
+    xe_display_irq_postinstall(&xe);
+    CHECK(d->irq_enabled && (mock_peek32(os, XD_GEN11_DISPLAY_INT_CTL) & XD_GEN11_DISPLAY_IRQ_ENABLE));
+    CHECK((mock_peek32(os, XD_GEN8_DE_PIPE_IER(0)) & (XD_GEN8_PIPE_VBLANK | XD_GEN9_PIPE_PLANE1_FLIP_DONE)) ==
+          (XD_GEN8_PIPE_VBLANK | XD_GEN9_PIPE_PLANE1_FLIP_DONE));
+    CHECK((mock_peek32(os, XD_GEN8_DE_PIPE_IMR(0)) & (XD_GEN8_PIPE_VBLANK | XD_GEN9_PIPE_PLANE1_FLIP_DONE)) == 0);
+    mock_poke32(os, XD_GEN11_DISPLAY_INT_CTL,
+                XD_GEN11_DISPLAY_IRQ_ENABLE | XD_GEN8_DE_PIPE_IRQ(0) | XD_GEN8_DE_PCH_IRQ);
+    mock_poke32(os, XD_GEN8_DE_PIPE_IIR(0), XD_GEN8_PIPE_VBLANK | XD_GEN9_PIPE_PLANE1_FLIP_DONE);
+    mock_poke32(os, XD_SDEIIR, XD_SDE_DDI_HOTPLUG(1));
+    CHECK(xe_display_irq_handle(&xe));
+    CHECK(d->irq_vblank[0] == 1 && d->irq_flip[0] == 1 && d->irq_hpd == 1);
+    CHECK(g_test_disp_irq.calls == 1 && g_test_disp_irq.vbl == 1 && g_test_disp_irq.flip == 1 &&
+          g_test_disp_irq.hpd == 1);
+    CHECK(!xe.irq.foreign && !xe.irq.storm);
+
+    /* Display sleep/wake & preserve across xe_display_suspend() while asleep. */
+    CHECK(xe_display_head_power(&xe, 0, false) == 0);
+    CHECK(d->head[0].asleep && !d->head[0].active && d->head[0].sleep_saved.lit);
+    xe_display_suspend(&xe, saved);
+    CHECK(saved[0].lit && saved[0].req.port == d->head[0].sleep_saved.req.port);
+    CHECK(xe_display_head_power(&xe, 0, true) == 0);
+    CHECK(!d->head[0].asleep && d->head[0].active);
+
+    /* Tile4 scanout pin alignment & PLANE_CTL/PLANE_STRIDE programming; unflip restores linear. */
+    w = d->head[0].fb.width;
+    h = d->head[0].fb.height;
+    stride = (w * 4u + 127u) & ~127u;
+    CHECK(xe_bo_create(&xe, ALIGN((u64)stride * h, (u64)SZ_64K), XE_BO_FLAG_VRAM, &bo) == 0 && bo != NULL);
+    if (bo) {
+        CHECK(xe_display_scanout_pin_tiled(&xe, bo, 0, w, h, w * 4u + 64u, 1) == -XE_EINVAL);
+        slot = xe_display_scanout_pin_tiled(&xe, bo, 0, w, h, stride, 1);
+        CHECK(slot >= 0);
+        if (slot >= 0) {
+            CHECK(xe_display_flip(&xe, 0, (u32)slot) == 0);
+            CHECK(d->head[0].flip_tiled);
+            pipe_ctl = mock_peek32(os, XD_PLANE_CTL(0));
+            CHECK((pipe_ctl & XD_PLANE_CTL_TILED_MASK) == XD_PLANE_CTL_TILED_4);
+            CHECK(mock_peek32(os, XD_PLANE_STRIDE(0)) == stride / 128u);
+            xe_display_unflip(&xe, 0, false);
+            CHECK(!d->head[0].flip_tiled);
+            pipe_ctl = mock_peek32(os, XD_PLANE_CTL(0));
+            CHECK((pipe_ctl & XD_PLANE_CTL_TILED_MASK) == XD_PLANE_CTL_TILED_LINEAR);
+            xe_display_scanout_unpin(&xe, (u32)slot);
+        }
+        xe_bo_put(&xe, bo);
+    }
+
+    /* 10-bit link modeset keeps XRGB_8888 plane format by default, and selects XRGB_2101010 when fb_10bit is set. */
+    req = (struct xe_display_request){ .port = -1, .bpc = 10 };
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0 && d->head[0].bpc == 10);
+    CHECK((mock_peek32(os, XD_PLANE_CTL(0)) & XD_PLANE_CTL_FORMAT_MASK) == XD_PLANE_CTL_FORMAT_XRGB_8888);
+    CHECK((mock_peek32(os, XD_PIPE_MISC(0)) & XD_PIPE_MISC_BPC_10) == XD_PIPE_MISC_BPC_10);
+    d->head[0].fb_10bit = true;
+    CHECK(xe_display_modeset(&xe, 0, &req) == 0);
+    CHECK((mock_peek32(os, XD_PLANE_CTL(0)) & XD_PLANE_CTL_FORMAT_MASK) == XD_PLANE_CTL_FORMAT_XRGB_2101010);
+    d->head[0].fb_10bit = false;
+
+    d->irq_cb = NULL;
+    disp_down(&xe, os);
+}
+
 #endif

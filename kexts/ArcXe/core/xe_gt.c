@@ -2333,6 +2333,125 @@ void xe_gt_user_info_init(struct xe_device *xe)
 }
 
 /*
+ * Bring up CCS0 in mode 1 (all present compute slices assigned to CCS0) after level 8.
+ * Mirrors xe_media.c: on failure, tears down cleanly and returns the error without failing device bring-up.
+ */
+int xe_gt_compute_init(struct xe_device *xe)
+{
+    struct xe_hw_engine *ccs0 = &xe->gt.hw_engines[XE_HW_ENGINE_CCS0];
+    struct xe_bo *batch = NULL, *target = NULL;
+    struct xe_exec_queue *q = NULL;
+    const u32 magic = 0xc05e0001u ^ ((u32)xe_os_time_us() & 0xffffu);
+    const u32 timeout_ms = xe->opt.batch_timeout_ms ? xe->opt.batch_timeout_ms : BATCH_TIMEOUT_MS;
+    const u32 failures_before = xe->guc.ct.fast_req_failures;
+    const u32 irq_before = ccs0->irq_user;
+    u32 checked = 0, mismatches = 0, seqno = 0, *cs;
+    bool fw_held = false;
+    int ret = 0;
+
+    xe->gt.ccs_offered = false;
+    if (!xe->serving || !xe_irq_armed(xe) || xe->opt.only_rcs || !ccs0->name)
+        return 0;
+
+    ret = xe_gt_fw_get(xe);
+    if (ret)
+        return ret;
+    fw_held = true;
+
+    xe_gt_ccs_mode_apply(xe);
+    ret = xe_hw_engine_init(xe, ccs0);
+    if (ret) {
+        xe_err(xe, "compute: ccs0 init failed (error %d)", -ret);
+        goto fail;
+    }
+    mismatches = xe_reg_sr_verify(xe, &ccs0->reg_sr, ccs0->name, &checked);
+    if (mismatches)
+        xe_info(xe, "compute: ccs0 register check reported %u/%u mismatch(es)", mismatches, checked);
+    xe_reg_sr_apply_whitelist(xe, ccs0);
+    xe_irq_enable_hwe(xe);
+    xe_wa_process_lrc(ccs0);
+    xe_tuning_process_lrc(ccs0);
+    ret = xe_gt_record_class_lrc(xe, ccs0);
+    if (ret) {
+        xe_err(xe, "compute: ccs0 default context image recording failed (error %d)", -ret);
+        goto fail;
+    }
+    xe_gt_fw_put(xe);
+    fw_held = false;
+
+    /* Self-test batch via global GTT: MI_STORE_DATA_IMM + MI_BATCH_BUFFER_END, verify result and user IRQ. */
+    ret = xe_bo_create(xe, SZ_4K, XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT, &batch);
+    if (!ret)
+        ret = xe_bo_create(xe, SZ_4K, XE_BO_FLAG_SYSTEM | XE_BO_FLAG_GGTT, &target);
+    if (ret)
+        goto fail;
+    cs = batch->vaddr;
+    *cs++ = MI_STORE_DATA_IMM | MI_SDI_GGTT | MI_SDI_NUM_DW(1);
+    *cs++ = target->ggtt;
+    *cs++ = 0;
+    *cs++ = magic;
+    *cs++ = MI_BATCH_BUFFER_END;
+
+    ret = xe_exec_queue_create(xe, ccs0, NULL, EXEC_QUEUE_FLAG_KERNEL, &q);
+    if (ret)
+        goto fail;
+    ret = xe_gt_fw_get(xe);
+    if (ret)
+        goto fail;
+    fw_held = true;
+    ret = xe_guc_submit_register(xe, q);
+    if (!ret) {
+        seqno = q->lrc.next_seqno++;
+        xe_ring_ops_emit_job(xe, q, batch->ggtt, seqno);
+        ret = xe_guc_submit_exec_queue(xe, q);
+    }
+    if (!ret)
+        ret = xe_guc_submit_job_wait(xe, q, seqno, failures_before, timeout_ms);
+    xe_gt_fw_put(xe);
+    fw_held = false;
+
+    if (!ret && *(const volatile u32 *)target->vaddr != magic) {
+        xe_err(xe, "compute: ccs0 self-test wrote %#x, expected %#x", *(const volatile u32 *)target->vaddr, magic);
+        ret = -XE_EIO;
+    }
+    if (!ret && ccs0->irq_user == irq_before) {
+        xe_err(xe, "compute: ccs0 self-test finished without a user interrupt");
+        ret = -XE_EIO;
+    }
+    if (ret)
+        goto fail;
+
+    xe_gt_exec_queue_release(xe, q);
+    xe_bo_put(xe, target);
+    xe_bo_put(xe, batch);
+    xe->gt.ccs_offered = true;
+    xe_info(xe, "compute: ccs0 ready in mode 1 (all compute slices assigned to ccs0; %u checked, %u mismatch)",
+            checked, mismatches);
+    return 0;
+
+fail:
+    if (fw_held)
+        xe_gt_fw_put(xe);
+    if (q)
+        xe_gt_exec_queue_release(xe, q);
+    xe_bo_put(xe, target);
+    xe_bo_put(xe, batch);
+    if (xe->gt.default_lrc[XE_ENGINE_CLASS_COMPUTE]) {
+        xe_os_free(xe->os, xe->gt.default_lrc[XE_ENGINE_CLASS_COMPUTE], xe_gt_lrc_size(XE_ENGINE_CLASS_COMPUTE));
+        xe->gt.default_lrc[XE_ENGINE_CLASS_COMPUTE] = NULL;
+    }
+    if (ccs0->ring_enabled)
+        xe_hw_engine_fini(xe, ccs0);
+    if (!xe->wedged && !xe_gt_fw_get(xe)) {
+        xe_irq_enable_hwe(xe);
+        xe_mmio_write32(xe, CCS_RSVD_INTR_ENABLE, 0);
+        xe_mmio_write32(xe, CCS0_CCS1_INTR_MASK, ~0u);
+        xe_gt_fw_put(xe);
+    }
+    return ret;
+}
+
+/*
  * Everything this file set up, in reverse: the contexts while the GuC can still be asked to give them back, then
  * the GuC is stopped, and only then do the engines lose their status pages. The GuC's own memory is freed by
  * xe_guc_fini, after this.

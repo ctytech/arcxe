@@ -73,6 +73,7 @@ int xe_vm_create(struct xe_device *xe, u32 flags, struct xe_vm **out)
         return -XE_ENOMEM;
     }
     vm->flags = flags;
+    vm->bind_gen = 1;
 
     if (flags & XE_VM_FLAG_SCRATCH_PAGE) {
         /* xe_vm_create_scratch: one table per level from the largest huge entry up to below the root */
@@ -179,6 +180,7 @@ int xe_vm_bind_pat(struct xe_device *xe, struct xe_vm *vm, u64 addr, struct xe_b
     else
         vm->vmas = vma;
     vm->nvmas++;
+    vm->bind_gen++;
     if (bo) {
         xe_bo_get(bo);
         bo->vmas++;
@@ -201,72 +203,102 @@ int xe_vm_bind_pat(struct xe_device *xe, struct xe_vm *vm, u64 addr, struct xe_b
 }
 
 /*
- * Takes every mapping that lies in [addr, end) out of the address space; none may reach across either end. Their
- * entries are emptied, the card is asked once to forget what they covered, together with [inv_lo, inv_hi) if the
- * caller names such a range (page-table entries it replaced to make the cut), and only when the card has are the
- * tables that became empty freed and the buffers let go.
+ * Accumulator for unmaps/splits performed in a single VM_BIND call (or standalone unbind), so the card is sent a
+ * single GuC TLB invalidation covering the union of all modified ranges before any freed tables or buffers return.
  */
-static int vm_remove_range(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 end, u64 inv_lo, u64 inv_hi)
-{
-    struct xe_vma **slot, *vma, *gone = NULL, **gone_tail = &gone;
-    struct xe_pt *dead = NULL, *pt;
-    int ret;
+struct vm_inval_batch {
+    struct xe_vma *gone, **gone_tail;
+    struct xe_pt *dead;
+    u64 inv_lo, inv_hi;
+};
 
+static void vm_batch_init(struct vm_inval_batch *b)
+{
+    b->gone = NULL;
+    b->gone_tail = &b->gone;
+    b->dead = NULL;
+    b->inv_lo = ~0ull;
+    b->inv_hi = 0;
+}
+
+/*
+ * Takes every mapping that lies in [addr, end) out of the address space; none may reach across either end. Their
+ * entries are emptied and queued onto `b` together with [inv_lo, inv_hi) if the caller names such a range
+ * (page-table entries it replaced to make the cut). The caller must flush `b` (vm_flush_batch) before dropping
+ * any buffers or signalling fences.
+ */
+static void vm_collect_range(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 end, u64 inv_lo, u64 inv_hi,
+                             struct vm_inval_batch *b)
+{
+    struct xe_vma **slot, *vma;
+
+    if (inv_lo < b->inv_lo)
+        b->inv_lo = inv_lo;
+    if (inv_hi > b->inv_hi)
+        b->inv_hi = inv_hi;
     for (slot = &vm->vmas; *slot && (*slot)->start < addr; slot = &(*slot)->next)
         ;
     while ((vma = *slot) && vma->start < end) {
-        xe_pt_unbind(xe, vm, vma->start, vma->end, &dead);
-        if (vma->start < inv_lo)
-            inv_lo = vma->start;
-        if (vma->end > inv_hi)
-            inv_hi = vma->end;
+        xe_pt_unbind(xe, vm, vma->start, vma->end, &b->dead);
+        if (vma->start < b->inv_lo)
+            b->inv_lo = vma->start;
+        if (vma->end > b->inv_hi)
+            b->inv_hi = vma->end;
         *slot = vma->next;
         vma->next = NULL;
         vm->nvmas--;
-        *gone_tail = vma;
-        gone_tail = &vma->next;
+        *b->gone_tail = vma;
+        b->gone_tail = &vma->next;
     }
-    if (!gone)
+}
+
+static int vm_flush_batch(struct xe_device *xe, struct xe_vm *vm, struct vm_inval_batch *b)
+{
+    struct xe_vma *vma;
+    struct xe_pt *pt;
+    int ret;
+
+    if (!b->gone && !b->dead && b->inv_lo >= b->inv_hi)
         return 0;
 
-    ret = vm_invalidate(xe, vm, inv_lo, inv_hi);
+    ret = vm_invalidate(xe, vm, b->inv_lo, b->inv_hi);
     if (ret) {
         /*
          * The card may still translate through what was just removed. Neither the tables nor the buffers may be
          * reused while that is so: they stay allocated until the address space itself goes.
          */
         xe_err(xe, "the card did not confirm dropping what it cached of [%#llx, %#llx) (error %d): its tables and "
-               "memory stay allocated", (unsigned long long)inv_lo, (unsigned long long)inv_hi, -ret);
-        while ((vma = gone)) {
-            gone = vma->next;
+               "memory stay allocated", (unsigned long long)b->inv_lo, (unsigned long long)b->inv_hi, -ret);
+        while ((vma = b->gone)) {
+            b->gone = vma->next;
             vma->next = vm->zombie_vmas;
             vm->zombie_vmas = vma;
             vm->leaked++;
         }
-        while (dead) {
-            pt = dead;
-            dead = pt->next;
+        while ((pt = b->dead)) {
+            b->dead = pt->next;
             pt->next = vm->zombie_pts;
             vm->zombie_pts = pt;
             vm->leaked++;
         }
+        vm_batch_init(b);
         return ret;
     }
 
-    xe_pt_destroy_list(xe, vm, dead);
-    while ((vma = gone)) {
-        gone = vma->next;
+    xe_pt_destroy_list(xe, vm, b->dead);
+    while ((vma = b->gone)) {
+        b->gone = vma->next;
         if (vma->bo) {
             vma->bo->vmas--;
             xe_bo_put(xe, vma->bo);
         }
         xe_os_free(xe->os, vma, sizeof(*vma));
     }
+    vm_batch_init(b);
     return 0;
 }
 
-/* Removes the mapping that is exactly [addr, addr + size). */
-int xe_vm_unbind(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 size)
+static int vm_unbind_batch(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 size, struct vm_inval_batch *b)
 {
     const struct xe_vma *vma;
 
@@ -276,7 +308,21 @@ int xe_vm_unbind(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 size)
         ;
     if (!vma || vma->start != addr || vma->end - vma->start != size)
         return -XE_ENOENT;
-    return vm_remove_range(xe, vm, addr, addr + size, ~0ull, 0);
+    vm_collect_range(xe, vm, addr, addr + size, ~0ull, 0, b);
+    return 0;
+}
+
+/* Removes the mapping that is exactly [addr, addr + size). */
+int xe_vm_unbind(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 size)
+{
+    struct vm_inval_batch b;
+    int ret;
+
+    vm_batch_init(&b);
+    ret = vm_unbind_batch(xe, vm, addr, size, &b);
+    if (ret)
+        return ret;
+    return vm_flush_batch(xe, vm, &b);
 }
 
 /* The mapping that addr lies inside of, with part of it on either side, or NULL. */
@@ -318,7 +364,7 @@ static void vm_split_vma(struct xe_vm *vm, struct xe_vma *vma, u64 addr, struct 
  * the call fails for that or for want of memory. If the card does not confirm that it forgot the range, the range
  * is unmapped all the same and what was in it stays allocated (vm_remove_range).
  */
-int xe_vm_unbind_range(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 range)
+static int vm_unbind_range_batch(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 range, struct vm_inval_batch *b)
 {
     const u64 end = addr + range;
     struct xe_vma *lo, *hi, *spare[2] = { NULL, NULL };
@@ -359,14 +405,24 @@ int xe_vm_unbind_range(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 ran
         vm_split_vma(vm, lo, addr, spare[0]);
     if (hi)
         vm_split_vma(vm, vm_vma_across(vm, end), end, spare[1]);
-    return vm_remove_range(xe, vm, addr, end, inv_lo, inv_hi);
+    vm_collect_range(xe, vm, addr, end, inv_lo, inv_hi, b);
+    return 0;
 }
 
-/*
- * Removes every mapping of bo from the address space (Linux: DRM_XE_VM_BIND_OP_UNMAP_ALL). Returns the first error;
- * mappings after a failed one are still tried, so that as little as possible is left behind.
- */
-int xe_vm_unbind_bo(struct xe_device *xe, struct xe_vm *vm, const struct xe_bo *bo, u32 *removed)
+int xe_vm_unbind_range(struct xe_device *xe, struct xe_vm *vm, u64 addr, u64 range)
+{
+    struct vm_inval_batch b;
+    int ret;
+
+    vm_batch_init(&b);
+    ret = vm_unbind_range_batch(xe, vm, addr, range, &b);
+    if (ret)
+        return ret;
+    return vm_flush_batch(xe, vm, &b);
+}
+
+static int vm_unbind_bo_batch(struct xe_device *xe, struct xe_vm *vm, const struct xe_bo *bo, u32 *removed,
+                              struct vm_inval_batch *b)
 {
     const struct xe_vma *vma;
     u64 from = 0;
@@ -388,12 +444,27 @@ int xe_vm_unbind_bo(struct xe_device *xe, struct xe_vm *vm, const struct xe_bo *
         start = vma->start;
         size = vma->end - vma->start;
         from = vma->end;
-        err = xe_vm_unbind(xe, vm, start, size);
+        err = vm_unbind_batch(xe, vm, start, size, b);
         if (err && !ret)
             ret = err;
         if (!err && removed)
             (*removed)++;
     }
+}
+
+/*
+ * Removes every mapping of bo from the address space (Linux: DRM_XE_VM_BIND_OP_UNMAP_ALL). Returns the first error;
+ * mappings after a failed one are still tried, so that as little as possible is left behind.
+ */
+int xe_vm_unbind_bo(struct xe_device *xe, struct xe_vm *vm, const struct xe_bo *bo, u32 *removed)
+{
+    struct vm_inval_batch b;
+    int ret, flush;
+
+    vm_batch_init(&b);
+    ret = vm_unbind_bo_batch(xe, vm, bo, removed, &b);
+    flush = vm_flush_batch(xe, vm, &b);
+    return ret ? ret : flush;
 }
 
 static void vm_free_vmas(struct xe_device *xe, struct xe_vma *list)
@@ -592,7 +663,9 @@ int xe_vm_bind_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
     const struct drm_xe_vm_bind *args = arg;
     struct drm_xe_vm_bind_op *ops = NULL;
     const struct drm_xe_vm_bind_op *op;
+    struct xe_sync_entry syncs_s[XE_SYNC_STACK_MAX];
     struct xe_sync_entry *syncs = NULL;
+    struct xe_bo *bos_s[8];
     struct xe_bo **bos = NULL;
     struct xe_vm *vm;
     u32 i, done = 0;
@@ -629,11 +702,16 @@ int xe_vm_bind_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
         op = &args->bind;
     }
     if (args->num_binds) {
-        bos = xe_os_alloc(xe->os, (size_t)args->num_binds * sizeof(*bos));
-        if (!bos) {
-            xe->heap_fail++;
-            ret = -XE_ENOMEM;
-            goto out;
+        if (args->num_binds <= ARRAY_SIZE(bos_s)) {
+            bos = bos_s;
+            memset(bos, 0, (size_t)args->num_binds * sizeof(*bos));
+        } else {
+            bos = xe_os_alloc(xe->os, (size_t)args->num_binds * sizeof(*bos));
+            if (!bos) {
+                xe->heap_fail++;
+                ret = -XE_ENOMEM;
+                goto out;
+            }
         }
     }
     for (i = 0; i < args->num_binds; i++) {
@@ -642,7 +720,7 @@ int xe_vm_bind_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
             goto out;
     }
 
-    ret = xe_sync_parse(xe, xef, args->syncs, args->num_syncs, &syncs);
+    ret = xe_sync_parse_buf(xe, xef, args->syncs, args->num_syncs, syncs_s, ARRAY_SIZE(syncs_s), &syncs);
     if (ret)
         goto out;
     if (xe_sync_in_pending(xe, syncs, args->num_syncs)) {
@@ -650,46 +728,56 @@ int xe_vm_bind_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg)
         goto out;
     }
 
-    for (i = 0; i < args->num_binds; i++, done++) {
-        switch (op[i].op) {
-        case DRM_XE_VM_BIND_OP_MAP:
-        case DRM_XE_VM_BIND_OP_MAP_USERPTR:
-            /* what the range held goes first, in part or whole: a MAP replaces */
-            ret = xe_vm_unbind_range(xe, vm, op[i].addr, op[i].range);
-            if (!ret)
-                ret = xe_vm_bind_pat(xe, vm, op[i].addr, bos[i],
-                                     op[i].op == DRM_XE_VM_BIND_OP_MAP ? op[i].obj_offset : 0, op[i].range,
-                                     ((op[i].flags & DRM_XE_VM_BIND_FLAG_READONLY) ? XE_VMA_READ_ONLY : 0) |
-                                     ((op[i].flags & DRM_XE_VM_BIND_FLAG_NULL) ? XE_VMA_NULL : 0) | XE_VMA_LAZY,
-                                     op[i].pat_index);
-            break;
-        case DRM_XE_VM_BIND_OP_UNMAP:
-            ret = xe_vm_unbind_range(xe, vm, op[i].addr, op[i].range);
-            break;
-        default:    /* DRM_XE_VM_BIND_OP_UNMAP_ALL */
-            ret = xe_vm_unbind_bo(xe, vm, bos[i], NULL);
-            break;
+    {
+        struct vm_inval_batch batch;
+
+        vm_batch_init(&batch);
+        for (i = 0; i < args->num_binds; i++, done++) {
+            switch (op[i].op) {
+            case DRM_XE_VM_BIND_OP_MAP:
+            case DRM_XE_VM_BIND_OP_MAP_USERPTR:
+                /* what the range held goes first, in part or whole: a MAP replaces */
+                ret = vm_unbind_range_batch(xe, vm, op[i].addr, op[i].range, &batch);
+                if (!ret)
+                    ret = xe_vm_bind_pat(xe, vm, op[i].addr, bos[i],
+                                         op[i].op == DRM_XE_VM_BIND_OP_MAP ? op[i].obj_offset : 0, op[i].range,
+                                         ((op[i].flags & DRM_XE_VM_BIND_FLAG_READONLY) ? XE_VMA_READ_ONLY : 0) |
+                                         ((op[i].flags & DRM_XE_VM_BIND_FLAG_NULL) ? XE_VMA_NULL : 0) | XE_VMA_LAZY,
+                                         op[i].pat_index);
+                break;
+            case DRM_XE_VM_BIND_OP_UNMAP:
+                ret = vm_unbind_range_batch(xe, vm, op[i].addr, op[i].range, &batch);
+                break;
+            default:    /* DRM_XE_VM_BIND_OP_UNMAP_ALL */
+                ret = vm_unbind_bo_batch(xe, vm, bos[i], NULL, &batch);
+                break;
+            }
+            if (ret)
+                break;
         }
+        if (ret) {
+            /* empty again what this call mapped, and flush the combined invalidation once */
+            while (done--)
+                if (op[done].op == DRM_XE_VM_BIND_OP_MAP || op[done].op == DRM_XE_VM_BIND_OP_MAP_USERPTR)
+                    vm_unbind_range_batch(xe, vm, op[done].addr, op[done].range, &batch);
+            vm_flush_batch(xe, vm, &batch);
+            goto out;
+        }
+        ret = vm_flush_batch(xe, vm, &batch);
         if (ret)
-            break;
-    }
-    if (ret) {
-        /* empty again what this call mapped */
-        while (done--)
-            if (op[done].op == DRM_XE_VM_BIND_OP_MAP || op[done].op == DRM_XE_VM_BIND_OP_MAP_USERPTR)
-                xe_vm_unbind_range(xe, vm, op[done].addr, op[done].range);
-        goto out;
+            goto out;
     }
     xe_sync_signal_out(xe, syncs, args->num_syncs, xe_fence_stub(xe));
 
 out:
-    xe_sync_free(xe, syncs, args->num_syncs);
+    xe_sync_free_buf(xe, syncs, args->num_syncs, syncs_s);
     if (bos) {
         /* a user pointer's pages are the mapping's now, if it was made; this call's hold on them ends */
         for (i = 0; i < args->num_binds; i++)
             if (bos[i] && (bos[i]->flags & XE_BO_FLAG_USERPTR))
                 xe_bo_put(xe, bos[i]);
-        xe_os_free(xe->os, bos, (size_t)args->num_binds * sizeof(*bos));
+        if (bos != bos_s)
+            xe_os_free(xe->os, bos, (size_t)args->num_binds * sizeof(*bos));
     }
     if (ops)
         xe_os_free(xe->os, ops, (size_t)args->num_binds * sizeof(*ops));

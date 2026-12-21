@@ -1134,6 +1134,23 @@ static void test_client_calls(void)
             ops[1] = (struct drm_xe_vm_bind_op){ .obj = hs, .op = DRM_XE_VM_BIND_OP_UNMAP_ALL };
             b.num_binds = 2;
             CHECK(UCALL(f, DRM_IOCTL_XE_VM_BIND, b) == 0 && v->nvmas == 2);
+            /* four separate UNMAP ops in one VM_BIND call must issue exactly one TLB invalidation */
+            {
+                struct drm_xe_vm_bind_op bops[4];
+                const int range_before = os->ct_range_invalidations;
+                const u64 inv_before = v->invalidations;
+
+                memset(bops, 0, sizeof(bops));
+                for (int k = 0; k < 4; k++)
+                    bops[k] = (struct drm_xe_vm_bind_op){ .obj = hs, .addr = L6_SYNC + (u64)k * SZ_64K, .range = SZ_4K };
+                b = (struct drm_xe_vm_bind){ .vm_id = vm, .num_binds = 4, .vector_of_binds = UP(bops) };
+                CHECK(UCALL(f, DRM_IOCTL_XE_VM_BIND, b) == 0 && v->nvmas == 6);
+                for (int k = 0; k < 4; k++)
+                    bops[k] = (struct drm_xe_vm_bind_op){ .addr = L6_SYNC + (u64)k * SZ_64K, .range = SZ_4K,
+                                                          .op = DRM_XE_VM_BIND_OP_UNMAP };
+                CHECK(UCALL(f, DRM_IOCTL_XE_VM_BIND, b) == 0 && v->nvmas == 2);
+                CHECK(os->ct_range_invalidations == range_before + 1 && v->invalidations == inv_before + 1);
+            }
         }
         /* destroying the address space lets go of what was mapped, and orphans the buffer that was private to it */
         {
@@ -1212,6 +1229,37 @@ static void test_client_calls(void)
         d.pad = 0;
         CHECK(UCALL(f, DRM_IOCTL_SYNCOBJ_DESTROY, d) == 0 && UCALL(f, DRM_IOCTL_SYNCOBJ_DESTROY, d) == -XE_EINVAL);
         CHECK(UCALL(g, DRM_IOCTL_SYNCOBJ_DESTROY, d) == -XE_EINVAL);
+
+        /* syncobj wait & xe_sync_parse_buf on both stack path (<= 8) and heap fallback (10) */
+        {
+            u32 many[10];
+            struct drm_xe_sync sy[10];
+            struct xe_sync_entry stack_ent[XE_SYNC_STACK_MAX];
+            struct xe_sync_entry *parsed = NULL;
+            struct drm_syncobj_wait mw = { .handles = UP(many), .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL };
+            struct drm_syncobj_destroy dd = { 0 };
+
+            for (int k = 0; k < 10; k++) {
+                many[k] = u_sync(xe, f, DRM_SYNCOBJ_CREATE_SIGNALED);
+                CHECK(many[k] != 0);
+                sy[k] = (struct drm_xe_sync){ .type = DRM_XE_SYNC_TYPE_SYNCOBJ, .handle = many[k] };
+            }
+            mw.count_handles = 8;
+            CHECK(UCALL(f, DRM_IOCTL_SYNCOBJ_WAIT, mw) == 0 && mw.first_signaled == 0);
+            mw.count_handles = 10;
+            CHECK(UCALL(f, DRM_IOCTL_SYNCOBJ_WAIT, mw) == 0 && mw.first_signaled == 0);
+            CHECK(xe_sync_parse_buf(xe, f, UP(sy), 8, stack_ent, XE_SYNC_STACK_MAX, &parsed) == 0 &&
+                  parsed == stack_ent);
+            xe_sync_free_buf(xe, parsed, 8, stack_ent);
+            parsed = NULL;
+            CHECK(xe_sync_parse_buf(xe, f, UP(sy), 10, stack_ent, XE_SYNC_STACK_MAX, &parsed) == 0 &&
+                  parsed != NULL && parsed != stack_ent);
+            xe_sync_free_buf(xe, parsed, 10, stack_ent);
+            for (int k = 0; k < 10; k++) {
+                dd.handle = many[k];
+                CHECK(UCALL(f, DRM_IOCTL_SYNCOBJ_DESTROY, dd) == 0);
+            }
+        }
     }
 
     /* contexts */

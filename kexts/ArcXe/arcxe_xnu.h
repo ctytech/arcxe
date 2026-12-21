@@ -65,6 +65,8 @@ struct xe_os {
      */
     struct _IOLock *coreLock;
     bool coreBusy;
+    uint32_t coreWaiters;       /* threads sleeping on busyEvent (under coreLock) */
+    uint32_t irqWaiters;        /* threads sleeping on irqEvent (under coreLock) */
     char busyEvent, irqEvent;   /* what threads sleep on: only their addresses matter */
     IOService *service;         /* the ArcXe service: owner of the interrupt event source */
     IOWorkLoop *irqWorkLoop;    /* created at the first install, kept until the driver stops */

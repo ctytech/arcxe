@@ -296,6 +296,7 @@ void axm_uploads_reap(bool all)
     return t;
 }
 
+- (BOOL)isCompressed { return NO; }
 - (void)dealloc { axm_texel_view_destroy(_view); }
 - (id<MTLDevice>)device { return _dev; }
 - (NSString *)label { return _label; }
@@ -472,6 +473,8 @@ static VkComponentMapping axm_mapping(MTLTextureSwizzleChannels s)
     NSString *_label;
     NSMutableDictionary<NSNumber *, NSNumber *> *_views;    /* the views made for attachments and for arguments of another shape */
 }
+
+- (BOOL)isCompressed { return (_f->flags & AXM_F_COMPRESSED) != 0; }
 
 - (void)dealloc
 {
@@ -1112,7 +1115,7 @@ static MTLTextureUsage axm_texture_usage(MTLTextureUsage asked)
     id.aspects = ds ? ((f->flags & AXM_F_DEPTH ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (f->flags & AXM_F_STENCIL ? VK_IMAGE_ASPECT_STENCIL_BIT : 0)) :
                       VK_IMAGE_ASPECT_COLOR_BIT;
     id.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (can & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+    if ((can & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) && (!ds || ms || unknown || (d.usage & MTLTextureUsageShaderRead)))
         id.usage |= VK_IMAGE_USAGE_SAMPLED_BIT;
     /* what can be drawn into may be drawn into: a resolve target, and the target of a generated mipmap, are */
     if (ds && (can & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT))

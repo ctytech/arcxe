@@ -12,6 +12,7 @@
 #include "abi/guc_actions_abi.h"
 #include "abi/guc_messages_abi.h"
 #include "regs/xe_engine_regs.h"
+#include "instructions/xe_gpu_commands.h"
 #include "arcxe_bridge.h"
 #include "arcxefb_geom.h"
 #include "arcxe_guard.h"
@@ -1375,7 +1376,11 @@ static void test_level3_pure_functions(void)
         if (!brought_up(os, &xe, XE_STAGE_ENGINE))
             return;
     }
-    CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_CCS0], NULL, SZ_16K) == -XE_EINVAL);
+    {
+        struct xe_hw_engine other = { .name = "other", .class = XE_ENGINE_CLASS_OTHER };
+
+        CHECK(xe_lrc_init(&xe, &lrc, &other, NULL, SZ_16K) == -XE_EINVAL);
+    }
     CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_RCS0], NULL, 3000) == -XE_EINVAL);
     CHECK(xe_lrc_init(&xe, &lrc, &xe.gt.hw_engines[XE_HW_ENGINE_RCS0], NULL, SZ_16K) == 0);
     if (!lrc.bo.cpu) {
@@ -2615,7 +2620,11 @@ static void test_exec_queues(void)
     /* what is refused, leaving nothing behind */
     CHECK(xe_exec_queue_create(&xe, NULL, NULL, 0, &extra) == -XE_ENODEV && !extra);
     CHECK(xe_exec_queue_create(&xe, &xe.gt.hw_engines[XE_HW_ENGINE_VCS1], NULL, 0, &extra) == -XE_ENODEV);  /* fused off */
-    CHECK(xe_exec_queue_create(&xe, &xe.gt.hw_engines[XE_HW_ENGINE_CCS0], NULL, 0, &extra) == -XE_EINVAL);  /* no image */
+    {
+        struct xe_hw_engine other = { .name = "other", .class = XE_ENGINE_CLASS_OTHER };
+
+        CHECK(xe_exec_queue_create(&xe, &other, NULL, 0, &extra) == -XE_EINVAL);  /* no image */
+    }
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, BIT(9), &extra) == -XE_EINVAL);
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, EXEC_QUEUE_FLAG_PERMANENT, &extra) == -XE_EINVAL);
     CHECK(xe_exec_queue_create(&xe, rcs, NULL, EXEC_QUEUE_FLAG_HIGH_PRIORITY, &extra) == -XE_EINVAL);
@@ -2896,7 +2905,52 @@ static void test_level5_pure_functions(void)
     at += 12;
     CHECK(ring_dw(lrc, at) == 0x13004002 && ring_dw(lrc, at + 4) == (seqno | 4) && ring_dw(lrc, at + 12) == 3);
     CHECK(lrc->ring.tail == at + 16 + 12);
+    /* second job without a new VM bind omits MI_INVALIDATE_TLB (uses plain store) */
+    at = lrc->ring.tail;
+    xe_ring_ops_emit_job(&xe, q, 0x800012345000ull, 4);
+    CHECK(ring_dw(lrc, at) == 0x17600003);
+    CHECK(ring_dw(lrc, at + 24) == 0x10400002 && ring_dw(lrc, at + 28) == start_seqno && ring_dw(lrc, at + 36) == 4);
+    CHECK(ring_dw(lrc, at + 40) == 0x18800101);
+    /* third job after a bind_gen bump emits MI_INVALIDATE_TLB again */
+    vm->bind_gen++;
+    at = lrc->ring.tail;
+    xe_ring_ops_emit_job(&xe, q, 0x800012345000ull, 5);
+    CHECK(ring_dw(lrc, at) == 0x17600003);
+    CHECK(ring_dw(lrc, at + 24) == 0x02800101 && ring_dw(lrc, at + 28) == 0x13044002 &&
+          ring_dw(lrc, at + 32) == (start_seqno | 4) && ring_dw(lrc, at + 40) == 5 &&
+          ring_dw(lrc, at + 44) == 0x02800100);
     xe_exec_queue_destroy(&xe, q);
+
+    /* same bind_gen TLB skip check on RCS (PIPE_CONTROL_TLB_INVALIDATE) */
+    {
+        struct xe_hw_engine *rcs = &xe.gt.hw_engines[XE_HW_ENGINE_RCS0];
+
+        if (rcs->name) {
+            CHECK(xe_exec_queue_create(&xe, rcs, vm, EXEC_QUEUE_FLAG_KERNEL, &q) == 0 && q);
+            if (q) {
+                lrc = &q->lrc;
+                /* 1st job: preparser_disable(true) + PIPE_CONTROL with TLB invalidate + preparser_disable(false) */
+                at = lrc->ring.tail;
+                xe_ring_ops_emit_job(&xe, q, 0x800012345000ull, 1);
+                CHECK(ring_dw(lrc, at + 24) == 0x02800101);
+                CHECK((ring_dw(lrc, at + 32) & PIPE_CONTROL_TLB_INVALIDATE) != 0);
+                CHECK(ring_dw(lrc, at + 52) == 0x02800100);
+                /* 2nd job without new bind: no preparser_disable, no PIPE_CONTROL_TLB_INVALIDATE */
+                at = lrc->ring.tail;
+                xe_ring_ops_emit_job(&xe, q, 0x800012345000ull, 2);
+                CHECK(ring_dw(lrc, at + 24) == GFX_OP_PIPE_CONTROL(6));
+                CHECK((ring_dw(lrc, at + 28) & PIPE_CONTROL_TLB_INVALIDATE) == 0);
+                /* 3rd job after bind_gen bump: PIPE_CONTROL_TLB_INVALIDATE emitted again */
+                vm->bind_gen++;
+                at = lrc->ring.tail;
+                xe_ring_ops_emit_job(&xe, q, 0x800012345000ull, 3);
+                CHECK(ring_dw(lrc, at + 24) == 0x02800101);
+                CHECK((ring_dw(lrc, at + 32) & PIPE_CONTROL_TLB_INVALIDATE) != 0);
+                CHECK(ring_dw(lrc, at + 52) == 0x02800100);
+                xe_exec_queue_destroy(&xe, q);
+            }
+        }
+    }
     CHECK(xe_vm_destroy(&xe, vm) == 0);
     xe.opt.mig_no_lrc_regs = 0;
     CHECK(xe_force_wake_put(&xe, XE_FW_GT) == 0);
@@ -4264,6 +4318,7 @@ int main(int argc, char **argv)
     RUN(test_display_two_heads());
     RUN(test_fb_modes());
     RUN(test_display_hotplug());
+    RUN(test_display_sleep_irq_tile4());
     RUN(test_flip_pipe());
     RUN(test_flip_display());
     RUN(test_flip_cursor());
@@ -4280,6 +4335,7 @@ int main(int argc, char **argv)
     RUN(test_pm_wake_fails());
     RUN(test_pm_straggler());
     RUN(test_pm_many_chunks());
+    RUN(test_ccs0_and_pm());
     RUN(test_boot_session());
     RUN(test_media_bringup());
     RUN(test_media_off());

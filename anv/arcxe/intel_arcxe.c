@@ -152,32 +152,121 @@ intel_arcxe_describe_fd(int fd, struct intel_arcxe_device_desc *out)
 /*
  * The driver maps a whole buffer, at an address it chooses, and unmaps it by that address. Mesa maps parts of a
  * buffer, the same buffer several times over when it holds many small allocations (a slab), and unmaps each part
- * by itself. So there is one view of a buffer in the process, made when Mesa first maps any part of it and taken
- * away when its last part is unmapped; Mesa's mappings are pointers into it, and are counted.
+ * by itself. So there is one view of a buffer in the process, made when Mesa first maps any part of it and kept
+ * in a small idle LRU cache after its last part is unmapped, until evicted or until GEM_CLOSE. Mesa's mappings
+ * are pointers into it, and are counted.
  *
- * As on Linux, a view outlives the handle: when the handle is closed the view stays until it is unmapped, but
- * the number may name another buffer from then on, so the view is no longer found by it for a new mapping.
+ * As on Linux, a view outlives the handle: when the handle is closed while refs > 0 the view stays until it is
+ * unmapped, but the number may name another buffer from then on, so the view is no longer found by it for a new
+ * mapping.
  */
 struct arcxe_view {
    struct arcxe_view *next;
+   struct arcxe_view *idle_prev, *idle_next;
    int fd;
    uint32_t handle;
    bool closed;               /* the handle was closed while parts of the buffer were mapped */
+   bool on_idle;              /* refs == 0 and sitting in the idle LRU cache */
    uint32_t refs;             /* Mesa's mappings in this view */
    uint64_t base;             /* where the driver put the buffer, and what it unmaps it by */
    uint64_t size;
 };
 
 #define ARCXE_VIEW_BUCKETS 1024
+#define ARCXE_IDLE_MAX_COUNT 256
+#define ARCXE_IDLE_MAX_BYTES (256ull << 20)
+#define ARCXE_IDLE_MAX_VIEW  (16ull << 20)
 
-/* Held across the driver's map and unmap calls, so that a buffer never has two views. */
+/* Held across table/LRU updates and GEM_MMAP misses; evictions and unmaps run outside this lock. */
 static pthread_mutex_t arcxe_view_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct arcxe_view *arcxe_views[ARCXE_VIEW_BUCKETS];
+static struct arcxe_view *arcxe_idle_head, *arcxe_idle_tail;
+static uint32_t arcxe_idle_count;
+static uint64_t arcxe_idle_bytes;
+
+static int arcxe_ioctl_retry(int fd, unsigned long request, void *arg);
 
 static unsigned
 arcxe_view_bucket(int fd, uint32_t handle)
 {
    return (((unsigned)fd * 2654435761u) ^ (handle * 2246822519u)) % ARCXE_VIEW_BUCKETS;
+}
+
+static void
+arcxe_idle_remove(struct arcxe_view *v)
+{
+   if (!v->on_idle)
+      return;
+   if (v->idle_prev)
+      v->idle_prev->idle_next = v->idle_next;
+   else
+      arcxe_idle_head = v->idle_next;
+   if (v->idle_next)
+      v->idle_next->idle_prev = v->idle_prev;
+   else
+      arcxe_idle_tail = v->idle_prev;
+   v->idle_prev = v->idle_next = NULL;
+   v->on_idle = false;
+   arcxe_idle_count--;
+   arcxe_idle_bytes -= v->size;
+}
+
+static void
+arcxe_idle_push_tail(struct arcxe_view *v)
+{
+   if (v->on_idle)
+      return;
+   v->idle_prev = arcxe_idle_tail;
+   v->idle_next = NULL;
+   if (arcxe_idle_tail)
+      arcxe_idle_tail->idle_next = v;
+   else
+      arcxe_idle_head = v;
+   arcxe_idle_tail = v;
+   v->on_idle = true;
+   arcxe_idle_count++;
+   arcxe_idle_bytes += v->size;
+}
+
+static void
+arcxe_view_unlink(struct arcxe_view *v)
+{
+   struct arcxe_view **link = &arcxe_views[arcxe_view_bucket(v->fd, v->handle)];
+
+   while (*link && *link != v)
+      link = &(*link)->next;
+   if (*link == v)
+      *link = v->next;
+}
+
+/* Collect oldest idle views to unmap (all of them if `all`, else while over budget). Caller holds arcxe_view_lock. */
+static unsigned
+arcxe_idle_evict_collect(bool all, int *fds, uint64_t *addrs, unsigned max)
+{
+   unsigned n = 0;
+
+   while (n < max && arcxe_idle_head &&
+          (all || arcxe_idle_count > ARCXE_IDLE_MAX_COUNT || arcxe_idle_bytes > ARCXE_IDLE_MAX_BYTES)) {
+      struct arcxe_view *v = arcxe_idle_head;
+
+      arcxe_idle_remove(v);
+      arcxe_view_unlink(v);
+      fds[n] = v->fd;
+      addrs[n] = v->base;
+      n++;
+      free(v);
+   }
+   return n;
+}
+
+static void
+arcxe_unmap_batch(const int *fds, const uint64_t *addrs, unsigned n)
+{
+   for (unsigned i = 0; i < n; i++) {
+      struct drm_arcxe_gem_munmap unmap = { .addr = addrs[i] };
+
+      arcxe_ioctl_retry(fds[i], DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+   }
 }
 
 /* The connection is closing: the driver takes every view of this client out of the process. */
@@ -192,6 +281,7 @@ arcxe_views_forget(int fd)
          struct arcxe_view *v = *link;
 
          if (v->fd == fd) {
+            arcxe_idle_remove(v);
             *link = v->next;
             free(v);
          } else {
@@ -200,6 +290,32 @@ arcxe_views_forget(int fd)
       }
    }
    pthread_mutex_unlock(&arcxe_view_lock);
+}
+
+/* Drop any idle (refs == 0) cached view for (fd, handle) before GEM_CLOSE; unmap runs outside the lock. */
+static void
+arcxe_views_flush_idle_handle(int fd, uint32_t handle)
+{
+   uint64_t addr = 0;
+   bool found = false;
+
+   pthread_mutex_lock(&arcxe_view_lock);
+   for (struct arcxe_view *v = arcxe_views[arcxe_view_bucket(fd, handle)]; v; v = v->next) {
+      if (v->fd == fd && v->handle == handle && !v->closed && v->refs == 0) {
+         arcxe_idle_remove(v);
+         arcxe_view_unlink(v);
+         addr = v->base;
+         found = true;
+         free(v);
+         break;
+      }
+   }
+   pthread_mutex_unlock(&arcxe_view_lock);
+   if (found) {
+      struct drm_arcxe_gem_munmap unmap = { .addr = addr };
+
+      arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+   }
 }
 
 /* DRM_IOCTL_GEM_CLOSE went through: what is still mapped of that buffer stays, under no name. */
@@ -558,8 +674,10 @@ intel_arcxe_ioctl(int fd, unsigned long request, void *arg)
    }
    if (request == DRM_IOCTL_GEM_CLOSE) {
       const uint32_t handle = ((const struct drm_gem_close *)arg)->handle;
-      const int ret = arcxe_call(conn, request, arg);
+      int ret;
 
+      arcxe_views_flush_idle_handle(fd, handle);
+      ret = arcxe_call(conn, request, arg);
       if (!ret)
          arcxe_views_handle_closed(fd, handle);
       return ret;
@@ -589,49 +707,69 @@ intel_arcxe_bo_mmap(int fd, uint32_t handle, uint64_t offset, uint64_t size)
    void *ptr = MAP_FAILED;
    int err = 0;
 
-   pthread_mutex_lock(&arcxe_view_lock);
-   for (view = arcxe_views[bucket]; view; view = view->next) {
-      if (view->fd == fd && view->handle == handle && !view->closed)
-         break;
-   }
-   if (!view) {
-      struct drm_arcxe_gem_mmap map = { .handle = handle };
-
-      view = calloc(1, sizeof(*view));
-      if (!view) {
-         err = ENOMEM;
-      } else if (arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MMAP, &map)) {
-         err = errno;
-         free(view);
-         view = NULL;
-      } else {
-         view->fd = fd;
-         view->handle = handle;
-         view->base = map.addr;
-         view->size = map.size;
-         view->next = arcxe_views[bucket];
-         arcxe_views[bucket] = view;
+   for (int attempt = 0; attempt < 2; attempt++) {
+      pthread_mutex_lock(&arcxe_view_lock);
+      for (view = arcxe_views[bucket]; view; view = view->next) {
+         if (view->fd == fd && view->handle == handle && !view->closed)
+            break;
       }
-   }
-   if (view) {
-      if (offset > view->size || size > view->size - offset) {
-         err = EINVAL;
-         if (!view->refs) {
-            struct drm_arcxe_gem_munmap unmap = { .addr = view->base };
-            struct arcxe_view **link = &arcxe_views[bucket];
+      if (!view) {
+         struct drm_arcxe_gem_mmap map = { .handle = handle };
 
-            arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
-            while (*link != view)
-               link = &(*link)->next;
-            *link = view->next;
+         view = calloc(1, sizeof(*view));
+         if (!view) {
+            err = ENOMEM;
+         } else if (arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MMAP, &map)) {
+            err = errno;
             free(view);
+            view = NULL;
+            if (!attempt && (err == ENOMEM || err == ENOSPC) && arcxe_idle_head) {
+               int fds[ARCXE_IDLE_MAX_COUNT];
+               uint64_t addrs[ARCXE_IDLE_MAX_COUNT];
+               const unsigned nev = arcxe_idle_evict_collect(true, fds, addrs, ARCXE_IDLE_MAX_COUNT);
+
+               pthread_mutex_unlock(&arcxe_view_lock);
+               arcxe_unmap_batch(fds, addrs, nev);
+               continue;
+            }
+         } else {
+            view->fd = fd;
+            view->handle = handle;
+            view->base = map.addr;
+            view->size = map.size;
+            view->next = arcxe_views[bucket];
+            arcxe_views[bucket] = view;
          }
-      } else {
+      }
+      if (view) {
+         if (view->on_idle)
+            arcxe_idle_remove(view);
+         if (offset > view->size || size > view->size - offset) {
+            uint64_t unmap_addr = 0;
+            bool do_unmap = false;
+
+            err = EINVAL;
+            if (!view->refs) {
+               arcxe_view_unlink(view);
+               unmap_addr = view->base;
+               do_unmap = true;
+               free(view);
+            }
+            pthread_mutex_unlock(&arcxe_view_lock);
+            if (do_unmap) {
+               struct drm_arcxe_gem_munmap unmap = { .addr = unmap_addr };
+
+               arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+            }
+            errno = err;
+            return MAP_FAILED;
+         }
          view->refs++;
          ptr = (void *)(uintptr_t)(view->base + offset);
       }
+      pthread_mutex_unlock(&arcxe_view_lock);
+      break;
    }
-   pthread_mutex_unlock(&arcxe_view_lock);
    if (ptr == MAP_FAILED)
       errno = err;
    return ptr;
@@ -642,6 +780,9 @@ intel_arcxe_bo_munmap(int fd, uint32_t handle, void *ptr)
 {
    const uint64_t addr = (uint64_t)(uintptr_t)ptr;
    struct arcxe_view **link, *view;
+   int ev_fds[32];
+   uint64_t ev_addrs[32];
+   unsigned nev = 0;
    int ret = 0;
 
    pthread_mutex_lock(&arcxe_view_lock);
@@ -657,12 +798,19 @@ intel_arcxe_bo_munmap(int fd, uint32_t handle, void *ptr)
       return -1;
    }
    if (--view->refs == 0) {
-      struct drm_arcxe_gem_munmap unmap = { .addr = view->base };
-
-      *link = view->next;
-      free(view);
-      ret = arcxe_ioctl_retry(fd, DRM_IOCTL_ARCXE_GEM_MUNMAP, &unmap);
+      if (view->closed || view->size > ARCXE_IDLE_MAX_VIEW) {
+         *link = view->next;
+         ev_fds[0] = fd;
+         ev_addrs[0] = view->base;
+         nev = 1;
+         free(view);
+      } else {
+         arcxe_idle_push_tail(view);
+         nev = arcxe_idle_evict_collect(false, ev_fds, ev_addrs, 32);
+      }
    }
    pthread_mutex_unlock(&arcxe_view_lock);
+   if (nev)
+      arcxe_unmap_batch(ev_fds, ev_addrs, nev);
    return ret;
 }

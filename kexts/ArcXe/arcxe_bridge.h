@@ -131,6 +131,8 @@ struct ArcXeInfo {
     const char *hucFailedAt, *heciFailedAt;
     uint32_t heciResets, heciSent, heciReceived, heciStray, heciTimeouts, heciClients, heciHostCsr, heciFirmwareCsr;
     uint32_t heciBusMajor, heciBusMinor;
+    /* compute engine (CCS0 mode 1) */
+    uint32_t computeOffered;
 };
 
 /* Experiment switches from /Library/ArcXe/config, handed to the core (struct xe_options there). */
@@ -202,6 +204,7 @@ int      arcxe_core_client_open(void *core, void *task, int admin, void **client
 void     arcxe_core_client_close(void *core, void *client);
 int      arcxe_core_client_call(void *core, void *client, uint32_t nr, void *arg, uint32_t size);
 uint32_t arcxe_core_client_call_size(uint32_t nr);
+int      arcxe_core_client_is_sync_wait(uint32_t nr);
 
 /*
  * ArcXeFB asks ArcXe (callPlatformFunction on the ArcXe service, first argument a pointer to this) what the
@@ -296,11 +299,23 @@ struct ArcXeDisplayState {
 #define ARCXE_DISPLAY_HEADS     4
 
 int  arcxe_core_display_up(void *core);                 /* the engine, then a look at every port: monitors found */
+void arcxe_core_display_set_fb_10bit(void *core, bool on);
 int  arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req);
 int  arcxe_core_display_plane_on(void *core, uint32_t head);
 int  arcxe_core_display_check(void *core, uint32_t head, uint32_t waitMs);
 void arcxe_core_display_off(void *core);                /* every head, and any pipe somebody else lit */
+int  arcxe_core_display_power(void *core, uint32_t head, int on);
 void arcxe_core_display_head_off(void *core, uint32_t head);
+struct ArcXeDisplayIrqStats {
+    uint32_t enabled;
+    uint32_t vblank[ARCXE_DISPLAY_HEADS];
+    uint32_t flip[ARCXE_DISPLAY_HEADS];
+    uint32_t hpd;
+};
+void arcxe_core_display_set_irq_cb(void *core,
+                                   void (*cb)(void *ctx, uint32_t vblankHeads, uint32_t flipHeads, int hpd),
+                                   void *ctx);
+void arcxe_core_display_irq_stats(const void *core, struct ArcXeDisplayIrqStats *out);
 void arcxe_core_display_state(const void *core, uint32_t head, struct ArcXeDisplayState *out);
 const char *arcxe_core_display_port_name(uint32_t port);
 /* What the pipe's scaler takes (core/xe_display.c): the largest framebuffer, and the highest pixel rate, kHz. */
@@ -550,6 +565,10 @@ struct ArcXeFBDisplay {
      * no scaled modes.
      */
     uint32_t scalerMaxWidth, scalerMaxHeight, scalerMaxRateKHz;
+    /* For system_profiler / IORegistry (ArcXe 0.31.0, ArcXeFB 0.12.0): connector-type (0x400 DP, 0x800 HDMI) and
+     * 1-based port-number. Zero from an older ArcXe leaves them unset. */
+    uint32_t connectorType;
+    uint32_t portNumber;
 };
 
 struct ArcXeDisplaySetMode {
@@ -710,6 +729,32 @@ struct ArcXeAwake {
     int32_t  wakeError;             /* out: the last wake's result (0: the card is back; else wedged) */
     uint32_t reserved;
 };
+
+/*
+ * Display sleep and wake (kPowerDoze / kConnectionPower): ArcXeFB calls ARCXE_FN_DISPLAY_POWER on ArcXe to turn
+ * a head's monitor off (DPCD D3, pipe off, keeping h->last and display layout intact) or relight it on wake.
+ */
+#define ARCXE_FN_DISPLAY_POWER          "ArcXeDisplayPower"
+#define ARCXE_DISPLAY_POWER_VERSION     1u
+struct ArcXeDisplayPower {
+    uint32_t version;               /* in: ARCXE_DISPLAY_POWER_VERSION */
+    uint32_t head;                  /* in: 0..3 */
+    uint32_t on;                    /* in: 0 sleep, 1 wake */
+    uint32_t reserved;
+};
+
+/*
+ * Hardware VBlank notification from ArcXe's display IRQ thread_call into ArcXeFB.
+ */
+#define ARCXEFB_FN_VBLANK               "ArcXeFBVBlank"
+#define ARCXEFB_VBLANK_VERSION          1u
+struct ArcXeFBVBlank {
+    uint32_t version;               /* in: ARCXEFB_VBLANK_VERSION */
+    uint32_t head;                  /* in: 0..3 */
+};
+
+#define ARCXE_CONNECTOR_DP              0x00000400u
+#define ARCXE_CONNECTOR_HDMI            0x00000800u
 
 #ifdef __cplusplus
 }

@@ -132,14 +132,19 @@ void xe_os_log(struct xe_os *os, const char *fmt, ...)
 
 static int traceAppend(const char *text, size_t len)
 {
+    if (current_task() != kernel_task) return 0;
     vnode_t root = vfs_rootvnode();
     if (!root) return ENOENT;                   // no root filesystem yet
     vnode_put(root);
 
-    vfs_context_t ctx = vfs_context_current();
+    vfs_context_t ctx = vfs_context_create(nullptr);
+    if (!ctx) return ENOMEM;
     vnode_t vp = NULLVP;
     int err = vnode_open(ARCXE_TRACE_PATH, FWRITE | O_CREAT | O_APPEND, 0644, 0, &vp, ctx);
-    if (err) return err;
+    if (err) {
+        vfs_context_rele(ctx);
+        return err;
+    }
     int resid = 0;
     err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)text, (int)len, 0, UIO_SYSSPACE,
                   IO_NODELOCKED | IO_APPEND | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
@@ -149,12 +154,13 @@ static int traceAppend(const char *text, size_t len)
         VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)nullptr, 0, ctx);
     }
     vnode_close(vp, FWRITE, ctx);
+    vfs_context_rele(ctx);
     return err;
 }
 
 int arcxe_trace_write(struct xe_os *os, const char *fmt, ...)
 {
-    char line[480];
+    char line[1024];
     va_list ap;
     const int head = snprintf(line, sizeof(line), "[%6llu ms] ", (unsigned long long)(xe_os_time_us() / 1000));
     va_start(ap, fmt);
@@ -205,7 +211,9 @@ void xe_os_checkpoint(struct xe_os *os, const char *what)
 {
     // A bring-up records every step durably. Work done for a client does not: a disk write per step would make a
     // buffer allocation cost milliseconds, and the steps are the same ones the bring-up has just shown to work.
-    if (os->traceOn && !os->serving) arcxe_trace_write(os, "  %s", what);
+    // Never write a checkpoint on a user process's thread (e.g. WindowServer calling displaySetModeForFb during
+    // bring-up): doing so triggers a sandbox denial even with kernel vfs context.
+    if (os->traceOn && !os->serving && current_task() == kernel_task) arcxe_trace_write(os, "  %s", what);
 }
 
 // --- what the card looks like from outside --------------------------------------------------------------------------
@@ -973,14 +981,18 @@ int xe_os_irq_wait(struct xe_os *os, u32 timeout_us)
     AbsoluteTime deadline;
     clock_interval_to_deadline(timeout_us ? timeout_us : 1, kMicrosecondScale, &deadline);
     os->irqWaits++;
-    return IOLockSleepDeadline(os->coreLock, &os->irqEvent, deadline, THREAD_UNINT) == THREAD_AWAKENED ? 0 : -ETIMEDOUT;
+    os->irqWaiters++;
+    const int how = IOLockSleepDeadline(os->coreLock, &os->irqEvent, deadline, THREAD_UNINT);
+    os->irqWaiters--;
+    return how == THREAD_AWAKENED ? 0 : -ETIMEDOUT;
 }
 
 void xe_os_irq_wake(struct xe_os *os)
 {
     if (!os->coreLock) return;
     os->irqWakes++;
-    IOLockWakeup(os->coreLock, &os->irqEvent, false);
+    if (os->irqWaiters)
+        IOLockWakeup(os->coreLock, &os->irqEvent, false);
 }
 
 // The driver stops: the event source comes off its work loop. Not with the core's lock held (see above).

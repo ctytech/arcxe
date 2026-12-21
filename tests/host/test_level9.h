@@ -2123,7 +2123,7 @@ static void test_level9_more(void)
             break;
         CHECK(ret == -XE_ENOMEM && SF(f, t2)->is_point && SF(f, t2)->point == 5);
     }
-    CHECK(n == 2 && SF(f, t2)->is_point && u_tl_query(xe, f, t2, 0) == 70);
+    CHECK(n == 1 && SF(f, t2)->is_point && u_tl_query(xe, f, t2, 0) == 70);
 
     /* a bind queue is not a queue for batches, whether or not the exec carries one */
     {

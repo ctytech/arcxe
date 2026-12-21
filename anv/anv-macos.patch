@@ -200,7 +200,23 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_allocator.c b/src/intel/vulka
  }
  
  VkResult
-@@ -1902,7 +1935,15 @@
+@@ -1732,6 +1765,15 @@
+                                                          nregions, size,
+                                                          alloc_flags,
+                                                          &actual_size);
++#ifdef HAVE_INTEL_ARCXE
++   if (gem_handle == 0) {
++      anv_slab_bo_flush_cache(device);
++      gem_handle = device->kmd_backend->gem_create(device, regions,
++                                                   nregions, size,
++                                                   alloc_flags,
++                                                   &actual_size);
++   }
++#endif
+    if (gem_handle == 0)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+@@ -1902,7 +1944,15 @@
        }
     } else {
        VG(VALGRIND_FREELIKE_BLOCK(map, 0));
@@ -320,10 +336,11 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
 --- a/src/intel/vulkan/anv_physical_device.c
 +++ b/src/intel/vulkan/anv_physical_device.c
-@@ -368,6 +368,16 @@
+@@ -367,6 +367,16 @@
+ 
     if (VIDEO_CODEC_H265DEC && video_decode_enabled && !device->has_huc)
        debug_warn_once("HuC firmware is not loaded, disabling H.265 video decoding");
- 
++
 +#ifdef HAVE_INTEL_ARCXE
 +   /* macOS, ArcXe.kext: the connection to the kernel driver is not a file. Memory, semaphores and fences cannot
 +    * be handed to another process as descriptors, there are no DRM device nodes and no format modifiers, and the
@@ -333,10 +350,9 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_physical_device.c b/src/intel
 +#else
 +   const bool has_drm_fds = true;
 +#endif
-+
+ 
     *ext = (struct vk_device_extension_table) {
        .KHR_8bit_storage                      = true,
-       .KHR_16bit_storage                     = !device->drirc.debug.no_16bit,
 @@ -395,11 +405,11 @@
        .KHR_dynamic_rendering_local_read      = true,
        .KHR_extended_flags                    = true,
@@ -521,7 +537,29 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
  #include "shaders/libintel_shaders.h"
  #include "util/bitset.h"
  #include "util/bitscan.h"
-@@ -3139,6 +3142,19 @@
+@@ -2942,7 +2945,21 @@
+ 
+    struct pb_slabs bo_slabs[3];
+ 
++#ifdef HAVE_INTEL_ARCXE
+    struct {
++      simple_mtx_t mutex;
++      struct {
++         struct anv_bo *bo;
++         unsigned heap;
++         uint64_t size;
++      } entries[16];
++      unsigned count;
++      uint64_t bytes;
++      bool initialized;
++   } slab_parent_cache;
++#endif
++
++   struct {
+       mtx_t mutex;
+       struct u_cnd_monotonic lost_cnd;
+       struct anv_device_fault_state state;
+@@ -3139,6 +3156,19 @@
                               enum anv_bo_alloc_flags alloc_flags,
                               uint64_t explicit_address,
                               struct anv_bo **bo);
@@ -541,7 +579,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
  VkResult anv_device_map_bo(struct anv_device *device,
                             struct anv_bo *bo,
                             uint64_t offset,
-@@ -7138,6 +7154,10 @@
+@@ -7138,6 +7168,10 @@
     ANV_VID_MEM_BRC_DEBUG,
     ANV_VID_MEM_BRC_PAK_MMIO_SEM,
     ANV_VID_MEM_BRC_HUC_ERR_SEM,
@@ -552,7 +590,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
     ANV_VID_MEM_BRC_MAX,
  };
  
-@@ -7206,6 +7226,7 @@
+@@ -7206,6 +7240,7 @@
     /* H.264 and H.265 rate control flag bits share the same values. */
     uint32_t rc_flags;
     uint32_t frame_counter;
@@ -560,6 +598,207 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/
  };
  
  struct anv_video_session {
+diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_slab_bo.c b/src/intel/vulkan/anv_slab_bo.c
+--- a/src/intel/vulkan/anv_slab_bo.c
++++ b/src/intel/vulkan/anv_slab_bo.c
+@@ -23,6 +23,9 @@
+    /** The BO representing the entire slab */
+    struct anv_bo *bo;
+ 
++   /** Slab heap this parent BO belongs to */
++   unsigned heap;
++
+    /** Array of anv_bo structs representing BOs allocated out of this slab */
+    struct anv_bo *entries;
+ };
+@@ -210,6 +213,89 @@
+    return p_atomic_read(&bo->refcount) == 0;
+ }
+ 
++#ifdef HAVE_INTEL_ARCXE
++#define ANV_ARCXE_SLAB_CACHE_MAX_BYTES (64ull << 20)
++#define ANV_ARCXE_SLAB_CACHE_MAX_BO    (16ull << 20)
++
++static struct anv_bo *
++anv_arcxe_slab_cache_get(struct anv_device *device, unsigned heap, uint64_t size)
++{
++   struct anv_bo *bo = NULL;
++
++   if (!device->slab_parent_cache.initialized)
++      return NULL;
++   simple_mtx_lock(&device->slab_parent_cache.mutex);
++   for (int i = (int)device->slab_parent_cache.count - 1; i >= 0; i--) {
++      if (device->slab_parent_cache.entries[i].heap == heap &&
++          device->slab_parent_cache.entries[i].size == size) {
++         bo = device->slab_parent_cache.entries[i].bo;
++         device->slab_parent_cache.bytes -= device->slab_parent_cache.entries[i].size;
++         device->slab_parent_cache.count--;
++         memmove(&device->slab_parent_cache.entries[i],
++                 &device->slab_parent_cache.entries[i + 1],
++                 (device->slab_parent_cache.count - (unsigned)i) *
++                 sizeof(device->slab_parent_cache.entries[0]));
++         break;
++      }
++   }
++   simple_mtx_unlock(&device->slab_parent_cache.mutex);
++   return bo;
++}
++
++static void
++anv_arcxe_slab_cache_put(struct anv_device *device, unsigned heap, struct anv_bo *bo)
++{
++   struct anv_bo *evicted[ARRAY_SIZE(device->slab_parent_cache.entries)];
++   unsigned nev = 0;
++
++   if (!device->slab_parent_cache.initialized ||
++       bo->actual_size > ANV_ARCXE_SLAB_CACHE_MAX_BO) {
++      anv_device_release_bo(device, bo);
++      return;
++   }
++   simple_mtx_lock(&device->slab_parent_cache.mutex);
++   while (device->slab_parent_cache.count > 0 &&
++          (device->slab_parent_cache.count >= ARRAY_SIZE(device->slab_parent_cache.entries) ||
++           device->slab_parent_cache.bytes + bo->actual_size > ANV_ARCXE_SLAB_CACHE_MAX_BYTES)) {
++      evicted[nev++] = device->slab_parent_cache.entries[0].bo;
++      device->slab_parent_cache.bytes -= device->slab_parent_cache.entries[0].size;
++      device->slab_parent_cache.count--;
++      memmove(&device->slab_parent_cache.entries[0],
++              &device->slab_parent_cache.entries[1],
++              device->slab_parent_cache.count * sizeof(device->slab_parent_cache.entries[0]));
++   }
++   unsigned idx = device->slab_parent_cache.count++;
++   device->slab_parent_cache.entries[idx].bo = bo;
++   device->slab_parent_cache.entries[idx].heap = heap;
++   device->slab_parent_cache.entries[idx].size = bo->actual_size;
++   device->slab_parent_cache.bytes += bo->actual_size;
++   simple_mtx_unlock(&device->slab_parent_cache.mutex);
++
++   for (unsigned i = 0; i < nev; i++)
++      anv_device_release_bo(device, evicted[i]);
++}
++
++void
++anv_slab_bo_flush_cache(struct anv_device *device)
++{
++   struct anv_bo *to_free[ARRAY_SIZE(device->slab_parent_cache.entries)];
++   unsigned n = 0;
++
++   if (!device->slab_parent_cache.initialized)
++      return;
++   simple_mtx_lock(&device->slab_parent_cache.mutex);
++   n = device->slab_parent_cache.count;
++   for (unsigned i = 0; i < n; i++)
++      to_free[i] = device->slab_parent_cache.entries[i].bo;
++   device->slab_parent_cache.count = 0;
++   device->slab_parent_cache.bytes = 0;
++   simple_mtx_unlock(&device->slab_parent_cache.mutex);
++
++   for (unsigned i = 0; i < n; i++)
++      anv_device_release_bo(device, to_free[i]);
++}
++#endif
++
+ static struct pb_slab *
+ anv_slab_alloc(void *priv,
+                unsigned heap,
+@@ -271,11 +357,18 @@
+    /* allocate at least a 2MB buffer, this allows KMD to enable THP for this bo */
+    slab_parent_size = MAX2(slab_parent_size, 2 * 1024 * 1024);
+ 
+-   VkResult result;
+-   result = anv_device_alloc_bo(device, "slab_parent", slab_parent_size, alloc_flags,
+-                                0, &slab->bo);
+-   if (result != VK_SUCCESS)
+-      goto error_alloc_bo;
++   slab->heap = heap;
++#ifdef HAVE_INTEL_ARCXE
++   slab->bo = anv_arcxe_slab_cache_get(device, heap, slab_parent_size);
++   if (!slab->bo)
++#endif
++   {
++      VkResult result;
++      result = anv_device_alloc_bo(device, "slab_parent", slab_parent_size, alloc_flags,
++                                   0, &slab->bo);
++      if (result != VK_SUCCESS)
++         goto error_alloc_bo;
++   }
+ 
+    slab_parent_size = slab->bo->size = slab->bo->actual_size;
+    slab->base.num_entries = slab_parent_size / entry_size;
+@@ -324,7 +417,11 @@
+    struct anv_device *device = priv;
+    struct anv_slab *slab = (void *)pslab;
+ 
++#ifdef HAVE_INTEL_ARCXE
++   anv_arcxe_slab_cache_put(device, slab->heap, slab->bo);
++#else
+    anv_device_release_bo(device, slab->bo);
++#endif
+ 
+    free(slab->entries);
+    free(slab);
+@@ -339,6 +436,13 @@
+    unsigned num_slab_orders_per_allocator = (max_slab_order - min_slab_order) /
+                                             num_slab_allocator;
+ 
++#ifdef HAVE_INTEL_ARCXE
++   simple_mtx_init(&device->slab_parent_cache.mutex, mtx_plain);
++   device->slab_parent_cache.count = 0;
++   device->slab_parent_cache.bytes = 0;
++   device->slab_parent_cache.initialized = true;
++#endif
++
+    if (ANV_DEBUG(NO_SLAB))
+       return true;
+ 
+@@ -372,6 +476,13 @@
+       pb_slabs_deinit(&device->bo_slabs[i]);
+    }
+ 
++#ifdef HAVE_INTEL_ARCXE
++   anv_slab_bo_flush_cache(device);
++   if (device->slab_parent_cache.initialized) {
++      device->slab_parent_cache.initialized = false;
++      simple_mtx_destroy(&device->slab_parent_cache.mutex);
++   }
++#endif
+    return false;
+ }
+ 
+@@ -380,11 +491,17 @@
+ {
+    const unsigned num_slab_allocator = ARRAY_SIZE(device->bo_slabs);
+ 
+-   if (anv_slab_bo_is_disabled(device))
+-      return;
+-
+-   for (int i = 0; i < num_slab_allocator; i++) {
+-      if (device->bo_slabs[i].groups)
+-         pb_slabs_deinit(&device->bo_slabs[i]);
++   if (!anv_slab_bo_is_disabled(device)) {
++      for (int i = 0; i < num_slab_allocator; i++) {
++         if (device->bo_slabs[i].groups)
++            pb_slabs_deinit(&device->bo_slabs[i]);
++      }
+    }
++#ifdef HAVE_INTEL_ARCXE
++   anv_slab_bo_flush_cache(device);
++   if (device->slab_parent_cache.initialized) {
++      device->slab_parent_cache.initialized = false;
++      simple_mtx_destroy(&device->slab_parent_cache.mutex);
++   }
++#endif
+ }
+diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_slab_bo.h b/src/intel/vulkan/anv_slab_bo.h
+--- a/src/intel/vulkan/anv_slab_bo.h
++++ b/src/intel/vulkan/anv_slab_bo.h
+@@ -13,3 +13,6 @@
+ anv_slab_bo_alloc(struct anv_device *device, const char *name, uint64_t size,
+                   uint32_t alignment, enum anv_bo_alloc_flags alloc_flags);
+ void anv_slab_bo_free(struct anv_device *device, struct anv_bo *bo);
++#ifdef HAVE_INTEL_ARCXE
++void anv_slab_bo_flush_cache(struct anv_device *device);
++#endif
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video.c b/src/intel/vulkan/anv_video.c
 --- a/src/intel/vulkan/anv_video.c
 +++ b/src/intel/vulkan/anv_video.c
@@ -629,11 +868,10 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video.c b/src/intel/vulkan/an
     switch (vid->vk.op) {
     case VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR:
     case VK_VIDEO_CODEC_OPERATION_ENCODE_H264_BIT_KHR:
-@@ -1649,6 +1677,47 @@
-       anv_device_unmap_bo(cmd->device, vid->vid_mem[ANV_VID_MEM_AV1_CDF_DEFAULTS_0 + i].mem->bo, ptr,
+@@ -1650,6 +1678,47 @@
                            vid->vid_mem[ANV_VID_MEM_AV1_CDF_DEFAULTS_0 + i].size, NULL);
  
-+   }
+    }
 +
 +   struct anv_vid_mem *cdf_in = &vid->vid_mem[ANV_VID_MEM_BRC_AV1_CDF_IN];
 +
@@ -674,16 +912,18 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video.c b/src/intel/vulkan/an
 +            return;
 +         }
 +      }
-    }
++   }
  }
  
+ void
 diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video_brc_tables.c b/src/intel/vulkan/anv_video_brc_tables.c
 --- a/src/intel/vulkan/anv_video_brc_tables.c
 +++ b/src/intel/vulkan/anv_video_brc_tables.c
-@@ -1075,3 +1075,174 @@
+@@ -1074,4 +1074,175 @@
+    0xffffffff, 0x0000ffff, 0xffffffff, 0xffff0000,
     0xffffffff, 0xffffffff, 0xffff0000, 0x0000ffff,
     0xffffffff, 0xffffffff, 0x0000ffff, 0xffffffff,
- };
++};
 +
 +const int8_t anv_av1_brc_inst_rate_thresh_i[4] = { 30, 50, 90, 115 };
 +const int8_t anv_av1_brc_inst_rate_thresh_p[4] = { 30, 50, 70, 120 };
@@ -708,7 +948,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video_brc_tables.c b/src/inte
 +   2, 6, 10, 14, 18, 2, 4, 6, 10, 14, 0, 0, 2, 4, 8, 0,
 +   0, 0, 2, 4, -2, 0, 0, 0, 2, -6, -4, -2, 0, 0, -10, -8,
 +   -4, -2, 0, -14, -12, -8, -4, -2, -18, -14, -10, -4, -2,
-+};
+ };
 +
 +const int8_t anv_av1_brc_delta_qp_p[45] = {
 +   2, 4, 10, 16, 20, 2, 4, 8, 12, 16, 0, 2, 4, 8, 12, 0,
@@ -893,10 +1133,11 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/anv_video_brc_tables.h b/src/inte
 diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulkan/genX_cmd_video.c
 --- a/src/intel/vulkan/genX_cmd_video.c
 +++ b/src/intel/vulkan/genX_cmd_video.c
-@@ -113,6 +113,17 @@
+@@ -112,6 +112,17 @@
+                rc->min_qp = MIN3(h264_layer->minQp.qpI, h264_layer->minQp.qpP, h264_layer->minQp.qpB);
              if (h264_layer->useMaxQp)
                 rc->max_qp = MAX3(h264_layer->maxQp.qpI, h264_layer->maxQp.qpP, h264_layer->maxQp.qpB);
-          }
++         }
 +
 +         const VkVideoEncodeAV1RateControlLayerInfoKHR *av1_layer =
 +            vk_find_struct_const(layer->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_LAYER_INFO_KHR);
@@ -907,15 +1148,13 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulk
 +            rc->max_qp = av1_layer->useMaxQIndex ?
 +               MAX3(av1_layer->maxQIndex.intraQIndex, av1_layer->maxQIndex.predictiveQIndex,
 +                    av1_layer->maxQIndex.bipredictiveQIndex) : 0;
-+         }
+          }
        }
  
-       const VkVideoEncodeH265RateControlInfoKHR *h265_rc =
-@@ -129,6 +140,15 @@
-          rc->idr_period = h264_rc->idrPeriod;
+@@ -130,6 +141,15 @@
           rc->consecutive_b_frames = h264_rc->consecutiveBFrameCount;
           rc->rc_flags = h264_rc->flags;
-+      }
+       }
 +
 +      const VkVideoEncodeAV1RateControlInfoKHR *av1_rc =
 +         vk_find_struct_const(pCodingControlInfo->pNext, VIDEO_ENCODE_AV1_RATE_CONTROL_INFO_KHR);
@@ -924,9 +1163,10 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video.c b/src/intel/vulk
 +         rc->idr_period = av1_rc->keyFramePeriod;
 +         rc->consecutive_b_frames = av1_rc->consecutiveBipredictiveFrameCount;
 +         rc->rc_flags = av1_rc->flags;
-       }
++      }
     }
  }
+ 
 diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/vulkan/genX_cmd_video_enc.c
 --- a/src/intel/vulkan/genX_cmd_video_enc.c
 +++ b/src/intel/vulkan/genX_cmd_video_enc.c
@@ -973,7 +1213,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
 +         wake.HEVCPowerWellControl = 1;
        wake.MaskBits = 768;
     }
- 
++
 +   struct anv_state brc_slb = ANV_STATE_NULL;
 +   struct anv_batch brc_batch = { 0 };
 +   uint32_t brc_scratch[GENX(AVP_PIC_STATE_length) + 4];
@@ -1004,7 +1244,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
 +      };
 +      uint32_t brc_hdr[128] = { 0 };
 +      size_t brc_hdr_size = 0;
-+
+ 
 +      VkResult result =
 +         vk_video_encode_av1_frame_hdr_layout(params, pic_info, base_q_idx,
 +                                              reference_select, false,
@@ -1266,19 +1506,19 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
           if (lf) {
              fil.LumaYDeblockerFilterLevelVertical = lf->loop_filter_level[0];
              fil.LumaYDeblockerFilterLevelHorizontal = lf->loop_filter_level[1];
-@@ -4676,6 +4873,12 @@
-          /* TODO: super-res and loop-restoration unit size when those tools are enabled */
-       }
+@@ -4674,6 +4871,12 @@
+          }
  
+          /* TODO: super-res and loop-restoration unit size when those tools are enabled */
++      }
++
 +      if (brc_enabled) {
 +         anv_batch_emit(&brc_batch, GENX(MI_BATCH_BUFFER_END), bbe);
 +         anv_av1_brc_emit_slb_start(cmd, ANV_VID_MEM_BRC_EXEC_SLB,
 +                                    ANV_AV1_BRC_SLB_SEGMENT_OFFSET);
-+      }
-+
+       }
+ 
        uint32_t tile_col = tile_idx % num_tile_cols;
-       uint32_t tile_row = tile_idx / num_tile_cols;
-       uint32_t col_start_sb, row_start_sb, tile_w_sb, tile_h_sb;
 @@ -4729,7 +4932,17 @@
        /* The sequence header OBU is not inserted here: the app writes it into the
         * bitstream itself (anv_GetEncodedVideoSessionParametersKHR). The frame and
@@ -1380,7 +1620,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
        /* Running sum of per-tile with-header bytecounts (whole frame output);
         * subtract the frame-header/OBU-header prefix to get the tile group
         * OBU payload size. */
-@@ -5143,7 +5388,26 @@
+@@ -5143,8 +5388,27 @@
  
     struct mi_value leb128 =
        mi_ior(&b, mi_ior(&b, leb0, leb1), mi_ior(&b, leb2, leb3));
@@ -1390,7 +1630,7 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
 +         ANV_VID_MEM_ADDR(vid, ANV_VID_MEM_AV1_ENCODE_TILE_BITSTREAM_ACCUM);
 +      struct mi_value leb = mi_value_to_gpr(&b, leb128);
 +      uint32_t keep = 0xffffffffu << (8 * brc_obu_hdr_len);
-+
+ 
 +      mi_store(&b, mi_mem32(tg_leb128_addr),
 +               mi_ior(&b, mi_ishl_imm(&b, mi_value_ref(&b, leb), 8 * brc_obu_hdr_len),
 +                      mi_imm(brc_obu_hdr)));
@@ -1405,16 +1645,19 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_cmd_video_enc.c b/src/intel/
 +   } else {
 +      mi_store(&b, mi_mem32(tg_leb128_addr), leb128);
 +   }
- 
++
  #endif // GFX_VERx10 == 125
  }
+ 
 diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_huc_brc.h b/src/intel/vulkan/genX_huc_brc.h
 --- a/src/intel/vulkan/genX_huc_brc.h
 +++ b/src/intel/vulkan/genX_huc_brc.h
-@@ -1795,4 +1795,614 @@
-    anv_h265_brc_emit_huc_tail(cmd);
- }
+@@ -1793,6 +1793,616 @@
+    }
  
+    anv_h265_brc_emit_huc_tail(cmd);
++}
++
 +#if GFX_VERx10 == 125
 +#define ANV_HUC_AV1_BRC_INIT_KERNEL_DESCRIPTOR   18
 +#define ANV_HUC_AV1_BRC_UPDATE_KERNEL_DESCRIPTOR 19
@@ -1740,8 +1983,8 @@ diff -ruN -x build -x arcxe a/src/intel/vulkan/genX_huc_brc.h b/src/intel/vulkan
 +   dmem->INIT_SLIDINGWINDOW_ENABLE = 0;
 +   dmem->INIT_SLIDINGWINDOW_SIZE = 0;
 +   dmem->INIT_GopPicSize = gop;
-+}
-+
+ }
+ 
 +static void
 +anv_av1_brc_fill_update_dmem(struct anv_cmd_buffer *cmd,
 +                             const struct anv_av1_brc_frame *frame,
@@ -2342,6 +2585,39 @@ diff -ruN -x build -x arcxe a/src/util/rand_xor.c b/src/util/rand_xor.c
  #endif
  
     int fd = open("/dev/urandom", O_RDONLY);
+diff -ruN -x build -x arcxe a/src/util/simple_mtx.c b/src/util/simple_mtx.c
+--- a/src/util/simple_mtx.c
++++ b/src/util/simple_mtx.c
+@@ -6,7 +6,7 @@
+ 
+ #include "simple_mtx.h"
+ 
+-#if !UTIL_FUTEX_SUPPORTED
++#if !UTIL_FUTEX_SUPPORTED && !UTIL_FUTEX_DARWIN
+ 
+ void _simple_mtx_plain_init_once(simple_mtx_t *mtx)
+ {
+diff -ruN -x build -x arcxe a/src/util/simple_mtx.h b/src/util/simple_mtx.h
+--- a/src/util/simple_mtx.h
++++ b/src/util/simple_mtx.h
+@@ -57,7 +57,7 @@
+ #include "util/u_call_once.h"
+ #include "u_atomic.h"
+ 
+-#if UTIL_FUTEX_SUPPORTED
++#if UTIL_FUTEX_SUPPORTED || UTIL_FUTEX_DARWIN
+ #if defined(HAVE_VALGRIND) && !defined(NDEBUG)
+ #  include <valgrind.h>
+ #  include <helgrind.h>
+@@ -73,7 +73,7 @@
+ extern "C" {
+ #endif
+ 
+-#if UTIL_FUTEX_SUPPORTED
++#if UTIL_FUTEX_SUPPORTED || UTIL_FUTEX_DARWIN
+ typedef struct {
+    uint32_t val;
+ } simple_mtx_t;
 diff -ruN -x build -x arcxe a/src/util/u_debug.h b/src/util/u_debug.h
 --- a/src/util/u_debug.h
 +++ b/src/util/u_debug.h
@@ -2540,12 +2816,10 @@ diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.c b/src/vulkan/runtime
        *(size_offset++) = obu_size_bin[i];
     }
  
-@@ -3874,6 +3902,25 @@
-    *data_size_ptr += vl_bitstream_get_byte_count(&enc);
- 
+@@ -3876,6 +3904,25 @@
     return VK_SUCCESS;
-+}
-+
+ }
+ 
 +VkResult
 +vk_video_encode_av1_frame_hdr(const struct vk_video_session_parameters *params,
 +                              const StdVideoEncodeAV1PictureInfo *pic_info,
@@ -2563,16 +2837,19 @@ diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.c b/src/vulkan/runtime
 +                                               frame_width, frame_height,
 +                                               size_limit, data_size_ptr, data_ptr,
 +                                               NULL);
- }
- 
++}
++
  static VkResult
+ is_h264_profile_supported(const VkVideoProfileInfoKHR *video_profile,
+                           StdVideoH264ProfileIdc profile_idc)
 diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.h b/src/vulkan/runtime/vk_video.h
 --- a/src/vulkan/runtime/vk_video.h
 +++ b/src/vulkan/runtime/vk_video.h
-@@ -398,6 +398,28 @@
+@@ -397,6 +397,28 @@
+                               size_t size_limit,
                                size_t *data_size_ptr,
                                void *data_ptr);
- 
++
 +struct vk_video_av1_frame_hdr_layout {
 +   bool frame_obu;
 +   uint32_t q_index_bit_offset;
@@ -2594,10 +2871,9 @@ diff -ruN -x build -x arcxe a/src/vulkan/runtime/vk_video.h b/src/vulkan/runtime
 +                                     size_t *data_size_ptr,
 +                                     void *data_ptr,
 +                                     struct vk_video_av1_frame_hdr_layout *layout);
-+
+ 
  VkResult
  vk_video_is_profile_supported(const VkVideoProfileInfoKHR *video_profile);
- 
 diff -ruN -x build -x arcxe a/src/vulkan/wsi/meson.build b/src/vulkan/wsi/meson.build
 --- a/src/vulkan/wsi/meson.build
 +++ b/src/vulkan/wsi/meson.build

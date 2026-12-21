@@ -746,6 +746,16 @@ enum { AXM_ICB_NONE = 0, AXM_ICB_DRAW, AXM_ICB_DRAW_INDEXED, AXM_ICB_GROUPS, AXM
     NSMutableArray *_ins;                       /* (texture, seed) of every such copy */
     NSMutableSet<AXMTexture *> *_outRun;        /* textures on a buffer's or a surface's memory that the run being recorded writes */
     bool _waits;                                /* a wait for an event stands somewhere before what is being recorded */
+    /* per-command-buffer direct-mapped descriptor set cache (valid for the lifetime of _c's descriptor pools) */
+#define AXM_SET_CACHE_SIZE     64
+#define AXM_SET_CACHE_MAX_BIND 8
+    struct axm_set_cache_entry {
+        VkDescriptorSetLayout layout;
+        VkDescriptorSet set;
+        uint32_t n;
+        uint64_t a[AXM_SET_CACHE_MAX_BIND];
+        uint64_t b[AXM_SET_CACHE_MAX_BIND];
+    } _setCache[AXM_SET_CACHE_SIZE];
 }
 - (bool)record;                         /* the Vulkan command buffer exists and takes commands */
 - (void)hold:(id)object;
@@ -760,6 +770,8 @@ enum { AXM_ICB_NONE = 0, AXM_ICB_DRAW, AXM_ICB_DRAW_INDEXED, AXM_ICB_GROUPS, AXM
 struct axm_slots {
     __unsafe_unretained AXMBuffer *buffer[AXM_SLOTS_BUFFER];
     uint64_t offset[AXM_SLOTS_BUFFER];
+    uint64_t stride[AXM_SLOTS_BUFFER];
+    uint32_t strideSet;                 /* slots given an explicit attributeStride != MTLAttributeStrideStatic */
     __unsafe_unretained AXMTexture *texture[AXM_SLOTS_TEXTURE];
     /* a texture slot that was given a texture buffer holds it here, and nothing in texture[] */
     __unsafe_unretained AXMTexelBuffer *texels[AXM_SLOTS_TEXTURE];

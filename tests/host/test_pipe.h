@@ -890,7 +890,6 @@ static void test_pipe_transactions(void)
     {
         static const struct { uint64_t set; uint32_t kind; int surface; float src[4], dst[4]; uint32_t plane1; uint32_t why; } cases[] = {
             { ARCXE_PIPE_SET_PLANE0 | (1ull << 4), 1, 1, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, ARCXE_PIPE_WHY_UNKNOWN_SET },  /* a pipe scaler */
-            { ARCXE_PIPE_SET_PLANE0 | (1ull << 6), 1, 1, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, ARCXE_PIPE_WHY_UNKNOWN_SET },  /* a colour matrix */
             { ARCXE_PIPE_SET_PLANE0 | (1ull << 11), 1, 1, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, ARCXE_PIPE_WHY_UNKNOWN_SET }, /* rotation */
             { ARCXE_PIPE_SET_PLANE0 | (1ull << 16), 1, 1, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, ARCXE_PIPE_WHY_UNKNOWN_SET }, /* blanking */
             { ARCXE_PIPE_SET_PLANE0 | (1ull << 63), 1, 1, { 0, 0, 0, 0 }, { 0, 0, 0, 0 }, 0, ARCXE_PIPE_WHY_UNKNOWN_SET },
@@ -927,6 +926,19 @@ static void test_pipe_transactions(void)
             CHECK(os->pipe_messages[before].words[1] == (((uint64_t)id << 32) | cases[n].why));
             CHECK(pipe_copied(ss, sd, 0, 0, 0, 0, 0, 0, 0, 0x33333333));         /* nothing written */
             CHECK(ss->kernel_refs == 0 && sd->kernel_refs == 0);
+        }
+        /* a colour matrix (bit 6) is accepted and counted without failing the transaction */
+        {
+            const uint32_t copied = c.why_count[ARCXE_PIPE_WHY_NONE];
+            const uint32_t cm_before = c.color_matrix_sets;
+
+            pipe_clear(sd, 0x33333333);
+            CHECK(arcxe_pipe_begin(&c, &id) == ARCXE_KIO_OK);
+            pipe_block(blk, (uint32_t)id, ARCXE_PIPE_SET_PLANE0 | ARCXE_PIPE_SET_COLOR_MATRIX,
+                       ARCXE_PIPE_PLANE_IOSURFACE, src, NULL, NULL, NULL, 0xc0100001ull);
+            CHECK(arcxe_pipe_end(&c, blk, sizeof(blk), 3100) == ARCXE_KIO_OK);
+            CHECK(arcxe_pipe_work(&c, &mock_pipe_ops, os, NULL, 3100, 5, &again) == 1);
+            CHECK(c.why_count[ARCXE_PIPE_WHY_NONE] == copied + 1 && c.color_matrix_sets == cm_before + 1);
         }
         /* a float that is not a number */
         {

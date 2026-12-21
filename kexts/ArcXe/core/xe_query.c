@@ -55,6 +55,8 @@ static int user_engine_class(const struct xe_device *xe, const struct xe_hw_engi
         return -1;
     switch (hwe->class) {
     case XE_ENGINE_CLASS_RENDER:        return DRM_XE_ENGINE_CLASS_RENDER;
+    case XE_ENGINE_CLASS_COMPUTE:       return xe->gt.ccs_offered && hwe->logical_instance == 0 ?
+                                               DRM_XE_ENGINE_CLASS_COMPUTE : -1;
     case XE_ENGINE_CLASS_COPY:          return DRM_XE_ENGINE_CLASS_COPY;
     case XE_ENGINE_CLASS_VIDEO_DECODE:  return xe->media.offered ? DRM_XE_ENGINE_CLASS_VIDEO_DECODE : -1;
     case XE_ENGINE_CLASS_VIDEO_ENHANCE: return xe->media.offered ? DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE : -1;

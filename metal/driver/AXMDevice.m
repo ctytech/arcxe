@@ -722,8 +722,16 @@ AXM_YES(supportsInt64)                              /* compute.arith (64-bit int
  * covers and those still open, are in docs/HOW-IT-WORKS.md, section 9, "The desktop on Metal 3".
  */
 #define AXM_NO(property) - (BOOL)property { return NO; }
-AXM_NO(supportsDynamicAttributeStride)              /* a stride given with the draw is not taken: the layout's is used (AXMCommands.m) */
-AXM_NO(supportsExtendedVertexFormats)               /* FloatRG11B10 and FloatRGB9E5 are not among the vertex formats of axm_formats.h */
+- (BOOL)supportsDynamicAttributeStride { return YES; } /* vkCmdBindVertexBuffers2 + VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE */
+- (BOOL)supportsExtendedVertexFormats
+{
+    VkFormatProperties a, b;
+
+    axm_vk_format(VK_FORMAT_B10G11R11_UFLOAT_PACK32, &a);
+    axm_vk_format(VK_FORMAT_E5B9G9R9_UFLOAT_PACK32, &b);
+    return ((a.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) &&
+            (b.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) ? YES : NO;
+}
 AXM_NO(supportsForceSeamsOnCubemaps)                /* a sampler descriptor's wish for seams is not read: the card filters across a cube's edges */
 AXM_NO(supportsGPUStatistics)                       /* nothing of the card's work is counted for a program: no counters, no statistics of a command buffer */
 AXM_NO(supportsHeapAccelerationStructureAllocation) /* a heap places buffers and textures (AXMResources.m), no acceleration structures */
@@ -1052,12 +1060,16 @@ AXM_NO(supportsTexture2DMultisampleArray)           /* MTLTextureType2DMultisamp
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options
 {
     AXMBuffer *b = [AXMBuffer new];
+    const bool is_private = (options & MTLResourceStorageModeMask) == MTLResourceStorageModePrivate;
+    const int rc = (!length || length > self.maxBufferLength) ? -1 :
+                   is_private ? axm_buffer_create_private(&b->_b, length) : axm_buffer_create(&b->_b, length);
 
-    if (!length || length > self.maxBufferLength || axm_buffer_create(&b->_b, length)) {
+    if (rc) {
         axm_error("no buffer of %lu bytes", (unsigned long)length);
         return nil;
     }
-    memset(b->_b.map, 0, length);       /* a new Metal buffer reads as zeroes */
+    if (b->_b.map)
+        memset(b->_b.map, 0, length);       /* a new shared Metal buffer reads as zeroes */
     b->_dev = self;
     b->_options = options;
     return b;
@@ -1065,10 +1077,18 @@ AXM_NO(supportsTexture2DMultisampleArray)           /* MTLTextureType2DMultisamp
 
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options
 {
-    AXMBuffer *b = (AXMBuffer *)[self newBufferWithLength:length options:options];
+    AXMBuffer *b = [AXMBuffer new];
 
-    if (b && bytes)
+    if (!length || length > self.maxBufferLength || axm_buffer_create(&b->_b, length)) {
+        axm_error("no buffer of %lu bytes", (unsigned long)length);
+        return nil;
+    }
+    if (bytes)
         memcpy(b->_b.map, bytes, length);
+    else
+        memset(b->_b.map, 0, length);
+    b->_dev = self;
+    b->_options = options;
     return b;
 }
 

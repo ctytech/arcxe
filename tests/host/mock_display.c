@@ -631,7 +631,9 @@ static void arm_plane(struct xe_os *os, unsigned int m, u32 surf)
     const unsigned int p = model_pipes[m];
     const unsigned int bus = p <= 1 ? 0 : 2;    /* pipes A and B: slices 1 and 2; pipes C and D: slices 3 and 4 */
     const u32 ctl = mock_peek32(os, XD_PLANE_CTL(p));
-    const u32 stride = mock_peek32(os, XD_PLANE_STRIDE(p)) * 64, size = mock_peek32(os, XD_PLANE_SIZE(p));
+    const u32 stride = mock_peek32(os, XD_PLANE_STRIDE(p)) *
+                       ((ctl & XD_PLANE_CTL_TILED_MASK) == XD_PLANE_CTL_TILED_4 ? 128 : 64);
+    const u32 size = mock_peek32(os, XD_PLANE_SIZE(p));
     const u32 w = (size & 0xffff) + 1, h = (size >> 16) + 1;
     const u32 wm0 = mock_peek32(os, XD_PLANE_WM(p, 0)), cfg = mock_peek32(os, XD_PLANE_BUF_CFG(p));
     const u32 ddb = ((cfg >> 16) & 0xfff) + 1 - (cfg & 0xfff);

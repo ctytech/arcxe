@@ -480,15 +480,17 @@ static void irq_set_dw(struct xe_os *os, unsigned int bank, u32 bit)
  * engines in the second (the decoders from bit 0 up, the enhancers from bit 31 down). */
 static unsigned int irq_source_bank(unsigned int src)
 {
-    return src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_GUC ? 1 : 0;
+    return src >= MOCK_IRQ_VCS(0) && src <= MOCK_IRQ_VECS(3) ? 1 : 0;
 }
 
 static u32 irq_source_bit(unsigned int src)
 {
     if (src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_VECS(0))
         return INTR_VCS(src - MOCK_IRQ_VCS(0));
-    if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC)
+    if (src >= MOCK_IRQ_VECS(0) && src <= MOCK_IRQ_VECS(3))
         return INTR_VECS(src - MOCK_IRQ_VECS(0));
+    if (src == MOCK_IRQ_CCS0)
+        return INTR_CCS(0);
     return src == MOCK_IRQ_RCS ? INTR_RCS0 : src == MOCK_IRQ_BCS ? INTR_BCS(0) : INTR_GUC;
 }
 
@@ -497,8 +499,10 @@ static u32 irq_source_identity(unsigned int src)
 {
     if (src >= MOCK_IRQ_VCS(0) && src < MOCK_IRQ_VECS(0))
         return (1u << 16) | ((src - MOCK_IRQ_VCS(0)) << 20);
-    if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC)
+    if (src >= MOCK_IRQ_VECS(0) && src <= MOCK_IRQ_VECS(3))
         return (2u << 16) | ((src - MOCK_IRQ_VECS(0)) << 20);
+    if (src == MOCK_IRQ_CCS0)
+        return 5u << 16;
     return (src == MOCK_IRQ_RCS ? 0u : src == MOCK_IRQ_BCS ? 3u : 4u) << 16;
 }
 
@@ -514,12 +518,15 @@ static void irq_raise(struct xe_os *os, unsigned int src, u16 vec)
 
         enable = rd(os, VCS_VECS_INTR_ENABLE.addr) >> 16;
         mask = (n & 1) ? reg & 0xffff : reg >> 16;
-    } else if (src >= MOCK_IRQ_VECS(0) && src < MOCK_IRQ_GUC) {
+    } else if (src >= MOCK_IRQ_VECS(0) && src <= MOCK_IRQ_VECS(3)) {
         const unsigned int n = src - MOCK_IRQ_VECS(0);
         const u32 reg = n < 2 ? rd(os, VECS0_VECS1_INTR_MASK.addr) : ~0u;
 
         enable = rd(os, VCS_VECS_INTR_ENABLE.addr) & 0xffff;
         mask = (n & 1) ? reg & 0xffff : reg >> 16;
+    } else if (src == MOCK_IRQ_CCS0) {
+        enable = rd(os, CCS_RSVD_INTR_ENABLE.addr) >> 16;
+        mask = rd(os, CCS0_CCS1_INTR_MASK.addr) >> 16;
     } else if (src == MOCK_IRQ_RCS) {
         enable = rd(os, RENDER_COPY_INTR_ENABLE.addr) >> 16;
         mask = rd(os, RCS0_RSVD_INTR_MASK.addr) >> 16;
@@ -1509,7 +1516,7 @@ enum { CS_DONE = 0, CS_BLOCKED, CS_HUNG, CS_FAIL };
 static int engine_exec(struct xe_os *os, struct mock_engine *eng, const char **why, bool *fault)
 {
     struct mock_run *e = &eng->run;
-    const bool render = eng->guc_class == GUC_RENDER_CLASS;
+    const bool render = eng->guc_class == GUC_RENDER_CLASS || eng->guc_class == GUC_COMPUTE_CLASS;
     u32 dw[16], n, i;
     int budget = 65536;
 
@@ -2080,7 +2087,7 @@ static bool eng_present(struct xe_os *os, const struct mock_engine *eng)
 
     if (eng->index >= MOCK_VCS(0) && eng->index < MOCK_VECS(0))
         return (media >> (eng->index - MOCK_VCS(0))) & 1;
-    if (eng->index >= MOCK_VECS(0))
+    if (eng->index >= MOCK_VECS(0) && eng->index <= MOCK_VECS(3))
         return (media >> (16 + eng->index - MOCK_VECS(0))) & 1;
     return true;
 }
@@ -2122,7 +2129,7 @@ static int engine_run_context(struct xe_os *os, struct mock_engine *eng, u32 id,
 
     if (os->engine_hang || (os->bcs_hang && eng->guc_class == GUC_BLITTER_CLASS) ||
         (os->rcs_hang && eng->guc_class == GUC_RENDER_CLASS) ||
-        (os->media_hang && eng->index >= MOCK_VCS(0) &&
+        (os->media_hang && eng->index >= MOCK_VCS(0) && eng->index <= MOCK_VECS(3) &&
          (!os->media_hang_engine || os->media_hang_engine == eng->index))) {
         *why = "forced by the test";
         return RUN_NOTHING;
@@ -4590,6 +4597,7 @@ struct xe_os *mock_create(void)
     os->ctx = calloc(MOCK_MAX_CTX, sizeof(os->ctx[0]));
     os->eng[MOCK_RCS] = (struct mock_engine){ .name = "rcs0", .base = 0x2000, .guc_class = GUC_RENDER_CLASS };
     os->eng[MOCK_BCS] = (struct mock_engine){ .name = "bcs0", .base = 0x22000, .guc_class = GUC_BLITTER_CLASS };
+    os->eng[MOCK_CCS0] = (struct mock_engine){ .name = "ccs0", .base = 0x1a000, .guc_class = GUC_COMPUTE_CLASS };
     for (i = 0; i < ARRAY_SIZE(mock_engines); i++) {
         /* the video engines, each at its place in the table whether the fuses leave it or not (eng_present) */
         static const char *const names[12] = { "vcs0", "vcs1", "vcs2", "vcs3", "vcs4", "vcs5", "vcs6", "vcs7",

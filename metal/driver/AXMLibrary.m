@@ -1149,7 +1149,8 @@ VkDescriptorSetLayout axm_tess_layout(void)
         in->attr[i].format = (uint8_t)MIN(a.format, 255u);
         in->attr[i].buffer = (uint8_t)MIN(a.bufferIndex, 255u);
         in->attr[i].offset = (uint32_t)a.offset;
-        in->layout[i].stride = (uint32_t)l.stride;
+        in->layout[i].stride = l.stride == MTLBufferLayoutStrideDynamic ? 0 : (uint32_t)l.stride;
+        in->layout[i].dynamic = l.stride == MTLBufferLayoutStrideDynamic;
         in->layout[i].step = l.stepFunction == MTLVertexStepFunctionPerPatchControlPoint ? AXM_STEP_PER_VERTEX : (uint8_t)MIN(l.stepFunction, 255u);
         in->layout[i].rate = (uint32_t)l.stepRate;
     }
@@ -1682,7 +1683,8 @@ static bool axm_refusal_is_ours(NSString *why)
             in.attr[i].format = (uint8_t)MIN(a.format, 255u);
             in.attr[i].buffer = (uint8_t)MIN(a.bufferIndex, 255u);
             in.attr[i].offset = (uint32_t)a.offset;
-            in.layout[i].stride = (uint32_t)l.stride;
+            in.layout[i].stride = l.stride == MTLBufferLayoutStrideDynamic ? 0 : (uint32_t)l.stride;
+            in.layout[i].dynamic = l.stride == MTLBufferLayoutStrideDynamic;
             in.layout[i].step = (uint8_t)MIN(l.stepFunction, 255u);
             in.layout[i].rate = (uint32_t)l.stepRate;
         }

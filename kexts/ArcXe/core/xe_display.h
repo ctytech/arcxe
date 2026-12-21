@@ -98,8 +98,37 @@ struct xe_device;
 #define   XD_OPTIONROM_SPI_REGIONID_MASK 0xffu
 #define XD_OROM_OFFSET                  0x1020c0
 #define   XD_OROM_OFFSET_MASK           (0x1fu << 16)
+/* display interrupts (GEN11+/DG2; Linux i915_reg.h v6.12) */
+#define XD_GEN11_DISPLAY_INT_CTL        0x44200
+#define   XD_GEN11_DISPLAY_IRQ_ENABLE   (1u << 31)
+#define   XD_GEN8_DE_PCH_IRQ            (1u << 23)
+#define   XD_GEN8_DE_MISC_IRQ           (1u << 22)
+#define   XD_GEN11_DE_HPD_IRQ           (1u << 21)
+#define   XD_GEN8_DE_PORT_IRQ           (1u << 20)
+#define   XD_GEN8_DE_PIPE_IRQ(pipe)     (1u << (16 + (pipe)))
+#define XD_GEN8_DE_PIPE_ISR(pipe)       (0x44400 + (pipe) * 0x10)
+#define XD_GEN8_DE_PIPE_IMR(pipe)       (0x44404 + (pipe) * 0x10)
+#define XD_GEN8_DE_PIPE_IIR(pipe)       (0x44408 + (pipe) * 0x10)
+#define XD_GEN8_DE_PIPE_IER(pipe)       (0x4440c + (pipe) * 0x10)
+#define   XD_GEN9_PIPE_PLANE1_FLIP_DONE (1u << 3)
+#define   XD_GEN8_PIPE_VBLANK           (1u << 0)
+#define XD_GEN8_DE_PORT_ISR             0x44440
+#define XD_GEN8_DE_PORT_IMR             0x44444
+#define XD_GEN8_DE_PORT_IIR             0x44448
+#define XD_GEN8_DE_PORT_IER             0x4444c
+#define XD_GEN8_DE_MISC_ISR             0x44460
+#define XD_GEN8_DE_MISC_IMR             0x44464
+#define XD_GEN8_DE_MISC_IIR             0x44468
+#define XD_GEN8_DE_MISC_IER             0x4446c
+#define XD_GEN11_DE_HPD_ISR             0x44470
+#define XD_GEN11_DE_HPD_IMR             0x44474
+#define XD_GEN11_DE_HPD_IIR             0x44478
+#define XD_GEN11_DE_HPD_IER             0x4447c
 /* hot-plug (the card's "south" side) */
 #define XD_SDEISR                       0xc4000
+#define XD_SDEIMR                       0xc4004
+#define XD_SDEIIR                       0xc4008
+#define XD_SDEIER                       0xc400c
 #define   XD_SDE_DDI_HOTPLUG(pin)       (1u << (16 + (pin)))
 #define   XD_SDE_TC_HOTPLUG_DG2(tc)     (1u << (25 + (tc)))
 #define XD_SHOTPLUG_CTL_DDI             0xc4030
@@ -301,7 +330,12 @@ struct xe_device;
 #define XD_PLANE_CTL(p)                 XD_PIPE(p, 0x70180)
 #define   XD_PLANE_CTL_ENABLE           (1u << 31)
 #define   XD_PLANE_CTL_ARB_SLOTS(x)     ((u32)(x) << 28)
+#define   XD_PLANE_CTL_FORMAT_MASK      (0xfu << 24)
+#define   XD_PLANE_CTL_FORMAT_XRGB_2101010 (2u << 24)
 #define   XD_PLANE_CTL_FORMAT_XRGB_8888 (4u << 24)
+#define   XD_PLANE_CTL_TILED_MASK       (7u << 10)
+#define   XD_PLANE_CTL_TILED_LINEAR     (0u << 10)
+#define   XD_PLANE_CTL_TILED_4          (5u << 10)
 #define XD_PLANE_STRIDE(p)              XD_PIPE(p, 0x70188)
 #define XD_PLANE_POS(p)                 XD_PIPE(p, 0x7018c)
 #define XD_PLANE_SIZE(p)                XD_PIPE(p, 0x70190)
@@ -518,6 +552,7 @@ struct xe_scanout {
     u64 vram_offset;            /* of the first pixel, in video memory */
     u64 bytes;                  /* mapped: whole pages */
     u32 width, height, stride;
+    u8  tiling;                 /* 0: linear, 1: Tile4 (I915_FORMAT_MOD_4_TILED) */
     bool dying;                 /* let go of by its owner while a plane showed it: held until no plane does */
 };
 
@@ -549,8 +584,43 @@ struct xe_display_cursor {
  */
 #define XE_DISPLAY_HEADS    4
 
+/* what to light */
+struct xe_display_request {
+    int  port;                  /* enum xe_port_id, or -1: the first port with a monitor no other head has, DisplayPort
+                                   before HDMI (xe_display_auto_port) */
+    u32  width, height;         /* 0: the monitor's preferred mode; else the mode of that size (and refresh) */
+    u32  refresh_hz;            /* 0: the highest the list has for that size, up to 60 Hz if there is one */
+    u32  fb_width, fb_height;   /* 0: the mode's size; else a framebuffer of this size, scaled to the mode */
+    u8   bpc;                   /* 0 or 8: 8 bits a colour; 10 */
+    u32  max_rate;              /* 0: no limit beyond the sink's and the table's; else kHz */
+    u8   max_lanes;             /* 0: no limit */
+    bool plane_off;             /* leave the plane off: the caller paints the framebuffer, then xe_display_plane_on */
+    u32  mode_index;            /* 0: choose by size and refresh; else the monitor's mode of this number, from 1 */
+    /*
+     * The framebuffer in a place the caller names instead of one allocated here: fb_capacity bytes of video memory
+     * at fb_vram_offset that are kept out of the allocator (the range a firmware's picture was reserved with). The
+     * picture a framebuffer driver adopted there, and everybody's mappings of it, then stay where they are over a
+     * mode set. A mode whose framebuffer does not fit is refused before anything is touched.
+     */
+    bool fb_fixed;
+    u64  fb_vram_offset, fb_capacity;
+    /* HDMI, by hand: the transmitter row (+1; 0: the table's), and DVI instead of HDMI mode to an HDMI monitor */
+    u8   hdmi_level_plus1;
+    bool hdmi_dvi;
+};
+
+/* what a head showed when the card went to sleep, to be lit the same way at wake (xe_display_suspend) */
+struct xe_display_resume {
+    bool lit;
+    bool fb_owned;              /* its framebuffer was allocated by the mode set, not a place it was given */
+    bool flipped;               /* it showed a client's buffer, in this slot */
+    u8   flip_slot;
+    struct xe_display_request req;
+};
+
 struct xe_display_head {
     bool active;
+    bool asleep;                /* powered down for display sleep (kPowerDoze): preserved in sleep_saved */
     u8   pipe;                  /* the pipe and transcoder this head is */
     u8   port;                  /* enum xe_port_id */
     u8   bpc;                   /* 8 or 10 */
@@ -584,12 +654,15 @@ struct xe_display_head {
 
     /* what the plane shows instead of fb: a scanout (xe_display_flip), until a mode set or xe_display_unflip */
     bool flipped;
+    bool flip_tiled;            /* true if PLANE_CTL currently has XD_PLANE_CTL_TILED_4 set */
+    bool fb_10bit;              /* true: XRGB_2101010 primary plane format (opt-in via arcxefb10bit=1) */
     u8   flip_slot;
     u32  flip_surf;             /* the address PLANE_SURF was last given: fb.ggtt, or the scanout's */
     u32  flips, unflips;
     struct xe_display_cursor cursor;
     struct xe_display_wm cursor_wm;
     u32  latency_us;            /* the memory latency the head's watermarks were computed with */
+    struct xe_display_resume sleep_saved;   /* preserved across display sleep (xe_display_head_power) */
 };
 
 struct xe_display {
@@ -626,40 +699,17 @@ struct xe_display {
                                    beside it: from the start where four heads are configured, else from the first time
                                    head 3 is lit (xe_display.c) */
     int  last_error;
-};
 
-/* what to light */
-struct xe_display_request {
-    int  port;                  /* enum xe_port_id, or -1: the first port with a monitor no other head has, DisplayPort
-                                   before HDMI (xe_display_auto_port) */
-    u32  width, height;         /* 0: the monitor's preferred mode; else the mode of that size (and refresh) */
-    u32  refresh_hz;            /* 0: the highest the list has for that size, up to 60 Hz if there is one */
-    u32  fb_width, fb_height;   /* 0: the mode's size; else a framebuffer of this size, scaled to the mode */
-    u8   bpc;                   /* 0 or 8: 8 bits a colour; 10 */
-    u32  max_rate;              /* 0: no limit beyond the sink's and the table's; else kHz */
-    u8   max_lanes;             /* 0: no limit */
-    bool plane_off;             /* leave the plane off: the caller paints the framebuffer, then xe_display_plane_on */
-    u32  mode_index;            /* 0: choose by size and refresh; else the monitor's mode of this number, from 1 */
-    /*
-     * The framebuffer in a place the caller names instead of one allocated here: fb_capacity bytes of video memory
-     * at fb_vram_offset that are kept out of the allocator (the range a firmware's picture was reserved with). The
-     * picture a framebuffer driver adopted there, and everybody's mappings of it, then stay where they are over a
-     * mode set. A mode whose framebuffer does not fit is refused before anything is touched.
-     */
-    bool fb_fixed;
-    u64  fb_vram_offset, fb_capacity;
-    /* HDMI, by hand: the transmitter row (+1; 0: the table's), and DVI instead of HDMI mode to an HDMI monitor */
-    u8   hdmi_level_plus1;
-    bool hdmi_dvi;
-};
-
-/* what a head showed when the card went to sleep, to be lit the same way at wake (xe_display_suspend) */
-struct xe_display_resume {
-    bool lit;
-    bool fb_owned;              /* its framebuffer was allocated by the mode set, not a place it was given */
-    bool flipped;               /* it showed a client's buffer, in this slot */
-    u8   flip_slot;
-    struct xe_display_request req;
+    /* display interrupts (GEN11_DISPLAY_INT_CTL, per-pipe VBLANK / FLIP_DONE, south HPD) */
+    bool irq_enabled;
+    u32  irq_vblank_mask;       /* bit per head whose VBLANK IRQ is unmasked */
+    u32  irq_vblank[XE_DISPLAY_HEADS];
+    u32  irq_flip[XE_DISPLAY_HEADS];
+    u64  irq_vblank_us[XE_DISPLAY_HEADS];
+    u32  irq_hpd;
+    u32  irq_hpd_pending;
+    void (*irq_cb)(void *ctx, u32 vblank_heads, u32 flip_heads, bool hpd);
+    void *irq_ctx;
 };
 
 /* xe_display.c */
@@ -669,6 +719,8 @@ int  xe_display_detect_port(struct xe_device *xe, unsigned int port);
 u64  xe_display_monitor_key(const struct xe_device *xe, unsigned int port);
 int  xe_display_link_check(struct xe_device *xe, unsigned int head);
 int  xe_display_modeset(struct xe_device *xe, unsigned int head, const struct xe_display_request *req);
+void xe_display_set_fb_10bit(struct xe_device *xe, bool on);
+int  xe_display_head_power(struct xe_device *xe, unsigned int head, bool on);
 void xe_display_head_off(struct xe_device *xe, unsigned int head);
 void xe_display_disable(struct xe_device *xe);
 void xe_display_fini(struct xe_device *xe);
@@ -692,6 +744,8 @@ u32  xe_display_max_pixel_rate(void);
 /* frames shown where they were drawn (ArcXe 0.22.0) */
 int  xe_display_scanout_check(const struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
 int  xe_display_scanout_pin(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height, u32 stride);
+int  xe_display_scanout_pin_tiled(struct xe_device *xe, struct xe_bo *bo, u64 bo_offset, u32 width, u32 height,
+                                  u32 stride, u8 tiling);
 void xe_display_scanout_unpin(struct xe_device *xe, unsigned int slot);
 void xe_display_scanout_fini(struct xe_device *xe);
 int  xe_display_flip(struct xe_device *xe, unsigned int head, unsigned int slot);
@@ -708,6 +762,12 @@ int  xe_display_cursor_move(struct xe_device *xe, unsigned int head, s32 x, s32 
 /* sleep and wake (xe_pm.c) */
 void xe_display_suspend(struct xe_device *xe, struct xe_display_resume *heads);
 int  xe_display_resume(struct xe_device *xe, const struct xe_display_resume *heads, u32 *lit);
+/* display interrupts (xe_irq.c) */
+void xe_display_irq_reset(struct xe_device *xe);
+void xe_display_irq_postinstall(struct xe_device *xe);
+void xe_display_irq_enable_head(struct xe_device *xe, unsigned int head);
+void xe_display_irq_disable_head(struct xe_device *xe, unsigned int head);
+bool xe_display_irq_handle(struct xe_device *xe);
 
 /* xe_display_hw.c: power, clocks, data buffer, hot-plug, the configuration table */
 int  xe_display_hw_init(struct xe_device *xe);

@@ -384,6 +384,7 @@ static int64_t run(struct client *k, uint32_t ofs, const char *what)
 }
 
 static uint32_t g_level;        /* the level of the driver's last bring-up */
+static int g_has_ccs;
 
 static void queries(io_connect_t c)
 {
@@ -427,8 +428,25 @@ static void queries(io_connect_t c)
         printf("  in use at open: system %llu KiB, video %llu KiB (%llu KiB reachable)\n",
                (unsigned long long)(u.mem.mem_regions[0].used >> 10), (unsigned long long)(u.mem.mem_regions[1].used >> 10),
                (unsigned long long)(u.mem.mem_regions[1].cpu_visible_used >> 10));
-    CHECK(QUERY(DRM_XE_DEVICE_QUERY_ENGINES) && u.eng.num_engines == 2, "engines: %u (classes %u and %u)",
-          u.eng.num_engines, u.eng.engines[0].instance.engine_class, u.eng.engines[1].instance.engine_class);
+    {
+        uint32_t have_rcs = 0, have_bcs = 0, have_ccs = 0, have_vcs = 0, have_vecs = 0;
+
+        if (QUERY(DRM_XE_DEVICE_QUERY_ENGINES) && u.eng.num_engines >= 2) {
+            for (i = 0; i < u.eng.num_engines; i++) {
+                const uint16_t cls = u.eng.engines[i].instance.engine_class;
+
+                if (cls == DRM_XE_ENGINE_CLASS_RENDER) have_rcs++;
+                else if (cls == DRM_XE_ENGINE_CLASS_COPY) have_bcs++;
+                else if (cls == DRM_XE_ENGINE_CLASS_COMPUTE) have_ccs++;
+                else if (cls == DRM_XE_ENGINE_CLASS_VIDEO_DECODE) have_vcs++;
+                else if (cls == DRM_XE_ENGINE_CLASS_VIDEO_ENHANCE) have_vecs++;
+            }
+        }
+        g_has_ccs = have_ccs != 0;
+        CHECK(have_rcs >= 1 && have_bcs >= 1,
+              "engines: %u (%u render, %u copy, %u compute, %u decode, %u enhance)",
+              u.eng.num_engines, have_rcs, have_bcs, have_ccs, have_vcs, have_vecs);
+    }
     CHECK(QUERY(DRM_XE_DEVICE_QUERY_GT_LIST) && u.gt.num_gt == 1 && u.gt.gt_list[0].reference_clock,
           "GT list: %u GT, timestamps at %u Hz", u.gt.num_gt, u.gt.gt_list[0].reference_clock);
     CHECK(QUERY(DRM_XE_DEVICE_QUERY_HWCONFIG), "hwconfig table: %u bytes, begins %#x %#x %#x", q.size,
@@ -856,6 +874,24 @@ int main(int argc, char **argv)
 
     printf("calls that must be refused\n");
     refusals(&a);
+
+    if (g_has_ccs) {
+        const uint32_t cq = queue_create(a.c, a.vm, DRM_XE_ENGINE_CLASS_COMPUTE);
+        const uint32_t want = 0xc05e0000u | (seed & 0xffff);
+
+        printf("compute engine (CCS0): a batch that writes to memory\n");
+        a.d[8] = 0;
+        cs = emit_sdi(a.bb + 0x1800, DATA_ADDR + 32, want);
+        *cs++ = MI_BATCH_BUFFER_END;
+        CHECK(cq != 0, "CCS0 compute queue created (id %u)", cq);
+        if (cq) {
+            struct drm_xe_exec_queue_destroy qd = { .exec_queue_id = cq };
+
+            CHECK(!exec(a.c, cq, BATCH_ADDR + 0x6000, a.out2) && !wait_sync(a.c, a.out2, 3000) && a.d[8] == want,
+                  "CCS0 batch wrote %#x (expected %#x)", a.d[8], want);
+            XE_IOCTL(a.c, DRM_IOCTL_XE_EXEC_QUEUE_DESTROY, qd);
+        }
+    }
 
     if (fault) {
         const uint32_t vm = vm_create(b.c, 0), q = queue_create(b.c, vm, DRM_XE_ENGINE_CLASS_RENDER);

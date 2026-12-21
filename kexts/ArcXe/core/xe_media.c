@@ -506,7 +506,8 @@ int xe_gt_media_client(struct xe_device *xe)
             listed[1]++;
     }
     m->client_engines_listed = listed[0] + listed[1];
-    if (listed[0] != m->decoders || listed[1] != m->enhancers || u.engines.num_engines != 2 + m->engines) {
+    const u32 base_engines = 2u + (xe->gt.ccs_offered ? 1u : 0u);
+    if (listed[0] != m->decoders || listed[1] != m->enhancers || u.engines.num_engines != base_engines + m->engines) {
         xe_err(xe, "media-client: the engine query lists %u engine(s), %u decoder(s) and %u enhancer(s) in order "
                "among them; %u decoder(s) and %u enhancer(s) are set up", u.engines.num_engines, listed[0], listed[1],
                m->decoders, m->enhancers);

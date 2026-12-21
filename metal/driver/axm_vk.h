@@ -70,16 +70,19 @@ void axm_vk_format(VkFormat format, VkFormatProperties *p);
 bool axm_vk_image_ok(VkFormat format, VkImageType type, VkImageUsageFlags usage, VkImageCreateFlags flags, uint32_t samples,
                      VkImageFormatProperties *p);
 
-/* --- buffers: memory the CPU can see, mapped for as long as the buffer lives -------------------------------- */
+/* --- buffers: memory the CPU can see (mapped), or private device-local VRAM (map == NULL) ------------------- */
 struct axm_buffer {
     VkBuffer buf;
     VkDeviceMemory mem;
     void *map;
     uint64_t size, alloc;
+    uint64_t setup;                 /* pending/submitted zero-fill setup batch number for private buffers */
     bool host;                      /* the memory is the program's own (axm_buffer_wrap): not this driver's to free */
     bool heap;                      /* the memory is a heap's (axm_buffer_create_in): not this buffer's to free */
+    bool priv;                      /* device-local VRAM buffer, not CPU-mapped */
 };
 int  axm_buffer_create(struct axm_buffer *b, uint64_t size);
+int  axm_buffer_create_private(struct axm_buffer *b, uint64_t size);
 /* Where the buffer lies as the card sees it (Metal's gpuAddress): what a shader is handed for a buffer that an
  * argument buffer names. 0 if the driver gives buffers no address. */
 uint64_t axm_buffer_address(const struct axm_buffer *b);
@@ -215,6 +218,10 @@ struct axm_cmd {
     uint32_t nvp, nsc, area_w, area_h;
     VkViewport vp[AXM_MAX_VIEWPORTS];
     VkRect2D sc[AXM_MAX_VIEWPORTS];
+    /* render-only depth/stencil image temporarily transitioned to DEPTH_STENCIL_ATTACHMENT_OPTIMAL for full HiZ */
+    VkImage ds_opt_img;
+    VkImageAspectFlags ds_opt_aspects;
+    bool ds_opt_store;
 };
 int  axm_cmd_begin(struct axm_cmd *c);
 /*
@@ -251,10 +258,13 @@ bool axm_cmd_barrier_in_pass(struct axm_cmd *c);
 struct axm_attachment {
     VkImageView view;               /* VK_NULL_HANDLE: this index is not used */
     VkImageView resolve;            /* where the samples are resolved to at the end, or VK_NULL_HANDLE */
+    VkImage image;                  /* backing image (used for render-only depth/stencil optimal layout) */
+    VkImageAspectFlags aspects;     /* aspects of `image` */
     VkResolveModeFlagBits resolve_mode;
     VkAttachmentLoadOp load;
     VkAttachmentStoreOp store;
     VkClearValue clear;
+    bool opt_layout;                /* true: depth/stencil image is never sampled; use DEPTH_STENCIL_ATTACHMENT_OPTIMAL */
 };
 struct axm_rendering {
     uint32_t width, height, layers;
@@ -300,6 +310,7 @@ void axm_cmd_blend_constants(struct axm_cmd *c, const float rgba[4]);
 
 void axm_cmd_bind_pipeline(struct axm_cmd *c, VkPipelineBindPoint point, VkPipeline pipeline);
 void axm_cmd_bind_vertex_buffer(struct axm_cmd *c, uint32_t binding, VkBuffer buffer, uint64_t offset);
+void axm_cmd_bind_vertex_buffer_stride(struct axm_cmd *c, uint32_t binding, VkBuffer buffer, uint64_t offset, uint64_t stride);
 void axm_cmd_bind_index_buffer(struct axm_cmd *c, VkBuffer buffer, uint64_t offset, VkIndexType type);
 void axm_cmd_draw(struct axm_cmd *c, uint32_t vertex_count, uint32_t instance_count, uint32_t first_vertex,
                   uint32_t first_instance);

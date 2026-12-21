@@ -87,6 +87,25 @@ bool xe_gt_ccs_mode_enabled(const struct xe_device *xe)
     return __builtin_popcountll(xe->gt.engine_mask & XE_HW_ENGINE_CCS_MASK) > 1;
 }
 
+/*
+ * Program CCS_MODE (0x14804, masked) for mode 1: assign every present compute slice to CCS0, matching Linux
+ * v6.12 __xe_gt_apply_ccs_mode() when num_engines == 1. The caller holds XE_FW_GT and XE_FW_RENDER.
+ */
+void xe_gt_ccs_mode_apply(struct xe_device *xe)
+{
+    const u32 ccs_mask = xe_hw_engine_mask_per_class(xe, XE_ENGINE_CLASS_COMPUTE);
+    u32 mode = CCS_MODE_CSLICE_0_3_MASK;
+    u32 cslice;
+
+    if (!ccs_mask)
+        return;
+    for (cslice = 0; cslice < 4; cslice++) {
+        if (ccs_mask & BIT(cslice))
+            mode &= ~((u32)CCS_MODE_CSLICE_MASK << (cslice * 3u));
+    }
+    xe_mmio_write32(xe, CCS_MODE, (CCS_MODE_CSLICE_0_3_MASK << 16) | mode);
+}
+
 /* The render and compute engines reset together; the first of them stands for the group. */
 struct xe_hw_engine *xe_gt_any_hw_engine_by_reset_domain(struct xe_device *xe, enum xe_engine_class class)
 {

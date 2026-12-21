@@ -12,11 +12,12 @@
 #define MOCK_MAX_VRAM_MAPS  128         /* BAR 2 windows, as the kext's ARCXE_MAX_VRAM_MAPS */
 #define MOCK_MAX_CTX        1024        /* context IDs the model's GuC keeps; the real one takes any below GUC_ID_MAX */
 #define MOCK_TLB_ENTRIES    16384       /* per engine */
-#define MOCK_ENGINES        14          /* the render engine, the copy engine, eight decoders and four enhancers */
+#define MOCK_ENGINES        15          /* rcs0, bcs0, eight decoders, four enhancers, ccs0 */
 #define MOCK_RCS            0           /* the render engine */
 #define MOCK_BCS            1           /* the copy engine */
 #define MOCK_VCS(n)         (2 + (n))   /* video decoder n (0 to 7): there only if the fuses leave it */
 #define MOCK_VECS(n)        (10 + (n))  /* video enhancer n (0 to 3) */
+#define MOCK_CCS0           14          /* compute engine 0 (mode 1) */
 #define MOCK_VRAM_FILL      0xdb        /* what video memory holds before anybody writes it */
 #define MOCK_MAX_USER_PINS  64
 #define MOCK_MAX_USER_MAPS  256
@@ -27,6 +28,7 @@
 #define MOCK_IRQ_BCS        MOCK_BCS
 #define MOCK_IRQ_VCS(n)     MOCK_VCS(n)
 #define MOCK_IRQ_VECS(n)    MOCK_VECS(n)
+#define MOCK_IRQ_CCS0       MOCK_CCS0
 #define MOCK_IRQ_GUC        MOCK_ENGINES
 #define MOCK_IRQ_SOURCES    (MOCK_ENGINES + 1)
 #define MOCK_IRQ_STALE_MASTER 0x0c000000u   /* what GFX_MSTR_IRQ holds before anybody clears it (as on the A750) */

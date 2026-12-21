@@ -334,6 +334,7 @@ struct xe_gt {
     bool state_lists_ready;     /* the GT's list and the engines' whitelists have been worked out */
     bool lrc_was_recorded;      /* the default images hold the context workarounds: a context loads nothing itself */
     bool mocs_programmed;
+    bool ccs_offered;           /* CCS0 passed bring-up in mode 1 and is offered to clients */
 };
 
 /* --- video memory manager (xe_ttm_vram_mgr.c) --------------------------------------------------------------- */
@@ -461,6 +462,7 @@ struct xe_vm {
     u32 pt_unit_splits;         /* 64 KiB units of system memory that lost their hint the same way */
     u32 invalidations;          /* range invalidations sent to the GuC */
     u32 leaked;                 /* tables and buffers deliberately not freed after a failed invalidation */
+    u64 bind_gen;               /* bumped on every new mapping so queues flush TLB only when stale */
 };
 
 struct xe_lrc {
@@ -512,6 +514,7 @@ struct xe_exec_queue {
     struct xe_fence *pending;   /* its jobs that have not been seen to finish, oldest first */
     struct xe_fence *last;      /* the newest job's fence, kept after it finished: what an empty exec hands out */
     u32 ring_done;              /* the ring up to here has been executed */
+    u64 last_bind_gen;          /* vm->bind_gen at the last job whose ring preamble flushed TLB */
     u32 jobs_submitted, jobs_completed;
     struct xe_exec_queue *irq_next, *irq_prev;  /* on its engine's list while it has pending jobs */
     bool irq_linked;
@@ -1635,6 +1638,7 @@ int  xe_hw_engine_resume(struct xe_device *xe, struct xe_hw_engine *hwe);
 u32  xe_hw_engine_mask_per_class(const struct xe_device *xe, enum xe_engine_class class);
 struct xe_hw_engine *xe_gt_any_hw_engine_by_reset_domain(struct xe_device *xe, enum xe_engine_class class);
 bool xe_gt_ccs_mode_enabled(const struct xe_device *xe);
+void xe_gt_ccs_mode_apply(struct xe_device *xe);
 void xe_hw_engine_log_state(struct xe_device *xe, const struct xe_hw_engine *hwe, const char *why);
 struct xe_hw_engine *xe_gt_hw_engine(struct xe_device *xe, enum xe_engine_class class, u16 instance);
 void xe_hw_engine_handle_irq(struct xe_device *xe, struct xe_hw_engine *hwe, u16 intr_vec);
@@ -1772,6 +1776,7 @@ void xe_file_close(struct xe_device *xe, struct xe_file *xef);
 struct xe_bo *xe_file_bo_at(struct xe_device *xe, void *task, u64 addr, u64 *bo_offset);
 int  xe_file_ioctl(struct xe_device *xe, struct xe_file *xef, u32 nr, void *arg, u32 size);
 u32  xe_file_ioctl_size(u32 nr);
+bool xe_file_is_sync_wait(u32 nr);
 int  xe_handle_alloc(struct xe_device *xe, struct xe_handle_table *t, void *object, u32 *handle);
 void *xe_handle_lookup(const struct xe_handle_table *t, u32 handle);
 void *xe_handle_remove(struct xe_device *xe, struct xe_handle_table *t, u32 handle);
@@ -1809,7 +1814,10 @@ struct xe_fence *xe_fence_stub(struct xe_device *xe);
 void xe_sync_fini(struct xe_device *xe);
 void xe_syncobj_free(struct xe_device *xe, struct xe_syncobj *so);
 void xe_syncobj_replace_fence(struct xe_device *xe, struct xe_syncobj *so, struct xe_fence *f);
+#define XE_SYNC_STACK_MAX 8
 int  xe_sync_parse(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32 count, struct xe_sync_entry **out);
+int  xe_sync_parse_buf(struct xe_device *xe, struct xe_file *xef, u64 user_syncs, u32 count,
+                       struct xe_sync_entry *stack_buf, u32 stack_cap, struct xe_sync_entry **out);
 bool xe_sync_in_pending(struct xe_device *xe, const struct xe_sync_entry *syncs, u32 count);
 void xe_sync_signal_out(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count, struct xe_fence *f);
 struct xe_fence *xe_fence_point_alloc(struct xe_device *xe);
@@ -1820,6 +1828,7 @@ int  xe_syncobj_timeline_signal_ioctl(struct xe_device *xe, struct xe_file *xef,
 int  xe_syncobj_query_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 int  xe_syncobj_transfer_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 void xe_sync_free(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count);
+void xe_sync_free_buf(struct xe_device *xe, struct xe_sync_entry *syncs, u32 count, struct xe_sync_entry *stack_buf);
 int  xe_syncobj_create_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 int  xe_syncobj_destroy_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
 int  xe_syncobj_wait_ioctl(struct xe_device *xe, struct xe_file *xef, void *arg);
@@ -1904,6 +1913,7 @@ int  xe_gt_state_job_timer(struct xe_device *xe);
 void xe_state_test_abort(struct xe_device *xe);
 
 /* xe_media.c: the video engines, after level 8 (config media=1) */
+int  xe_gt_compute_init(struct xe_device *xe);
 int  xe_gt_media_engines(struct xe_device *xe);
 int  xe_gt_media_batch(struct xe_device *xe);
 int  xe_gt_media_lrc(struct xe_device *xe);

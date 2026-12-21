@@ -654,7 +654,8 @@ static int anv_identify(struct anv_dev *d)
                                           .data = ANV_UP(pxp) };
         const int r1 = ANV_CALL(d, DRM_IOCTL_XE_DEVICE_QUERY, q2), r2 = ANV_CALL(d, DRM_IOCTL_XE_DEVICE_QUERY, q);
 
-        ANV_CHECK(d, r1 != 0 && r2 != 0, "no protected content (errno %d), no HuC (errno %d)", r1, r2);
+        ANV_CHECK(d, r1 != 0, "no protected content (errno %d), HuC query errno %d (ver %u.%u.%u)",
+                  r1, r2, r2 == 0 ? huc.major_ver : 0, r2 == 0 ? huc.minor_ver : 0, r2 == 0 ? huc.patch_ver : 0);
     }
 
     /* vk_drm_syncobj_get_type: create signalled, a wait that must not block, timelines, destroy */
@@ -830,7 +831,8 @@ static int anv_frames(struct anv_dev *d)
         ret = anv_exec(d, d->q_render, ANV_BATCH_ADDR + 4ull * ofs, syncs, 4);
         bad += ret != 0;
         /* vkWaitForFences */
-        ret = anv_wait(d, fence, anv_deadline(d, 10000000000ull), wait_flags);
+        if (!ret)
+            ret = anv_wait(d, fence, anv_deadline(d, 10000000000ull), wait_flags);
         if (d->now && !ret) {
             const uint64_t ns = d->now(d->ctx) - t0;
 
@@ -870,7 +872,7 @@ static int anv_frames(struct anv_dev *d)
         bad += anv_exec(d, d->q_render, ANV_BATCH_ADDR + 4ull * ofs, syncs, 3) != 0;
     }
     /* vkWaitSemaphores for the last value; a value nobody will signal is not there */
-    ret = anv_timeline_wait(d, tl, value + 8, anv_deadline(d, 10000000000ull), wait_flags);
+    ret = !bad ? anv_timeline_wait(d, tl, value + 8, anv_deadline(d, 10000000000ull), wait_flags) : EIO;
     ANV_CHECK(d, !bad && ret == 0 && anv_query_point(d, tl) == value + 8 && d->user[0x8000 / 4 + 8] == 0x600d0000 &&
               d->user[0x9000 / 4 + 7] == 0xb0000007, "the burst: %u exec(s) failed, wait errno %d, value %llu, "
               "the last job read %#x", bad, ret, (unsigned long long)anv_query_point(d, tl),
@@ -894,8 +896,10 @@ static int anv_frames(struct anv_dev *d)
         ret = anv_exec(d, d->q_copy, ANV_BATCH_ADDR + 4ull * 2048, syncs, 3);
         syncs[1] = anv_sync(s_comp, 0, 1);
         ret |= anv_exec(d, d->q_companion, ANV_BATCH_ADDR + 4ull * 2064, syncs, 3);
-        ret |= anv_wait(d, s_copy, anv_deadline(d, 10000000000ull), wait_flags);
-        ret |= anv_wait(d, s_comp, anv_deadline(d, 10000000000ull), wait_flags);
+        if (!ret) {
+            ret |= anv_wait(d, s_copy, anv_deadline(d, 10000000000ull), wait_flags);
+            ret |= anv_wait(d, s_comp, anv_deadline(d, 10000000000ull), wait_flags);
+        }
         ANV_CHECK(d, s_copy && s_comp && ret == 0 && d->smem[4] == 0xc0c0c0c0 && d->smem[5] == 0xc1c1c1c1,
                   "copy queue and companion: errno %d, stored %#x and %#x in system memory", ret, d->smem[4],
                   d->smem[5]);

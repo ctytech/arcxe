@@ -378,3 +378,74 @@ static void test_pm_many_chunks(void)
         pm_plan_fails(xe, os, ordinary);
     pm_down(xe, os);
 }
+
+/* Wave 1: CCS0 mode 1 bring-up, engine query, client exec via user IRQ, and CCS_MODE restore on PM resume. */
+static void test_ccs0_and_pm(void)
+{
+    struct xe_device xe_, *xe = &xe_;
+    u8 vbt[DISP_VBT_MAX], hedid[256];
+    struct xe_os *os = pm_up(xe, vbt, hedid);
+    struct uclient c;
+    union {
+        struct drm_xe_query_engines eng;
+        u8 bytes[sizeof(struct drm_xe_query_engines) + 16 * sizeof(struct drm_xe_engine)];
+    } u;
+    struct drm_xe_device_query q = { .query = DRM_XE_DEVICE_QUERY_ENGINES };
+    struct drm_xe_engine_class_instance eci = { .engine_class = DRM_XE_ENGINE_CLASS_COMPUTE, .engine_instance = 0 };
+    struct drm_xe_exec_queue_create qc;
+    u32 ccs_mode, i;
+    bool found_ccs = false;
+    int ret;
+
+    if (!os)
+        return;
+    CHECK(xe->gt.ccs_offered);
+    ccs_mode = mock_peek32(os, CCS_MODE.addr);
+    CHECK((ccs_mode & CCS_MODE_CSLICE_MASK) == 0);
+
+    CHECK(uclient_open(xe, &c, T1, false));
+    memset(&u, 0, sizeof(u));
+    CHECK(UCALL(c.xef, DRM_IOCTL_XE_DEVICE_QUERY, q) == 0 && q.size <= sizeof(u));
+    q.data = UP(&u);
+    CHECK(UCALL(c.xef, DRM_IOCTL_XE_DEVICE_QUERY, q) == 0);
+    for (i = 0; i < u.eng.num_engines; i++)
+        if (u.eng.engines[i].instance.engine_class == DRM_XE_ENGINE_CLASS_COMPUTE &&
+            u.eng.engines[i].instance.engine_instance == 0)
+            found_ccs = true;
+    CHECK(found_ccs);
+
+    memset(&qc, 0, sizeof(qc));
+    qc.width = 1;
+    qc.num_placements = 1;
+    qc.vm_id = c.vm;
+    qc.instances = UP(&eci);
+    CHECK(UCALL(c.xef, DRM_IOCTL_XE_EXEC_QUEUE_CREATE, qc) == 0 && qc.exec_queue_id != 0);
+    if (qc.exec_queue_id) {
+        u32 *cs = bb_sdi(c.bb + 0x100 / 4, L6_DATA + 4, 0xc05e1111u);
+        *cs++ = MI_BATCH_BUFFER_END;
+        do {
+            ret = u_exec(xe, c.xef, qc.exec_queue_id, L6_BATCH + 0x100, 0, c.out);
+            if (ret == -XE_EAGAIN)
+                u_again(xe);
+        } while (ret == -XE_EAGAIN);
+        CHECK(ret == 0 && u_wait(xe, c.xef, c.out, 1000000) == 0 && c.d[1] == 0xc05e1111u);
+
+        CHECK(xe_pm_suspend(xe) == 0 && xe->pm.how == XE_PM_KEPT);
+        mock_power_cycle(os);
+        CHECK(xe_pm_resume(xe) == 0 && !xe->wedged);
+        CHECK((mock_peek32(os, CCS_MODE.addr) & CCS_MODE_CSLICE_MASK) == 0);
+
+        c.d[1] = 0;
+        cs = bb_sdi(c.bb + 0x200 / 4, L6_DATA + 4, 0xc05e2222u);
+        *cs++ = MI_BATCH_BUFFER_END;
+        do {
+            ret = u_exec(xe, c.xef, qc.exec_queue_id, L6_BATCH + 0x200, 0, c.out);
+            if (ret == -XE_EAGAIN)
+                u_again(xe);
+        } while (ret == -XE_EAGAIN);
+        CHECK(ret == 0 && u_wait(xe, c.xef, c.out, 1000000) == 0 && c.d[1] == 0xc05e2222u);
+    }
+
+    xe_file_close(xe, c.xef);
+    pm_down(xe, os);
+}

@@ -369,6 +369,7 @@ void arcxe_core_info(const void *core, struct ArcXeInfo *info)
         info->heciFirmwareCsr = xe->heci.last_mecsr;
         info->heciBusMajor = xe->heci.major;
         info->heciBusMinor = xe->heci.minor;
+        info->computeOffered = xe->gt.ccs_offered;
         info->mdNames[0] = 0;
         for (id = 0; id < XE_NUM_HW_ENGINES; id++) {
             size_t len;
@@ -667,6 +668,11 @@ uint32_t arcxe_core_client_call_size(uint32_t nr)
     return xe_file_ioctl_size(nr);
 }
 
+int arcxe_core_client_is_sync_wait(uint32_t nr)
+{
+    return xe_file_is_sync_wait(nr) ? 1 : 0;
+}
+
 /* --- mode setting ------------------------------------------------------------------------------------------- */
 _Static_assert(ARCXE_DISPLAY_HEADS == XE_DISPLAY_HEADS, "the bridge and the core count the same heads");
 _Static_assert(ARCXE_SCANOUT_SLOTS == XE_SCANOUT_SLOTS, "the bridge and the core count the same scanout slots");
@@ -713,6 +719,11 @@ int arcxe_core_display_up(void *core)
     return xe_display_detect(xe);
 }
 
+void arcxe_core_display_set_fb_10bit(void *core, bool on)
+{
+    xe_display_set_fb_10bit(core, on);
+}
+
 int arcxe_core_display_modeset(void *core, uint32_t head, const struct ArcXeDisplayRequest *req)
 {
     struct xe_device *xe = core;
@@ -747,6 +758,52 @@ void arcxe_core_display_off(void *core)
 void arcxe_core_display_head_off(void *core, uint32_t head)
 {
     xe_display_head_off(core, head);
+}
+
+int arcxe_core_display_power(void *core, uint32_t head, int on)
+{
+    struct xe_device *xe = core;
+
+    if (!display_possible(xe) || !xe->display.hw_ready)
+        return -XE_ENODEV;
+    return xe_display_head_power(xe, head, on != 0);
+}
+
+static void (*g_disp_irq_cb)(void *ctx, uint32_t vblankHeads, uint32_t flipHeads, int hpd);
+static void *g_disp_irq_ctx;
+
+static void disp_irq_trampoline(void *ctx, u32 vblank_heads, u32 flip_heads, bool hpd)
+{
+    (void)ctx;
+    if (g_disp_irq_cb)
+        g_disp_irq_cb(g_disp_irq_ctx, vblank_heads, flip_heads, hpd ? 1 : 0);
+}
+
+void arcxe_core_display_set_irq_cb(void *core,
+                                   void (*cb)(void *ctx, uint32_t vblankHeads, uint32_t flipHeads, int hpd),
+                                   void *ctx)
+{
+    struct xe_device *xe = core;
+
+    g_disp_irq_cb = cb;
+    g_disp_irq_ctx = ctx;
+    xe->display.irq_cb = cb ? disp_irq_trampoline : NULL;
+    xe->display.irq_ctx = NULL;
+}
+
+void arcxe_core_display_irq_stats(const void *core, struct ArcXeDisplayIrqStats *out)
+{
+    const struct xe_device *xe = core;
+    const struct xe_display *d = &xe->display;
+    unsigned int i;
+
+    memset(out, 0, sizeof(*out));
+    out->enabled = d->irq_enabled ? 1u : 0u;
+    out->hpd = d->irq_hpd;
+    for (i = 0; i < XE_DISPLAY_HEADS && i < ARCXE_DISPLAY_HEADS; i++) {
+        out->vblank[i] = d->irq_vblank[i];
+        out->flip[i] = d->irq_flip[i];
+    }
 }
 
 int arcxe_core_scanout_pin(void *core, void *task, uint64_t gpuAddress, uint32_t width, uint32_t height, uint32_t rowBytes)

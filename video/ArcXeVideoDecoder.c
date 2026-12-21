@@ -489,6 +489,46 @@ done:
     }
     /* Colour and shape VideoToolbox attaches itself, from the format description; this one it leaves to the decoder. */
     CVBufferSetAttachment(pb, kCVImageBufferChromaSubsamplingKey, kCVImageBufferChromaSubsampling_420, kCVAttachmentMode_ShouldPropagate);
+    /* Propagate VUI colour metadata from the bitstream when present (e.g. HDR10 PQ / HLG 10-bit or BT.709). */
+    if (d->avctx->color_primaries != AVCOL_PRI_UNSPECIFIED) {
+        CFStringRef prim = NULL;
+        switch (d->avctx->color_primaries) {
+        case AVCOL_PRI_BT709:     prim = kCVImageBufferColorPrimaries_ITU_R_709_2; break;
+        case AVCOL_PRI_BT2020:    prim = kCVImageBufferColorPrimaries_ITU_R_2020; break;
+        case AVCOL_PRI_SMPTE170M:
+        case AVCOL_PRI_SMPTE240M: prim = kCVImageBufferColorPrimaries_SMPTE_C; break;
+        case AVCOL_PRI_BT470BG:   prim = kCVImageBufferColorPrimaries_EBU_3213; break;
+        default: break;
+        }
+        if (prim)
+            CVBufferSetAttachment(pb, kCVImageBufferColorPrimariesKey, prim, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (d->avctx->color_trc != AVCOL_TRC_UNSPECIFIED) {
+        CFStringRef trc = NULL;
+        switch (d->avctx->color_trc) {
+        case AVCOL_TRC_BT709:
+        case AVCOL_TRC_SMPTE170M:    trc = kCVImageBufferTransferFunction_ITU_R_709_2; break;
+        case AVCOL_TRC_SMPTE2084:    trc = kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ; break;
+        case AVCOL_TRC_ARIB_STD_B67: trc = kCVImageBufferTransferFunction_ITU_R_2100_HLG; break;
+        case AVCOL_TRC_IEC61966_2_1: trc = kCVImageBufferTransferFunction_sRGB; break;
+        default: break;
+        }
+        if (trc)
+            CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey, trc, kCVAttachmentMode_ShouldPropagate);
+    }
+    if (d->avctx->colorspace != AVCOL_SPC_UNSPECIFIED) {
+        CFStringRef mat = NULL;
+        switch (d->avctx->colorspace) {
+        case AVCOL_SPC_BT709:      mat = kCVImageBufferYCbCrMatrix_ITU_R_709_2; break;
+        case AVCOL_SPC_BT2020_NCL:
+        case AVCOL_SPC_BT2020_CL:  mat = kCVImageBufferYCbCrMatrix_ITU_R_2020; break;
+        case AVCOL_SPC_SMPTE170M:
+        case AVCOL_SPC_BT470BG:    mat = kCVImageBufferYCbCrMatrix_ITU_R_601_4; break;
+        default: break;
+        }
+        if (mat)
+            CVBufferSetAttachment(pb, kCVImageBufferYCbCrMatrixKey, mat, kCVAttachmentMode_ShouldPropagate);
+    }
     *out = pb;
     return noErr;
 }

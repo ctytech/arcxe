@@ -123,6 +123,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread_call.h>
+#include <kern/task.h>
 #include <kern/clock.h>
 #include <libkern/version.h>
 #include <mach/kmod.h>
@@ -171,13 +172,18 @@ uint64_t uptimeMs()
 
 int traceAppend(const char *text, size_t len)
 {
+    if (current_task() != kernel_task) return 0;
     vnode_t root = vfs_rootvnode();
     if (!root) return ENOENT;
     vnode_put(root);
-    vfs_context_t ctx = vfs_context_current();
+    vfs_context_t ctx = vfs_context_create(nullptr);
+    if (!ctx) return ENOMEM;
     vnode_t vp = NULLVP;
     int err = vnode_open(kTracePath, FWRITE | O_CREAT | O_APPEND, 0644, 0, &vp, ctx);
-    if (err) return err;
+    if (err) {
+        vfs_context_rele(ctx);
+        return err;
+    }
     int resid = 0;
     err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)text, (int)len, 0, UIO_SYSSPACE,
                   IO_NODELOCKED | IO_APPEND | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
@@ -187,6 +193,7 @@ int traceAppend(const char *text, size_t len)
         VNOP_IOCTL(vp, F_FULLFSYNC, (caddr_t)nullptr, 0, ctx);
     }
     vnode_close(vp, FWRITE, ctx);
+    vfs_context_rele(ctx);
     return err;
 }
 
@@ -275,6 +282,14 @@ enum { kFbUndecided = 0, kFbDeclined = 1, kFbOnCard = 2, kFbForeign = 3 };
 volatile uint32_t gFbState = kFbUndecided;
 volatile uint64_t gForeignPhys = 0;
 
+// boot-arg arcxefb10bit: 0 (default) 8-bit XRGB8888, 1 opt-in 10-bit XRGB2101010.
+bool fb10Bit()
+{
+    uint32_t on = 0;
+    PE_parse_boot_argn("arcxefb10bit", &on, sizeof(on));
+    return on == 1;
+}
+
 // boot-arg arcxefb: 0 (default) off, 1 the card's own firmware picture, 2 also a console on another adapter.
 uint32_t fbMode()
 {
@@ -355,11 +370,16 @@ class ArcXeIntelFramebuffer : public IOFramebuffer {
     // that thread only, once ArcXe has the card back); fWakeCall looks for ArcXe from a thread of its own.
     int fPowerSeen = -1;
     volatile bool fWakeOwed = false;
+    volatile bool fDisplayAsleep = false;
+    volatile uint64_t fHwVblSeenAt = 0;
+    volatile uint32_t fHwVblCount = 0;
     thread_call_t fWakeCall = nullptr;
     uint64_t fWakeOwedAt = 0;               // (mach_absolute_time)
     uint32_t fWakeLooks = 0, fWakeKicks = 0;
     uint32_t fSleepsSeen = 0, fWakesSeen = 0, fWakesLate = 0;
     void powerStateChange(uint32_t to);
+    void callDisplayPower(bool on);
+    void publishConnectorProps(const ArcXeFBDisplay *d);
     void wakeTell(const char *how);
     bool arcxeAwake();
     void wakeArm(uint32_t ms);
@@ -461,7 +481,7 @@ public:
     bool isConsoleDevice() override { return fHead == 0; }
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
-    const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+    const char *getPixelFormats() override { return fb10Bit() ? kIO30BitDirectPixels "\0" : IO32BitDirectPixels "\0"; }
     IOItemCount getDisplayModeCount() override;
     IOReturn getDisplayModes(IODisplayModeID *modes) override;
     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override;
@@ -759,6 +779,7 @@ bool ArcXeIntelFramebuffer::start(IOService *provider)
           "IOFramebuffer's software cursor (arcxefbcursor=0, or no memory for it)");
     decided.ok = true;
     if (fHead == 0) {
+        setLocation("0");
         gForeignPhys = fGeom.foreign ? fGeom.phys : 0;
         gFbState = fGeom.foreign ? kFbForeign : kFbOnCard;
     }
@@ -1235,6 +1256,24 @@ IOReturn ArcXeIntelFramebuffer::callPlatformFunction(const OSSymbol *functionNam
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_SECOND_HEAD)) return makeSecondHead((ArcXeFBSecondHead *)p1);
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_UNPLUGGED)) return displayUnplugged((const ArcXeFBUnplugged *)p1);
     if (functionName && functionName->isEqualTo(ARCXEFB_FN_REPLUGGED)) return displayReplugged((const ArcXeFBDisplay *)p1);
+    if (functionName && functionName->isEqualTo(ARCXEFB_FN_VBLANK)) {
+        const ArcXeFBVBlank *vb = (const ArcXeFBVBlank *)p1;
+        if (!vb || vb->version != ARCXEFB_VBLANK_VERSION || vb->head != fHead) return kIOReturnBadArgument;
+        fHwVblSeenAt = mach_absolute_time();
+        OSIncrementAtomic((volatile SInt32 *)&fHwVblCount);
+        const IOFBInterruptProc proc = fVbl.proc;
+        OSObject *const target = fVbl.target;
+        void *const ref = fVbl.ref;
+        if (proc && fVbl.on && mach_absolute_time() >= fVblArmAt && haveVBLService && pagingState &&
+            !fDisplayAsleep && getPowerState() == kPowerOn) {
+            if (!fVblFirstLogged) {
+                fVblFirstLogged = true;
+                FBLOG("first vblank delivered (hw irq)");
+            }
+            proc(target, ref);
+        }
+        return kIOReturnSuccess;
+    }
     return IOFramebuffer::callPlatformFunction(functionName, waitForFunction, p1, p2, p3, p4);
 }
 
@@ -1469,7 +1508,20 @@ void ArcXeIntelFramebuffer::joinWork(thread_call_param_t p0, thread_call_param_t
         me->setProperty("ArcXeFBCurrentMode", (unsigned long long)current, 32);
     }
     if (replaced) me->publishScreen();
-    if (now || replaced) me->publishScaler();
+    if (now || replaced) {
+        me->publishScaler();
+        IOLockLock(me->fModeLock);
+        const ArcXeFBDisplay *dp = me->fDisp;
+        const uint32_t connType = dp ? dp->connectorType : 0;
+        const uint32_t portNum = dp ? dp->portNumber : 0;
+        IOLockUnlock(me->fModeLock);
+        if (connType || portNum) {
+            ArcXeFBDisplay tmp = {};
+            tmp.connectorType = connType;
+            tmp.portNumber = portNum;
+            me->publishConnectorProps(&tmp);
+        }
+    }
     me->setProperty("ArcXeFBConnected", online ? kOSBooleanTrue : kOSBooleanFalse);
     // (each read once: unregisterInterrupt may clear them meanwhile)
     const IOFBInterruptProc proc = me->fConnect.proc;
@@ -1895,28 +1947,30 @@ void ArcXeIntelFramebuffer::vblFire(thread_call_param_t p0, thread_call_param_t)
 {
     ArcXeIntelFramebuffer *me = (ArcXeIntelFramebuffer *)p0;
     if (me->fStopping) return;
+    uint64_t period;
+    const uint64_t frameNs = me->fFrameNs;                      // (the lit mode's, once the monitor's modes are set here)
+    nanoseconds_to_absolutetime(frameNs ? frameNs : kFrameNs, &period);
+    const uint64_t now = mach_absolute_time();
+    const uint64_t hwAt = me->fHwVblSeenAt;
+    const bool hwFresh = hwAt != 0 && (now >= hwAt) && (now - hwAt) < (2 * period);
     // (each read once: unregisterInterrupt may clear them meanwhile)
     const IOFBInterruptProc proc = me->fVbl.proc;
     OSObject *const target = me->fVbl.target;
     void *const ref = me->fVbl.ref;
-    if (proc && me->fVbl.on && mach_absolute_time() >= me->fVblArmAt && me->haveVBLService && me->pagingState &&
-        me->getPowerState() == kPowerOn) {
+    if (!hwFresh && !me->fDisplayAsleep && proc && me->fVbl.on && now >= me->fVblArmAt && me->haveVBLService &&
+        me->pagingState && me->getPowerState() == kPowerOn) {
         if (!me->fVblFirstLogged) {
             me->fVblFirstLogged = true;
             FBLOG("first vblank delivered");
         }
         proc(target, ref);
     }
-    me->cursorTick();
+    if (!me->fDisplayAsleep) me->cursorTick();
 
-    uint64_t period;
-    const uint64_t frameNs = me->fFrameNs;                      // (the lit mode's, once the monitor's modes are set here)
-    nanoseconds_to_absolutetime(frameNs ? frameNs : kFrameNs, &period);
-    const uint64_t now = mach_absolute_time();
     uint64_t next = me->fVblNext + period;
     if (next <= now) next = now + period;       // fell behind: restart the cadence instead of firing a burst
     me->fVblNext = next;
-    if (!me->fStopping) thread_call_enter_delayed(me->fVblCall, next);
+    if (!me->fStopping && !me->fDisplayAsleep) thread_call_enter_delayed(me->fVblCall, next);
 }
 
 IODeviceMemory *ArcXeIntelFramebuffer::getApertureRange(IOPixelAperture aperture)
@@ -2000,11 +2054,19 @@ IOReturn ArcXeIntelFramebuffer::getPixelInformation(IODisplayModeID mode, IOInde
     info->bitsPerPixel = 32;
     info->pixelType = kIORGBDirectPixels;
     info->componentCount = 3;
-    info->bitsPerComponent = 8;
-    info->componentMasks[0] = 0x00FF0000;
-    info->componentMasks[1] = 0x0000FF00;
-    info->componentMasks[2] = 0x000000FF;
-    strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+    if (fb10Bit()) {
+        info->bitsPerComponent = 10;
+        info->componentMasks[0] = 0x3FF00000;
+        info->componentMasks[1] = 0x000FFC00;
+        info->componentMasks[2] = 0x000003FF;
+        strlcpy(info->pixelFormat, kIO30BitDirectPixels, sizeof(info->pixelFormat));
+    } else {
+        info->bitsPerComponent = 8;
+        info->componentMasks[0] = 0x00FF0000;
+        info->componentMasks[1] = 0x0000FF00;
+        info->componentMasks[2] = 0x000000FF;
+        strlcpy(info->pixelFormat, IO32BitDirectPixels, sizeof(info->pixelFormat));
+    }
     info->activeWidth = width;
     info->activeHeight = height;
     return kIOReturnSuccess;
@@ -2295,6 +2357,52 @@ IOReturn ArcXeIntelFramebuffer::setAttribute(IOSelect attribute, uintptr_t value
 // cause is the "low power" speed: setAggressiveness(kIOFBLowPowerAggressiveness, the level it has) makes
 // IOFramebuffer set kIOFBSpeedAttribute from there (IOFramebuffer::checkPowerWork), and setAttribute tells the
 // wake then.
+void ArcXeIntelFramebuffer::publishConnectorProps(const ArcXeFBDisplay *d)
+{
+    if (d->connectorType) {
+        if (OSData *data = OSData::withBytes(&d->connectorType, sizeof(d->connectorType))) {
+            setProperty("connector-type", data);
+            data->release();
+        }
+    }
+    if (d->portNumber) {
+        if (OSData *data = OSData::withBytes(&d->portNumber, sizeof(d->portNumber))) {
+            setProperty("port-number", data);
+            data->release();
+        }
+    }
+    setProperty("AAPL,display-alias", (unsigned long long)fHead, 32);
+}
+
+void ArcXeIntelFramebuffer::callDisplayPower(bool on)
+{
+    if (!on) {
+        if (fDisplayAsleep) return;
+        fDisplayAsleep = true;
+        if (fVblCall) thread_call_cancel(fVblCall);
+    } else {
+        if (!fDisplayAsleep) return;
+        fDisplayAsleep = false;
+    }
+    IOService *arcxe = copyArcXe();
+    const OSSymbol *fn = OSSymbol::withCString(ARCXE_FN_DISPLAY_POWER);
+    if (arcxe && fn) {
+        ArcXeDisplayPower req = { ARCXE_DISPLAY_POWER_VERSION, fHead, on ? 1u : 0u, 0u };
+        const IOReturn r = arcxe->callPlatformFunction(fn, false, &req, nullptr, nullptr, nullptr);
+        if (r != kIOReturnSuccess && r != kIOReturnUnsupported)
+            FBLOG("%sdisplay %s returned %#x", tag(), on ? "wake" : "sleep", r);
+    }
+    OSSafeReleaseNULL(fn);
+    OSSafeReleaseNULL(arcxe);
+    if (on && fVblCall && !fStopping) {
+        uint64_t period;
+        const uint64_t frameNs = fFrameNs;
+        nanoseconds_to_absolutetime(frameNs ? frameNs : kFrameNs, &period);
+        fVblNext = mach_absolute_time() + period;
+        thread_call_enter_delayed(fVblCall, fVblNext);
+    }
+}
+
 void ArcXeIntelFramebuffer::powerStateChange(uint32_t to)
 {
     const int from = fPowerSeen;
@@ -2311,7 +2419,16 @@ void ArcXeIntelFramebuffer::powerStateChange(uint32_t to)
         powerPublish();
         return;
     }
+    if (to == kPowerDoze) {
+        callDisplayPower(false);
+        return;
+    }
+    if (from == kPowerDoze && to == kPowerOn) {
+        callDisplayPower(true);
+        return;
+    }
     if (from != kPowerOff) return;                  // (the monitor's sleep and wake: nothing more to say)
+    fDisplayAsleep = false;
     fWakesSeen++;
     if (arcxeAwake()) {
         wakeTell("at once: ArcXe has the card back");
@@ -2436,6 +2553,8 @@ IOReturn ArcXeIntelFramebuffer::setAttributeForConnection(IOIndex index, IOSelec
 {
     switch (attribute) {
     case kConnectionPower:
+        callDisplayPower(value != 0);
+        return kIOReturnSuccess;
     case kConnectionFlags:
     case kConnectionProbe:
         return kIOReturnSuccess;

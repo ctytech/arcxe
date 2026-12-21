@@ -633,3 +633,8 @@ u32 xe_file_ioctl_size(u32 nr)
             return xe_ioctls[i].size;
     return 0;
 }
+
+bool xe_file_is_sync_wait(u32 nr)
+{
+    return nr == ARCXE_NR(DRM_IOCTL_SYNCOBJ_WAIT) || nr == ARCXE_NR(DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT);
+}

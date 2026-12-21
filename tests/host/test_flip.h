@@ -213,7 +213,7 @@ static void test_flip_pipe(void)
             pipe_block(blk, (uint32_t)id, ARCXE_PIPE_SET_TIME, ARCXE_PIPE_PLANE_EMPTY, 0, NULL, NULL, NULL, 0xa7);
             CHECK(arcxe_pipe_end(&c, blk, sizeof(blk), 400000) == ARCXE_KIO_OK);
             CHECK(arcxe_pipe_begin(&c, &id) == ARCXE_KIO_OK);
-            pipe_block(blk, (uint32_t)id, ARCXE_PIPE_SET_PLANE0 | (1ull << 6), ARCXE_PIPE_PLANE_IOSURFACE, src, NULL, NULL, NULL, 0xa8);
+            pipe_block(blk, (uint32_t)id, ARCXE_PIPE_SET_PLANE0 | (1ull << 11), ARCXE_PIPE_PLANE_IOSURFACE, src, NULL, NULL, NULL, 0xa8);
             CHECK(arcxe_pipe_end(&c, blk, sizeof(blk), 400000) == ARCXE_KIO_OK);
             CHECK(arcxe_pipe_work(&c, &ops, os, NULL, 400000, 6, &again) == 2 && g_flip.flips == before);
         }

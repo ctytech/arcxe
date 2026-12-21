@@ -403,6 +403,8 @@ state_end:
         xe_state_test_abort(xe);
         return 0;
     }
+    if (xe->serving && xe->reached == XE_STAGE_JOB_TIMER)
+        (void)xe_gt_compute_init(xe);
     if (xe->opt.media && xe->serving && xe->reached == XE_STAGE_JOB_TIMER)
         device_media(xe);
     return 0;
